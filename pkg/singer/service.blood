@@ -1,0 +1,200 @@
+namespace singer
+
+priv struct Session {
+    root: str, backend: Backend, song: Song, info: Inventory, phrases: Cache, formants: Cache
+}
+
+priv fn session(m: score.Score, root: str, plan: perform.Plan, device: muse.Value, override: str)
+        -> Session needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let base = std.sys.Fs.resolve(root) ?? root.clone()
+    let files = candidates(base)?
+    let backend = resolve(files, override)?
+    for file in files {
+        if file.origin is "environment" | "project" { backend.config = file.path.clone(); break }
+    }
+    assemble(m, base, plan, device, move backend, files)?
+}
+
+priv fn assemble(m: score.Score, base: str, plan: perform.Plan, device: muse.Value, move backend: Backend, files: [Candidate])
+        -> Session needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let song = plan_phrases(m, base, plan, device, files, backend.command.is_empty())?
+    let info = Inventory { fingerprint_inputs: backend.pins.len() }
+    let input = identify(mut song, backend, mut info)
+    info.input_key = move input
+    Session { root: base.clone(), backend: move backend, song: move song, info: move info,
+        phrases: cache(base, false), formants: cache(base, true) }
+}
+
+priv fn describe(group: Group, p: Phrase, info: Inventory) -> PhraseInfo needs { std.sys.Fs } {
+    let status = if info.status == "missing" { "unavailable" } else if info.backend == "builtin" { "builtin" } else { "unverified" }
+    let row = PhraseInfo { group: p.group, start_s: p.start.to_f64() / 48000.0, end_s: (p.start + p.frames.to_i64()).to_f64() / 48000.0,
+        notes: p.notes.len(), digest: p.digest.clone(), status, tone_ids: p.ids.clone(), backend_sha256: info.backend_sha256.clone() }
+    if group.profile.prompt_wav is .Some(path) { row.prompt_available = .Some(file(path)) }
+    for i in 0..p.notes.len() {
+        let n = p.notes[i]
+        for phone in n.phones { row.phones.push(phone.clone()) }
+        row.score.push(ScoreNote { tone_id: p.ids[i], onset_s: n.onset_s, release_s: n.release_s, phones: n.phones.clone(), slur: n.slur })
+    }
+    row
+}
+
+priv fn loaded(mut row: PhraseInfo, take: Take, builtin: bool) {
+    row.cached = true
+    row.status = if take.silent { "silent" } else if builtin { "builtin" } else { "verified" }
+    if take.alignment is .Some(a) {
+        row.aligned = true
+        row.alignment = a.notes.clone()
+        row.control = .Some(a.control.clone())
+        row.fallback = a.fallback.clone()
+        row.model_sha256 = a.model_sha256.clone()
+        row.prompt_sha256 = a.prompt_sha256.clone()
+    }
+}
+
+pub fn inventory(m: score.Score, root: str, track: u64, device: muse.Value) -> Inventory needs { dsp.Math, std.sys.Fs, std.sys.Env } {
+    let work = try { session(m, root, m.tracks[track], device, "")? } catch {
+        _ => return Inventory { status: "unavailable", origin: "invalid", backend: "unknown" }
+    }
+    let info = move work.info
+    let builtin = work.backend.command.is_empty()
+    let missing = info.status == "missing"
+    let hits = 0u64
+    for p in work.song.phrases {
+        let row = describe(work.song.groups[p.group], p, info)
+        if !missing {
+            let hit = if builtin { lookup(work.formants, p.digest, p) } else { lookup(work.phrases, p.digest, p) }
+            if hit is .Some(take) {
+                hits += 1
+                loaded(mut row, take, builtin)
+            } else if !builtin && lookup(work.formants, p.preview_key, p).is_some() { row.status = "substituted" }
+        }
+        info.phrases.push(move row)
+    }
+    if !missing && !builtin {
+        if hits == info.phrases.len() { info.status = "verified" }
+        else if !info.pinned { info.status = "unpinned" }
+    }
+    info
+}
+
+priv fn mix(mut audio: Audio, p: Phrase, take: Take) {
+    if take.alignment is .Some(a) {
+        audio.aligned += 1
+        if a.fallback is .Some(reason) && !audio.disclosure.contains("control changed") {
+            if !audio.disclosure.is_empty() { audio.disclosure.push("; ") }
+            audio.disclosure.push("singer control changed to ${a.control}: $reason")
+        }
+    }
+    let first = if p.start < 0 { (-p.start).to_u64() } else { 0u64 }
+    let offset = if p.start < 0 { 0u64 } else { p.start.to_u64() }
+    let frames = std.num.min(take.pcm.len() / 2 - std.num.min(first, take.pcm.len() / 2), audio.pcm.len() / 2 - offset)
+    for i in 0..2 * frames { audio.pcm[2 * offset + i] += take.pcm[2 * first + i] }
+}
+
+priv fn finish(mut audio: Audio) fails { Error } {
+    let h = std.hash.Blake3.new()
+    h.update("${audio.input_key}:${audio.realization}:")
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    for x in audio.pcm {
+        if !x.is_finite() { fail problem("non-finite vocal mix") }
+        buffer.push_u32_le(x.to_bits())
+        if buffer.len() == 65536 { h.update(buffer); buffer.clear() }
+    }
+    h.update(buffer)
+    audio.key = std.enc.hex_32(h.finish())
+}
+
+priv fn prepare(work: Session, fresh: bool, preview: bool, substitute: bool, mut pending: Map<str, Vec<u64>>) -> Audio needs { std.sys.Fs } {
+    let builtin = work.backend.command.is_empty() || substitute
+    let direct = work.backend.command.is_empty() && work.song.phrases.len() == 1
+    let out = Audio { pcm: if direct { [] } else { Vec.filled<f32>(2 * work.song.frames, 0.0) }, phrases: work.song.phrases.len(),
+        input_key: work.info.input_key.clone(), fallback: substitute, realization: if builtin { "formant" } else { "external" } }
+    if substitute { out.disclosure = "W0364 external singer failed: explicitly substituted built-in formant" }
+    else if builtin {
+        let origin = if work.backend.origin == "unconfigured" { "no singer configured: " } else { "" }
+        out.disclosure = "W0363 ${origin}using built-in formant voice; lyrics are not intelligible"
+    }
+    else if !work.info.pinned { out.disclosure = "external singer: unpinned model" }
+    if preview { out.loaded = work.info.clone() }
+    for i in 0..work.song.phrases.len() {
+        let p = work.song.phrases[i]
+        if preview { out.loaded.phrases.push(describe(work.song.groups[p.group], p, work.info)) }
+        if !builtin && !fresh && work.info.status != "missing" && lookup(work.phrases, p.digest, p) is .Some(take) {
+            out.hits += 1
+            if preview { loaded(mut out.loaded.phrases[i], take, false) }
+            mix(mut out, p, take)
+            continue
+        }
+        if !builtin && !preview {
+            pending.push_entry(p.digest.clone(), i)
+            continue
+        }
+        if !builtin {
+            out.realization = "preview"
+            out.loaded.phrases[i].status = "substituted"
+            out.disclosure = "W0363 uncached vocals: built-in formant preview; no external worker launched"
+        }
+        let take = if !fresh && lookup(work.formants, p.preview_key, p) is .Some(saved) && saved.pcm.len() == 2 * p.frames {
+            if builtin { out.hits += 1 }
+            if preview && builtin { loaded(mut out.loaded.phrases[i], saved, true) }
+            move saved
+        } else {
+            let take = formant(p, work.song.groups[p.group].profile)
+            if !preview {
+                if store(work.formants, p.preview_key, take) { out.stored += 1 }
+                else { out.cache_failed = true }
+            }
+            move take
+        }
+        if direct { out.pcm = move take.pcm } else { mix(mut out, p, take) }
+    }
+    if preview && !builtin && out.hits == out.phrases { out.loaded.status = "verified" }
+    out
+}
+
+// No worker capability: opening the Desk cannot be made to execute a project
+// command, even when a voice config or cache entry is missing or malformed.
+pub fn cached(m: score.Score, root: str, plan: perform.Plan, device: muse.Value) -> Audio needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let work = session(m, root, plan, device, "")?
+    let pending = Map.new<str, Vec<u64>>()
+    let out = prepare(work, false, true, false, mut pending)
+    finish(mut out)?
+    out
+}
+
+priv fn external(work: Session, policy: Policy, epoch: u64, mut pending: Map<str, Vec<u64>>, mut out: Audio)
+        needs { Worker, std.sys.Fs, waves.Codec } fails { Error } {
+    if !policy.trust { fail problem("external singer not trusted; review its configuration and pass --trust-external") }
+    if work.info.status == "missing" { fail problem("external singer executable, model, prompt or dependency is unavailable") }
+    let progress = Progress { total: pending.len(), emit: policy.report }
+    Worker.update(0)
+    while !pending.is_empty() { batch(work.root, work.backend, work.song, mut pending, epoch, mut progress, work.phrases, mut out)? }
+    out.progress = progress.done.len()
+}
+
+pub fn synthesize(m: score.Score, root: str, plan: perform.Plan, device: muse.Value, policy: Policy)
+        -> Audio needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, Worker } fails { Error } {
+    let epoch = Worker.epoch()
+    let unavailable = false
+    let work = try { session(m, root, plan, device, policy.backend)? } catch {
+        e => {
+            if !policy.fallback { fail e }
+            unavailable = true
+            assemble(m, root, plan, device, Backend { origin: "unavailable" }, [])?
+        }
+    }
+    if policy.expected != "" && policy.expected != work.info.input_key { fail problem("vocal inputs changed; reopen before singing") }
+    let pending = Map.new<str, Vec<u64>>()
+    let out = prepare(work, policy.fresh, policy.preview, unavailable, mut pending)
+    if !pending.is_empty() {
+        try { external(work, policy, epoch, mut pending, mut out)? } catch {
+            e => {
+                if e.cancelled || !policy.fallback { fail e }
+                out = prepare(work, false, false, true, mut pending)
+            }
+        }
+    }
+    if epoch != Worker.epoch() { fail process_error(-2) }
+    finish(mut out)?
+    out
+}

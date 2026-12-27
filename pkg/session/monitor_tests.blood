@@ -1,0 +1,66 @@
+namespace session
+
+test "native Studio monitor and transport agree on selected instrument, pan and fader" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor")?
+        defer dir.close_quiet()
+        let path = dir.join("mix.mz")?
+        let source = r#"piece audition
+form a:1
+part line in a : Poly { score { | c4:q r:h. | } }
+track one = line -> synth.studio(waveform = "sine", gain_db = -6dB) -> master @ -12dB, pan = -100%
+track two = line -> synth.studio(waveform = "square", cutoff = 800Hz) -> master @ -3dB, pan = 100%
+"#
+        std.sys.write_text(path, source)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let .Some(a) = monitor(p, 0, []) else { assert false; return }
+        let .Some(b) = monitor(p, 1, []) else { assert false; return }
+        assert a.sound.values[0] == -6.0 && a.sound.values[3] == 2.0
+        assert b.sound.values[1] == 800.0 && b.sound.values[3] == 1.0
+        assert a.right == 0.0 && b.left == 0.0 && b.right > 2.0 * a.left
+        let edits: Vec<sound.Change> = [sound.Change { path: "one.instrument.cutoff_hz", value: 500.0 }]
+        assert monitor(p, 0, edits).is_none() && monitor(p, 1, edits).is_some()
+        let tone = p.music.tracks[0].tones[0]
+        let audio = collect(p, sound.Options { end: 480 }, [])?
+        let l = [0f32; 480]
+        let r = [0f32; 480]
+        let synth = dsp.studio_voice()
+        dsp.attack(mut synth, a.sound, 48000.0, 60.0, tone.velocity.to_f32())
+        dsp.studio_block(mut synth, mut l, mut r, a.left, a.right)
+        dsp.attack(mut synth, b.sound, 48000.0, 60.0, tone.velocity.to_f32())
+        dsp.studio_block(mut synth, mut l, mut r, b.left, b.right)
+        let energy = 0.0f32
+        for i in 0..480 {
+            assert (l[i] - 0.35 * audio.pcm[2 * i]).abs() < 0.000001
+            assert (r[i] - 0.35 * audio.pcm[2 * i + 1]).abs() < 0.000001
+            energy += l[i].abs() + r[i].abs()
+        }
+        assert energy > 1.0
+    }
+}
+
+test "a woodwind key isolates the selected route and an unavailable sampler never plays Studio" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-keys")?
+        defer dir.close_quiet()
+        let path = dir.join("example.mz")?
+        let source = r#"piece preview
+form a:1
+part line in a : Poly { score { | c4:q r:h. | } }
+track other = line -> synth.studio() -> master @ 0dB, pan = -100%
+track wind = line -> synth.woodwind() -> master @ -3dB, pan = 100%
+track lost = line -> sampler.sfz("absent.sfz") -> master
+"#
+        std.sys.write_text(path, source)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        assert monitor(p, 1, []).is_none() && monitor(p, 2, []).is_none()
+        let key = sound.key(p.music, p.rig, 1, 0, 72, 110, 4800, 960, [])?
+        let right = 0f32
+        for i in 0..5760 {
+            assert key[2 * i] == 0.0
+            right = right.max(key[2 * i + 1].abs())
+        }
+        assert right > 0.001
+        assert (try sound.key(p.music, p.rig, 2, 0, 60, 110, 4800, 960, [])).is_err()
+    }
+}

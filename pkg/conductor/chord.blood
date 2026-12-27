@@ -1,0 +1,168 @@
+namespace conductor
+
+priv fn add(mut intervals: Vec<i64>, n: i64) {
+    if !intervals.contains(n) { intervals.push(n) }
+}
+
+priv fn replace_interval(mut intervals: Vec<i64>, old: i64, n: i64) {
+    for i in 0..intervals.len() {
+        if intervals[i] == old { intervals[i] = n; return }
+    }
+    add(mut intervals, n)
+}
+
+priv fn extension(text: str, mut intervals: Vec<i64>, grouped: bool, minor: bool, dim: bool, major: bool) -> u64 {
+    if text.starts_with("6/9") || text.starts_with("69") {
+        add(mut intervals, 9)
+        add(mut intervals, 14)
+        return if text.starts_with("69") { 2 } else { 3 }
+    }
+    if (grouped || minor) && (text.starts_with("maj7") || text.starts_with("Maj7") || text.starts_with("M7")) {
+        add(mut intervals, 11)
+        return if text.starts_with("M7") { 2 } else { 4 }
+    }
+    if text.starts_with("9") || text.starts_with("11") || text.starts_with("13") {
+        if grouped {
+            add(mut intervals, if text.starts_with("9") { 14 } else if text.starts_with("11") { 17 } else { 21 })
+        } else {
+            add(mut intervals, if major { 11 } else { 10 })
+            add(mut intervals, 14)
+            if !text.starts_with("9") { add(mut intervals, 17) }
+            if text.starts_with("13") { add(mut intervals, 21) }
+        }
+        return if text.starts_with("9") { 1 } else { 2 }
+    }
+    if text.starts_with("7") {
+        add(mut intervals, if dim { 9 } else if major { 11 } else { 10 })
+        return 1
+    }
+    if text.starts_with("6") { add(mut intervals, 9); return 1 }
+    if text.starts_with("sus") {
+        let second = text.starts_with("sus2")
+        replace_interval(mut intervals, if minor { 3 } else { 4 }, if second { 2 } else { 5 })
+        return if second || text.starts_with("sus4") { 4 } else { 3 }
+    }
+    if text.starts_with("b5") || text.starts_with("#5") {
+        replace_interval(mut intervals, 7, if text.starts_with("b5") { 6 } else { 8 })
+        return 2
+    }
+    let names: [str; 8] = ["add13", "add11", "add9", "add2", "b9", "#9", "#11", "b13"]
+    let values: [i64; 8] = [21, 17, 14, 14, 13, 15, 18, 20]
+    for i in 0..names.len() {
+        if text.starts_with(names[i]) { add(mut intervals, values[i]); return names[i].len() }
+    }
+    0
+}
+
+priv fn symbol(text: str, site: roll.Site, code: str) -> Chord fails { roll.Error } {
+    let name = text.trim()
+    if name == "-" || name == "NC" || name == "nc" || name == "Nc" || name == "nC" {
+        return Chord { symbol: name, site }
+    }
+    if name == "%" { return Chord { symbol: name, site } }
+    if letter(name) < 0 { fail issue(site, code, "invalid chord root in `$text`") }
+    let pos: u64 = if alteration(name) == 0 { 1 } else { 2 }
+    let root = pitch_class(name[..pos])
+    let bass = root
+    let end = name.len()
+    // Only a trailing uppercase pitch class starts an inversion; the slash in
+    // C6/9 or C(6/9) belongs to the extension itself.
+    for width in 2u64..=3 {
+        if end > width && name.byte(end - width) == 47 {
+            let suffix = name[end - width + 1..]
+            if suffix.byte(0) >= 65 && suffix.byte(0) <= 71 && pitch_class(suffix) >= 0 {
+                bass = pitch_class(suffix)
+                end = end - width
+                break
+            }
+        }
+    }
+    let body = name[pos..end]
+    let intervals: Vec<i64> = [0, 4, 7]
+    let minor = false
+    let dim = false
+    let major = false
+    if body.starts_with("maj") || body.starts_with("Maj") || body.starts_with("M") {
+        major = true
+        pos = pos + if body.starts_with("maj") || body.starts_with("Maj") { 3u64 } else { 1u64 }
+    } else if body.starts_with("dim") {
+        dim = true
+        intervals[1] = 3
+        intervals[2] = 6
+        pos = pos + 3
+    } else if body.starts_with("aug") || body.starts_with("+") {
+        intervals[2] = 8
+        pos = pos + if body.starts_with("+") { 1u64 } else { 3u64 }
+    } else if body.starts_with("m") {
+        minor = true
+        intervals[1] = 3
+        pos = pos + if body.starts_with("min") { 3u64 } else { 1u64 }
+    } else if body == "5" {
+        intervals = [0, 7]
+        pos = end
+    }
+    while pos < end {
+        let rest = name[pos..end]
+        if rest.starts_with("(") {
+            let close = rest.find(")") ?? fail issue(site, code, "unclosed tension group in `$text`")
+            let group_start: u64 = 1
+            while group_start <= close {
+                let stop = rest[group_start..close].find(",") ?? (close - group_start)
+                let tension = rest[group_start..group_start + stop].trim_view()
+                group_start += stop + 1
+                if tension.is_empty() { fail issue(site, code, "empty tension in `$text`") }
+                let j: u64 = 0
+                while j < tension.len() {
+                    let used = extension(tension[j..], mut intervals, true, minor, dim, false)
+                    if used == 0 { fail issue(site, code, "unrecognized tension `$tension` in `$text`") }
+                    j = j + used
+                }
+            }
+            pos = pos + close + 1
+        } else {
+            let used = extension(rest, mut intervals, false, minor, dim, major)
+            if used == 0 { fail issue(site, code, "unrecognized chord suffix `$rest` in `$text`") }
+            pos = pos + used
+        }
+        major = false
+    }
+    Chord { root, bass, symbol: name, intervals, site }
+}
+
+priv struct Progression {
+    target: str = ""
+    site: roll.Site = roll.Site {}
+    repeat: u64 = 1
+    bars: Vec<Vec<Chord>> = []
+}
+
+priv fn harmonize(mut out: Vec<Chord>, line: Progression, bars: [Bar], section: u64, end: u64) fails { roll.Error } {
+    if line.bars.is_empty() { return }
+    let base = out.len()
+    let count = std.num.min(bars.len(), line.bars.len() * line.repeat)
+    for i in 0..count {
+        let slot = bars[i]
+        let atoms = line.bars[i % line.bars.len()]
+        if atoms.is_empty() { continue }
+        let step = (slot.end - slot.start) / atoms.len()
+        if step == 0 { fail issue(line.site, "E0347", "more chord changes than ticks in one bar") }
+        if atoms.len() > BAR_LIMIT - out.len() { fail issue(line.site, "E0347", "harmony exceeds $BAR_LIMIT changes") }
+        for j in 0..atoms.len() {
+            let atom = atoms[j]
+            let chord = if atom.symbol == "%" {
+                if out.len() == base { Chord {} } else { out[out.len() - 1].clone() }
+            } else { atom.clone() }
+            let start = slot.start + j * step
+            if out.len() > base {
+                let last = out.len() - 1
+                if chord.root < 0 && out[last].root < 0 { continue }
+                out[last].end = start
+            }
+            chord.site = atom.site
+            chord.start = start
+            chord.end = end
+            chord.section = section
+            out.push(move chord)
+        }
+    }
+}

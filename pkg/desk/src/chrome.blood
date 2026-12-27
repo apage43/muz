@@ -1,0 +1,225 @@
+namespace desk
+
+// Page-sized keyboard steps and the painted viewport must use the same budget.
+priv const DESK_TOP: f32 = 44.0
+priv const DESK_STATUS: f32 = 34.0
+priv const DESK_TRANSPORT: f32 = 46.0
+priv const DESK_PLAIN: f32 = DESK_TOP + DESK_STATUS
+priv const DESK_DETAIL: f32 = DESK_PLAIN + DESK_TRANSPORT + MAP_HEIGHT
+
+priv fn desk_body(s: Studio, height: f32) -> f32 {
+    if !s.live.playable || s.page == .Library { height - DESK_PLAIN }
+    else if s.page == .Arrange { height - DESK_PLAIN - DESK_TRANSPORT }
+    else { height - DESK_DETAIL }
+}
+
+priv fn chrome_rule(mut v: ui.View<Msg>, id: str) {
+    v.rect(id, ui.Box { w: .Fixed(1.0), h: .Fixed(17.0), style: surface(mut v, EDGE) })
+}
+
+priv fn nav_tab(mut v: ui.View<Msg>, id: str, name: str, shortcut: str, active: bool, wide: bool, move msg: Msg) {
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, align: .Center }
+    let style = v.style(ui.Style {
+        font, color: .Some(rgb(if active { 0xd8edff } else { DIM })), hover_color: .Some(rgb(INK))
+        bg: .Some(rgb(if active { ACTIVE } else { PANEL })), hover_bg: .Some(rgb(if active { 0x294d6c } else { RAISED }))
+        pressed_bg: .Some(rgb(EDGE)), pressed_border: .Some(rgb(ACCENT))
+        border: .Some(rgb(if active { 0x395d7c } else { PANEL })), border_w: 1.0, radius: 5.0
+    })
+    let title = if wide && !shortcut.is_empty() { "$shortcut  $name" } else { name.clone() }
+    let w = v.measure_text(title, font) + (if wide { 24.0f32 } else { 16.0f32 })
+    v.button_box(id, title, .Fixed(w), .Fixed(29.0), style, move msg)
+    v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, name)
+}
+
+priv fn header(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let live = s.live
+    let page = s.page
+    let wide = width >= 1030.0
+    let dirty = live.unsaved || live.writing.is_some() || s.pad.dirty
+    v.row("top", ui.Box { h: .Fixed(DESK_TOP), gap: 3.0, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        // The compositor may start a move anywhere in this non-interactive
+        // rectangle. Keep navigation and document actions outside it.
+        v.row("titlebar", ui.Box { h: .Fill, min_w: 110.0, gap: 7.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center,
+                style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            brand(mut v)
+            if live.playable {
+                let title = if live.piece == "untitled" { std.path.file_name(live.project) ?? "untitled" } else { live.piece.clone() }
+                let room = if wide { width - 895.0 } else { width - 685.0 }
+                chrome_rule(mut v, "split")
+                tl_field(mut v, "piece", title, room, 14.0, INK, ui.FACE_SEMIBOLD)
+                v.describe(ui.READ_ONLY, title)
+            } else { v.space() }
+            if width >= 920.0 || !live.playable {
+                v.canvas_static("grip", ui.Size { w: 19.0, h: 12.0 }) { mut g =>
+                    for i in 0..4u64 {
+                        let x = 2.0 + i.to_f32() * 5.0
+                        line(mut g, x, 3.0, x, 5.0, 2.0, 0x536070)
+                        line(mut g, x, 8.0, x, 10.0, 2.0, 0x536070)
+                    }
+                }
+            }
+        }
+        if live.playable {
+            nav_tab(mut v, "arrange", "Arrange", "1", page == .Arrange, wide, .View(.Arrange))
+            nav_tab(mut v, "source", "Source", "2", page == .Source, wide, .View(.Source))
+            nav_tab(mut v, "mix", "Mix", "3", page is .Mix | .Patch | .Plugin | .Control, wide, .View(.Mix))
+            nav_tab(mut v, "review", "Review", "4", page == .Review, wide, .View(.Review))
+            nav_tab(mut v, "sketch", "Sketch", "5", page == .Sketch, wide, .View(.Sketch))
+            nav_tab(mut v, "keys", "Keys", "6", page == .Keys, wide, .View(.Keys))
+        } else if !live.files.is_empty() || !live.evidence_path.is_empty() {
+            nav_tab(mut v, "source", "Source", "", page == .Source, wide, .View(.Source))
+        }
+        nav_tab(mut v, "library", "Library", if live.playable { "7" } else { "" }, page == .Library, wide, .Browse(.Toggle))
+        if live.playable { nav_tab(mut v, "record", "Record", "8", page == .Record, wide, .View(.Record)) }
+        v.row("document", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+            if dirty { button(mut v, "save", "Save…", true, .Save) }
+            else if !live.project.is_empty() { button(mut v, "open", "Reopen", false, .Reopen) }
+            else { button(mut v, "new", "New piece", false, .Browse(.New)) }
+        }
+    }
+}
+
+priv fn start_button(mut v: ui.View<Msg>) {
+    let style = control_style(mut v, false, true)
+    v.row("start", ui.Box { w: .Fixed(33.0), h: .Fixed(30.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.Timeline(.Seek(0)))
+        v.describe(0, "Return to start · Home")
+        v.canvas_static("glyph", ui.Size { w: 16.0, h: 16.0 }) { mut g =>
+            line(mut g, 2.0, 2.0, 2.0, 14.0, 2.0, INK)
+            g.tri_solid(ui.canvas.Pt.new(4.0, 8.0), ui.canvas.Pt.new(13.0, 2.0), ui.canvas.Pt.new(13.0, 14.0), rgb(INK), 0)
+        }
+    }
+}
+
+priv fn play_button(mut v: ui.View<Msg>, s: Studio, preparing: bool) {
+    let live = s.live
+    let pending = session.comparison_pending(live)
+    if pending || live.worker_failed || preparing {
+        let action = if pending { Msg.CancelCheck } else if live.worker_failed { Msg.Act(.Restart) } else { Msg.Act(.Play) }
+        tl_button(mut v, "interrupt", if pending || preparing { "Cancel" } else { "Restart" }, 80.0, 30.0, true, move action)
+        return
+    }
+    let title = if live.requested { "Pause" } else { "Play" }
+    let style = v.style(ui.Style { bg: .Some(rgb(LIME)), hover_bg: .Some(rgb(0xd5f8ac)), pressed_bg: .Some(rgb(0xa6d472)), radius: 5.0 })
+    v.row("play", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0), style, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(if s.page == .Review { discussion_play(s) } else { Msg.Act(.Play) })
+        v.describe(0, "$title · Space")
+        v.canvas_static("glyph", ui.Size { w: 14.0, h: 16.0 }) { mut g =>
+            if live.requested {
+                line(mut g, 4.0, 2.0, 4.0, 14.0, 3.0, BASE)
+                line(mut g, 10.0, 2.0, 10.0, 14.0, 3.0, BASE)
+            } else {
+                g.tri_solid(ui.canvas.Pt.new(2.0, 1.5), ui.canvas.Pt.new(13.0, 8.0), ui.canvas.Pt.new(2.0, 14.5), rgb(BASE), 0)
+            }
+        }
+        v.text_box("label", title, .Hug, .Hug, v.style(ui.Style { font: ui.Font { size_pt: 13.5, face: ui.FACE_BOLD }, color: .Some(rgb(BASE)) }))
+    }
+}
+
+priv fn desk_minutes(frames: u64) -> str {
+    let seconds = frames / 48000
+    "${two(seconds / 60)}:${two(seconds % 60)}"
+}
+
+priv fn output_state(live: session.Desk, updating: bool, preparing: bool, wide: bool) -> str {
+    if live.worker_failed { "Offline" }
+    else if live.telemetry.stale { "No receipt" }
+    else if live.reconciling || live.telemetry.pending || live.telemetry.blending { "Updating" }
+    else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
+    else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
+    else if preparing { "Preparing ${session.mix_percent(live)}%" }
+    else if updating { "Updating mix" } else if live.preview { "Audition" }
+    else if live.trial { "Staged" } else if live.unsaved { "New" } else { "Saved" }
+}
+
+// As on the console, the meter runs from -60 dBFS to 0 dBFS. The last
+// segment stays dark unless the peak reaches full scale.
+priv fn peak_segments(mut g: ui.canvas.Ctx, y: f32, peak: f32) {
+    let level = if peak > 0.0 { 1.0 + peak.to_f64().log10() / 3.0 } else { 0.0f64 }
+    for i in 0..20u64 {
+        let x = 2.0 + i.to_f32() * 4.0
+        let color = if (i + 1).to_f64() > level * 20.0 { EDGE } else if i == 19 { ROSE } else if i >= 16 { AMBER } else { MINT }
+        line(mut g, x, y, x, y + 5.0, 3.0, color)
+    }
+}
+
+priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
+    let live = s.live
+    let tick = conductor.frame_tick(live.clock, live.frame, 48000)
+    let bar = conductor.bar(live.clock, "", tick)
+    let beat = 1 + (tick - bar.start) / (4 * roll.PPQ / bar.den)
+    let tempo = conductor.bpm(live.clock, tick).round().to_u64()
+    let pending = session.updating(live)
+    let preparing = pending && !live.requested
+    let wide = width >= 1110.0
+    let looped = tl_looped(s)
+    let total = tl_total(s)
+    v.row("transport", ui.Box { h: .Fixed(DESK_TRANSPORT), gap: 7.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        start_button(mut v)
+        play_button(mut v, s, preparing)
+        let toggle = control_style(mut v, looped, true)
+        v.row("loop", ui.Box { w: .Fixed(54.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: toggle }) { mut v =>
+            v.on_click(.Timeline(.ToggleLoop))
+            v.on_key(.Enter, ui.Mods {}, .Timeline(.ToggleLoop))
+            v.describe(if looped { ui.SELECTED } else { ui.SELECTABLE }, "Loop · B")
+            v.text_box("label", "Loop", .Hug, .Hug, v.style(ui.Style {
+                font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }, color: .Some(rgb(if looped { 0xc2e5ff } else { INK }))
+            }))
+        }
+        let well = v.style(ui.Style { bg: .Some(rgb(BASE)), border: .Some(rgb(EDGE)), border_w: 1.0, radius: 5.0 })
+        v.row("clock", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, pad: ui.Insets.xy(11.0, 0.0), align: .Center, style: well }) { mut v =>
+            label(mut v, "bar", "${two(bar.number)}:${two(beat)}", 19.0, PLAYHEAD, ui.FACE_MONO)
+            chrome_rule(mut v, "rule")
+            let elapsed = desk_minutes(live.frame)
+            label(mut v, "elapsed", if wide { "$elapsed / ${desk_minutes(total)}" } else { elapsed }, 12.5, DIM, ui.FACE_MONO)
+        }
+        let section = live.sections[bar.section]
+        let name = section_title(live.clock, bar.section)
+        let range = if !looped { "Whole piece" } else if live.loop_start == section.start && live.loop_end == section.end { "Section loop" } else { "Range loop" }
+        let context = if width >= 990.0 { "${mix_abbrev(name, if wide { 26u64 } else { 15u64 })}    ·    $range" } else { mix_abbrev(name, 12) }
+        text_block(mut v, "section", context, 13.0, if looped { BLUE } else { INK }, ui.FACE_SEMIBOLD)
+        label(mut v, "tempo", "${bar.num}/${bar.den}   $tempo BPM", 12.5, INK, ui.FACE_MONO)
+        chrome_rule(mut v, "split")
+        if live.missing > 0 { label(mut v, "missing", "${live.missing} missing", 12.0, ROSE, ui.FACE_SEMIBOLD) }
+        else if width >= 1060.0 || live.sink == "null" {
+            label(mut v, "sink", mix_abbrev(live.output_name, if wide { 24u64 } else { 15u64 }), 12.5, DIM, ui.FACE_MEDIUM)
+        }
+        if width >= 945.0 {
+            v.canvas_static("stereo", ui.Size { w: 81.0, h: 17.0 }) { mut g =>
+                peak_segments(mut g, 2.0, live.left)
+                peak_segments(mut g, 10.0, live.right)
+            }
+            v.describe(ui.READ_ONLY, "Stereo output peaks")
+        }
+        let state = output_state(live, pending, preparing, wide)
+        let color = if live.worker_failed || live.telemetry.stale { ROSE } else if pending || live.trial || live.preview || !live.history_playing.is_empty() { AMBER } else { MINT }
+        label(mut v, "version", state, 13.0, color, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let live = s.live
+    let fault = s.disconnected || live.worker_failed || live.status.starts_with("error[")
+    v.row("status", ui.Box { h: .Fixed(DESK_STATUS), style: surface(mut v, PANEL), pad: ui.Insets.xy(12.0, 0.0), gap: 9.0, align: .Center }) { mut v =>
+        let color = if fault { ROSE } else if s.pad.dirty { AMBER } else if live.playing { MINT } else { DIM }
+        v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 3.5, bg: .Some(rgb(color)) }) })
+        if s.pad.dirty { label(mut v, "draft", "Sketch draft", 12.5, AMBER, ui.FACE_SEMIBOLD) }
+        let text = if session.comparison_pending(live) { session.comparison_status(live) } else { live.status.clone() }
+        v.row("message", ui.Box { h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.text_box("status", text, .Hug, .Hug, v.style(ui.Style { color: .Some(rgb(if fault { ROSE } else { INK })),
+                font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM } }))
+            v.describe(ui.READ_ONLY, text)
+        }
+        if s.page == .Source && s.link.is_some() { button(mut v, "back", "Esc   Back", true, .Return) }
+        else if s.page == .Source && !live.devices.is_empty() && (s.reader.tab is .Trace | .Evidence | .Diff) {
+            button(mut v, "inspect", "P   Inspect", false, .View(.Patch))
+        }
+        if width >= 1180.0 && !live.revision.is_empty() && !live.unsaved {
+            label(mut v, "revision", "rev ${short_id(live.revision)}", 11.5, DIM, ui.FACE_MONO)
+        }
+        if width > 1070.0 && live.playable && s.page != .Record { bounce_badge(mut v, live) }
+        if live.playable { button(mut v, "choir", if width > 980.0 { "Ctrl 0   Vocals" } else { "Vocals" }, s.page == .Choir, .View(.Choir)) }
+        let state = if s.disconnected { "Offline" } else if live.worker_failed { "Recovery" } else { "Health" }
+        button(mut v, "health", "9   $state", s.page == .Health, .View(.Health))
+    }
+}

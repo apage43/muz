@@ -1,0 +1,34 @@
+namespace sound
+
+test "the first live quantum chases only held bends, controller state and absolute mix automation" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let m = input_score(r#"piece chase
+tempo 120bpm
+form a:4
+part line in a : Poly { score { | c4:w | d4:w | e4:w | f4:w | } }
+track lead = line -> synth.studio() -> master @ 0dB
+automate lead.gain_db = curve([[0, 0dB], [4beats, -6dB]])
+"#)?
+        let p = prepare(mut m, "test")?
+        let opts = Options { first: 56000, end: 56001, block: 16, live_seek: true, rate: 8000 }
+        load(mut m, mut p, ".", "test", opts)?
+        let prior = m.tracks[0].tones[0].id
+        let id = m.tracks[0].tones[1].id
+        m.tracks[0].controls = [
+            perform.Control { kind: "cc", number: 11, at: 0.0, value: 0.25, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: prior, at: 1.0, value: 2.0, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: id, at: 2.0, value: -1.0, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: id, at: 2.1, value: -0.25, site: roll.Site {} },
+            perform.Control { kind: "bend", at: 2.2, value: 0.75, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 11, at: 2.3, value: 0.5, site: roll.Site {} }]
+        let e = begin(m, p, move opts, [])?
+        defer close(mut e)
+        assert e.at == 24000 && step(m, p, mut e, [])? == 0
+        let channel = e.channels[0]
+        let v = channel.player.voices[m.tracks[0].tones[1].voice]
+        assert v.gate && v.id == id
+        assert channel.player.bend.value == 0.75 && channel.player.cc == 0.5
+        assert channel.player.cursor == 3
+        assert (channel.level.gain - 0.5011872).abs() < 0.000001
+    }
+}

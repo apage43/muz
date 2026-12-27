@@ -1,0 +1,162 @@
+namespace bmz
+
+// Pin every parent separately: O_NOFOLLOW on the final component alone would
+// still allow a directory link (including one substituted during traversal).
+// The journal opens paths beneath the pinned root with openat2 on Linux.
+priv fn fmt_anchor(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}/." }
+
+priv fn fmt_dir(path: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open("/", .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    for part in std.text.split_views(path, "/") {
+        if part == "" || part == "." { continue }
+        let next = std.sys.Fs.open("${fmt_anchor(dir)}/$part", .ReadNonBlockNoFollow)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+        if std.sys.Fs.stat_fd(dir)?.kind != .Dir { fail std.sys.IoError { kind: .NotDir, path: path.clone() } }
+    }
+    move dir
+}
+
+priv fn fmt_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.ends_with("/") && std.path.file_name_view(path) is .Some(leaf) {
+        let dir = fmt_dir(std.path.parent(path) ?? "/")?
+        defer std.sys.Fs.close_quiet(move dir)
+        return std.sys.Fs.lstat("${fmt_anchor(dir)}/$leaf")?.kind
+    }
+    let dir = fmt_dir(path)?
+    std.sys.Fs.close_quiet(move dir)
+    .Dir
+}
+
+priv fn fmt_entries(path: str, display: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { SyntaxFailure } {
+    let listing = try {
+        let dir = fmt_dir(path)?
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.Fs.list_lossless(fmt_anchor(dir))?
+    } catch { e => fail syntax_io(display, "cannot list source directory (${e.kind})") }
+    if listing.invalid.len() != 0 { fail syntax_io(display, "directory contains a non-UTF-8 name") }
+    move listing.entries
+}
+
+priv struct FmtName { display: str, root: str }
+priv struct FmtInput { path: str, display: str, directory: bool }
+priv struct FmtTargets { names: Map<str, FmtName> = Map.new(), visited: Set<str> = Set.new() }
+
+priv fn fmt_input(cwd: str, arg: str) -> FmtInput needs { std.sys.Fs } fails { SyntaxFailure, cli.Usage } {
+    let path = std.path.join(cwd, arg)
+    // Check before normalization: link/../song.mz must not bypass link refusal.
+    let kind = try { fmt_kind(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail cli.refuse("path does not exist: $arg"),
+        e => fail syntax_io(arg, "cannot open path without following links (${e.kind})")
+    }
+    if kind != .Dir && kind != .File { fail syntax_io(arg, "expected a regular file or directory, not a link or special file") }
+    FmtInput { path: std.path.normalize(path), display: arg.clone(), directory: kind == .Dir }
+}
+
+priv fn fmt_collect(mut targets: FmtTargets, input: FmtInput) needs { std.sys.Fs } fails { SyntaxFailure } {
+    let root = input.path
+    let arg = input.display
+    if !input.directory {
+        let _ = targets.names.ensure(root.clone(), FmtName { display: arg.clone(), root: std.path.parent(root) ?? "/" })
+        return
+    }
+    let pending: Vec<str> = [""]
+    while pending.len() > 0 {
+        let rel = pending.pop() ?? ""
+        let dir = std.path.join(root, rel)
+        if !targets.visited.insert(dir.clone()) { continue }
+        let display = std.path.join(arg, rel)
+        for entry in fmt_entries(dir, display)? {
+            if entry.kind == .Dir {
+                if !entry.name.starts_with(".") && entry.name != "target" {
+                    pending.push(std.path.join(rel, entry.name))
+                }
+            } else if entry.name.ends_with(".mz") && entry.name != ".mz" {
+                let name = std.path.join(display, entry.name)
+                if entry.kind != .File { fail syntax_io(name, "refusing a symbolic link or non-regular source") }
+                let _ = targets.names.ensure(std.path.join(dir, entry.name), FmtName { display: move name, root: root.clone() })
+            }
+        }
+    }
+}
+
+priv fn fmt_read(path: str, display: str) -> str needs { std.sys.Fs } fails { SyntaxFailure } {
+    let bytes = try {
+        let dir = fmt_dir(std.path.parent(path) ?? "/")?
+        defer std.sys.Fs.close_quiet(move dir)
+        let leaf = std.path.file_name(path) ?? ""
+        std.sys.Fs.read_regular_bounded_nofollow("${fmt_anchor(dir)}/$leaf", 67108864)?
+    } catch { e => fail syntax_io(display, "cannot read regular source (64 MiB limit; ${e.kind})") }
+    syntax_text(display, move bytes)?
+}
+
+priv struct FmtBatch { root: str, edits: Vec<journal.Edit> = [], revision: u64 = 0 }
+priv struct FmtPlan { count: u64, changed: Vec<str> = [], batches: Vec<FmtBatch> = [] }
+
+// A check or a failed parse must not even recover a pending writer. Only
+// retain replacement bytes for real writes, after the syntax guard succeeds.
+priv fn fmt_plan(paths: [str], check: bool) -> FmtPlan needs { std.sys.Fs } fails { SyntaxFailure, cli.Usage } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail syntax_io(".", "cannot locate current directory (${e.kind})") }
+    let targets = FmtTargets {}
+    // Visit enclosing directories first, even if a nested file came first
+    // on argv. Overlapping selections must share the same recovery record.
+    let inputs: Vec<FmtInput> = []
+    if paths.len() == 0 { inputs.push(fmt_input(cwd, ".")?) }
+    for path in paths { inputs.push(fmt_input(cwd, path)?) }
+    inputs.sort_by(|a, b| std.text.cmp(a.path, b.path))
+    for input in inputs { fmt_collect(mut targets, input)? }
+    let files = std.Map.into_entries(move targets.names)
+    files.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    let plan = FmtPlan { count: files.len() }
+    let groups = Map<str, u64>.new()
+    for (path, name) in files {
+        let before = fmt_read(path, name.display)?
+        let after = fmt_source(name.display, before)?
+        if before == after { continue }
+        plan.changed.push(name.display.clone())
+        if check { continue }
+        let index = groups.ensure_str(name.root, plan.batches.len())
+        if index == plan.batches.len() {
+            plan.batches.push(FmtBatch { root: name.root.clone() })
+        }
+        let relative = std.path.relative(name.root, path)
+        plan.batches[index].edits.push(journal.replace(relative, before, after))
+    }
+    plan
+}
+
+priv fn fmt_preflight(batch: FmtBatch, several: bool) -> u64 needs { std.sys.Fs, journal.Os } fails { SyntaxFailure } {
+    let dir = try { fmt_dir(batch.root)? } catch { e => fail syntax_io(batch.root, "cannot reopen directory (${e.kind})") }
+    defer std.sys.Fs.close_quiet(move dir)
+    for edit in batch.edits {
+        let rc = journal.Os.writable(dir.borrow().raw_fd(), edit.path, 1, "")
+        if rc < 0 { fail syntax_io(std.path.join(batch.root, edit.path), "cannot safely replace source or preserve metadata (errno ${-rc})") }
+        // The journal checks each whole batch under lock. Check across roots
+        // here too, before committing the first independent project.
+        if several && edit.before is .Some(before) {
+            let path = std.path.join(batch.root, edit.path)
+            if !std.bytes.eq(fmt_read(path, path)?, before) { fail syntax_io(path, "source changed; rerun fmt") }
+        }
+    }
+    try { journal.recover(fmt_anchor(dir))? } catch {
+        e => fail syntax_io(batch.root, "${e.path}: ${e.reason}")
+    }
+}
+
+// Never create recovery data above the selected directories. Each project
+// gets its own lock, revision and atomic set of checked replacements.
+priv fn fmt_publish(mut plan: FmtPlan) needs { std.sys.Fs, journal.Os } fails { SyntaxFailure } {
+    let several = plan.batches.len() > 1
+    for i in 0..plan.batches.len() {
+        let revision = fmt_preflight(plan.batches[i], several)?
+        plan.batches[i].revision = revision
+    }
+    for batch in plan.batches {
+        let dir = try { fmt_dir(batch.root)? } catch { e => fail syntax_io(batch.root, "cannot reopen directory (${e.kind})") }
+        defer std.sys.Fs.close_quiet(move dir)
+        let operation = "fmt:${batch.revision}"
+        try {
+            let _ = journal.publish(fmt_anchor(dir), operation, batch.revision, batch.edits)?
+        } catch { e => fail syntax_io(batch.root, "${e.path}: ${e.reason}") }
+    }
+}

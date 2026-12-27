@@ -1,0 +1,179 @@
+namespace desk
+
+priv fn inspect_number(value: f64) -> str {
+    if value == value.round() { return std.text.fmt_f64_fixed(value, 0) }
+    if value * 10.0 == (value * 10.0).round() { return std.text.fmt_f64_fixed(value, 1) }
+    if value * 100.0 == (value * 100.0).round() { return std.text.fmt_f64_fixed(value, 2) }
+    if value.abs() < 0.0001 { return "$value" }
+    std.text.fmt_f64_fixed(value, if value.abs() < 1.0 { 5 } else { 3 })
+}
+
+priv fn inspect_value(value: f64, unit: str) -> str {
+    if unit == "Hz" && value >= 1000.0 { return "${inspect_number(value / 1000.0)} kHz" }
+    if unit == "Ratio" { return "${inspect_number(value * 100.0)}%" }
+    if unit == "s" && value > 0.0 && value < 1.0 { return "${inspect_number(value * 1000.0)} ms" }
+    if unit == "" || unit == "Scalar" { return inspect_number(value) }
+    "${inspect_number(value)} $unit"
+}
+
+priv fn inspect_owner(g: patch.Graph, n: patch.Node) -> str {
+    if n.slot >= 0 {
+        let owner = if g.instrument { "Per voice" } else { "Shared FX" }
+        let state = if n.op == "delay.read" || n.op == "delay.write" { "memory" } else { "state" }
+        return "$owner · $state ${n.slot}"
+    }
+    if n.op == "literal" { return "Constant" }
+    if n.fixed { return "Fixed · compile time" }
+    if n.automated { return "Automated · scheduled" }
+    if n.overridden { return "Bound · caller override" }
+    if n.parameter >= 0 { return "Definition default" }
+    if n.op == "output" { return "Output port" }
+    if n.op == "input" { return "Input port" }
+    "Stateless"
+}
+
+priv fn inspect_schedule(s: Studio, slot: u64, unit: str) -> str needs { dsp.Math } {
+    if session.scheduled(s.live, s.device, slot) is .Some(value) {
+        return "Scheduled ${inspect_value(value, unit)} at frame ${s.live.frame}"
+    }
+    "Automated · schedule unavailable"
+}
+
+priv fn inspect_fact(s: Studio, d: session.DeviceView, n: patch.Node) -> str needs { dsp.Math } {
+    if n.parameter >= 0 {
+        let base = "Default   ${inspect_value(n.default_value, n.unit)}"
+        if d.definition { return "$base     /     Definition only" }
+        let source = if n.overridden { "Bound by call" } else { "Inherited" }
+        let fact = "$base     /     $source   ${inspect_value(n.value, n.unit)}"
+        let slot = n.parameter.to_u64()
+        if slot < d.controls.len() && d.controls[slot].changed {
+            fact = "$fact     /     Audition   ${inspect_value(d.controls[slot].value, n.unit)}"
+        }
+        if n.automated { return "$fact     /     ${inspect_schedule(s, slot, n.unit)}" }
+        return fact
+    }
+    if n.op == "literal" { return "Constant   ${inspect_value(n.value, n.unit)}" }
+    let x = s.inspector
+    "${n.name}   /   ${n.op}   /   ${inspect_owner(d.graph, n)}   /   ${x.incoming.len()} in   ${x.outgoing.len()} out"
+}
+
+priv fn inspect_list_port(mut v: ui.View<Msg>, g: patch.Graph, selected: u64, edges: [InspectEdge], pos: u64, incoming: bool) {
+    if edges.is_empty() { return }
+    let e = edges[pos]
+    let title = if incoming { "‹ In" } else { "› Feeds" }
+    let role = inspect_port_name(g, selected, e, incoming)
+    let id = if incoming { "input" } else { "consumer" }
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(ACTIVE)), radius: 2.0 })
+    v.row(id, ui.Box { h: .Fill, align: .Center, style }) { mut v =>
+        v.on_click(.Inspect(.Select(e.peer)))
+        v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(e.peer)))
+        inspect_line(mut v, "port", "$title ${pos + 1}/${edges.len()}   ${g.nodes[e.peer].name}   ·   $role", 12.0, inspect_ink(e.kind), ui.FACE_MEDIUM)
+    }
+}
+
+priv fn inspect_summary(mut v: ui.View<Msg>, s: Studio, h: f32) needs { dsp.Math } {
+    let d = s.live.devices[s.device]
+    let n = d.graph.nodes[s.node]
+    let site = n.site
+    v.col("summary", ui.Box { h: .Fixed(h), style: surface(mut v, PANEL), pad: ui.Insets.xy(13.0, 0.0), justify: .Center, gap: 3.0 }) { mut v =>
+        inspect_line(mut v, "facts", inspect_fact(s, d, n), 13.5, INK, ui.FACE_SEMIBOLD)
+        let x = s.inspector
+        if x.list && (!x.incoming.is_empty() || !x.outgoing.is_empty()) {
+            v.row("links", ui.Box { h: .Fixed(19.0), gap: 8.0 }) { mut v =>
+                inspect_list_port(mut v, d.graph, s.node, x.incoming, x.input, true)
+                inspect_list_port(mut v, d.graph, s.node, x.outgoing, x.consumer, false)
+            }
+        } else if n.parameter >= 0 {
+            let origin = if n.origin == "" { d.path } else { n.origin }
+            inspect_line(mut v, "origin", "${inspect_owner(d.graph, n)}   ·   $origin", 12.0, LIME, ui.FACE_MEDIUM)
+        } else if !n.group.is_empty() {
+            inspect_line(mut v, "group", n.group, 12.0, MINT, ui.FACE_MONO)
+        }
+        if read_valid(s.live.files, site) {
+            let file = s.live.files[site.file]
+            let path = std.path.file_name(file.path) ?? file.path.clone()
+            let line_no = read_line(file.text, site.start)
+            let text = file.text[site.start..site.end]
+            inspect_line(mut v, "snippet", "$path:$line_no    $text", 12.5, BLUE, ui.FACE_MONO)
+        } else { inspect_line(mut v, "snippet", n.expression, 12.5, BLUE, ui.FACE_MONO) }
+    }
+}
+
+priv fn inspect_context(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView) {
+    v.rect("contextRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+    caption(mut v, "context", "DEVICE / ROUTING")
+    text_block(mut v, "path", d.path, 14.0, INK, ui.FACE_MONO)
+    if d.strip < s.live.strips.len() {
+        let strip = s.live.strips[d.strip]
+        let to = if strip.output == "" { "" } else { " › ${strip.output}" }
+        text_block(mut v, "route", "${strip.kind}   ${strip.id}$to", 13.0, BLUE, ui.FACE_MEDIUM)
+        if strip.frozen || !strip.captured.is_empty() {
+            text_block(mut v, "freeze", "Frozen · captured audio, not a live processor. ${strip.captured}", 13.0, AMBER, ui.FACE_MEDIUM)
+        }
+    }
+    if !s.live.history_playing.is_empty() {
+        text_block(mut v, "history", "Historical playback: ${s.live.history_playing}. Values describe the score, not this recording.", 13.0, AMBER, ui.FACE_MEDIUM)
+    }
+    if inspect_failed(s.live) {
+        text_block(mut v, "failed", "Last valid graph · failed source: ${s.live.evidence_path}", 13.0, ROSE, ui.FACE_MEDIUM)
+    }
+    let revision = if d.graph.revision.is_empty() { s.live.revision } else { d.graph.revision }
+    text_block(mut v, "revision", "Revision   $revision", 12.0, DIM, ui.FACE_MONO)
+    if d.replay != "" { text_block(mut v, "replay", d.replay, 12.5, AMBER, ui.FACE_MEDIUM) }
+}
+
+priv fn inspect_interface(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView) needs { dsp.Math } {
+    let ports = if d.instrument { "Notes › L / R" } else { "L / R › L / R" }
+    caption(mut v, "interface", "PUBLISHED INTERFACE")
+    text_block(mut v, "ports", "${d.id}   /   $ports   /   No patch body", 13.0, BLUE, ui.FACE_MEDIUM)
+    if d.controls.is_empty() { caption(mut v, "empty", "No published parameters"); return }
+    if s.inspector.rows.is_empty() { caption(mut v, "none", "No matching controls"); return }
+    let k = d.controls[s.node]
+    let value = inspect_value(k.value, k.unit)
+    text_block(mut v, "parameter", "${k.id}   $value   /   ${inspect_knob_role(k)}", 15.0, LIME, ui.FACE_MONO)
+    if k.changed { text_block(mut v, "saved", "Saved   ${inspect_value(k.saved, k.unit)}", 12.5, MINT, ui.FACE_MEDIUM) }
+    text_block(mut v, "range", "Range   ${inspect_value(k.min, k.unit)} – ${inspect_value(k.max, k.unit)}", 12.5, DIM, ui.FACE_MEDIUM)
+    if k.automated { text_block(mut v, "schedule", inspect_schedule(s, s.node, k.unit), 13.0, MINT, ui.FACE_MEDIUM) }
+}
+
+priv fn inspect_details(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
+    let d = s.live.devices[s.device]
+    v.scroll("details", ui.Box { h: .Fill, style: surface(mut v, PANEL), gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        if inspect_opaque(d) { inspect_interface(mut v, s, d) }
+        else if !s.inspector.rows.is_empty() {
+            let n = d.graph.nodes[s.node]
+            caption(mut v, "node", "NODE ${s.node + 1}   /   ${inspect_channel(s.inspector.index.vertices[s.node])}")
+            text_block(mut v, "name", "${n.name}   ·   ${n.op}   ·   ${inspect_owner(d.graph, n)}", 15.0, LIME, ui.FACE_MONO)
+            if n.parameter >= 0 || n.op == "literal" {
+                text_block(mut v, "fact", inspect_fact(s, d, n), 14.0, INK, ui.FACE_MEDIUM)
+            } else {
+                text_block(mut v, "ports", "${s.inspector.incoming.len()} inputs   ·   ${s.inspector.outgoing.len()} consumers", 13.0, INK, ui.FACE_MEDIUM)
+            }
+            if n.fixed && n.parameter >= 0 {
+                let reason = for e in s.inspector.index.vertices[s.node].users {
+                    if e.kind == .Fixed {
+                        let target = d.graph.nodes[e.peer]
+                        let port = target.ports[e.port]
+                        break "${target.name} · ${port[6..port.len()]} is a compile-time input."
+                    }
+                } else { "Used to build the patch structure or a constant table." }
+                text_block(mut v, "fixed", "$reason Automation is unavailable.", 13.0, AMBER, ui.FACE_MEDIUM)
+            }
+            if !n.group.is_empty() { text_block(mut v, "group", n.group, 13.0, MINT, ui.FACE_MONO) }
+            if !n.origin.is_empty() { text_block(mut v, "origin", n.origin, 12.5, DIM, ui.FACE_MONO) }
+            if read_valid(s.live.files, n.site) {
+                let src = s.live.files[n.site.file]
+                text_block(mut v, "site", "${src.path}   /   bytes ${n.site.start}–${n.site.end}", 12.5, DIM, ui.FACE_MONO)
+                text_block(mut v, "expression", src.text[n.site.start..n.site.end], 13.0, BLUE, ui.FACE_MONO)
+            } else { text_block(mut v, "expression", n.expression, 13.0, BLUE, ui.FACE_MONO) }
+        } else { text_block(mut v, "none", "No nodes match this search and path.", 14.0, INK, ui.FACE_MEDIUM) }
+        inspect_context(mut v, s, d)
+        v.rect("readingRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+        caption(mut v, "reading", "READ ONLY   /   Score values, not measured signals")
+        if !inspect_opaque(d) {
+            text_block(mut v, "navigation", "Up / Down  nodes    Left / Right  follow port    Alt + Up / Down  input    Shift + Up / Down  consumer    L / Alt+R  outputs    B  expand group", 12.5, DIM, ui.FACE_MEDIUM)
+            text_block(mut v, "views", "G  graph / list    U / J  isolate    − / +  zoom    F  fit    /  search    , / .  instance    Tab  next patch or definition    I  details", 12.5, DIM, ui.FACE_MEDIUM)
+            text_block(mut v, "links", "Enter  expression    C  device call    H  expansion or binding    D  definition    A  automation    E  failed source    Esc  back", 12.5, DIM, ui.FACE_MEDIUM)
+        }
+    }
+}

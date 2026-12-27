@@ -1,0 +1,79 @@
+namespace sketch
+
+/// Build a write scope only from complete conductor bars. A whole-target view
+/// may span several occurrences; such a view cannot become a single override.
+pub fn window(clock: conductor.Clock, part: str, start: u64, end: u64, direct: bool) -> Scope fails { roll.Error } {
+    if start >= end || end > clock.end || clock.bars.is_empty() {
+        fail roll.problem(0, 0, "E0363", "Choose a nonempty passage inside the form")
+    }
+    let first = conductor.bar(clock, "", start)
+    let section = clock.sections[first.section]
+    let scope = Scope { part: part.clone(), start, end, direct, first: first.number - section.start_bar + 1, global_first: first.number }
+    if end <= section.end { scope.occurrence = section.id.clone() }
+    scope.whole = start == section.start && end == section.end
+    let at = start
+    while at < end {
+        let b = conductor.bar(clock, "", at)
+        if b.start != at || b.end > end { fail roll.problem(0, 0, "E0363", "Choose whole bars for an edit") }
+        let local = conductor.bar(clock, part, at)
+        if local.start != b.start || local.end != b.end || local.num != b.num || local.den != b.den {
+            fail roll.problem(0, 0, "E0385", "Part and conductor bars disagree in this passage")
+        }
+        if !direct && (b.num != first.num || b.den != first.den) {
+            fail roll.problem(0, 0, "E0385", "Choose one meter for an occurrence override")
+        }
+        scope.bars.push(at)
+        at = b.end
+    }
+    scope.bars.push(end)
+    scope
+}
+
+priv fn boundary(mut edges: Vec<u64>, start: u64, end: u64, at: u64) {
+    if at > start && at < end { edges.push(at) }
+}
+
+/// Compute once per loaded context, never once per visible row. Collect both
+/// starts and ends: the end of a local NC can reveal an earlier global chord.
+pub fn configure(mut s: Sketch, clock: conductor.Clock) {
+    s.guides.clear()
+    let start = s.scope.start
+    let end = std.num.min(s.scope.end, clock.end)
+    if start >= end || clock.sections.is_empty() { return }
+    let edges: Vec<u64> = [start, end]
+    for section in clock.sections { boundary(mut edges, start, end, section.start) }
+    for chord in clock.harmony {
+        boundary(mut edges, start, end, chord.start)
+        boundary(mut edges, start, end, chord.end)
+    }
+    for local in clock.locals {
+        if local.part != s.scope.part { continue }
+        for chord in local.harmony {
+            boundary(mut edges, start, end, chord.start)
+            boundary(mut edges, start, end, chord.end)
+        }
+    }
+    edges.sort()
+    for i in 1..edges.len() {
+        let at = edges[i - 1]
+        if at == edges[i] { continue }
+        let g = Guide { start: at, end: edges[i] }
+        let section = conductor.bar(clock, "", at).section
+        let key = clock.sections[section].key
+        if key.root >= 0 {
+            g.tonic = key.root.to_u64()
+            for step in 0i64..7 { g.scale.push((conductor.scale(key, step) - key.root).to_u64()) }
+        }
+        if conductor.chord_at(clock, s.scope.part, at) is .Some(chord) {
+            if chord.root >= 0 {
+                g.root = chord.root.to_u64()
+                for iv in chord.intervals { g.chord.push(iv.to_u64()) }
+                for degree in 1i64..=7 {
+                    let midi = conductor.degree(clock, s.scope.part, at, degree, 0, 4, chord.site) ?? break
+                    g.degrees.push((midi - 60 - chord.root).to_u64())
+                }
+            }
+        }
+        s.guides.push(move g)
+    }
+}

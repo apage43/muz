@@ -1,0 +1,387 @@
+namespace score
+
+priv fn bind_clock(mut env: muse.Env) -> Vec<conductor.Binding> needs { dsp.Math } fails { roll.Error } {
+    let entries: Vec<conductor.Binding> = []
+    let requests = conductor.expressions(env.sources)?
+    for request in requests {
+        let site = request.site
+        let v = try { muse.eval(mut env, site)? } catch {
+            e => fail issue(site, "E0380", "${request.kind}: ${e.code} ${e.message}")
+        }
+        let b = conductor.Binding { site }
+        if request.kind == "harmony" {
+            b.unit = "harmony"
+            if v.kind == "str" { b.symbols.push(v.text.clone()) }
+            else if v.kind == "list" {
+                for item in v.items {
+                    if item.kind != "str" { fail issue(site, "E0382", "harmony requires a list of chord symbols") }
+                    b.symbols.push(item.text.clone())
+                }
+            } else { fail issue(site, "E0382", "harmony interpolation must produce a symbol or list") }
+        } else if v.kind == "curve" && request.kind == "tempo" {
+            b.unit = "curve"
+            b.interp = v.text.clone()
+            for point in v.items {
+                let x = point.items[0]
+                let y = point.items[1]
+                if !x.dim.is_empty() && x.dim != "beats" || !y.dim.is_empty() && y.dim != "bpm" || x.n < 0.0 || x.n > 10000000.0 {
+                    fail issue(site, "E0346", "tempo curve points need a beat position and a tempo")
+                }
+                b.points.push(conductor.Point { at: (x.n * roll.PPQ.to_f64()).round().to_u64(), bpm: y.n })
+            }
+        } else if v.kind == "num" {
+            b.unit = v.dim.clone()
+            b.value = v.n
+        } else { fail issue(site, "E0346", "${request.kind} expects a quantity") }
+        entries.push(move b)
+    }
+    entries
+}
+
+priv struct Group {
+    blocks: Vec<Block>
+    mode: str
+    site: roll.Site
+}
+
+priv fn group(env: muse.Env, index: Index, part: str) -> Group fails { roll.Error } {
+    let pieces: Vec<Block> = []
+    let mode = ""
+    let first = roll.Site {}
+    let .Some(ids) = index.bindings.get_view(part) else { return Group { blocks: [], mode, site: first } }
+    for i in ids[..] {
+        let u = index.units[i]
+        if u.kind != "part" && u.kind != "override" { continue }
+        let b = header(env.sources[u.site.file].text, part, u.site)?
+        if !b.replacement {
+            if mode.is_empty() { mode = b.mode.clone(); first = u.site }
+            else if mode != b.mode {
+                let error = issue(u.site, "E0366", "part '$part' changes voice mode from $mode to ${b.mode}")
+                error.related.push(first)
+                fail error
+            }
+        }
+        pieces.push(move b)
+    }
+    Group { blocks: move pieces, mode: move mode, site: first }
+}
+
+priv fn bind_one(mut env: muse.Env, mut index: Index, part: str, group: Group, ids: [u64],
+                 prior: Option<view Score>) -> bool needs { dsp.Math } fails { roll.Error } {
+    let stamp = signature(index, ids)
+    let previous: Option<(roll.Pattern, Reading)> = .None
+    if prior is .Some(saved) && index.explicit && env.audio.is_empty() {
+        previous = reuse(saved, index, part, stamp, env.next_group, ids)
+    }
+    let pat = roll.Pattern {}
+    let hit = previous.is_some()
+    if move previous is .Some((old, binding)) {
+        env.next_group += binding.group_count
+        for e in binding.warnings { env.warnings.push(e.clone()) }
+        for d in binding.dependencies { env.dependencies.push(d.clone()) }
+        index.reads.insert(part.clone(), move binding)
+        pat = move old
+    } else {
+        let w = env.warnings.len()
+        let d = env.dependencies.len()
+        let binding = Reading { part: part.clone(), stamp, first_group: env.next_group }
+        pat = compose(mut env, group.blocks, !index.explicit, mut binding)?
+        binding.group_count = env.next_group - binding.first_group
+        binding.warnings = env.warnings[w..].to_vec()
+        binding.dependencies = env.dependencies[d..].to_vec()
+        index.reads.insert(part.clone(), move binding)
+    }
+    let value = muse.pattern(mut env, move pat)
+    value.text = part.clone()
+    value.dim = group.mode.clone()
+    value.site = group.site
+    muse.bind(mut env, group.site.file, part, move value)
+    hit
+}
+
+priv struct PartBuild {
+    name: str
+    group: Group
+    closure: Closure
+    needs: Option<Set<str>> = .None
+}
+
+priv fn ready(env: muse.Env, names: Set<str>) -> bool {
+    for name in names.items_view() {
+        if !env.parts.contains(name) { return false }
+    }
+    true
+}
+
+priv fn linked_parts(mut env: muse.Env, g: Group, parts: Set<str>) -> Set<str> fails { roll.Error } {
+    let globals = Set.new<u64>()
+    let needed = Set.new<str>()
+    for block in g.blocks {
+        for input in block.inputs {
+            if input.kind is "pattern" | "score" | "drums" | "lyrics" | "with" | "pickup" | "spill" | "voice" {
+                muse.part_dependencies(mut env, input.site, input.kind == "with", parts, mut globals, mut needed)?
+            }
+        }
+    }
+    needed
+}
+
+priv fn place(mut env: muse.Env, mut index: Index, prior: Option<view Score>) -> u64 needs { dsp.Math } fails { roll.Error } {
+    for u in index.units {
+        if u.kind != "override" || !env.sources[u.site.file].active || index.parts.contains(u.name) { continue }
+        if env.sources[u.site.file].assumed_parts.contains(u.name) {
+            env.warnings.push(issue(u.site, "W0310", "override for unloaded part '${u.name}'"))
+        } else { fail issue(u.site, "E0362", "no part '${u.name}' for override") }
+    }
+    let names = Set.new<str>()
+    for name in index.parts { let _ = names.insert(name.clone()) }
+    let deferred = muse.bind_available(mut env, names)?
+    let pending: Vec<PartBuild> = []
+    for name in index.parts {
+        pending.push(PartBuild { name: name.clone(), group: group(env, index, name)?, closure: closure(index, name, names) })
+    }
+    let count = 0u64
+    let hits = 0u64
+    while count < pending.len() {
+        let changed = false
+        for part in mut pending {
+            if env.parts.contains(part.name) { continue }
+            // Most parts have no unresolved candidate. Only parse/link a
+            // second time when the cache's overapproximation would block it.
+            if !ready(env, part.closure.candidates) {
+                if part.needs.is_none() { part.needs = .Some(linked_parts(mut env, part.group, names)?) }
+                if part.needs is .Some(needs) && !ready(env, needs) { continue }
+            }
+            for block in mut part.group.blocks { header_options(mut env, mut block)? }
+            if bind_one(mut env, mut index, part.name, part.group, part.closure.ids, prior)? { hits += 1 }
+            if deferred { deferred = muse.bind_available(mut env, names)? }
+            changed = true
+            count += 1
+        }
+        if !changed {
+            for part in pending {
+                if !env.parts.contains(part.name) {
+                    fail issue(part.group.site, "E0372", "circular part dependency involving '${part.name}'")
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn player(t: wire.Track) -> perform.Player {
+    device_player(t.instrument)
+}
+
+priv fn device_player(instrument: muse.Value) -> perform.Player {
+    let cfg = perform.Player {}
+    let strings = instrument.text == "synth.string_instrument"
+    if !strings && instrument.text != "synth.woodwind" { return cfg }
+    for i in 0..instrument.keys.len() {
+        let v = instrument.items[i]
+        match instrument.keys[i] {
+            "family" | "instrument" if strings && v.kind == "str" => cfg.family = if v.text == "bass" { "contrabass" } else { v.text.clone() }
+            "family" | "instrument" if strings && v.kind == "num" => {
+                cfg.family = match v.n.to_f32().round().clamp(0.0, 3.0).to_i64() { 1 => "viola", 2 => "cello", 3 => "contrabass", _ => "violin" }
+            }
+            "players" if strings && v.kind == "num" => cfg.players = v.n.to_f32().round().clamp(1.0, 16.0).to_u64()
+            "profile" if !strings && v.kind == "str" => cfg.profile = v.text.clone()
+            "profile" if !strings && v.kind == "num" => {
+                cfg.profile = match v.n.to_f32().round().clamp(0.0, 4.0).to_i64() { 1 => "oboe", 2 => "clarinet", 3 => "bass_clarinet", 4 => "bassoon", _ => "flute" }
+            }
+            _ => ()
+        }
+    }
+    cfg.low_extension = cfg.family == "contrabass"
+    cfg
+}
+
+priv fn collect(mut warnings: Vec<roll.Error>, incoming: [roll.Error]) {
+    for e in incoming {
+        let duplicate = false
+        for prior in warnings {
+            if prior.site == e.site && prior.code == e.code && prior.message == e.message { duplicate = true; break }
+        }
+        if !duplicate { warnings.push(e.clone()) }
+    }
+}
+
+// A repeated placement has its own diagnostics. Deduplicate equivalent
+// realizations, not individual occurrences that happen to share a site.
+priv fn collect_performance(mut warnings: Vec<roll.Error>, mut seen: Set<str>, plan: perform.Plan) {
+    if plan.warnings.is_empty() || !seen.insert(perform.realization_name(plan)) { return }
+    for warning in plan.warnings {
+        let w = warning.clone()
+        if w.performance.is_none() { w.performance = .Some(roll.PerformanceContext { part: plan.part.clone() }) }
+        w.message = "part `${plan.part}`: ${warning.message}"
+        warnings.push(move w)
+    }
+}
+
+// Kit splitting retains the source identities and ties. Project the group's
+// gate and written duration, respecting the score-tick choke before modifiers.
+priv fn pad_atoms(source: roll.Pattern, atoms: [perform.Atom], by_id: Map<u64, u64>, pad: roll.Pattern) -> Vec<perform.Atom> fails { roll.Error } {
+    let rows = Vec.with_capacity<perform.Atom>(pad.notes.len())
+    for n in pad.notes {
+        let .Some(i) = by_id.lookup(n.identity) else { fail issue(n.written, "E0362", "unknown source of expanded kit hit") }
+        let a = atoms[i]
+        if n.dur < source.notes[i].dur { a.dur = n.dur; a.gate = a.gate.min(1.0) }
+        rows.push(a)
+    }
+    // A split event contains exactly one tone, even when two hits share
+    // a source voicing ID. Preserve the source order of written siblings.
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by { i, j => rows[i].order.cmp(rows[j].order) }
+    for i in 0..order.len() { rows[order[i]].order = i }
+    rows
+}
+
+priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<str, Vec<perform.Atom>>) -> (Vec<perform.Plan>, Vec<perform.Plan>, Map<str, perform.Plan>) needs { dsp.Math } fails { roll.Error } {
+    let generic: Vec<perform.Plan> = []
+    let specialized: Vec<perform.Plan> = []
+    let pads = Map.new<str, perform.Plan>()
+    let end = env.clock.tail_end
+    let expanded = Set.new<str>()
+    let routed = Set.new<str>()
+    let reported = Set.new<str>()
+    for t in graph.tracks {
+        if !t.expanded { routed.insert(t.part.clone()); continue }
+        for pad in t.pads { expanded.insert(pad.id.clone()) }
+    }
+    for name in env.parts.keys_view() {
+        let .Some(value) = env.parts.get_view(name) else { continue }
+        let pattern = env.patterns[value.id]
+        if !writing.contains(name) && !expanded.contains(name) {
+            writing.insert(name.clone(), perform.prepare(name, pattern, [], end)?)
+        }
+    }
+    for t in graph.tracks {
+        if !t.expanded { continue }
+        let .Some(source) = env.parts.get_view(t.part) else { continue }
+        let pattern = env.patterns[source.id]
+        let by_id = Map.new<u64, u64>()
+        for i in 0..pattern.notes.len() { by_id.insert(pattern.notes[i].identity, i) }
+        for pad in t.pads {
+            let .Some(value) = env.parts.get_view(pad.id) else { fail issue(pad.site, "E0362", "missing kit pad `${pad.id}`") }
+            let p = env.patterns[value.id]
+            let .Some(atoms) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing kit source `${t.part}`") }
+            let rows = pad_atoms(pattern, atoms[0..], by_id, p)?
+            let plan = perform.realize(pad.id, "Poly", pad.source.text, env.clock, p, device_player(pad.source), rows)?
+            collect_performance(mut env.warnings, mut reported, plan)
+            pads.insert(pad.id.clone(), move plan)
+            writing.insert(pad.id.clone(), move rows)
+        }
+    }
+    for name in env.parts.keys_view() {
+        let .Some(value) = env.parts.get_view(name) else { continue }
+        let mode = if value.dim.is_empty() { "Poly" } else { value.dim.clone() }
+        let .Some(rows) = writing.get_view(name) else { fail issue(value.site, "E0362", "missing written part `$name`") }
+        let plan = perform.realize(name, mode, "", env.clock, env.patterns[value.id], perform.Player {}, rows[0..])?
+        // The generic reading is also available for inspection, but only
+        // audible targets (or unrouted parts) contribute diagnostics.
+        if !routed.contains(name) && !pads.contains(name) { collect_performance(mut env.warnings, mut reported, plan) }
+        generic.push(move plan)
+    }
+    for t in graph.tracks {
+        if env.parts.get_view(t.part) is .Some(source) {
+            let mode = if source.dim.is_empty() { "Poly" } else { source.dim.clone() }
+            let .Some(rows) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing written part `${t.part}`") }
+            let plan = perform.realize(t.part, mode, t.instrument.text, env.clock, env.patterns[source.id], player(t), rows[0..])?
+            collect_performance(mut env.warnings, mut reported, plan)
+            specialized.push(move plan)
+        } else if t.assumed || t.part.is_empty() {
+            specialized.push(perform.Plan { part: t.part.clone(), instrument: t.instrument.text.clone(), mode: t.role.clone() })
+        } else { fail issue(t.source_site, "E0362", "no part '${t.part}' for track '${t.id}'") }
+    }
+    (move generic, move specialized, move pads)
+}
+
+// Compact overview of the first authored bus insert. All instances remain
+// independently addressable through their resolved routing ports.
+priv fn insert(mut s: Score) {
+    for bus in s.routing.buses {
+        for stage in bus.effects {
+            let .Some(origin) = muse.patch_site(s.env, stage.device) else { continue }
+            s.patch_path = std.path.file_name(s.env.sources[origin.file].path) ?? ""
+            s.patch_name = stage.device.text.clone()
+            s.bus = bus.id.clone()
+            for arg in stage.args { if arg.name == "tone" { s.tone = arg.site } }
+            let tone = muse.field(stage.device, "tone")
+            if tone.kind == "num" { s.tone_hz = tone.n }
+            return
+        }
+    }
+}
+
+/// Pure compilation. The resolver and optional recording inspection run before
+/// this boundary; changing membership or an import cannot return an old plan.
+pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move media: Vec<roll.Audio>, prior: Option<view Score>) -> Score needs { dsp.Math } fails { roll.Error } {
+    let index = scan(files)
+    let env = muse.initialize(move files, conductor.Clock {})?
+    env.audio = move media
+    let bindings = bind_clock(mut env)?
+    env.clock = conductor.build(env.sources, bindings, 0)?
+    let reused = place(mut env, mut index, prior)?
+    wire.inline_parts(mut env)?
+    if !index.explicit {
+        let longest = 0u64
+        for name in env.parts.keys_view() {
+            if env.parts.get_view(name) is .Some(v) { longest = std.num.max(longest, env.patterns[v.id].span) }
+        }
+        if longest > 0 && longest != env.clock.end { env.clock = conductor.build(env.sources, bindings, longest)? }
+    }
+    // A let-ring or placement clip can change a fermata's span. Resolve
+    // authored durations before applying holds to the shared clock.
+    let writing = Map.new<str, Vec<perform.Atom>>()
+    let placed = index.reads.values_view_mut()
+    for binding in mut placed {
+        let .Some(value) = env.parts.get_view(binding.part) else { continue }
+        let events = std.mem.take(mut binding.events)
+        if !binding.resolved { perform.finish_writing(env.patterns[value.id], mut events, env.clock.tail_end, binding.clips) }
+        writing.insert(binding.part.clone(), move events)
+    }
+    let holds: Vec<roll.Note> = []
+    for name in env.parts.keys_view() {
+        if env.parts.get_view(name) is .Some(v) {
+            let notes = env.patterns[v.id].notes
+            for i in 0..notes.len() {
+                if !notes[i].articulation.contains("fermata") { continue }
+                let hold = notes[i].clone()
+                if writing.get_view(name) is .Some(rows) { hold.dur = rows[i].dur }
+                holds.push(move hold)
+            }
+        }
+    }
+    if !holds.is_empty() { conductor.holds(mut env.clock, holds)? }
+    muse.validate(mut env)?
+    let routing = wire.build(mut env)?
+    collect(mut env.warnings, routing.warnings)
+    let (parts, tracks, pads) = performances(mut env, routing, mut writing)?
+    let piece = ""
+    for source in env.sources {
+        if !source.clock { continue }
+        for d in source.decls { if d.kind == "piece" { piece = d.name.clone(); break } }
+        if !piece.is_empty() { break }
+    }
+    if piece.is_empty() { piece = std.path.file_name(env.sources[entry].path) ?? "Untitled" }
+    let result = Score { piece, entry, isolated, env, routing, parts, writing, tracks, pads, reused, index }
+    insert(mut result)
+    result
+}
+
+/// Render-only projection for a score with no authored tracks. The default
+/// studio accepts the generic performance, including its stepped expression.
+pub fn auto_route(mut s: Score) fails { roll.Error } {
+    if !s.routing.tracks.is_empty() || s.parts.is_empty() { return }
+    wire.auto_route(s.env, mut s.routing)?
+    let by_part = Map.new<str, u64>()
+    for i in 0..s.parts.len() { by_part.insert(s.parts[i].part.clone(), i) }
+    s.tracks.reserve(s.routing.tracks.len())
+    for t in s.routing.tracks {
+        let .Some(i) = by_part.lookup(t.part) else { fail issue(t.source_site, "E0362", "no performance for implicit track `${t.id}`") }
+        let plan = s.parts[i].clone()
+        plan.instrument = "synth.studio"
+        s.tracks.push(move plan)
+    }
+}

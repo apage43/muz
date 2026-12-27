@@ -1,0 +1,24 @@
+Package {
+    name: "patch"
+    caps: [.Fs, .Env]
+    test_caps: [.Process]
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "roll" }
+        Dep { name: "muse", allow_ffi: true }
+        Dep { name: "syntax" }
+        Dep { name: "device" }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "book", caps: [.Fs, .Env] }
+        Dep { name: "waves", caps: [.Fs], allow_ffi: true }
+        Dep { name: "sampling", caps: [.Fs, .Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bmz_patch_*"]
+        linux: Link {
+            c_sources: ["native/compile.c"]
+            libs: ["LLVM", "m"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

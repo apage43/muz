@@ -1,0 +1,203 @@
+namespace voices
+
+// Four independent modes per group, with unused lanes left at zero. Monitor
+// rounds the coefficients and all state updates to f32, not just the output.
+@derive(Copy)
+priv struct Group {
+    cos: [f64; 4] = [0.0; 4]
+    sin: [f64; 4] = [0.0; 4]
+    along: [f64; 4] = [0.0; 4]
+    across: [f64; 4] = [0.0; 4]
+    left: [[f64; 4]; 2] = [[0.0; 4]; 2]
+    right: [[f64; 4]; 2] = [[0.0; 4]; 2]
+    u: [f64; 4] = [0.0; 4]
+    v: [f64; 4] = [0.0; 4]
+}
+
+@derive(Copy)
+priv struct CoarseGroup {
+    cos: [f32; 4] = [0.0; 4]
+    sin: [f32; 4] = [0.0; 4]
+    along: [f32; 4] = [0.0; 4]
+    across: [f32; 4] = [0.0; 4]
+    left: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    right: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    u: [f32; 4] = [0.0; 4]
+    v: [f32; 4] = [0.0; 4]
+}
+
+priv struct DirectionalCorpus {
+    fine: Vec<Group>
+    coarse: Vec<CoarseGroup>
+    taps: u64
+    fir_l: Vec<f32>
+    fir_r: Vec<f32>
+    gain: f64
+    dc_keep: f64
+    history: Vec<f32>
+    at: u64 = 0
+    dc_in: [f64; 2] = [0.0; 2]
+    dc_out: [f64; 2] = [0.0; 2]
+}
+
+// A real sinusoid drives the mode in both directions. Include the smaller
+// counter-rotating response when normalizing the ear's gain at resonance.
+priv fn str_corpus_ear(level: f64, den: Complex64, phase: f64, gain: f64) -> Complex64 needs { dsp.Math } {
+    let ear = sc_polar(1.0, phase)
+    let against = sc_div(sc_scale(ear, level), den)
+    let heard = 0.5 * sc_abs(sc_add(Complex64 { re: ear.re, im: -ear.im }, against))
+    sc_scale(ear, gain / heard)
+}
+
+priv fn str_corpus_new(cal: InstrumentCalibration, rate: f64) -> DirectionalCorpus needs { dsp.Math } {
+    let coarse = str_coarse_nut(cal.tier)
+    let groups = (cal.radiation.len() + 3) / 4
+    let (left, right) = str_residual_fir(cal, rate)
+    let taps = left.len()
+    assert taps % 8 == 0
+    let c = DirectionalCorpus {
+        fine: if coarse { [] } else { Vec.filled<Group>(groups, Group {}) },
+        coarse: if coarse { Vec.filled<CoarseGroup>(groups, CoarseGroup {}) } else { [] },
+        taps, fir_l: move left, fir_r: move right, gain: cal.output_gain,
+        dc_keep: 1.0 - STRING_TAU * 12.0 / rate, history: Vec.filled<f32>(2 * taps, 0.0) }
+    let i = 0u64
+    for m in cal.radiation {
+        let j = i / 4
+        let k = i % 4
+        let w = STRING_TAU * m.freq_hz / rate
+        let r = dsp.Math.exp64(-std.f64.PI * m.freq_hz / (m.q * rate))
+        let pole = sc_polar(r, w)
+        let level = 1.0 - r
+        let drive = sc_polar(level, m.drive_angle)
+        let den = sc_sub(Complex64 { re: 1.0 }, sc_polar(r, -2.0 * w))
+        let l = str_corpus_ear(level, den, m.phase_l, m.gain_l)
+        let h = str_corpus_ear(level, den, m.phase_r, m.gain_r)
+        if coarse {
+            c.coarse[j].cos[k] = pole.re.to_f32()
+            c.coarse[j].sin[k] = pole.im.to_f32()
+            c.coarse[j].along[k] = drive.re.to_f32()
+            c.coarse[j].across[k] = drive.im.to_f32()
+            c.coarse[j].left[0][k] = l.re.to_f32()
+            c.coarse[j].left[1][k] = l.im.to_f32()
+            c.coarse[j].right[0][k] = h.re.to_f32()
+            c.coarse[j].right[1][k] = h.im.to_f32()
+        } else {
+            c.fine[j].cos[k] = pole.re
+            c.fine[j].sin[k] = pole.im
+            c.fine[j].along[k] = drive.re
+            c.fine[j].across[k] = drive.im
+            c.fine[j].left[0][k] = l.re
+            c.fine[j].left[1][k] = l.im
+            c.fine[j].right[0][k] = h.re
+            c.fine[j].right[1][k] = h.im
+        }
+        i += 1
+    }
+    move c
+}
+
+priv fn str_corpus_clear(mut c: DirectionalCorpus) {
+    for g in mut c.fine { g.u = [0.0; 4]; g.v = [0.0; 4] }
+    for g in mut c.coarse { g.u = [0.0; 4]; g.v = [0.0; 4] }
+    for x in mut c.history { x = 0.0 }
+    c.at = 0
+    c.dc_in = [0.0; 2]
+    c.dc_out = [0.0; 2]
+}
+
+priv fn str_corpus_run_fine(mut bank: [Group], along: f64, across: f64) -> (f64, f64) {
+    let left = [0.0f64; 4]
+    let right = [0.0f64; 4]
+    for g in mut bank {
+        for k in 0..4 {
+            let u = g.cos[k] * g.u[k] - g.sin[k] * g.v[k] + (g.along[k] * along + g.across[k] * across)
+            let v = g.sin[k] * g.u[k] + g.cos[k] * g.v[k]
+            left[k] += g.left[0][k] * u + g.left[1][k] * v
+            right[k] += g.right[0][k] * u + g.right[1][k] * v
+            g.u[k] = u
+            g.v[k] = v
+        }
+    }
+    ((left[0] + left[1]) + (left[2] + left[3]), (right[0] + right[1]) + (right[2] + right[3]))
+}
+
+priv fn str_corpus_run_coarse(mut bank: [CoarseGroup], along: f32, across: f32) -> (f64, f64) {
+    let left = [0.0f32; 4]
+    let right = [0.0f32; 4]
+    for g in mut bank {
+        for k in 0..4 {
+            let u = g.cos[k] * g.u[k] - g.sin[k] * g.v[k] + (g.along[k] * along + g.across[k] * across)
+            let v = g.sin[k] * g.u[k] + g.cos[k] * g.v[k]
+            left[k] += g.left[0][k] * u + g.left[1][k] * v
+            right[k] += g.right[0][k] * u + g.right[1][k] * v
+            g.u[k] = u
+            g.v[k] = v
+        }
+    }
+    let l = (left[0] + left[1]) + (left[2] + left[3])
+    let r = (right[0] + right[1]) + (right[2] + right[3])
+    (l.to_f64(), r.to_f64())
+}
+
+priv fn str_corpus_reduce(acc: [f32; 8]) -> f64 {
+    let sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
+    sum.to_f64()
+}
+
+// Share the history loads between ears, but keep eight independent f32
+// accumulators per ear and reduce them in the same order as the filter bank.
+priv fn str_corpus_dot(window: [f32], fir_l: [f32], fir_r: [f32]) -> (f64, f64) {
+    let left = [0.0f32; 8]
+    let right = [0.0f32; 8]
+    let i = 0u64
+    while i < window.len() {
+        for k in 0..8 {
+            let x = window[i + k]
+            left[k] += x * fir_l[i + k]
+            right[k] += x * fir_r[i + k]
+        }
+        i += 8
+    }
+    (str_corpus_reduce(left), str_corpus_reduce(right))
+}
+
+// One decimated frame: in-loop radiation (L, R), then force at the feet
+// (along, across). Nothing directly leaks through from the string waves.
+priv fn str_corpus_tick(mut c: DirectionalCorpus, frame: [f64; 4]) -> (f32, f32) {
+    let (bl, br) = if c.coarse.is_empty() {
+        str_corpus_run_fine(mut c.fine, frame[2], frame[3])
+    } else {
+        str_corpus_run_coarse(mut c.coarse, frame[2].to_f32(), frame[3].to_f32())
+    }
+    // Mirror the input ring so tap zero always starts a contiguous window.
+    let at = if c.at == 0 { c.taps - 1 } else { c.at - 1 }
+    c.at = at
+    let x = (frame[2] + 0.6 * frame[3]).to_f32()
+    c.history[at] = x
+    c.history[at + c.taps] = x
+    let (fl, fr) = str_corpus_dot(c.history[at..at + c.taps], c.fir_l, c.fir_r)
+    let l = frame[0] + bl + fl
+    let r = frame[1] + br + fr
+    let yl = l - c.dc_in[0] + c.dc_keep * c.dc_out[0]
+    let yr = r - c.dc_in[1] + c.dc_keep * c.dc_out[1]
+    c.dc_in = [l, r]
+    c.dc_out = [yl, yr]
+    ((c.gain * yl).to_f32(), (c.gain * yr).to_f32())
+}
+
+priv fn str_corpus_is_quiet(c: DirectionalCorpus, floor: f64) -> bool {
+    for g in c.fine {
+        for k in 0..4 {
+            if !(g.u[k].abs() < floor && g.v[k].abs() < floor) { return false }
+        }
+    }
+    for g in c.coarse {
+        for k in 0..4 {
+            if !(g.u[k].abs().to_f64() < floor && g.v[k].abs().to_f64() < floor) { return false }
+        }
+    }
+    for x in c.history[..c.taps] {
+        if !(x.abs().to_f64() < floor) { return false }
+    }
+    c.dc_out[0].abs() < floor && c.dc_out[1].abs() < floor
+}

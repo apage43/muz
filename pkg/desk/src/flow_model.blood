@@ -1,0 +1,171 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum FlowKind { Main, Send, Key }
+
+@derive(Copy, Eq)
+priv struct FlowLink { strip: u64, kind: FlowKind, input: bool }
+
+// A strip can both feed and key a bus. Keep these as independent edges;
+// being a key is not evidence that this processor is in the audible path.
+priv fn flow_links(strips: [session.StripView], index: u64) -> Vec<FlowLink> {
+    let result: Vec<FlowLink> = []
+    let focus = strips[index]
+    for i in 0..strips.len() {
+        if i == index { continue }
+        let t = strips[i]
+        if t.output == focus.id { result.push(FlowLink { strip: i, kind: .Main, input: true }) }
+        if t.sends.contains(focus.id) { result.push(FlowLink { strip: i, kind: .Send, input: true }) }
+        if focus.sidechains.contains(t.id) { result.push(FlowLink { strip: i, kind: .Key, input: true }) }
+    }
+    for i in 0..strips.len() {
+        if i == index { continue }
+        let t = strips[i]
+        if focus.output == t.id { result.push(FlowLink { strip: i, kind: .Main, input: false }) }
+        if focus.sends.contains(t.id) { result.push(FlowLink { strip: i, kind: .Send, input: false }) }
+        if t.sidechains.contains(focus.id) { result.push(FlowLink { strip: i, kind: .Key, input: false }) }
+    }
+    result
+}
+
+@derive(Copy, Eq)
+priv struct FlowArc { to: u64, kind: FlowKind }
+
+priv struct FlowVertex {
+    next: Vec<FlowArc> = []
+    degree: u64 = 0
+    stage: u64 = 0
+    row: u64 = 0
+    path: bool = false
+}
+
+priv struct FlowStage {
+    members: Vec<u64> = []
+    first: u64 = 0
+    visible: bool = false
+}
+
+priv struct FlowMap {
+    vertices: Vec<FlowVertex> = []
+    stages: Vec<FlowStage> = []
+    columns: Vec<u64> = []
+}
+
+priv fn flow_connect(mut graph: FlowMap, src: u64, dst: u64, kind: FlowKind) {
+    let edge = FlowArc { to: dst, kind }
+    // Several inserts can listen to the same key. The strip graph, like
+    // flow_links, has one port per role, not one per listening processor.
+    if kind == .Key && graph.vertices[src].next.contains(edge) { return }
+    graph.vertices[src].next.push(edge)
+    graph.vertices[dst].degree += 1
+}
+
+// The session's validated routing DAG includes sends and sidechain taps as
+// dependencies. Longest-path columns keep even those cables left to right;
+// only the main output chain belongs to the highlighted audible path.
+priv fn flow_map(strips: [session.StripView], focus: u64, target: u64, page: u64, capacity: u64) -> FlowMap {
+    let graph = FlowMap {}
+    let names = Map.new<str, u64>()
+    for i in 0..strips.len() {
+        names.insert(strips[i].id.clone(), i)
+        graph.vertices.push(FlowVertex {})
+    }
+    for i in 0..strips.len() {
+        let t = strips[i]
+        if names.lookup(t.output) is .Some(dst) { flow_connect(mut graph, i, dst, .Main) }
+        for id in t.sends {
+            if names.lookup(id) is .Some(dst) { flow_connect(mut graph, i, dst, .Send) }
+        }
+        for id in t.sidechains {
+            if names.lookup(id) is .Some(src) { flow_connect(mut graph, src, i, .Key) }
+        }
+    }
+    let queue: Vec<u64> = []
+    graph.vertices[focus].path = true
+    for i in 0..strips.len() { if graph.vertices[i].degree == 0 { queue.push(i) } }
+    let head = 0u64
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        let depth = graph.vertices[i].stage + 1
+        for j in 0..graph.vertices[i].next.len() {
+            let edge = graph.vertices[i].next[j]
+            let dst = edge.to
+            if graph.vertices[i].path && edge.kind == .Main { graph.vertices[dst].path = true }
+            graph.vertices[dst].stage = std.num.max(graph.vertices[dst].stage, depth)
+            graph.vertices[dst].degree -= 1
+            if graph.vertices[dst].degree == 0 { queue.push(dst) }
+        }
+    }
+    for i in 0..strips.len() {
+        let stage = graph.vertices[i].stage
+        while graph.stages.len() <= stage { graph.stages.push(FlowStage {}) }
+        let row = graph.stages[stage].members.len()
+        graph.vertices[i].row = row
+        graph.stages[stage].members.push(i)
+        if graph.vertices[i].path { graph.stages[stage].first = row / page * page }
+    }
+    // On a large score, never let an off-page peer or a long bypass hide
+    // either end of the keyboard cursor. Pin the output independently.
+    let slots = capacity
+    let master = strips.find_index { t => mix_master(t) } ?? focus
+    for i in [focus, target, master] {
+        let stage = graph.vertices[i].stage
+        graph.stages[stage].first = graph.vertices[i].row / page * page
+        if !graph.stages[stage].visible { graph.stages[stage].visible = true; slots -= 1 }
+    }
+    let center = graph.vertices[focus].stage
+    for distance in 1..graph.stages.len() {
+        if slots == 0 { break }
+        for stage in [center + distance, center.saturating_sub(distance)] {
+            if stage < graph.stages.len() && !graph.stages[stage].visible {
+                graph.stages[stage].visible = true
+                slots -= 1
+                if slots == 0 { break }
+            }
+        }
+    }
+    for k in 0..graph.stages.len() { if graph.stages[k].visible { graph.columns.push(k) } }
+    graph
+}
+
+priv fn flow_route(strips: [session.StripView], index: u64) -> str {
+    let route = strips[index].id.clone()
+    let i = index
+    for _ in 0..strips.len() {
+        let t = strips[i]
+        if mix_master(t) || t.output.is_empty() { break }
+        route.push("  ›  ${t.output}")
+        let next = for j in 0..strips.len() { if strips[j].id == t.output { break j } } else { break }
+        i = next
+    }
+    route
+}
+
+priv fn flow_cost(c: MixCost) -> str {
+    if c.ns == 0 { return "Unmeasured" }
+    let time = if c.ns < 1000 { "${c.ns} ns" }
+        else if c.ns < 1000000 { "${std.text.fmt_f64_fixed(c.ns.to_f64() / 1000.0, 1)} µs" }
+        else { "${std.text.fmt_f64_fixed(c.ns.to_f64() / 1000000.0, 2)} ms" }
+    if c.live { "$time live" } else { "$time offline" }
+}
+
+priv fn flow_state(t: session.StripView) -> str {
+    if !t.captured.is_empty() { return "Captured by ${t.captured}" }
+    if t.frozen { return "Frozen" }
+    if t.mute { return "Muted" }
+    if t.solo { return "Solo" }
+    if t.devices.is_empty() { return "Pass through" }
+    "${t.devices.len()} in chain"
+}
+
+priv fn mix_pan(pan: f64) -> str {
+    if pan == 0.0 { return "C" }
+    let side = if pan < 0.0 { "L" } else { "R" }
+    "$side${std.text.fmt_f64_fixed(pan.abs() * 100.0, 1)}"
+}
+
+priv fn mix_peak(peak: f32) -> str {
+    if peak <= 0.0 { return "-inf" }
+    std.text.fmt_f64_fixed(20.0 * peak.to_f64().log10(), 1)
+}

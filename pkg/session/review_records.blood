@@ -1,0 +1,211 @@
+namespace session
+
+@derive(std.Json)
+pub struct ReviewSpan { start: i64, end: i64, unit: str }
+
+@derive(std.Json)
+pub struct NoteRecord {
+    ulid: str = "", base_revision: str, target_file: str, sequence: u64 = 0
+    section: Option<str> = .None, part_id: Option<str> = .None, span: Option<ReviewSpan> = .None
+    body: str, attached_changes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct RequestCandidate {
+    id: str, label: str, audio_path: Option<str> = .None, recommended: bool = false
+}
+
+@derive(std.Json)
+pub struct RequestRecord {
+    ulid: str = "", base_revision: str, target_file: str, sequence: u64 = 0
+    section: Option<str> = .None, part_id: Option<str> = .None, span: Option<ReviewSpan> = .None
+    unverified: bool = false
+    attached_changes: Vec<str> = [], prompt: str, blind: bool, candidates: Vec<RequestCandidate>
+    // Only independently rendered invitations have sealed, matched copies.
+    matched_sha256: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct AnswerRecord {
+    ulid: str = "", request_ulid: str, chosen_candidate_id: Option<str> = .None, comment: Option<str> = .None
+    base_revision: str, target_file: str, sequence: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Inbox { requests: Vec<RequestRecord> = [], answers: Vec<AnswerRecord> = [] }
+priv struct Feedback { notes: Vec<NoteRecord> = [], inbox: Inbox = Inbox {} }
+
+// Preserve the imported revision space and tick coordinate system. These
+// links are evidence only: neither a legacy revision nor an answer can apply.
+@derive(std.Json)
+priv struct ImportedTicks { start: i64, end: i64 }
+@derive(std.Json)
+priv struct ImportedNote {
+    ulid: str, base_revision: u64, section: Option<str>, part_id: Option<str>, span: Option<ImportedTicks>
+    body: str, attached_changes: Vec<str>
+}
+@derive(std.Json)
+priv struct ImportedRequest { ulid: str, base_revision: u64, prompt: str, blind: bool, candidates: Vec<RequestCandidate> }
+@derive(std.Json)
+priv struct ImportedAnswer { ulid: str, request_ulid: str, chosen_candidate_id: Option<str>, comment: Option<str> }
+
+priv fn review_error(reason: str) -> Error { Error { message: reason.clone(), code: 2 } }
+
+priv fn present(value: str) -> Option<str> {
+    if value.trim().is_empty() { .None } else { .Some(value.clone()) }
+}
+
+priv fn review_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let names: Vec<str> = []
+    if !exists(dir)? { return names }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
+    for e in entries { if e.kind == .File && e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    names
+}
+
+priv fn import_feedback(mut f: Feedback, root: str, kind: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.join(root, ".bmz/legacy/$kind")
+    for name in review_files(dir)? {
+        let path = std.path.join(dir, name)
+        let data = text(path)?
+        let id = name[0..name.len() - 5]
+        try {
+            if kind == "notes" {
+                let n = std.json.decode<ImportedNote>(data)?
+                if n.ulid != id { fail conflict("legacy note ID mismatch: $path") }
+                let span: Option<ReviewSpan> = if n.span is .Some(t) {
+                    .Some(ReviewSpan { start: t.start, end: t.end, unit: "ticks" })
+                } else { .None }
+                f.notes.push(NoteRecord { ulid: move n.ulid, base_revision: "legacy:${n.base_revision}", target_file: "",
+                    section: move n.section, span, part_id: move n.part_id, body: move n.body, attached_changes: move n.attached_changes })
+            } else if kind == "requests" {
+                let r = std.json.decode<ImportedRequest>(data)?
+                if r.ulid != id { fail conflict("legacy request ID mismatch: $path") }
+                let flags = 0u64
+                for c in r.candidates { if c.recommended { flags += 1 } }
+                for c in mut r.candidates {
+                    if r.blind || flags != 1 { c.recommended = false }
+                    if c.audio_path is .Some(path) && path.starts_with(".muzdesk/") {
+                        c.audio_path = .Some(".bmz/legacy/${path[9..path.len()]}")
+                    }
+                }
+                f.inbox.requests.push(RequestRecord { ulid: move r.ulid, base_revision: "legacy:${r.base_revision}", target_file: "",
+                    prompt: move r.prompt, blind: r.blind, candidates: move r.candidates })
+            } else {
+                let a = std.json.decode<ImportedAnswer>(data)?
+                if a.ulid != id { fail conflict("legacy answer ID mismatch: $path") }
+                f.inbox.answers.push(AnswerRecord { ulid: move a.ulid, request_ulid: move a.request_ulid,
+                    chosen_candidate_id: move a.chosen_candidate_id, comment: move a.comment, base_revision: "legacy", target_file: "" })
+            }
+        } catch { std.json.Bad { at, .. } => fail conflict("invalid legacy review record $path at byte $at"), _ => ? }
+    }
+}
+
+priv fn saved_note(root: str, id: str, data: str) -> NoteRecord needs { std.sys.Fs } fails { Error } {
+    // Sketch has always recorded a content-addressed change with a tick span.
+    if digest(data) == id {
+        let n = try { std.json.decode<NoteAttachment>(data)? } catch { _ => fail conflict("invalid sketch note $id") }
+        verify_id(n.change)?
+        let bytes = text(std.path.join(root, ".bmz/write-${n.change}.json"))?
+        if digest(bytes) != n.change { fail conflict("sketch note $id has a modified attachment") }
+        let target = try { std.json.Cursor.new(bytes).field("path")?.as_str()? } catch { _ => fail conflict("invalid sketch attachment for $id") }
+        return NoteRecord { ulid: id.clone(), base_revision: move n.base, target_file: target, section: present(n.section),
+            part_id: present(n.part), span: .Some(ReviewSpan { start: n.start.to_i64(), end: n.end.to_i64(), unit: "ticks" }),
+            attached_changes: [move n.change], body: move n.message }
+    }
+    let n = try { std.json.decode<NoteRecord>(data)? } catch { _ => fail conflict("invalid note $id") }
+    let key = std.mem.take(mut n.ulid)
+    if key != id || digest(std.json.encode(n)) != key { fail conflict("note $id no longer matches its contents") }
+    n.ulid = move key
+    n
+}
+
+priv fn saved_request(id: str, data: str) -> RequestRecord fails { Error } {
+    let r = try { std.json.decode<RequestRecord>(data)? } catch { _ => fail conflict("invalid request $id") }
+    let key = std.mem.take(mut r.ulid)
+    if key != id || digest(std.json.encode(r)) != key { fail conflict("request $id no longer matches its contents") }
+    if !r.matched_sha256.is_empty() { fail conflict("request $id has no sealed listening key") }
+    r.ulid = move key
+    r
+}
+
+priv fn saved_answer(id: str, data: str) -> AnswerRecord fails { Error } {
+    let a = try { std.json.decode<AnswerRecord>(data)? } catch { _ => fail conflict("invalid answer $id") }
+    let key = std.mem.take(mut a.ulid)
+    if key != id || digest(std.json.encode(a)) != key { fail conflict("answer $id no longer matches its contents") }
+    a.ulid = move key
+    a
+}
+
+priv fn feedback(root: str, notes: bool, requests: bool) -> Feedback needs { std.sys.Fs, journal.Os } fails { Error } {
+    let generation = recover(root)?
+    let f = Feedback {}
+    if notes { import_feedback(mut f, root, "notes")? }
+    if requests { import_feedback(mut f, root, "requests")?; import_feedback(mut f, root, "answers")? }
+    let dir = std.path.join(root, ".bmz")
+    for name in review_files(dir)? {
+        let end = name.len() - 5
+        let path = std.path.join(dir, name)
+        if notes && name.starts_with("note-") && end == 69 {
+            f.notes.push(saved_note(root, name[5..end].clone(), text(path)?)?)
+        } else if requests && name.starts_with("request-") && end == 72 {
+            f.inbox.requests.push(saved_request(name[8..end], text(path)?)?)
+        } else if requests && name.starts_with("listen-") && end == 71 {
+            f.inbox.requests.push(invited_request(name[7..end].clone(), text(path)?)?)
+        } else if requests && name.starts_with("answer-") && end == 71 {
+            f.inbox.answers.push(saved_answer(name[7..end], text(path)?)?)
+        }
+    }
+    consistent(root, generation)?
+    f.notes.sort_by_key(|n| n.sequence)
+    f.inbox.requests.sort_by_key(|r| r.sequence)
+    f.inbox.answers.sort_by_key(|a| a.sequence)
+    f
+}
+
+priv fn anchor(p: Project, req: Request) -> NoteRecord needs { dsp.Math } fails { Error } {
+    let target = if req.target.is_empty() { p.file.clone() } else { req.target.clone() }
+    if target != p.file && !p.music.env.sources.any({ src => relative(p.root, src.path) == target }) {
+        fail review_error("target is not a source of this score: $target")
+    }
+    let n = NoteRecord { base_revision: p.revision.clone(), target_file: target, sequence: p.generation + 1,
+        body: req.body.clone(), part_id: present(req.part), attached_changes: req.attached.clone() }
+    for id in n.attached_changes { if id.trim().is_empty() { fail review_error("empty attached change ID") } }
+    if !req.section.is_empty() {
+        let i = section(p.music, req.section)?
+        n.section = .Some(p.music.env.clock.sections[i].id.clone())
+    }
+    if req.span_end != 0 || req.span_start != 0 {
+        let (start, end) = bounds(p.music, req.section)?
+        if req.span_start < start || req.span_end > end || req.span_end <= req.span_start {
+            fail review_error("feedback frames must form a nonempty span inside the selected passage")
+        }
+        n.span = .Some(ReviewSpan { start: req.span_start.to_i64(), end: req.span_end.to_i64(), unit: "frames" })
+    }
+    n
+}
+
+priv fn save_note(p: Project, req: Request) -> Reply needs { dsp.Math, journal.Os } fails { Error } {
+    if req.body.trim().is_empty() { fail review_error("a note needs nonempty text") }
+    let n = anchor(p, req)?
+    n.ulid = digest(std.json.encode(n))
+    let data = std.json.encode(n)
+    let edits: Vec<journal.Edit> = [journal.create(".bmz/note-${n.ulid}.json", data)]
+    publish_reply(p, "note:${n.ulid}", mut edits, .None, Reply { text: "Recorded note ${n.ulid}: ${n.body}", json: data })?
+}
+
+priv fn save_answer(p: Project, req: Request, from_desk: bool) -> Reply needs { std.sys.Fs, journal.Os } fails { Error } {
+    if req.pick.trim().is_empty() && req.body.trim().is_empty() { fail review_error("an answer needs --pick, --comment or both") }
+    let f = feedback(p.root, false, true)?
+    let .Some(i) = f.inbox.requests.find_index({ r => r.ulid == req.id }) else { fail conflict("unknown listening request ${req.id}") }
+    let r = f.inbox.requests[i]
+    let pick = private_pick(r, req.pick, from_desk)?
+    let a = AnswerRecord { request_ulid: req.id.clone(), chosen_candidate_id: pick, comment: present(req.body),
+        base_revision: p.revision.clone(), target_file: r.target_file.clone(), sequence: p.generation + 1 }
+    a.ulid = digest(std.json.encode(a))
+    let edits: Vec<journal.Edit> = [journal.create(".bmz/answer-${a.ulid}.json", std.json.encode(a))]
+    if r.blind { a.chosen_candidate_id = public_pick(r, a.chosen_candidate_id) }
+    let reply = Reply { text: "Recorded answer ${a.ulid} for ${req.id}", json: std.json.encode(a) }
+    publish_reply(p, "answer:${a.ulid}", mut edits, .None, move reply)?
+}

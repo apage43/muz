@@ -1,0 +1,504 @@
+namespace session
+
+priv fn source_json(mut w: std.json.Writer, m: score.Score, site: roll.Site) {
+    if site.start == site.end { w.null(); return }
+    w.begin_object()
+    w.field_str("file", m.env.sources[site.file].path)
+    w.key("span")
+    w.begin_object()
+    w.field_u64("start", site.start)
+    w.field_u64("end", site.end)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn calls_json(mut w: std.json.Writer, m: score.Score, n: roll.Note) {
+    w.begin_array()
+    if n.written.end > n.written.start { source_json(mut w, m, n.written) }
+    if n.call != n.written && n.call.end > n.call.start { source_json(mut w, m, n.call) }
+    w.end_array()
+}
+
+priv fn has_meta(n: roll.Note, lyric: str) -> bool {
+    !n.tags.is_empty() || !n.articulation.is_empty() || n.ks >= 0 || n.has_bend || n.bend != 0.0 ||
+        !n.cc.is_empty() || !n.express.is_empty() || !lyric.is_empty() || !n.style.is_empty() ||
+        !n.prompt.is_empty() || !n.control.is_empty() || n.has_seed || n.has_take
+}
+
+priv fn note_meta(mut w: std.json.Writer, n: roll.Note, lyric: str) {
+    w.field("tags", n.tags)
+    if n.articulation.is_empty() { w.field_null("articulation") } else { w.field_str("articulation", n.articulation) }
+    let present = has_meta(n, lyric)
+    if !present { w.field_null("vocal") }
+    else {
+        w.key("vocal")
+        w.begin_object()
+        if !lyric.is_empty() { w.field_str("lyric", lyric) }
+        if !n.style.is_empty() { w.field_str("style", n.style) }
+        if !n.prompt.is_empty() { w.field_str("prompt", n.prompt) }
+        if !n.control.is_empty() { w.field_str("control", n.control) }
+        if n.has_seed { w.field_u64("seed", n.seed) }
+        if n.has_take { w.field_u64("take", n.take) }
+        w.end_object()
+    }
+    if n.ks < 0 { w.field_null("keyswitch") } else { w.field("keyswitch", n.ks) }
+    if n.has_bend || n.bend != 0.0 { w.field_f64("bend_semitones", n.bend.to_f32().to_f64()) }
+    else { w.field_null("bend_semitones") }
+    w.key("cc")
+    w.begin_array()
+    for cc in n.cc {
+        w.begin_array()
+        w.value(cc.number)
+        w.f64(cc.value.to_f32().to_f64())
+        w.end_array()
+    }
+    w.end_array()
+    if !present { w.field_null("express"); return }
+    w.key("express")
+    w.begin_object()
+    for lane in n.express {
+        w.key(lane.name)
+        w.begin_object()
+        if lane.list.is_empty() {
+            w.field_f64("Scalar", lane.value.to_f32().to_f64())
+            w.end_object()
+            continue
+        }
+        w.key("Piecewise")
+        w.begin_array()
+        for i in 0..lane.list.len() / 2 {
+            w.begin_array()
+            w.f64(lane.list[2 * i].to_f32().to_f64())
+            w.f64(lane.list[2 * i + 1].to_f32().to_f64())
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+}
+
+// PartScore and the provenance tables are keyed by *written* IDs. The
+// performance index is not a key: rolls duplicate it and modifiers reorder it.
+priv fn part_origins(mut w: std.json.Writer, m: score.Score, plan: perform.Plan, pat: roll.Pattern) {
+    w.begin_object()
+    w.field("scopes", pat.modifiers)
+    w.field("gestures", pat.controls)
+    w.field("lanes", pat.lanes)
+    let placement = if m.env.parts.get_view(plan.part) is .Some(binding) { binding.site } else { roll.Site {} }
+    for table in ["tone_sources", "tone_pitch_sources", "tone_placements", "tone_calls", "tone_meta"] {
+        w.key(table)
+        w.begin_object()
+        for i in 0..pat.notes.len() {
+            let n = pat.notes[i]
+            w.key("${plan.written_ids[i]}")
+            match table {
+                "tone_sources" => source_json(mut w, m, n.written),
+                "tone_pitch_sources" => source_json(mut w, m, n.pitch_site),
+                "tone_placements" => source_json(mut w, m, if n.placement.end == 0 { placement } else { n.placement }),
+                "tone_calls" => calls_json(mut w, m, n),
+                _ => {
+                    w.begin_object()
+                    note_meta(mut w, n, score.note_lyric(m, plan.part, n))
+                    w.field("scopes", n.scopes)
+                    if n.meta != "{}" { w.field_str("meta", n.meta) }
+                    w.end_object()
+                },
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn tie_json(mut w: std.json.Writer, prior: u64, glide: f64) {
+    if prior == 0 { w.field_null("tie_from"); return }
+    w.key("tie_from")
+    w.begin_object()
+    w.field_u64("prev_tone", prior)
+    w.field_f64("glide", glide)
+    w.end_object()
+}
+
+priv fn written_json(mut w: std.json.Writer, plan: perform.Plan, pat: roll.Pattern, atoms: [perform.Atom]) {
+    // Written sibling order is independent of the performed pitch sort,
+    // generated attacks and unison reconciliation. A pad can contain several
+    // one-tone events with the same source voicing ID.
+    let rows = Vec.with_capacity<u64>(atoms.len())
+    for i in 0..atoms.len() { rows.push(i) }
+    rows.sort_by { i, j =>
+        if pat.notes[i].at != pat.notes[j].at { pat.notes[i].at.cmp(pat.notes[j].at) }
+        else { atoms[i].order.cmp(atoms[j].order) }
+    }
+    w.begin_object()
+    w.field_str("part_id", plan.part)
+    w.field_str("mode", plan.mode)
+    w.field_u64("span", pat.span)
+    w.field("syllables", plan.syllables)
+    w.key("events")
+    w.begin_array()
+    let cursor = 0u64
+    while cursor < rows.len() {
+        let first = rows[cursor]
+        let event = atoms[first]
+        let note = pat.notes[first]
+        w.begin_object()
+        w.key("Voicing")
+        w.begin_object()
+        w.field_u64("voicing_id", event.group)
+        w.field_u64("at", note.at)
+        w.field_u64("dur", event.dur)
+        w.field_f64("gate", event.gate)
+        w.key("tones")
+        w.begin_array()
+        while cursor < rows.len() && atoms[rows[cursor]].order == event.order {
+            let i = rows[cursor]
+            cursor += 1
+            let n = pat.notes[i]
+            w.begin_object()
+            w.field_u64("id", atoms[i].id)
+            w.field_u64("index", i)
+            w.field_u64("dur", event.dur)
+            w.field_f64("gate", event.gate)
+            if n.dur != event.dur { w.field_u64("notation_dur", n.dur) }
+            if n.gate.to_f32().to_f64() != event.gate { w.field_f64("notation_gate", n.gate) }
+            w.field_f64("velocity", n.velocity.to_f32().to_f64())
+            w.key("pitch")
+            w.begin_object()
+            w.field_f64("Midi", n.pitch.to_f64() + n.detune)
+            w.end_object()
+            if n.is_degree {
+                w.field_i64("degree", n.degree)
+                w.field_i64("degree_octave", n.degree_octave)
+                w.field_i64("accidental", n.accidental)
+                w.field_str("voicing", n.voicing)
+            }
+            tie_json(mut w, atoms[i].tie_from, atoms[i].glide)
+            w.field_bool("tie", n.tie)
+            w.field_bool("slur", n.slur)
+            w.field_bool("grace", n.grace)
+            w.field_bool("muted", n.muted)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn tone_json(mut w: std.json.Writer, m: score.Score, plan: perform.Plan, t: perform.Tone, n: roll.Note, phones: Map<u64, Vec<str>>) {
+    w.begin_object()
+    w.field_u64("tone_id", t.id)
+    w.field_u64("score_tone_id", plan.written_ids[t.index])
+    w.field_u64("voicing_id", t.group)
+    w.field_u64("index", t.index)
+    w.field_u64("start_tick", t.at)
+    w.field_u64("end_tick", t.at + t.dur)
+    w.field_f64("onset_s", t.onset)
+    w.field_f64("release_s", t.release)
+    w.field_f64("dur_s", (t.release - t.onset).max(0.0))
+    w.field_f64("pitch_midi", t.pitch)
+    w.field_f64("velocity", t.velocity)
+    w.field_u64("voice", t.voice)
+    w.field_bool("legato", t.legato)
+    w.field_bool("sustained", t.sustained)
+    w.field_f64("glide_s", t.glide_s)
+    tie_json(mut w, t.tie_from, t.glide_s)
+    w.field_str("lyric", t.lyric)
+    w.key("phones")
+    if phones.get_view(t.id) is .Some(sounds) { w.value(sounds) }
+    else { w.begin_array(); w.end_array() }
+    if t.derived_from == 0 {
+        let articulation = std.text.ascii_lower_str(n.articulation)
+        w.field_bool("slur", (articulation is "slur" | "legato") || n.tags.any({ tag => std.text.ascii_lower_str(tag) == "slur" }))
+        note_meta(mut w, n, score.note_lyric(m, plan.part, n))
+    } else {
+        w.field_bool("slur", false)
+        note_meta(mut w, roll.Note {}, "")
+    }
+    w.field_str("extra", t.extra)
+    if t.derived_from != 0 { w.field_u64("derived_from", t.derived_from) }
+    w.field_bool("strummed", t.strummed)
+    w.field_f64("vibrato_rate", t.vibrato_rate)
+    w.field_f64("vibrato_depth", t.vibrato_depth)
+    w.field_f64("vibrato_delay", t.vibrato_delay)
+    w.field("written", t.written)
+    w.field("pitch_site", t.pitch_site)
+    w.field("call", t.call)
+    w.field("placement", t.placement)
+    w.field("modifiers", t.modifiers)
+    w.end_object()
+}
+
+priv fn string_lane(mut w: std.json.Writer, c: perform.Control) {
+    w.key("target")
+    w.begin_object()
+    w.field_u64("Tone", c.tone)
+    w.end_object()
+    w.field_u64("param", match c.lane { "vibrato_depth" => 10u64, "vibrato_rate" => 11u64, _ => 12u64 })
+    w.field_f64("value", c.value.to_f32().to_f64())
+}
+
+priv fn gesture_json(mut w: std.json.Writer, control: perform.Control) {
+    w.begin_object()
+    w.field_f64("time_s", control.at)
+    match control.kind {
+        "cc" => {
+            w.field_str("kind", "control_change")
+            w.field("cc", control.number)
+            w.field_f64("value", control.value.to_f32().to_f64())
+        },
+        "ks" => {
+            w.field_str("kind", "keyswitch")
+            w.field("key", control.number)
+        },
+        "bend" => {
+            w.field_str("kind", "pitch_bend")
+            w.field_f64("semitones", control.value.to_f32().to_f64())
+        },
+        _ => {
+            w.field_str("kind", "other")
+            w.key("gesture")
+            w.begin_object()
+            if control.lane == "bow_turn" {
+                w.key("StringBowTurn")
+                w.begin_object()
+                w.field_u64("tone_id", control.tone)
+                w.field_str("direction", if control.value > 0.0 { "Up" } else { "Down" })
+            } else {
+                w.key("StringLaneRamp")
+                w.begin_object()
+                string_lane(mut w, control)
+                w.field_u64("duration_frames", 0)
+            }
+            w.end_object()
+            w.end_object()
+        },
+    }
+    w.end_object()
+}
+
+@derive(Copy)
+priv struct GestureRow { at: f64, phase: u64, ordinal: u64, index: u64, technique: bool = false }
+
+// Evaluation preserves producer order at equal times, independently of the
+// sample scheduler's attack and release priorities. Score lanes are automation
+// and note expression is emitted only by the receiving instrument.
+priv fn extra_gestures(mut w: std.json.Writer, plan: perform.Plan) {
+    let rows = Vec.new<GestureRow>()
+    let owners = Map.new<u64, u64>()
+    for i in 0..plan.strings.len() {
+        owners.insert(plan.strings[i].tone, i)
+        rows.push(GestureRow { at: plan.tones[i].onset, phase: 1, ordinal: i * 3 + 1, index: i, technique: true })
+    }
+    for i in 0..plan.controls.len() {
+        let c = plan.controls[i]
+        if c.kind is "expression" | "lane" { continue }
+        let row = GestureRow { at: c.at, phase: 0, ordinal: c.sequence, index: i }
+        if c.kind == "string" {
+            if c.duration > 0.0 { continue }
+            if c.lane is "vibrato_rate" | "vibrato_depth" { row.phase = 2 }
+            else {
+                row.phase = 1
+                row.ordinal = (owners.lookup(c.tone) ?? 0) * 3
+                if c.lane == "bow_turn" { row.ordinal += 2 }
+            }
+        }
+        rows.push(row)
+    }
+    rows.sort_by { a, b =>
+        if a.at < b.at { .Less } else if a.at > b.at { .Greater }
+        else if a.phase != b.phase { a.phase.cmp(b.phase) } else { a.ordinal.cmp(b.ordinal) }
+    }
+    for row in rows {
+        if !row.technique { gesture_json(mut w, plan.controls[row.index]); continue }
+        let note = plan.strings[row.index]
+        w.begin_object()
+        w.field_f64("time_s", row.at)
+        w.field_str("kind", "other")
+        w.key("gesture")
+        w.begin_object()
+        w.key("StringTechniqueSet")
+        w.begin_object()
+        w.field_u64("tone_id", note.tone)
+        w.key("technique")
+        perform.technique_json(mut w, note)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+}
+
+priv fn playing_json(mut w: std.json.Writer, m: score.Score, plan: perform.Plan, pat: roll.Pattern, name: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("part", plan.part)
+    w.field_str("mode", plan.mode)
+    w.field_str("instrument", plan.instrument)
+    w.field_u64("max_voices", plan.player.max_voices)
+    if plan.player.release_tail < 0.0 { w.field_null("release_tail_s") }
+    else { w.field_f64("release_tail_s", plan.player.release_tail) }
+    w.key("allocations")
+    w.begin_array()
+    for t in plan.tones {
+        w.begin_array()
+        w.u64(t.voice)
+        w.bool(t.legato)
+        w.end_array()
+    }
+    w.end_array()
+    w.key("stolen")
+    w.begin_array()
+    for steal in plan.stolen {
+        w.begin_object()
+        w.field_u64("slot", steal.voice)
+        w.field_u64("tone_id", steal.tone)
+        w.field_u64("by", steal.by)
+        w.field_f64("at", steal.at)
+        w.field_bool("held", steal.held)
+        w.end_object()
+    }
+    w.end_array()
+    w.field("strings", plan.strings)
+    w.field("winds", plan.winds)
+    w.field("syllables", plan.syllables)
+    w.field("controls", plan.controls)
+    if plan.instrument != "synth.string_instrument" { w.field_null("string_plan") }
+    else {
+        w.key("string_plan")
+        w.begin_object()
+        w.key("notes")
+        w.begin_array()
+        for note in plan.strings {
+            w.begin_object()
+            w.field_u64("tone_id", note.tone)
+            w.field_u64("player", note.player)
+            w.field_u64("string_idx", note.string_idx)
+            w.field_f64("hand_position", note.hand_position)
+            w.field_str("bow_dir", perform.bow_direction(note))
+            w.field_u64("bow_span_id", note.bow_span_id)
+            w.key("technique")
+            perform.technique_json(mut w, note)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.key("string_ramps")
+    w.begin_array()
+    let ramps = Vec.new<u64>()
+    for i in 0..plan.controls.len() {
+        if plan.controls[i].kind == "string" && plan.controls[i].duration > 0.0 { ramps.push(i) }
+    }
+    ramps.sort_by { a, b => plan.controls[a].sequence.cmp(plan.controls[b].sequence) }
+    for i in ramps {
+        let c = plan.controls[i]
+        w.begin_object()
+        w.field_f64("at", c.at)
+        string_lane(mut w, c)
+        w.field_f64("duration", c.duration)
+        w.end_object()
+    }
+    w.end_array()
+    let phones = gate.phones(plan)
+    w.key("tones")
+    w.begin_array()
+    for t in plan.tones { tone_json(mut w, m, plan, t, pat.notes[t.index], phones) }
+    w.end_array()
+    w.key("gestures")
+    w.begin_array()
+    extra_gestures(mut w, plan)
+    w.end_array()
+    w.end_object()
+}
+
+priv struct PlanProjection { track: u64, route: str, rank: u64 }
+
+priv fn projection_rank(plan: perform.Plan) -> u64 {
+    if plan.instrument == "synth.woodwind" { return 1000 }
+    if plan.instrument != "synth.string_instrument" { return 0 }
+    let family = match plan.player.family { "violin" => 0u64, "viola" => 1u64, "cello" => 2u64, _ => 3u64 }
+    1 + family * 64 + plan.player.players * 2 + (if plan.player.low_extension { 1u64 } else { 0u64 })
+}
+
+priv fn project_performance(mut w: std.json.Writer, m: score.Score, track: u64, route: str,
+                            mut versions: Map<str, Vec<str>>, mut targets: Map<str, PlanProjection>) {
+    let plan = score.playing(m, track, route)
+    if plan.part.is_empty() { return }
+    let name = perform.realization_name(plan)
+    w.field_str(route, name)
+    if targets.contains(name) { return }
+    versions.push_entry(plan.part.clone(), name.clone())
+    targets.insert(move name, PlanProjection { track, route: route.clone(), rank: projection_rank(plan) })
+}
+
+priv fn performances_json(mut w: std.json.Writer, m: score.Score) -> Map<str, Vec<str>> fails { Error } {
+    w.key("parts")
+    w.begin_object()
+    for plan in m.parts {
+        w.key(plan.part)
+        let .Some(atoms) = m.writing.get_view(plan.part) else { fail Error { message: "missing written events for ${plan.part}", code: 3 } }
+        written_json(mut w, plan, score_pattern(m, plan.part)?, atoms[0..])
+    }
+    w.end_object()
+    w.key("part_performance")
+    w.begin_object()
+    for plan in m.parts {
+        w.key(plan.part)
+        part_origins(mut w, m, plan, score_pattern(m, plan.part)?)
+    }
+    w.end_object()
+    w.key("performed")
+    w.begin_object()
+    for plan in m.parts {
+        w.key(plan.part)
+        playing_json(mut w, m, plan, score_pattern(m, plan.part)?, perform.realization_name(plan))
+    }
+    w.end_object()
+    let versions = Map.new<str, Vec<str>>()
+    let targets = Map.new<str, PlanProjection>()
+    w.key("track_performances")
+    w.begin_object()
+    if m.routing.tracks.is_empty() {
+        // The compiled topology remains authored-only, but the renderer
+        // binds every part to its generic studio performance.
+        for plan in m.parts { w.field_str(plan.part, perform.realization_name(plan)) }
+    }
+    for i in 0..m.tracks.len() {
+        let track = m.routing.tracks[i]
+        if track.assumed { continue }
+        if track.expanded {
+            for pad in track.pads { project_performance(mut w, m, i, pad.id, mut versions, mut targets) }
+        } else { project_performance(mut w, m, i, track.id, mut versions, mut targets) }
+    }
+    w.end_object()
+    w.key("target_performances")
+    w.begin_object()
+    for j in 0..targets.len() {
+        let name = targets.keys_view()[j]
+        let target = targets.values_view()[j]
+        if target.rank == 0 { continue }
+        let plan = score.playing(m, target.track, target.route)
+        w.key(name)
+        playing_json(mut w, m, plan, score_pattern(m, plan.part)?, name)
+    }
+    w.end_object()
+    w.key("ambiguous_parts")
+    w.begin_object()
+    let groups = versions.values_view_mut()
+    for names in mut groups {
+        names.sort_by { a, b =>
+            let x = if targets.get_view(a) is .Some(p) { p.rank } else { 0u64 }
+            let y = if targets.get_view(b) is .Some(p) { p.rank } else { 0u64 }
+            x.cmp(y)
+        }
+    }
+    for i in 0..versions.len() {
+        let names = versions.values_view()[i]
+        if names.len() > 1 { w.field(versions.keys_view()[i], names) }
+    }
+    w.end_object()
+    versions
+}

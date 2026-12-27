@@ -1,0 +1,212 @@
+namespace gate
+
+@derive(std.Json, std.Eq)
+pub enum Settings {
+    Standard
+    SubMono { cutoff_hz: f64 }
+    Ltas { low_hz: f64, high_hz: f64 }
+    StemNull { reference_sha256: str }
+}
+
+@derive(std.Json, std.Eq)
+pub struct Analysis {
+    sample_rate: u64
+    start_frame: u64
+    frames: u64
+    settings: Settings
+}
+
+priv struct Null {
+    target: str
+    digest: str
+    pcm: Vec<f32>
+    power: f64 = 0.0
+}
+
+priv struct Meter {
+    frames: u64 = 0
+    invalid: bool = false
+    nonfinite: bool = false
+    energy: bool = false
+    sample_peak: f64 = 0.0
+    mid: f64 = 0.0
+    side: f64 = 0.0
+    peak: Vec<TruePeak> = []
+    loud: Vec<Loudness> = []
+    spectrum: Spectrum = Spectrum {}
+    filters: Vec<Correlation> = []
+    nulls: Vec<Null> = []
+    lufs: f64 = std.f64.NAN
+    lra: f64 = std.f64.NAN
+    dbtp: f64 = std.f64.NAN
+    crest: f64 = std.f64.NAN
+    ratio: f64 = std.f64.NAN
+}
+
+priv struct Request { rule: u64, signal: u64, error: str = "" }
+
+/// `signals` names the actual rendered routes, with master always first.
+/// `references` names the written targets. Several targets may share a meter,
+/// but must not share a reference or a residual accumulator.
+pub struct Acoustics {
+    signals: Vec<str> = []
+    references: Vec<str> = []
+    priv inputs: Vec<Meter> = []
+    priv requests: Vec<Request> = []
+    priv reference_inputs: Vec<u64> = []
+    priv section: Option<str> = .None
+    priv rate: u64 = 0
+    priv start: u64 = 0
+}
+
+priv fn applies(rule: Rule, section: str) -> bool {
+    if !rule.acoustic { return false }
+    match rule.scope {
+        "any" => true,
+        "full" => section.is_empty(),
+        "section" => !section.is_empty(),
+        _ => section == rule.section || section.starts_with("${rule.section}#"),
+    }
+}
+
+priv fn resolve_signal(routing: wire.Routing, target: str) -> (str, str) {
+    if target == "master" { return ("master", "") }
+    for b in routing.buses { if b.id == target { return (target.clone(), "") } }
+    for t in routing.tracks { if t.id == target { return (target.clone(), "") } }
+    let signal = ""
+    for t in routing.tracks {
+        if t.part != target { continue }
+        if !signal.is_empty() { return ("", "PartNotOnOneTrack") }
+        signal = t.id.clone()
+    }
+    if signal.is_empty() { return ("", "NotRendered") }
+    (move signal, "")
+}
+
+priv fn need(mut m: Meter, rate: u64, name: str, cutoff: f64) {
+    if name is "ms_ratio" | "crest" { m.energy = true }
+    if name == "true_peak" && m.peak.is_empty() {
+        m.peak.push(TruePeak { quarter: kernel(0.25), half: kernel(0.5) })
+    }
+    if name is "lufs" | "lra" {
+        if m.loud.is_empty() && rate > 0 { m.loud.push(weighting(rate, name == "lra")) }
+        else if name == "lra" && !m.loud.is_empty() { m.loud[0].range = true }
+    }
+    if name == "ltas" && m.spectrum.samples.is_empty() { m.spectrum = spectrum_for(WINDOW) }
+    if name == "sub_mono_corr" { need_correlation(mut m.filters, rate, cutoff) }
+}
+
+pub fn acoustics(report: Report, routing: wire.Routing, rate: u64, start_frame: u64, section: str) -> Acoustics {
+    let a = Acoustics { signals: ["master"], inputs: [Meter {}], rate, start: start_frame }
+    if !section.is_empty() { a.section = .Some(section.clone()) }
+    for name in ["lra", "true_peak", "crest", "ltas", "sub_mono_corr"] { need(mut a.inputs[0], rate, name, 150.0) }
+    for i in 0..report.rules.len() {
+        let r = report.rules[i]
+        if !applies(r, section) { continue }
+        let (route, error) = resolve_signal(routing, r.target)
+        let signal = 0u64
+        if error.is_empty() {
+            while signal < a.signals.len() && a.signals[signal] != route { signal += 1 }
+            if signal == a.signals.len() {
+                a.signals.push(move route)
+                a.inputs.push(Meter {})
+            }
+            need(mut a.inputs[signal], rate, r.name, r.band.low)
+            if r.name == "stem_null" && !a.references.contains(r.target) {
+                a.references.push(r.target.clone())
+                a.reference_inputs.push(signal)
+            }
+        }
+        a.requests.push(Request { rule: i, signal, error: move error })
+    }
+    a
+}
+
+// Hash the decoded left channel followed by the right channel, each prefixed
+// by its frame count (u64 LE). File headers and paths are deliberately absent.
+priv fn decoded_digest(pcm: [f32]) -> str {
+    let sha = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    for channel in 0..2 {
+        bytes.push_u64_le(pcm.len() / 2)
+        for i in 0..pcm.len() / 2 {
+            bytes.push_u32_le(pcm[2 * i + channel].to_bits())
+            if bytes.len() == 4096 { sha.update(bytes.view_of()); bytes.clear() }
+        }
+        sha.update(bytes.view_of())
+        bytes.clear()
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+pub fn reference(mut a: Acoustics, target: str, move clip: waves.Clip) fails { roll.Error } {
+    let site = roll.Site {}
+    if clip.rate != a.rate { fail muse.problem(site, "E0546", "Reference `$target` sample rate is ${clip.rate} Hz, expected ${a.rate} Hz.") }
+    if clip.channels > 2 || clip.pcm.len() % 2 != 0 || clip.frames != clip.pcm.len() / 2 {
+        fail muse.problem(site, "E0546", "Reference `$target` must decode to complete mono or stereo frames.")
+    }
+    for i in 0..a.references.len() {
+        if a.references[i] != target { continue }
+        let index = a.reference_inputs[i]
+        for previous in a.inputs[index].nulls {
+            if previous.target == target { fail muse.problem(site, "E0546", "Duplicate reference for `$target`.") }
+        }
+        let digest = decoded_digest(clip.pcm)
+        a.inputs[index].nulls.push(Null { target: target.clone(), digest: move digest, pcm: move clip.pcm })
+        return
+    }
+    fail muse.problem(site, "E0546", "No in-scope stem_null check for `$target`.")
+}
+
+priv fn frame(mut m: Meter, left: f32, right: f32) {
+    let i = m.frames * 2
+    m.frames += 1
+    if !left.is_finite() || !right.is_finite() { m.nonfinite = true; m.invalid = true }
+    if m.invalid { return }
+    let l = left.to_f64()
+    let r = right.to_f64()
+    if m.energy || !m.peak.is_empty() { m.sample_peak = m.sample_peak.max(l.abs()).max(r.abs()) }
+    if m.energy {
+        let mid = (l + r) * 0.5
+        let side = (l - r) * 0.5
+        m.mid += mid * mid
+        m.side += side * side
+    }
+    if !m.peak.is_empty() { peak_sample(mut m.peak[0], l, r) }
+    if !m.loud.is_empty() { loud_sample(mut m.loud[0], l, r) }
+    if !m.spectrum.samples.is_empty() { spectral_sample(mut m.spectrum, m.frames, l, r) }
+    for c in mut m.filters { correlate(mut c, l, r) }
+    for n in mut m.nulls {
+        if i < n.pcm.len() {
+            let x = l - n.pcm[i].to_f64()
+            let y = r - n.pcm[i + 1].to_f64()
+            n.power += x * x + y * y
+        }
+    }
+}
+
+pub fn feed(mut a: Acoustics, index: u64, left: f32, right: f32) { frame(mut a.inputs[index], left, right) }
+
+pub fn block(mut a: Acoustics, index: u64, pcm: [f32]) {
+    if pcm.len() % 2 != 0 { a.inputs[index].invalid = true }
+    for i in 0..pcm.len() / 2 { frame(mut a.inputs[index], pcm[2 * i], pcm[2 * i + 1]) }
+}
+
+priv fn complete(mut m: Meter, rate: u64) {
+    if m.frames == 0 || rate == 0 { m.invalid = true }
+    if m.invalid { return }
+    if !m.loud.is_empty() {
+        let (lufs, lra) = loud_result(mut m.loud[0])
+        m.lufs = lufs
+        m.lra = lra
+    }
+    if !m.peak.is_empty() {
+        for _ in 0..31 { peak_sample(mut m.peak[0], 0.0, 0.0) }
+        m.dbtp = 20.0 * m.peak[0].peak.max(m.sample_peak).max(1.0e-12).log10()
+    }
+    if m.mid + m.side > 0.0 {
+        m.crest = 20.0 * (m.sample_peak / ((m.mid + m.side) / m.frames.to_f64()).sqrt()).log10()
+        m.ratio = if m.side == 0.0 { 240.0 } else { 10.0 * (m.mid / m.side).clamp(1.0e-24, 1.0e24).log10() }
+    }
+    if !m.spectrum.samples.is_empty() { spectral_finish(mut m.spectrum, m.frames) }
+}

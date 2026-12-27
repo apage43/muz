@@ -1,0 +1,186 @@
+namespace fx
+
+@derive(Copy, Eq)
+priv enum DynamicsResponse { Low, High, Band, Bell, LowShelf, HighShelf, Notch }
+
+priv struct DynamicsPoles { one: f32 = 0.0, two: f32 = 0.0 }
+
+priv struct DynamicsFilter {
+    hz: f32 = -1.0
+    q: f32 = 0.0
+    db: f32 = 0.0
+    mode: DynamicsResponse = .Low
+    g: f32 = 0.0
+    k: f32 = 0.0
+    denominator: f32 = 0.0
+    sin: f32 = 0.0
+    cos: f32 = 0.0
+    b0: f32 = 0.0
+    b1: f32 = 0.0
+    b2: f32 = 0.0
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    left: DynamicsPoles = DynamicsPoles {}
+    right: DynamicsPoles = DynamicsPoles {}
+}
+
+// LP, HP, BP and the dynamic detector use trapezoidal integrators. Keep the
+// division in the sample path: multiplying by a rounded reciprocal changes
+// the two feedback states, especially at high Q.
+priv fn dynamics_svf(mut f: DynamicsFilter, rate: f32, hz: f32, q: f32, mode: DynamicsResponse) needs { dsp.Math } {
+    if f.hz == hz && f.q == q && f.mode == mode { return }
+    if hz != f.hz { f.g = dsp.Math.tan(std.f32.PI * (hz / rate).clamp(0.00001, 0.48)) }
+    f.hz = hz
+    f.q = q
+    f.mode = mode
+    f.k = 1.0 / q.clamp(0.1, 30.0)
+    f.denominator = 1.0 + f.g * (f.g + f.k)
+}
+
+// EQ uses a transposed direct-form II biquad. Its two delay registers retain
+// contributions made with the previous coefficients across automation.
+priv fn dynamics_eq(mut f: DynamicsFilter, rate: f32, hz: f32, q: f32, db: f32, mode: DynamicsResponse) needs { dsp.Math } {
+    if f.hz == hz && f.q == q && f.mode == mode && f.db == db { return }
+    if hz != f.hz {
+        let angle = std.f32.TAU * (hz / rate).clamp(0.00001, 0.49)
+        f.sin = dsp.Math.sin(angle)
+        f.cos = dsp.Math.cos(angle)
+    }
+    f.hz = hz
+    f.q = q
+    f.mode = mode
+    f.db = db
+    let a = dynamics_db(0.5 * db.clamp(-96.0, 48.0))
+    let alpha = f.sin / (2.0 * q.clamp(0.1, 32.0))
+    let plus = a + 1.0
+    let minus = a - 1.0
+    let beta = 2.0 * a.sqrt() * alpha
+    let c = f.cos
+    let d = 1.0f32
+    match mode {
+        .LowShelf => {
+            f.b0 = a * (plus - minus * c + beta)
+            f.b1 = 2.0 * a * (minus - plus * c)
+            f.b2 = a * (plus - minus * c - beta)
+            d = plus + minus * c + beta
+            f.a1 = -2.0 * (minus + plus * c)
+            f.a2 = plus + minus * c - beta
+        }
+        .HighShelf => {
+            f.b0 = a * (plus + minus * c + beta)
+            f.b1 = -2.0 * a * (minus + plus * c)
+            f.b2 = a * (plus + minus * c - beta)
+            d = plus - minus * c + beta
+            f.a1 = 2.0 * (minus - plus * c)
+            f.a2 = plus - minus * c - beta
+        }
+        .Notch => {
+            f.b0 = 1.0
+            f.b1 = -2.0 * c
+            f.b2 = 1.0
+            d = 1.0 + alpha
+            f.a1 = -2.0 * c
+            f.a2 = 1.0 - alpha
+        }
+        _ => {
+            f.b0 = 1.0 + alpha * a
+            f.b1 = -2.0 * c
+            f.b2 = 1.0 - alpha * a
+            d = 1.0 + alpha / a
+            f.a1 = -2.0 * c
+            f.a2 = 1.0 - alpha / a
+        }
+    }
+    f.b0 /= d
+    f.b1 /= d
+    f.b2 /= d
+    f.a1 /= d
+    f.a2 /= d
+}
+
+priv fn dynamics_tune(mut s: Dynamics, p: [f64], cut: f32) needs { dsp.Math } {
+    let hz = p[0].to_f32()
+    let q = p[1].to_f32()
+    if s.kind is .Eq | .DynamicEq {
+        let index = if s.kind == .DynamicEq { p[7] } else { p[3] }
+        let mode: DynamicsResponse = match index.to_f32().round().to_u64() {
+            1 => .LowShelf
+            2 => .HighShelf
+            3 if s.kind == .Eq => .Notch
+            _ => .Bell
+        }
+        let db = if s.kind == .Eq { p[2].to_f32() } else { -cut }
+        if s.kind == .DynamicEq { q = q.clamp(0.1, 30.0) }
+        dynamics_eq(mut s.filter, s.rate, hz, q, db, mode)
+    } else {
+        let mode: DynamicsResponse = match s.kind { .High => .High, .Low => .Low, _ => .Band }
+        dynamics_svf(mut s.filter, s.rate, hz, q, mode)
+    }
+}
+
+// Ring-down to -180 dB from the dominant pole. Use the actual normalized
+// denominator for the EQ, and the bilinear pole pair for the SVF.
+priv fn dynamics_decay(f: DynamicsFilter) -> u64 needs { dsp.Math } {
+    let a1 = f.a1.to_f64()
+    let a2 = f.a2.to_f64()
+    if f.mode is .Low | .High | .Band {
+        let g = f.g.to_f64()
+        let k = f.k.to_f64()
+        let d = 1.0 + g * (g + k)
+        a1 = 2.0 * (g * g - 1.0) / d
+        a2 = (1.0 + g * (g - k)) / d
+    }
+    let disc = a1 * a1 - 4.0 * a2
+    let radius = if disc < 0.0 { a2.sqrt() } else { (a1.abs() + disc.sqrt()) * 0.5 }
+    if radius <= 0.0 { return 2 }
+    if radius >= 1.0 { return std.u64.MAX }
+    2 + (-20.72326583694641 / dsp.Math.log64(radius)).ceil().to_u64()
+}
+
+priv fn dynamics_filter(mut f: DynamicsFilter, x: DynamicsPair) -> DynamicsPair {
+    if f.mode is .Low | .High | .Band {
+        let bl = (f.left.one + f.g * (x.l - f.left.two)) / f.denominator
+        let br = (f.right.one + f.g * (x.r - f.right.two)) / f.denominator
+        let ll = f.left.two + f.g * bl
+        let lr = f.right.two + f.g * br
+        f.left.one = 2.0 * bl - f.left.one
+        f.right.one = 2.0 * br - f.right.one
+        f.left.two = 2.0 * ll - f.left.two
+        f.right.two = 2.0 * lr - f.right.two
+        if f.mode == .High { return DynamicsPair { l: x.l - f.k * bl - ll, r: x.r - f.k * br - lr } }
+        if f.mode == .Band { return DynamicsPair { l: bl, r: br } }
+        return DynamicsPair { l: ll, r: lr }
+    }
+    let l = f.b0 * x.l + f.left.one
+    let r = f.b0 * x.r + f.right.one
+    f.left.one = f.b1 * x.l + f.left.two - f.a1 * l
+    f.right.one = f.b1 * x.r + f.right.two - f.a1 * r
+    f.left.two = f.b2 * x.l - f.a2 * l
+    f.right.two = f.b2 * x.r - f.a2 * r
+    DynamicsPair { l, r }
+}
+
+priv fn dynamics_dynamic_eq(mut s: Dynamics, p: [f64], x: DynamicsPair, key: DynamicsPair) -> (f32, f32) needs { dsp.Math } {
+    let mode: DynamicsResponse = match p[7].to_f32().round().to_u64() {
+        1 => .Low
+        2 => .High
+        _ => .Band
+    }
+    let q = p[1].to_f32().clamp(0.1, 30.0)
+    let detector_q = if mode == .Band { q } else { q.clamp(0.4, 1.414) }
+    dynamics_svf(mut s.detector, s.rate, p[0].to_f32(), detector_q, mode)
+    // Both detectors run even in broadband mode so switching doesn't splice
+    // in stale history. The bell detector has unity gain at its center.
+    let safe = dynamics_safe_pair(key)
+    let band = dynamics_filter(mut s.detector, safe)
+    let peak = if p[8].to_f32() >= 0.5 { dynamics_peak(safe) }
+               else if mode == .Band { dynamics_peak(band) / q }
+               else { dynamics_peak(band) }
+    let env = dynamics_follow(mut s.envelope, s.rate, p[5].to_f32().to_f64(), p[6].to_f32().to_f64(), peak.to_f64())
+    let over = dynamics_level(env) - p[2].to_f32().to_f64()
+    let knee = if over.abs() >= 3.0 { over.max(0.0) } else { (over + 3.0) * (over + 3.0) / 12.0 }
+    let cut = knee * (1.0 - 1.0 / p[3].to_f32().clamp(1.0, 40.0).to_f64())
+    dynamics_tune(mut s, p, cut.min(p[4].to_f32().abs().min(60.0).to_f64()).to_f32())
+    let y = dynamics_safe_pair(dynamics_filter(mut s.filter, dynamics_safe_pair(x)))
+    (y.l, y.r)
+}

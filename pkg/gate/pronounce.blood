@@ -1,0 +1,224 @@
+namespace gate
+
+// Binary search the sorted, embedded CMUdict directly. Only the matching
+// pronunciation is copied, not a line index or a per-session dictionary.
+priv fn search(word: str, data: str) -> str {
+    let lo = 0u64
+    let hi = data.len()
+    while lo < hi {
+        let i = (lo + hi) / 2
+        while i > lo && data.byte(i - 1) != '\n' { i -= 1 }
+        let j = data.find_from(" ", i) ?? data.len()
+        if j == data.len() { break }
+        let key = data[i..j]
+        if key > word { hi = i; continue }
+        let end = data.find_from("\n", j) ?? data.len()
+        if key == word { return data[j + 1..end].clone() }
+        lo = end + 1
+    }
+    ""
+}
+
+priv fn letters(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text.replace("’", "'"))
+    let out = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b == '\'' && !out.is_empty()) { out.push(lower[i..i + 1]) }
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '\'' { end -= 1 }
+    if end != out.len() { return out[0..end].clone() }
+    out
+}
+
+priv fn vowel(c: u8) -> bool { c is 'a' | 'e' | 'i' | 'o' | 'u' }
+priv fn nucleus(phone: str) -> bool {
+    phone is "AA" | "AE" | "AH" | "AO" | "AW" | "AY" | "EH" | "ER" | "EY" | "IH" | "IY" | "OW" | "OY" | "UH" | "UW"
+}
+
+priv fn cluster(s: str) -> str {
+    match s {
+        "tion" => "SH AH N", "sion" => "ZH AH N", "tch" | "ch" => "CH", "dge" => "JH",
+        "igh" => "AY", "eau" | "oa" | "ow" => "OW", "air" => "EH R", "ear" => "IH R",
+        "sh" => "SH", "th" => "TH", "ph" => "F", "ng" => "NG", "ck" => "K", "qu" => "K W",
+        "wh" => "W", "ee" | "ea" => "IY", "ai" | "ay" => "EY", "oo" | "ew" => "UW",
+        "oi" | "oy" => "OY", "ou" => "AW", "au" | "aw" => "AO", "ar" => "AA R",
+        "or" => "AO R", "er" | "ir" | "ur" => "ER", _ => "",
+    }
+}
+
+priv fn spelling(word: str) -> Vec<str> {
+    let phones: Vec<str> = []
+    let end = word.len()
+    let silent = false
+    if end >= 3 && word.ends_with("e") && !word.ends_with("le") && !vowel(word.byte(end - 2)) {
+        for i in 0..end - 2 { if vowel(word.byte(i)) { silent = true; end -= 1; break } }
+    }
+    let i = if word.starts_with("kn") || word.starts_with("wr") || word.starts_with("gn") || word.starts_with("ps") { 1u64 } else { 0u64 }
+    while i < end {
+        if end - i == 2 && i > 0 && word[i..end] == "le" && !vowel(word.byte(i - 1)) { phones.push("AH"); phones.push("L"); break }
+        let width = std.num.min(4u64, end - i)
+        while width >= 2 {
+            let group = cluster(word[i..i + width])
+            if !group.is_empty() {
+                for p in move group.split(" ") { phones.push(move p) }
+                i += width
+                break
+            }
+            width -= 1
+        }
+        if width >= 2 { continue }
+        let c = word.byte(i)
+        let next = if i + 1 < word.len() { word.byte(i + 1) } else { 0u8 }
+        let soft = next is 'e' | 'i' | 'y'
+        let long = silent && i + 2 == end
+        let symbol = match c {
+            'a' => if long { "EY" } else { "AE" }, 'e' => if long { "IY" } else { "EH" },
+            'i' => if long { "AY" } else { "IH" }, 'o' => if long { "OW" } else { "AA" },
+            'u' => if long { "UW" } else { "AH" }, 'y' => if i == 0 { "Y" } else if i + 1 == end { "IY" } else { "IH" },
+            'c' => if soft { "S" } else { "K" }, 'g' => if soft { "JH" } else { "G" },
+            'b' => "B", 'd' => "D", 'f' => "F", 'h' => "HH", 'j' => "JH", 'k' | 'q' => "K",
+            'l' => "L", 'm' => "M", 'n' => "N", 'p' => "P", 'r' => "R", 's' => "S", 't' => "T",
+            'v' => "V", 'w' => "W", 'x' => if i == 0 { "Z" } else { phones.push("K"); "S" }, 'z' => "Z", _ => "",
+        }
+        if !symbol.is_empty() { phones.push(move symbol) }
+        i += if next == c && !vowel(c) { 2u64 } else { 1u64 }
+    }
+    let total = 0u64
+    for p in phones { if nucleus(p) { total += 1 } }
+    if total == 0 { phones.push("AH"); total = 1 }
+    let primary = 0u64
+    if word.ends_with("ee") || word.ends_with("eer") || word.ends_with("ese") || word.ends_with("ette") || word.ends_with("ique") { primary = total - 1 }
+    else if word.ends_with("ity") || word.ends_with("ical") || word.ends_with("ify") { primary = std.num.max(total, 3) - 3 }
+    else if word.ends_with("tion") || word.ends_with("sion") || word.ends_with("ic") || word.ends_with("ious") { primary = std.num.max(total, 2) - 2 }
+    let rank = 0u64
+    for k in 0..phones.len() {
+        if nucleus(phones[k]) {
+            phones[k].push(if rank == primary { "1" } else if rank == 0 && primary >= 2 { "2" } else { "0" })
+            rank += 1
+        }
+    }
+    phones
+}
+
+pub fn pronunciation(text: str) -> Vec<str> {
+    let word = letters(text)
+    let row = dictionary(word)
+    if !row.is_empty() { return row.split(" ") }
+    if word.ends_with("'s") {
+        let base = dictionary(word[0..word.len() - 2])
+        if !base.is_empty() {
+            let p = base.split(" ")
+            let last = p[p.len() - 1]
+            if last is "S" | "Z" | "SH" | "ZH" | "CH" | "JH" { p.push("IH0"); p.push("Z") }
+            else if last is "P" | "T" | "K" | "F" | "TH" { p.push("S") }
+            else { p.push("Z") }
+            return p
+        }
+    }
+    spelling(word)
+}
+
+priv fn stress(s: str) -> i32 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let c = s.byte(i)
+        if c >= '0' && c <= '2' { return c.to_i32() - 48 }
+    }
+    -1
+}
+
+priv fn legal(phones: [str]) -> bool {
+    let a = phones[0]
+    if phones.len() == 1 { return a != "NG" }
+    let b = phones[1]
+    if phones.len() == 3 {
+        let c = phones[2]
+        return a == "S" && ((c == "R" && (b is "P" | "T" | "K")) || (c == "L" && (b is "P" | "K")) || (b == "K" && c == "W"))
+    }
+    (b == "R" && (a is "P" | "B" | "T" | "D" | "K" | "G" | "F" | "TH" | "SH")) ||
+        (b == "L" && (a is "P" | "B" | "K" | "G" | "F" | "S")) ||
+        (a == "S" && (b is "P" | "T" | "K" | "M" | "N" | "W")) ||
+        (b == "W" && (a is "T" | "D" | "K" | "G" | "TH")) ||
+        (b == "Y" && (a is "P" | "B" | "K" | "G" | "F" | "M" | "HH" | "V" | "Y"))
+}
+
+@derive(Copy)
+priv struct Sounds { onset: u64 = 0, coda: u64 = 0, accent: i32 = -1 }
+
+priv fn syllabify(phones: [str]) -> Vec<Sounds> {
+    let nuclei: Vec<u64> = []
+    for i in 0..phones.len() { if stress(phones[i]) >= 0 { nuclei.push(i) } }
+    let parts = Vec.with_capacity<Sounds>(nuclei.len())
+    let start = 0u64
+    for i in 0..nuclei.len() {
+        let mid = nuclei[i]
+        let end = phones.len()
+        if i + 1 < nuclei.len() {
+            let next = nuclei[i + 1]
+            end = std.num.max(mid + 1, std.num.max(next, 3) - 3)
+            while end < next && !legal(phones[end..next]) { end += 1 }
+        }
+        parts.push(Sounds { onset: mid - start, coda: end - mid - 1, accent: stress(phones[mid]) })
+        start = end
+    }
+    parts
+}
+
+priv fn phone_token(text: str) -> str {
+    let token = ""
+    for i in 0..text.len() {
+        let c = std.text.ascii_upper(text.byte(i))
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { token.push(text[i..i + 1]) }
+    }
+    std.text.ascii_upper_str(token)
+}
+
+priv fn phone_consonant(token: str) -> bool {
+    token is "B" | "CH" | "D" | "DH" | "F" | "G" | "HH" | "JH" | "K" | "L" | "M" | "N" |
+        "NG" | "P" | "R" | "S" | "SH" | "T" | "TH" | "V" | "W" | "Y" | "Z" | "ZH"
+}
+
+// A written fragment has exactly one vowel cluster and only explicitly
+// written stress. This is distinct from guessing a whole word's syllables.
+priv fn fragment_vowel(s: str, silent: bool) -> str {
+    match s {
+        "a" => if silent { "EY" } else { "AE" }
+        "e" => if silent { "IY" } else { "EH" }
+        "i" => if silent { "AY" } else { "IH" }
+        "o" => if silent { "OW" } else { "AO" }
+        "u" => if silent { "UW" } else { "AH" }
+        "ai" | "ay" | "ei" => "EY"
+        "ee" | "ea" => "IY"
+        "ie" | "igh" => "AY"
+        "oa" | "ow" | "oe" => "OW"
+        "oo" | "ue" | "ew" => "UW"
+        "ou" => "AW"
+        "oi" | "oy" => "OY"
+        "y" => "IH"
+        _ => std.text.ascii_upper_str(s)
+    }
+}
+
+priv fn fragment_consonants(s: str, mut symbols: Vec<str>) {
+    let i = 0u64
+    while i < s.len() {
+        if i + 1 < s.len() {
+            let pair = s[i..i + 2]
+            if pair is "sh" | "ch" | "th" | "ng" | "ph" | "ck" | "wh" {
+                symbols.push(cluster(pair))
+                i += 2
+                continue
+            }
+            if s.byte(i) == s.byte(i + 1) { i += 1 }
+        }
+        symbols.push(match s.byte(i) {
+            'c' | 'q' => "K"
+            'x' => "KS"
+            _ => std.text.ascii_upper_str(s[i..i + 1].clone())
+        })
+        i += 1
+    }
+}

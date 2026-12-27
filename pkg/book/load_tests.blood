@@ -1,0 +1,207 @@
+namespace book
+
+priv fn expect_issue(path: str, code: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let failed = try { load(path)?; false } catch { e => e.code == code }
+    assert failed
+}
+
+priv fn index(snapshot: Snapshot, leaf: str) -> u64 {
+    for i in 0..snapshot.files.len() { if snapshot.files[i].path.ends_with("/$leaf") { return i } }
+    NONE
+}
+
+test "isolated entry inherits declarations, not imports or sibling audio" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("members")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "helpers/a.mz", "let a = 7\n")?
+        put(root, "spine.mz", "piece duet\nuse \"helpers/a\" as h\nlet base = h.a\nform a:1\n")?
+        put(root, "note.mz", "use \"./spine.mz\" as sp\ncheck sp.base == base\n")?
+        put(root, "mix.mz", "bus chamber = [fx.gain()] -> master\nfn unfinished(\n")?
+        put(root, "other.mz", "part extra : Poly = note(C4, 1beats)\ntrack low = extra -> synth.studio() -> master\n")?
+        put(root, "standalone.mz", "piece another\nbus hidden = [] -> master\n")?
+        put(root, "scratch/broken.mz", "fn unused(\n")?
+        let snap = load("$root/note.mz")?
+        assert snap.isolated && snap.files.len() == 3
+        let note = snap.files[snap.entry]
+        let spine = index(snap, "spine.mz")
+        assert note.spine == spine && snap.files[spine].role == "spine"
+        assert note.imports.len() == 1 && note.imports[0].alias == "sp" && note.imports[0].file == spine
+        assert snap.files[spine].imports[0].alias == "h"
+        assert snap.imported_by[spine] == [snap.entry]
+        assert snap.warnings.is_empty()
+        assert snap.assumed_buses == ["chamber"] && note.assumed_buses == snap.assumed_buses
+        assert snap.assumed_tracks == ["low"] && snap.assumed_parts == ["extra"]
+        put(root, "mix.mz", "// bus fictional = []\nbus unfinished = [fx.gain(\n")?
+        let partial = load("$root/note.mz")?
+        assert partial.assumed_buses == ["unfinished"]
+        assert index(partial, "mix.mz") == NONE
+        let broken = try { load(root)?; false } catch { e => e.message.contains("mix.mz") }
+        assert broken
+        put(root, "mix.mz", "bus chamber = [] -> master\n")?
+        std.sys.Fs.remove("$root/standalone.mz")?
+        let full = load(root)?
+        assert !full.isolated && full.files.len() == 5 && full.assumed_buses.is_empty()
+        assert full.files[full.entry].role == "spine" && full.files[index(full, "mix.mz")].active
+        put(root, "new.mz", "let spare = 3\n")?
+        let again = load(root)?
+        assert again.files.len() == 6 && again.warnings[0].code == "W0318"
+        assert again.files[index(again, "new.mz")].spine == again.entry
+    }
+}
+
+test "module cycles, aliases, name collisions, redundant spine and detached standalone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("imports")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "spine.mz", "piece demo\nlet base = 2\nform one:1\n")?
+        put(root, "a.mz", "use \"b\"\n")?
+        put(root, "b.mz", "use \"./a.mz\" as cycle\n")?
+        let cycle_ok = try { load("$root/a.mz")?; false } catch {
+            e => e.code == "E0369" && e.message.contains("a.mz -> b.mz -> a.mz")
+        }
+        assert cycle_ok
+        put(root, "a.mz", "let base = 30\n")?
+        expect_issue("$root/a.mz", "E0367")
+        put(root, "b.mz", "use \"a.mz\" as options\ncheck options.base == 30\n")?
+        let qualified = load("$root/b.mz")?
+        assert qualified.files[qualified.entry].imports[0].alias == "options"
+        put(root, "b.mz", "use \"a.mz\" as options\nlet options = 2\n")?
+        expect_issue("$root/b.mz", "E0367")
+        put(root, "b.mz", "use \"spine.mz\" as sp\nfn id(sp) = sp\ncheck base == 2\n")?
+        let redundant = load("$root/b.mz")?
+        assert redundant.warnings.len() == 1 && redundant.warnings[0].code == "W0319"
+        put(root, "b.mz", "piece mine\nform b:3\nlet base = 7\n")?
+        let own = load("$root/b.mz")?
+        assert !own.isolated && own.files.len() == 1 && own.files[own.entry].spine == NONE
+        expect_issue("$root/b.muz", "E0001")
+        put(root, "absent.mz", "use \"./no-such-module.mz\"\n")?
+        expect_issue("$root/absent.mz", "E0301")
+    }
+}
+
+test "only valid neighbors suggest imports and never supply values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("providers")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "spine.mz", "piece p\nform x:1\n")?
+        put(root, "a.mz", "fn shift(x) = x + 2\n")?
+        put(root, "b.mz", "fn shift(x) = x + 3\n")?
+        put(root, "broken.mz", "fn shift(\n")?
+        put(root, "entry.mz", "check shift(4) == 7\n")?
+        let snap = load("$root/entry.mz")?
+        let e = explain(snap, roll.problem(snap.entry, 6, "E0321", "unknown function"))
+        assert e.code == "E0368" && e.message.contains("a.mz, b.mz") && !e.message.contains("broken.mz")
+        assert snap.files.len() == 2
+        put(root, "entry.mz", "use \"./b\"\ncheck shift(4) == 7\n")?
+        let chosen = load("$root/entry.mz")?
+        assert chosen.files.len() == 3 && chosen.files[chosen.files[chosen.entry].imports[0].file].path == "$root/b.mz"
+    }
+}
+
+test "external value providers do not steal the clock; explicit import can adopt it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("foreign")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "origin/spine.mz", "piece original\nform a:100\nmeter 3/4\ntempo 100bpm\nlet pitch = C4\n")?
+        put(root, "origin/lead.mz", "part lead : Poly = note(pitch, 3beats)\n")?
+        put(root, "origin/helper.mz", "fn id(pitch) = pitch\n")?
+        let probe = "$root/bench/one.mz"
+        put(root, "bench/one.mz", "piece mine\nuse \"../origin/helper\" as h\ncheck h.id(2) == 2\n")?
+        let helper = load(probe)?
+        assert helper.files.len() == 2 && helper.warnings.is_empty()
+        let imports = "use \"../origin/lead\" as src\nuse \"../origin/spine\" as sp\n"
+        put(root, "bench/one.mz", "piece mine\n$imports")?
+        let foreign = load(probe)?
+        let provider = index(foreign, "spine.mz")
+        assert foreign.files[index(foreign, "lead.mz")].spine == provider
+        assert !foreign.files[provider].clock && !foreign.files[provider].active
+        assert foreign.warnings.len() == 1 && foreign.warnings[0].code == "W0322"
+        assert foreign.warnings[0].message.contains("120 BPM") && foreign.warnings[0].message.contains("4/4")
+        assert foreign.warnings[0].site == foreign.files[foreign.entry].imports[1].site
+        put(root, "bench/one.mz", imports)?
+        let adopted = load(probe)?
+        assert adopted.files[index(adopted, "spine.mz")].clock && adopted.warnings.is_empty()
+        put(root, "origin/clock.mz", "tempo 110bpm\n")?
+        put(root, "bench/one.mz", "${imports}use \"../origin/clock\"\n")?
+        expect_issue(probe, "E0384")
+        put(root, "origin/clock.mz", "tempo ramp(120bpm -> 120bpm)\nmeter 4/4\n")?
+        put(root, "bench/one.mz", "piece mine\nuse \"../origin/clock\"\n")?
+        assert load(probe)?.warnings.is_empty()
+    }
+}
+
+test "canonical identity keeps a symlinked variant in its own project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("variant")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "elsewhere/form.mz", "piece linked\nform x:2\nlet pitch = C4\n")?
+        put(root, "elsewhere/line.mz", "use \"./tune\" as t\ncheck t.note_name == pitch\n")?
+        put(root, "project/tune.mz", "let note_name = C4\n")?
+        std.sys.Fs.symlink("$root/elsewhere/form.mz", "$root/project/spine.mz")?
+        std.sys.Fs.symlink("$root/elsewhere/line.mz", "$root/project/variant.mz")?
+        let snap = load("$root/project/variant.mz")?
+        assert snap.isolated && snap.root == "$root/project"
+        assert snap.files[snap.files[snap.entry].spine].role == "spine"
+        assert snap.files[snap.files[snap.entry].imports[0].file].path == "$root/project/tune.mz"
+    }
+}
+
+test "the compiled fallback matches every editable module byte for byte" {
+    provide { std.sys.Host } {
+        let expected: Vec<str> = []
+        for dir in ["std", "packs"] {
+            for item in std.sys.Fs.list(dir)? {
+                if !item.name.ends_with(".mz") { continue }
+                let path = "$dir/${item.name}"
+                let bytes = std.sys.Fs.read_text(path)?
+                assert read_module("embedded:$path")? == bytes
+                expected.push(move path)
+            }
+        }
+        expected.sort()
+        assert modules() == expected
+        let dir = std.r#test.TempDir.with_prefix("hermetic")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let imports = ""
+        for i in 0..expected.len() { imports.push("use \"${expected[i]}\" as mod$i\n") }
+        put(root, "outside.mz", imports)?
+        let snap = collect(Search { root: root.clone() }, "$root/outside.mz", false)?
+        assert snap.files.len() == expected.len() + 1
+        for key in expected {
+            let id = index(snap, std.path.file_name(key) ?? key.clone())
+            assert id != NONE && snap.files[id].role == "embedded_library"
+            assert snap.imported_by[id].contains(snap.entry)
+        }
+        assert snap.files[index(snap, "selftest.mz")].role == "embedded_library"
+        assert snap.files[index(snap, "plugins.mz")].role == "embedded_library"
+        assert snap.files[index(snap, "patterns.mz")].path == "embedded:std/patterns.mz"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "asset headers and a commented import preserve both paths and source spans" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("asset-header")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put(root, "library/module.mz", "asset click = \"sounds/a b.wav\"\n")?
+        put(root, "sounds/a b.wav", "sample")?
+        let import_text = "use /* shared */ \"library/module\" as m"
+        let source = "// π\n$import_text\ncheck m.click == \"sounds/a b.wav\"\n"
+        put(root, "main.mz", source)?
+        let snap = load("$root/main.mz")?
+        let edge = snap.files[snap.entry].imports[0]
+        assert source[edge.site.start..edge.site.end] == import_text
+        assert edge.alias == "m" && edge.site.file == snap.entry
+        let module = snap.files[edge.file]
+        assert module.assets[0].name == "click" && module.assets[0].path == "$root/sounds/a b.wav"
+        assert module.text == "asset click = \"sounds/a b.wav\"\n"
+    }
+}

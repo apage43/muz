@@ -1,0 +1,112 @@
+namespace session
+
+@derive(std.Json)
+priv struct InventorySample {
+    status: str
+    reason: str = ""
+    sha256: Option<str> = .None
+    sample_rate: u64 = 0
+    frames: u64 = 0
+    channels: u64 = 0
+}
+
+priv struct InventoryMedia {
+    ids: Map<str, u64> = Map.new()
+    samples: Vec<InventorySample> = []
+}
+
+// Decode each recording once, one at a time. A mono downmix can cancel even
+// when both channels contain signal, so use the actual playback decoder.
+priv fn inventory_decode(path: str) -> InventorySample needs { std.sys.Fs, waves.Codec } {
+    let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return InventorySample { status: "unavailable", reason: "missing" },
+        std.sys.IoError { .. } => return InventorySample { status: "unavailable", reason: "unreadable" },
+    }
+    if info.kind != .File { return InventorySample { status: "unavailable", reason: "not_file" } }
+    let clip = try { waves.read(path)? } catch {
+        roll.Error { .. } => return InventorySample { status: "unavailable", reason: "decode_failed", sha256: inventory_hash(path) }
+    }
+    let silent = clip.pcm.find_index({ x => x != 0.0 }).is_none()
+    InventorySample { status: if silent { "silent" } else { "verified" }, sha256: .Some(move clip.digest),
+        sample_rate: clip.rate, frames: clip.frames, channels: clip.channels }
+}
+
+priv fn inventory_sample(mut media: InventoryMedia, path: str) -> u64 needs { std.sys.Fs, waves.Codec } {
+    let key = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+    if media.ids.lookup(key) is .Some(id) { return id }
+    let id = media.samples.len()
+    media.samples.push(inventory_decode(key))
+    media.ids.insert(move key, id)
+    id
+}
+
+priv fn inventory_reference(mut w: std.json.Writer, media: InventoryMedia, id: u64) {
+    let row = media.samples[id]
+    w.field_u64("sample", id)
+    w.field_str("status", row.status)
+    if !row.reason.is_empty() { w.field_str("reason", row.reason) }
+}
+
+priv fn inventory_field(v: muse.Value, names: [str]) -> Option<view muse.Value> {
+    for name in names {
+        for i in 0..v.keys.len() {
+            if v.keys[i] == name && v.items[i].kind != "null" { return .Some(v.items[i]) }
+        }
+    }
+    .None
+}
+
+priv fn inventory_value(v: muse.Value, names: [str], fallback: f64) -> f64 {
+    if inventory_field(v, names) is .Some(x) { return inventory_number(x) }
+    fallback
+}
+
+priv fn inventory_number(x: muse.Value) -> f64 {
+    if x.kind == "str" { samples.sfz_midi(x.text).to_f64() } else { x.n }
+}
+
+priv fn inventory_range(z: muse.Value) -> Vec<i32> {
+    let low = 0.0
+    let high = 127.0
+    let soft = 0.0
+    let loud = 127.0
+    if inventory_field(z, ["keys"]) is .Some(keys) {
+        if keys.items.len() == 2 { low = inventory_number(keys.items[0]); high = inventory_number(keys.items[1]) }
+    }
+    if inventory_field(z, ["velocity", "vel"]) is .Some(vel) {
+        if vel.items.len() == 2 { soft = inventory_number(vel.items[0]); loud = inventory_number(vel.items[1]) }
+    }
+    if inventory_field(z, ["key"]) is .Some(key) { low = inventory_number(key); high = low }
+    [inventory_value(z, ["lokey"], low).round().to_i32(), inventory_value(z, ["hikey"], high).round().to_i32(),
+        inventory_value(z, ["lovel"], soft).round().to_i32(), inventory_value(z, ["hivel"], loud).round().to_i32()]
+}
+
+priv fn inventory_zone(mut w: std.json.Writer, mut media: InventoryMedia, root: str, z: muse.Value)
+        needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let raw = if z.kind == "str" { z.text.clone() } else { muse.field(z, "path").text }
+    let id = inventory_sample(mut media, book.recording(root, raw))
+    let offset = inventory_value(z, ["offset_s", "offset_seconds", "offset"], 0.0)
+    let end = inventory_field(z, ["end_s", "end_seconds", "end"])
+    w.begin_object()
+    w.field_str("kind", "zone")
+    inventory_reference(mut w, media, id)
+    w.field("range", inventory_range(z))
+    w.field_f64("root_midi", inventory_value(z, ["root_midi", "root"], 60.0))
+    w.field_f64("offset_s", offset)
+    if end is .Some(t) { w.field_f64("end_s", t.n) } else { w.field_null("end_s") }
+    w.field_f64("gain_db", inventory_value(z, ["gain_db", "gain"], 0.0))
+    w.field_f64("choke_group", inventory_value(z, ["choke_group"], 0.0))
+    w.field_bool("one_shot", inventory_value(z, ["one_shot"], 0.0) != 0.0)
+    w.end_object()
+}
+
+priv fn inventory_ir(mut w: std.json.Writer, mut media: InventoryMedia, root: str, call: muse.Value)
+        needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let .Some(path) = inventory_field(call, ["path", "ir"]) else { return }
+    if path.kind != "str" { return }
+    let id = inventory_sample(mut media, book.recording(root, path.text))
+    w.begin_object()
+    w.field_str("kind", "impulse")
+    inventory_reference(mut w, media, id)
+    w.end_object()
+}

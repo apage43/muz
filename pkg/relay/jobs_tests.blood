@@ -1,0 +1,88 @@
+namespace relay
+
+test "progress survives pipe boundaries without accepting truncated or out-of-range lines" {
+    let task = idle()
+    progress_bytes(mut task, b"diagnostic\nBMZ_PRO")
+    progress_bytes(mut task, b"GRESS 4")
+    assert task.progress == 0
+    progress_bytes(mut task, b"2\nBMZ_PROGRESS 101\nBMZ_PROGRESS -5\n")
+    assert task.progress == 42
+    progress_bytes(mut task, b"BMZ_PROGRESS ")
+    for _ in 0..160 { progress_bytes(mut task, b"0") }
+    progress_bytes(mut task, b"\n")
+    assert task.progress == 42
+    progress_bytes(mut task, b"BMZ_SINGER_PROGRESS 83\n")
+    assert task.progress == 83
+}
+
+test "an ambient descriptor cannot authorize audio or consume a staged host snapshot" {
+    provide { Os } {
+        let task = idle()
+        defer cancel(mut task)
+        assert stage_state(mut task, b"state")
+        assert !stage_state(mut task, b"other")
+        let data = [0u8; 5]
+        assert !read_state(mut data)
+        assert !write_audio([1f32, -1f32])
+        assert !start_audio(mut task, ".", "forbidden", "", "bounce").is_empty()
+        assert stage_state(mut task, b"retry")
+        cancel(mut task)
+        assert stage_state(mut task, b"after cancellation")
+    }
+}
+
+test "readback rejects mutable files and uses scalar offsets in sealed stereo data" {
+    provide { Os } {
+        let block = [0f32; 2]
+        let scratch = Os.scratch(4)
+        assert scratch >= 0
+        defer Os.close(scratch)
+        assert Os.copy_audio(scratch, 0, mut block) != 0
+        assert Os.seal_audio(scratch, 4) == 0
+        let fd = Os.sealed([0u8, 0, 128, 63, 0, 0, 0, 192, 0, 0, 0, 63, 0, 0, 0, 0])
+        assert fd >= 0
+        let task = Task { audio: fd, samples: 4 }
+        defer drop_audio(mut task)
+        assert read_audio(task, mut block, 1)
+        assert block[0] == -2f32 && block[1] == 0.5f32
+        assert !read_audio(task, mut block, 3)
+        assert !read_audio(task, mut block, std.u64.MAX)
+        drop_audio(mut task)
+        assert audio_count(task) == 0 && !read_audio(task, mut block, 0)
+    }
+}
+
+test "a running supervisor blocks standalone playback and editing with distinct recovery messages" {
+    provide { Os } {
+        let key = "bmz.standalone.${Os.pid(-1)}.${Os.nonce()}"
+        let listener = Os.socket(key, 1)
+        assert listener >= 0
+        defer Os.close(listener)
+        let c = Client { id: 1, key }
+        defer close(mut c)
+        let playback = acquire(mut c, true)
+        let edit = acquire(mut c, false)
+        assert playback.contains("daemon.active") && playback.contains("playback") && !playback.contains("edit")
+        assert edit.contains("daemon.active") && edit.contains("edit")
+        assert playback.contains("--no-daemon") && edit.contains("--no-daemon")
+        assert c.transport == 0 && c.edit == 0
+    }
+}
+
+test "a disconnected supervisor cannot acknowledge a successful child exit" {
+    provide { Os } {
+        let key = "bmz.finish.${Os.pid(-1)}.${Os.nonce()}"
+        let listener = Os.socket(key, 1)
+        assert listener >= 0
+        defer Os.close(listener)
+        let fd = Os.socket(key, 0)
+        assert fd >= 0
+        defer Os.close(fd)
+        let peer = Os.accept(listener)
+        assert peer >= 0
+        let task = Task { owner: Client { id: 1, online: true, fd } }
+        Os.close(peer)
+        acknowledge(mut task, 0, false)
+        assert task.error == DISCONNECTED
+    }
+}

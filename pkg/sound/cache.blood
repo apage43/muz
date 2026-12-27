@@ -1,0 +1,42 @@
+namespace sound
+
+// Use the renderer's selection, including detector-only paths. A downstream
+// hit cuts those dependencies just as it does in configure().
+pub fn cache_routes(m: score.Score, p: Plan, opts: Options, cuts: [Cut]) -> Vec<bool> fails { roll.Error } {
+    let choice = select(m.routing, p, opts, cuts)?
+    move choice.active
+}
+
+pub fn cache_setup(d: Device) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(std.json.encode(d.mods))
+    for branch in d.branches {
+        hash.update("${branch.db.to_bits()}:${branch.pan.to_bits()}:")
+        hash.update(std.json.encode(branch.chain))
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+// Unlike a Desk freeze, these are *raw* processing frames, including delay
+// priming. A replay reader has exactly the same offset as the live channel.
+pub fn cache_tap(e: Engine, route_index: u64, count: u64, mut pcm: Vec<f32>) {
+    let bus = e.buses[route_index].insert
+    for i in 0..count { pcm.push(bus.left[i]); pcm.push(bus.right[i]) }
+}
+
+pub fn cache_timing(e: Engine, index: u64) -> (u64, u64) {
+    for c in e.channels {
+        if c.route == index { return (c.latency, e.cache_history[index]) }
+    }
+    assert false
+    (0, 0)
+}
+
+// If the listeners reached silence before the configured tail ran out, the
+// last processed block can extend past the final *emitted* frame. Continue
+// after that block, never play it twice or advance the delivery clock.
+pub fn cache_continue(mut e: Engine, end: u64) {
+    e.end = end
+    e.auto_tail = false
+    e.done = e.at >= end + e.latency
+}

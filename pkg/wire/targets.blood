@@ -1,0 +1,155 @@
+namespace wire
+
+priv struct Target {
+    path: str
+    schema: str
+    key: str
+    unit: str = ""
+    beats: bool = false
+    fixed: bool = false
+}
+
+priv fn parameter(p: Port, key: str, exact: bool) -> Option<Target> {
+    if p.schema == "patch" {
+        for slot in p.patch {
+            if slot.key == key { return .Some(Target { path: "${p.address}.$key", schema: "patch", key: key.clone(), unit: slot.dim.clone() }) }
+        }
+        return .None
+    }
+    if p.schema is "plugin" | "clap" | "vst3" {
+        if exact { return .None }
+        return .Some(Target { path: "${p.address}.$key", schema: "external", key: key.clone() })
+    }
+    let .Some(spec) = device.param(p.schema, key) else { return .None }
+    if exact && spec.id != key { return .None }
+    let beats = spec.synced && p.synced
+    let unit = if beats { "beats" } else { spec.unit.clone() }
+    .Some(Target { path: "${p.address}.${spec.id}", schema: p.schema.clone(), key: key.clone(), unit, beats, fixed: !spec.automatable })
+}
+
+priv fn choose(c: Catalog, path: str, site: roll.Site, mut warnings: Vec<roll.Error>) -> Option<Target> fails { roll.Error } {
+    let parts = std.text.split(path, ".")
+    if parts.len() < 2 { fail issue(site, "E0305", "Automation needs a route and parameter: `$path`.") }
+    let key = parts[parts.len() - 1].clone()
+    let prefix = path[0..path.len() - key.len() - 1]
+    let fader = key is "gain" | "gain_db" | "level" | "pan"
+    let send = parts.len() > 2 && parts[parts.len() - 2] == "send"
+    let found = c.ports.len()
+    let best = 0u64
+    let count = 0u64
+    let gain_insert = false
+    for i in 0..c.ports.len() {
+        let p = c.ports[i]
+        let rank = 0u64
+        if p.kind == "send" {
+            if p.path == path { rank = 6 }
+            else if p.path == prefix { rank = 5 }
+        } else if send {
+            continue
+        } else if p.kind == "fader" {
+            if (fader && p.owner == prefix) || prefix == "${p.owner}.out" { rank = 5 }
+        } else if p.kind == "instrument" {
+            if prefix == p.owner { rank = 1 }
+            else if prefix == p.path || prefix == "${p.owner}.inst" || prefix == "${p.owner}.${p.id}" { rank = 4 }
+        } else {
+            if p.path == prefix { rank = 4 }
+            else if p.nested && prefix == "${p.owner}.${p.id}" { rank = 2 }
+            else if !p.nested && p.path.starts_with("${prefix}_") { rank = 3 }
+            if p.id == "gain" && p.owner == prefix && !p.nested { gain_insert = true }
+        }
+        if rank > best { best = rank; found = i; count = 1 }
+        else if rank == best && rank > 0 { count += 1 }
+    }
+    if count == 0 { return .None }
+    if count > 1 { fail issue(site, "E0305", "Ambiguous automation target `$path`: $count devices match. Give each a unique `.id(...)`.") }
+    if key == "gain" && gain_insert { warnings.push(issue(site, "W0321", "`$path` controls the fader. Use `$prefix.gain.gain_db` for the insert.")) }
+    let p = c.ports[found]
+    let match_key = if p.kind == "send" && p.path == path { "gain_db" } else { key.clone() }
+    if parameter(p, match_key, false) is .Some(target) {
+        if target.fixed { fail issue(site, "E0244", "`$match_key` is fixed when `${p.path}` is built.") }
+        return .Some(target)
+    }
+    let options = Vec.new<str>()
+    if device.index(p.schema) is .Some(index) {
+        for param in device.CATALOGUE[index].params {
+            options.push(param.id.clone())
+        }
+    } else { for param in p.patch { options.push(param.key.clone()) } }
+    fail issue(site, "E0306", "No parameter `$match_key` on `${p.path}` (${p.schema}). Available: ${std.text.join(options, ", ")}.")
+}
+
+priv fn endpoint(t: Target, v: muse.Value, bpm: f64, site: roll.Site) -> f64 fails { roll.Error } {
+    if !(v.kind is "num" | "str" | "bool") || !v.n.is_finite() { fail issue(site, "E0338", "Invalid automation endpoint for `${t.path}`.") }
+    if t.schema == "assumed" { return v.n }
+    if t.schema == "patch" || t.schema == "external" {
+        if v.kind != "num" { fail issue(site, "E0338", "`${t.path}` expects a numeric endpoint.") }
+        if t.schema == "patch" && v.dim != "" && v.dim != t.unit && !(t.unit == "" && v.dim == "ratio") {
+            fail issue(site, "E0346", "`${t.path}` expects `${t.unit}`, not `${v.dim}`.")
+        }
+        if (t.unit == "ratio" && (v.n < 0.0 || v.n > 1.0)) || ((t.unit == "Hz" || t.unit == "s") && v.n < 0.0) {
+            fail issue(site, "E0347", "Automation is outside the domain of `${t.path}`.")
+        }
+        return v.n
+    }
+    let arg = roll.Arg { value: v.n, unit: if v.kind == "num" { v.dim.clone() } else { v.kind.clone() }, text: v.text.clone() }
+    device.automate(t.schema, t.key, arg, t.beats, bpm, site)?
+}
+
+priv fn after_point(points: [roll.Point], at: u64) -> u64 {
+    let lo = 0u64
+    let hi = points.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if points[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Sample a resolved lane at a score tick. Equal-time steps take their last
+/// value; a scheduled jump takes effect on, not after, its boundary.
+pub fn sample(lane: roll.Lane, at: u64) -> f64 {
+    let points = lane.points
+    if points.is_empty() { return 0.0 }
+    let lo = after_point(points, at)
+    if lo == 0 { return points[0].value }
+    let a = points[lo - 1]
+    if lo == points.len() || a.hold || lane.shape == "step" || lane.shape == "smooth_step" { return a.value }
+    let b = points[lo]
+    let u = (at - a.at).to_f64() / (b.at - a.at).to_f64()
+    if lane.shape == "smooth" { u = u * u * (3.0 - 2.0 * u) }
+    a.value + (b.value - a.value) * u
+}
+
+/// Before the first scheduled change, retain the configured device value.
+/// A later start wins at a common boundary regardless of source order.
+pub fn lookup_lane(r: Routing, path: str, at: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = r.automation.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let lane = r.automation[mid]
+        if std.text.cmp(lane.name, path) == .Less || (lane.name == path && lane.points[0].at <= at) {
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    if lo == 0 || r.automation[lo - 1].name != path { return .None }
+    // Overlapping authored segments schedule events independently. An
+    // earlier segment can write again after a later one has started.
+    let winner = lo - 1
+    let latest = 0u64
+    while lo > 0 && r.automation[lo - 1].name == path {
+        lo -= 1
+        let points = r.automation[lo].points
+        let last = points[points.len() - 1].at
+        if last <= latest { continue }
+        let tick = if last <= at { last } else { points[after_point(points, at) - 1].at }
+        if tick > latest { winner = lo; latest = tick }
+        if latest == at { break }
+    }
+    .Some(winner)
+}
+
+pub fn lookup(r: Routing, path: str, at: u64) -> Option<f64> {
+    let .Some(index) = lookup_lane(r, path, at) else { return .None }
+    .Some(sample(r.automation[index], at))
+}

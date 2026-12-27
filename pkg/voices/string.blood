@@ -1,0 +1,308 @@
+namespace voices
+
+priv const STRING_TAU: f64 = 6.283185307179586
+
+@derive(Copy)
+priv struct StringRamp {
+    value: f64 = 1.0
+    goal: f64 = 1.0
+    step: f64 = 0.0
+    left: u64 = 0
+}
+
+priv fn str_ramp(mut r: StringRamp, goal: f64, frames: u64) {
+    r.goal = goal
+    r.left = frames
+    if frames == 0 { r.value = goal; r.step = 0.0 }
+    else { r.step = (goal - r.value) / frames.to_f64() }
+}
+
+priv fn str_advance(mut r: StringRamp) {
+    if r.left > 0 { r.left -= 1; r.value = r.goal - r.step * r.left.to_f64() }
+}
+
+@derive(Copy)
+priv struct StringLane {
+    set: bool = false
+    value: f32 = -1.0
+    goal: f32 = 0.0
+    step: f32 = 0.0
+    left: u64 = 0
+}
+
+@derive(Copy)
+priv struct StringNote {
+    id: u64 = 0
+    slot: u64 = 0
+    frame: u64 = 0
+    pitch: f64 = 0.0
+    tuning: f64 = 0.0
+    tuning_goal: f64 = 0.0
+    tuning_left: u64 = 0
+    tuning_ramped: bool = false
+    glide: u64 = 0
+    linked: bool = false
+    predecessor: u64 = 0
+    required: u64 = 5
+    span: u64 = 0
+    direction: u64 = 0
+    stroke: StringStroke = .Legato
+    bounces: u64 = 0
+    contact: f64 = -1.0
+    flautando: bool = false
+    mute: f64 = -1.0
+    sordino: bool = false
+    partial: f64 = 1.0
+    natural: bool = false
+    vib_scale: f64 = 1.0
+    gesture: Gesture = Gesture { pitch: 0.0, velocity: 0.8, brightness: -1.0 }
+    lanes: [StringLane; 13] = [StringLane {}; 13]
+    present: bool = false
+}
+
+@derive(Copy)
+priv struct StringLine {
+    note: StringNote = StringNote {}
+    poses: [ResolvedPose; 16] = [ResolvedPose {}; 16]
+    mask: u64 = 0
+    started: u64 = 0
+    count: u64 = 0
+}
+
+priv struct StringSeat {
+    player: PlayerInstrument
+    late: f64 = 0.0
+    sharp: f64 = 0.0
+    place: f64 = 0.0
+    pan: [f64; 2] = [1.0; 2]
+    gain: [f32; 2] = [1.0; 2]
+    shade: StringRamp = StringRamp {}
+    color: f32 = -1.0
+    contact: f32 = -1.0
+    dynamic: f32 = -1.0
+    depths: [f32; 5] = [-1.0; 5]
+    rates: [f32; 5] = [-1.0; 5]
+    scales: [f32; 5] = [1.0; 5]
+    mute: f64 = -1.0
+    sordino: bool = false
+    stroke: StringStroke = .Legato
+    technique: u64 = 0
+    bowing: bool = false
+    owned: bool = false
+    auto_bow: bool = true
+    next: u64 = std.u64.MAX
+    bounces: u64 = 0
+    remaining: u64 = 0
+    rng: u64
+}
+
+/// A track, not a MIDI slot, owns the sounding instrument. Each chair has
+/// one bridge, one arm, and a set of strings that ring across note changes.
+pub struct StringVoice {
+    priv rate: f64
+    priv family: u64
+    priv seed: u64
+    priv players: u64
+    priv seats: Vec<StringSeat>
+    priv lines: Vec<StringLine> = []
+    priv pending: Vec<StringNote> = []
+    priv end: u64 = 0
+    priv frame: u64 = 0
+    priv cursor: u64 = 0
+    priv turn: u64 = 0
+    priv turns: Vec<StringTurn> = []
+    priv switches: Vec<StringSwitch> = []
+    priv regroup: bool = false
+    priv waiting: bool = false
+    priv dirty: u64 = 0
+    priv dynamic: f64 = 0.0
+    priv color: f64 = 0.0
+    priv contact: f64 = 0.0
+    priv depth: f64 = 0.0
+    priv vib_rate: f64 = 0.0
+    priv mute: f64 = -1.0
+    priv detune: f64 = -1.0
+    priv timing: f64 = 0.0
+    priv spread: f64 = -1.0
+    priv rosin: f64 = -1.0
+    priv reflex: f64 = -1.0
+    priv db: f64
+    priv gain: StringRamp
+}
+
+priv fn str_update_mute(mut s: StringSeat, base: f64, family: u64) {
+    let mass = if s.mute >= 0.0 { s.mute } else { base }
+    if s.sordino && mass == 0.0 { mass = match family { 0 => 1.8, 1 => 3.2, 2 => 10.0, _ => 15.0 } }
+    str_player_mute(mut s.player, mass)
+}
+
+priv fn str_params(mut v: StringVoice, values: [f64]) needs { dsp.Math } {
+    v.dynamic = values[6].to_f32().clamp(0.0, 1.0).to_f64()
+    v.color = values[7].to_f32().clamp(0.0, 1.0).to_f64()
+    v.contact = values[8].to_f32().clamp(0.0, 1.0).to_f64()
+    v.depth = values[10].to_f32().clamp(0.0, 60.0).to_f64()
+    v.vib_rate = values[11].to_f32().clamp(2.0, 9.0).to_f64()
+    v.timing = values[16].to_f32().clamp(0.0, 50.0).to_f64()
+    let db = values[0].to_f32().to_f64()
+    if db != v.db {
+        v.db = db
+        let gain = dsp.Math.pow64(10.0, db / 20.0)
+        if gain != v.gain.goal {
+            str_ramp(mut v.gain, gain, (0.02 * v.rate).to_u64())
+            // The gain ramp samples its destination-relative curve at
+            // offset zero as well as at every subsequent frame.
+            v.gain.value = gain - v.gain.step * v.gain.left.to_f64()
+        }
+    }
+    let rosin = values[9].to_f32().clamp(0.0, 2.0).to_f64()
+    let mute = values[12].to_f32().clamp(0.0, 15.0).to_f64()
+    let reflex = values[13].to_f32().clamp(0.0, 1.0).to_f64()
+    let spread = values[14].to_f32().clamp(0.0, 1.0).to_f64()
+    let detune = values[15].to_f32().clamp(0.0, 30.0).to_f64()
+    if v.rosin == rosin && v.mute == mute && v.reflex == reflex && v.spread == spread && v.detune == detune { return }
+    for j in 0..v.players {
+        let sharp = v.seats[j].sharp
+        str_update_mute(mut v.seats[j], mute, v.family)
+        v.seats[j].player.performer.roughness = rosin
+        v.seats[j].player.performer.humanize = if rosin == 0.0 { 0.0 } else { 1.0 }
+        v.seats[j].player.performer.reflex_assist = reflex
+        str_player_detune(mut v.seats[j].player, 0.2 * detune * sharp)
+        if v.players > 1 && detune > 0.0 && v.seats[j].player.config.player_seed != 0 {
+            v.seats[j].player.performer.intonation_drift_cents = (2.0 + 0.25 * detune).clamp(2.0, 3.5)
+        }
+        let turn = 0.7853981633974483 * v.seats[j].place * spread
+        let angle = 0.7853981633974483 + turn
+        v.seats[j].pan = [1.4142135623730951 * dsp.Math.cos64(angle), 1.4142135623730951 * dsp.Math.sin64(angle)]
+    }
+    v.rosin = rosin
+    v.mute = mute
+    v.reflex = reflex
+    v.spread = spread
+    v.detune = detune
+}
+
+pub fn string_new(id: str, rate: u64, values: [f64]) -> StringVoice needs { dsp.Math } {
+    assert id == "synth.string_instrument" && values.len() == 18
+    let players = values[4].to_f32().round().clamp(1.0, 16.0).to_u64()
+    let family = values[1].to_f32().round().clamp(0.0, 3.0).to_u64()
+    let seed = values[5].to_f32().round().max(0.0).to_u64()
+    let config = PlayerConfig { family, sample_rate: rate, tier: values[3].to_f32().round().clamp(0.0, 2.0).to_u64(),
+        instrument_seed: values[2].to_f32().round().clamp(0.0, 7.0).to_u64(), player_seed: seed, low_extension: family == 3 }
+    let places = string_stream(seed, 11)
+    let seats = Vec.with_capacity<StringSeat>(players)
+    for i in 0..players {
+        let c = config
+        if i > 0 {
+            let body = string_stream(config.instrument_seed, 100 + i)
+            let hands = string_stream(seed, 200 + i)
+            c.instrument_seed = string_next(mut body) | 1
+            c.player_seed = string_next(mut hands) | 1
+        }
+        let s = StringSeat { player: str_player_new(c), rng: string_stream(seed, 12 + i) }
+        if i > 0 {
+            s.late = string_unit(mut places)
+            s.sharp = string_draw(mut places)
+            let rank = ((i + 1) / 2).to_f64() / (players / 2).to_f64()
+            s.place = if i % 2 == 1 { rank } else { -rank }
+        }
+        seats.push(move s)
+    }
+    let db = values[0].to_f32().to_f64()
+    let gain = dsp.Math.pow64(10.0, db / 20.0)
+    let v = StringVoice { rate: rate.to_f64(), seats: move seats, players, family, seed, db, gain: StringRamp { value: gain, goal: gain },
+        lines: Vec.filled<StringLine>(32, StringLine {}), pending: Vec.with_capacity<StringNote>(32) }
+    str_params(mut v, values)
+    move v
+}
+
+pub fn string_active(v: StringVoice) -> bool {
+    if v.end > 0 || !v.pending.is_empty() { return true }
+    for s in v.seats { if s.player.performer.asleep == 0 || str_player_driven(s.player) { return true } }
+    false
+}
+
+pub fn string_on(mut v: StringVoice, tone: perform.Tone, plan: perform.Plan, values: [f64], at: u64, direction: f64) {
+    if v.pending.len() == 32 { return }
+    let glide = string_frame(tone.glide_s, v.rate)
+    if glide == 0 { glide = string_frame(values[17].to_f32().clamp(0.0, 500.0).to_f64() * 0.001, v.rate) }
+    let n = StringNote { id: tone.id, slot: tone.voice, frame: at, pitch: tone.pitch, glide, linked: tone.legato,
+        predecessor: tone.tie_from, stroke: string_switch(v, at), gesture: Gesture { pitch: tone.pitch, velocity: tone.velocity, brightness: -1.0 } }
+    for k in 0..plan.strings.len() {
+        let i = (v.cursor + k) % plan.strings.len()
+        if plan.strings[i].tone != tone.id { continue }
+        v.cursor = i + 1
+        string_mark(mut n, plan.strings[i], if v.family == 3 && !plan.player.low_extension { 1 } else { 0 })
+        break
+    }
+    if direction != 0.0 { n.direction = if direction > 0.0 { 2 } else { 1 } }
+    v.pending.push(n)
+}
+
+priv fn str_set_input(mut n: StringNote, g: Gesture, goal: f64, left: u64) -> bool {
+    n.present = true
+    let old = n.gesture
+    n.gesture = g
+    n.tuning = g.pitch - n.pitch
+    n.tuning_goal = if left == 0 { n.tuning } else { goal }
+    n.tuning_left = left
+    if left != 0 { n.tuning_ramped = true }
+    old.expression != g.expression || old.velocity != g.velocity || old.vibrato != g.vibrato ||
+        old.brightness != g.brightness || old.pressure != g.pressure
+}
+
+/// A missing ID releases the corresponding line after all attacks and
+/// glides for this frame have been collected. Releasing the ID does not
+/// release the instrument or clear its wave memory.
+pub fn string_input(mut v: StringVoice, id: u64, g: Gesture,
+                    tuning_goal: f64 = 0.0, tuning_left: u64 = 0) needs { dsp.Math } {
+    if !g.gate { return }
+    for k in 0..v.pending.len() {
+        let i = v.pending.len() - 1 - k
+        if v.pending[i].id == id { let _ = str_set_input(mut v.pending[i], g, tuning_goal, tuning_left); return }
+    }
+    for i in 0..v.end {
+        if v.lines[i].mask == 0 || v.lines[i].note.id != id { continue }
+        let goal = v.lines[i].note.tuning_goal
+        let left = v.lines[i].note.tuning_left
+        if str_set_input(mut v.lines[i].note, g, tuning_goal, tuning_left) { v.dirty = v.dirty | v.lines[i].started }
+        // Solve a ramp's destination once; the hand follows a ratio curve
+        // independent of its note glide. Only a takeover needs a new solve.
+        if (goal != v.lines[i].note.tuning_goal || str_countdown(left, 1) != tuning_left) && !str_plucked(v.lines[i].note.stroke) {
+            str_retune(mut v, i)
+        }
+        return
+    }
+}
+
+pub fn string_mix(mut v: StringVoice, values: [f64], frame: u64) -> (f32, f32) needs { dsp.Math } {
+    str_params(mut v, values)
+    if v.frame != frame {
+        // The transport addresses gestures, onsets and section delays. The
+        // instrument only advances when it renders (including silent frames).
+        v.frame = frame
+        v.turn = 0
+        while v.turn < v.turns.len() && v.turns[v.turn].frame < frame { v.turn += 1 }
+    }
+    str_flush(mut v)
+    let l = 0.0f32
+    let r = 0.0f32
+    for j in 0..v.players {
+        let now = v.seats[j].player.performer.ticks
+        if now % 64 == 0 { str_look(mut v.seats[j], v.dynamic, v.color, v.contact, v.depth, v.vib_rate) }
+        if v.seats[j].next <= now { str_act(mut v.seats[j], now, v.rate) }
+        let (x, y) = str_player_tick(mut v.seats[j].player)
+        let trim = v.seats[j].gain
+        if (v.seats[j].place == 0.0 || v.spread == 0.0) && trim[0] == 1.0 && trim[1] == 1.0 {
+            l += x
+            r += y
+        } else {
+            l += (v.seats[j].pan[0] * trim[0].to_f64() * x.to_f64()).to_f32()
+            r += (v.seats[j].pan[1] * trim[1].to_f64() * y.to_f64()).to_f32()
+        }
+        str_advance(mut v.seats[j].shade)
+    }
+    let gain = v.gain.value
+    str_advance(mut v.gain)
+    v.frame += 1
+    ((gain * l.to_f64()).to_f32(), (gain * r.to_f64()).to_f32())
+}

@@ -1,0 +1,155 @@
+namespace session
+
+test "Desk start is cancellable before output, and a superseding seek discards the old prefix" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-transport")?
+        defer tmp.close_quiet()
+        let path = tmp.join("loop.mz")?
+        let s = untitled(path, "piece loop\nform a:8 b:8\npart pulse = note(C4)\ntrack main = pulse -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        act(mut s, .Play)
+        assert mix_ready(s) && !s.requested && !s.playing && s.heard == .Neither
+        mix_pump(mut s)?
+        assert updating(s) && !s.active
+        let at = s.loop_start + 413
+        act(mut s, .Seek(at))
+        assert mix_ready(s) && mix_percent(s) == 0 && s.frame == at && !s.requested
+        act(mut s, .Refresh)
+        assert s.frame == at
+        act(mut s, .Mute(0))
+        assert updating(s) && s.tracks[0].mute
+        act(mut s, .Play)
+        assert !updating(s) && !s.requested && s.frame == at
+        act(mut s, .Play)
+        act(mut s, .Stop)
+        assert !updating(s) && !s.active && !s.playing && s.heard == .Neither
+    }
+}
+
+test "a failed first mix leaves no pending playback or false listening evidence" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-no-device")?
+        defer tmp.close_quiet()
+        let path = tmp.join("loop.mz")?
+        let s = untitled(path, "form a:1\ntrack lead = note(C4) -> plugin(\"./offline.clap\") -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        act(mut s, .Play)
+        let result = try mix_pump(mut s)
+        assert result is .Err(e) && e.message.contains("offline.clap")
+        assert !updating(s) && !s.requested && !s.active && s.heard == .Neither
+    }
+}
+
+test "Desk recording cancels mid-job, reuses exact loop evidence and rejects changed in-flight mix" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-record")?
+        defer tmp.close_quiet()
+        let path = tmp.join("take.mz")?
+        let source = r#"piece take
+form a:1
+part line in a : Poly { score { | c4:q r:h. | } }
+track one = line -> synth.studio(waveform = "sine") -> master
+"#
+        let s = untitled(path, source)?
+        defer record_close(mut s)
+        s.loop_start = 317; s.loop_end = 2413
+        record_command(mut s, .Whole)?
+        record_pump(mut s)?
+        assert s.recorder.busy
+        record_command(mut s, .Cancel)?
+        assert !s.recorder.busy && s.recorder.history.is_empty()
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let .Some(p) = s.saved else { assert false; return }
+        let full = collect(p, sound.Options { end: s.loop_end }, [])?
+        let row = s.recorder.history[0]
+        assert row.looped && row.first == 317 && row.frames == 2096 && row.peak > 0.0
+        assert !row.stored && row.verified && !row.hit
+        for i in 0..row.samples.len() { assert row.samples[i].to_bits() == full.pcm[634 + i].to_bits() }
+        let receipt = row.receipt.clone()
+        let id = row.id.clone()
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.history.len() == 1 && s.recorder.history[0].hit
+        assert s.recorder.history[0].receipt == receipt && s.recorder.active == id
+        record_command(mut s, .Redo)?
+        record_pump(mut s)?
+        s.strips[0].mute = true
+        s.tracks[0].mute = true
+        record_changed(mut s)
+        assert (try record_pump(mut s)).is_err()
+        assert s.recorder.retry && s.recorder.stale && s.recorder.active == id
+        assert s.recorder.history[0].receipt == receipt && !s.recorder.busy
+        record_command(mut s, .Retry)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.history[0].peak == 0.0 && s.recorder.active != id && !s.recorder.stale
+        assert s.recorder.history[1].id == id && s.recorder.history[1].receipt == receipt && s.recorder.history[1].stale
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "recording prompt counts distinct live dropouts in a rolling five-second window" {
+    let r = Recorder {}
+    take_gaps(mut r, 256, true, 1)
+    take_gaps(mut r, 512, true, 4000000000)
+    take_gaps(mut r, 768, true, 5100000000)
+    assert !r.dropout
+    take_gaps(mut r, 1024, true, 6000000000)
+    assert r.dropout
+    take_dismiss(mut r)
+    take_gaps(mut r, 1280, true, 6200000000)
+    take_gaps(mut r, 1536, false, 6400000000)
+    take_gaps(mut r, 1792, true, 6600000000)
+    assert !r.dropout
+}
+
+test "Desk audition and bounce match exact prefix replay across a live fader and patch chain" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-parity")?
+        defer tmp.close_quiet()
+        let path = tmp.join("parity.mz")?
+        let source = r#"piece parity
+form a:1
+tail 0s
+patch pair(amount: Ratio = 25%) : Instrument {
+  oversample(2)
+  node bank = map([1, 2], fn(k) => osc.sine(note.freq * k))
+  out stereo(sum(bank) * amount)
+}
+patch memory() : Fx {
+  node echo = delay.read(13ms, max_s = 30ms)
+  delay.write(echo, audio.in_l, feedback = 0.25, damping = 0)
+  out stereo(audio.in_l, echo)
+}
+part line in a : Poly { score { | a4:q r:h. | } }
+track voice = line -> pair(amount = 18%) -> memory() -> master @ -6dB
+"#
+        let s = untitled(path, source)?
+        defer record_close(mut s)
+        s.loop_start = 317; s.loop_end = 2413
+        let before = audition(s)?
+        level(mut s, 0, -12.0)?
+        assert s.preview && !s.requested
+        let live = audition(s)?
+        assert live.pcm.len() == 4192 && live.pcm != before.pcm
+        assert !live.meters.is_empty() && live.profiles.len() == 2
+        let reference = {
+            let .Some(p) = s.saved else { assert false; return }
+            collect(p, sound.Options { block: 7, end: 2413, interpreted: true,
+                changes: [sound.Change { path: "voice.gain_db", value: -12.0 }] }, [])?
+        }
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let take = s.recorder.history[0]
+        assert take.peak > 0.0 && take.samples.len() == live.pcm.len()
+        for i in 0..live.pcm.len() {
+            assert live.pcm[i].to_bits() == reference.pcm[634 + i].to_bits()
+            assert take.samples[i].to_bits() == live.pcm[i].to_bits()
+        }
+        restore_mix(mut s)?
+        assert !s.preview && !s.trial && audition(s)?.pcm == before.pcm
+        assert !std.sys.Fs.exists(path)?
+    }
+}

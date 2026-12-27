@@ -1,0 +1,203 @@
+namespace fx
+
+@derive(Copy)
+priv struct ColorSvf { ic1: f64 = 0.0, ic2: f64 = 0.0 }
+
+@derive(Copy)
+priv struct ColorCoefficients {
+    a1: f64 = 0.0, a2: f64 = 0.0, a3: f64 = 0.0
+    direct: f64 = 0.0, band: f64 = 0.0, low: f64 = 0.0
+}
+
+priv fn color_coeff(g: f64, k: f64, direct: f64, band: f64, low: f64) -> ColorCoefficients {
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    ColorCoefficients { a1, a2, a3: g * a2, direct, band, low }
+}
+
+// Trapezoidal integrators. Recombine the same two states for every mode
+// so moving a cutoff or sweeping between responses never resets the filter.
+priv fn color_svf(mut s: ColorSvf, c: ColorCoefficients, x: f64) -> f64 {
+    let delta = x - s.ic2
+    let band = c.a1 * s.ic1 + c.a2 * delta
+    let low = s.ic2 + c.a2 * s.ic1 + c.a3 * delta
+    s.ic1 = color_flush(2.0 * band - s.ic1)
+    s.ic2 = color_flush(2.0 * low - s.ic2)
+    c.direct * x + c.band * band + c.low * low
+}
+
+priv struct ColorFilter {
+    svf: [ColorSvf; 2] = [ColorSvf {}; 2]
+    coefficients: [ColorCoefficients; 2] = [ColorCoefficients {}; 2]
+    attack: f64 = 0.0
+    release: f64 = 0.0
+    envelope: f64 = 0.0
+    norm: f64 = 1.0
+    bank: Vec<ColorBank> = []
+}
+
+priv fn color_envelope(mut s: ColorFilter, p: [f64], rate: f64, x: [f64; 2], changed: bool) -> [f64; 2] {
+    if changed {
+        s.attack = -(-1000.0 / (p[3] * rate)).expm1()
+        s.release = -(-1000.0 / (p[4] * rate)).expm1()
+    }
+    let peak = x[0].abs().max(x[1].abs())
+    let step = if peak > s.envelope { s.attack } else { s.release }
+    let previous = s.envelope
+    s.envelope = color_flush(previous + step * (peak - previous))
+    if changed || (p[1] != 0.0 && p[5] != 0.0 && previous != s.envelope) {
+        let cutoff = p[0] + p[1] * (p[5] * s.envelope).min(1.0)
+        let g = (std.f64.PI * (cutoff / rate).min(0.48)).tan()
+        let k = 1.0 / p[2]
+        s.coefficients[0] = match p[6].round().to_u64() {
+            1 => color_coeff(g, k, 1.0, -k, -1.0)
+            2 => color_coeff(g, k, 0.0, 1.0, 0.0)
+            _ => color_coeff(g, k, 0.0, 0.0, 1.0)
+        }
+    }
+    let c = s.coefficients[0]
+    let wet = [color_svf(mut s.svf[0], c, x[0]), color_svf(mut s.svf[1], c, x[1])]
+    color_mix(x, wet, p[7])
+}
+
+priv fn color_morph(mut s: ColorFilter, p: [f64], rate: f64, x: [f64; 2], changed: bool) -> [f64; 2] {
+    let preset = p[5].round().to_u64()
+    if preset < 6 { return color_bank(mut s.bank[0], p, preset, rate, x) }
+    if changed {
+        let g = (std.f64.PI * (p[0] / rate).min(0.48)).tan()
+        let k = 1.0 / p[1]
+        for ch in 0..2 {
+            let morph = 2.0 * (p[2] + (if ch == 0 { p[6] } else { -p[6] })).clamp(0.0, 1.0)
+            // Lowpass -> unity-peak bandpass -> highpass.
+            let hi = (morph - 1.0).max(0.0)
+            let lo = (1.0 - morph).max(0.0)
+            s.coefficients[ch] = color_coeff(g, k, hi, k * (1.0 - lo - 2.0 * hi), lo - hi)
+        }
+        s.norm = p[3].tanh()
+    }
+    let wet = [0.0f64; 2]
+    for ch in 0..2 {
+        let v = if p[3] > 0.001 { (p[3] * x[ch]).tanh() / s.norm } else { x[ch] }
+        wet[ch] = color_svf(mut s.svf[ch], s.coefficients[ch], v)
+    }
+    color_mix(x, wet, p[4])
+}
+
+@derive(Copy, Eq)
+priv enum ColorMode { Bell, Notch, Low, Band, Shelf }
+@derive(Copy)
+priv struct ColorPoint { mode: ColorMode, hz: f64, q: f64, db: f64 }
+priv fn color_point(mode: ColorMode, hz: f64, q: f64, db: f64) -> ColorPoint {
+    ColorPoint { mode, hz, q, db }
+}
+
+// Three cascaded stages per preset. Each row is a four-point trajectory
+// at 1 kHz nominal cutoff. Frequency and Q travel logarithmically.
+priv const COLOR_PATHS: [[ColorPoint; 4]; 18] = [
+    // neuro_talk
+    [color_point(.Bell, 240.0, 2.2, 7.5), color_point(.Bell, 460.0, 2.8, 9.0), color_point(.Bell, 920.0, 3.4, 9.5), color_point(.Bell, 620.0, 2.6, 8.5)],
+    [color_point(.Notch, 680.0, 2.6, 0.0), color_point(.Notch, 1180.0, 3.2, 0.0), color_point(.Notch, 520.0, 3.0, 0.0), color_point(.Notch, 1650.0, 3.4, 0.0)],
+    [color_point(.Bell, 1450.0, 2.4, 6.0), color_point(.Bell, 2350.0, 3.4, 8.5), color_point(.Bell, 3100.0, 3.8, 9.0), color_point(.Bell, 1850.0, 3.0, 7.5)],
+    // dual_notch
+    [color_point(.Notch, 260.0, 2.8, 0.0), color_point(.Notch, 720.0, 3.4, 0.0), color_point(.Notch, 1500.0, 3.6, 0.0), color_point(.Notch, 2600.0, 3.2, 0.0)],
+    [color_point(.Notch, 2800.0, 2.8, 0.0), color_point(.Notch, 1550.0, 3.4, 0.0), color_point(.Notch, 680.0, 3.6, 0.0), color_point(.Notch, 320.0, 3.0, 0.0)],
+    [color_point(.Bell, 900.0, 2.2, 6.5), color_point(.Bell, 1120.0, 3.0, 8.0), color_point(.Bell, 2100.0, 3.2, 8.5), color_point(.Bell, 1350.0, 2.5, 7.0)],
+    // vowel_morph
+    [color_point(.Bell, 310.0, 3.2, 10.0), color_point(.Bell, 720.0, 3.4, 10.5), color_point(.Bell, 280.0, 3.6, 9.5), color_point(.Bell, 450.0, 3.2, 10.0)],
+    [color_point(.Bell, 860.0, 3.8, 8.5), color_point(.Bell, 1180.0, 3.8, 9.5), color_point(.Bell, 2250.0, 4.2, 10.0), color_point(.Bell, 960.0, 3.6, 9.0)],
+    [color_point(.Notch, 1650.0, 2.4, 0.0), color_point(.Bell, 2650.0, 4.0, 7.0), color_point(.Bell, 3050.0, 4.4, 7.5), color_point(.Notch, 1950.0, 2.6, 0.0)],
+    // liquid_sweep
+    [color_point(.Low, 420.0, 0.9, 0.0), color_point(.Low, 1200.0, 1.4, 0.0), color_point(.Low, 3600.0, 1.2, 0.0), color_point(.Low, 9500.0, 0.85, 0.0)],
+    [color_point(.Bell, 260.0, 1.4, 3.5), color_point(.Bell, 680.0, 1.8, 4.5), color_point(.Bell, 1650.0, 1.6, 4.0), color_point(.Bell, 3400.0, 1.4, 4.5)],
+    [color_point(.Notch, 920.0, 1.8, 0.0), color_point(.Notch, 1450.0, 1.6, 0.0), color_point(.Shelf, 4200.0, 0.75, 2.5), color_point(.Shelf, 5200.0, 0.75, 4.0)],
+    // acid_comb
+    [color_point(.Bell, 330.0, 3.6, 9.0), color_point(.Bell, 520.0, 4.2, 10.0), color_point(.Bell, 740.0, 4.6, 10.5), color_point(.Bell, 440.0, 4.0, 9.5)],
+    [color_point(.Bell, 495.0, 4.0, 8.5), color_point(.Bell, 1040.0, 4.6, 9.5), color_point(.Bell, 1046.0, 4.8, 10.0), color_point(.Bell, 880.0, 4.2, 9.0)],
+    [color_point(.Notch, 780.0, 3.2, 0.0), color_point(.Notch, 1580.0, 3.8, 0.0), color_point(.Band, 1480.0, 1.3, 0.0), color_point(.Bell, 1760.0, 4.4, 8.5)],
+    // band_sculpt
+    [color_point(.Bell, 210.0, 1.5, 6.0), color_point(.Bell, 340.0, 2.0, 4.0), color_point(.Bell, 580.0, 2.2, -6.0), color_point(.Bell, 420.0, 1.8, -8.0)],
+    [color_point(.Bell, 820.0, 2.0, -4.5), color_point(.Bell, 1200.0, 2.6, 5.5), color_point(.Bell, 2400.0, 2.8, 7.5), color_point(.Bell, 3800.0, 2.4, 8.0)],
+    [color_point(.Shelf, 3200.0, 0.75, -4.0), color_point(.Shelf, 3800.0, 0.75, 1.5), color_point(.Shelf, 4800.0, 0.75, 5.0), color_point(.Shelf, 6000.0, 0.75, 7.0)],
+]
+
+priv struct ColorBank {
+    stages: [[ColorSvf; 3]; 2] = [[ColorSvf {}; 3]; 2]
+    coefficients: [[ColorCoefficients; 3]; 2] = [[ColorCoefficients {}; 3]; 2]
+    glide: f64
+    dc_pole: f64
+    dc_in: [f64; 2] = [0.0; 2]
+    dc_out: [f64; 2] = [0.0; 2]
+    current: [f64; 6] = [0.0; 6]
+    preset: u64 = 6
+    drive: f64 = 0.0
+    bias: f64 = 0.0
+    offset: f64 = 0.0
+    norm: f64 = 1.0
+}
+
+priv fn color_stage(row: u64, morph: f64, cutoff: f64, resonance: f64, rate: f64) -> ColorCoefficients {
+    let position = morph.clamp(0.0, 1.0) * 3.0
+    let index = std.num.min(position.to_u64(), 2u64)
+    let t = position - index.to_f64()
+    let a = COLOR_PATHS[row][index]
+    let b = COLOR_PATHS[row][index + 1]
+    let hz = a.hz * (b.hz / a.hz).pow(t) * (cutoff / 1000.0)
+    let q = (a.q * (b.q / a.q).pow(t) * (0.45 + 1.55 * resonance)).clamp(0.35, 16.0)
+    let g = (std.f64.PI * hz.clamp(22.0, 0.45 * rate) / rate).tan()
+    let k = 1.0 / q
+    let mode = if t < 0.5 { a.mode } else { b.mode }
+    if mode == .Low { return color_coeff(g, k, 0.0, 0.0, 1.0) }
+    if mode == .Band { return color_coeff(g, k, 0.0, k, 0.0) }
+    if mode == .Notch { return color_coeff(g, k, 1.0, -k, 0.0) }
+    let gain = (a.db + (b.db - a.db) * t) * (0.45 + resonance)
+    let amp = color_db(gain * 0.5)
+    if mode == .Bell { return color_coeff(g, k / amp, 1.0, (k / amp) * (amp * amp - 1.0), 0.0) }
+    color_coeff((g * amp.sqrt()).min(15.0), k, amp * amp, k * (1.0 - amp) * amp, 1.0 - amp * amp)
+}
+
+priv fn color_limit(x: f64) -> f64 {
+    if x.abs() <= 1.6 { return x }
+    let knee = 1.6 + 0.6 * ((x.abs() - 1.6) / 0.6).tanh()
+    if x < 0.0 { -knee } else { knee }
+}
+
+priv fn color_bank(mut s: ColorBank, p: [f64], preset: u64, rate: f64, x: [f64; 2]) -> [f64; 2] {
+    let target = [p[0].clamp(40.0, 16000.0), p[1].min(1.0), p[2], p[3].min(24.0), p[4], p[6]]
+    let design = s.preset != preset
+    let drive = s.preset == 6
+    if s.preset == 6 { s.current = target }
+    else {
+        for i in 0..6 {
+            if s.current[i] != target[i] {
+                s.current[i] += s.glide * (target[i] - s.current[i])
+                if (s.current[i] - target[i]).abs() <= 1e-9 { s.current[i] = target[i] }
+                if i == 3 { drive = true } else if i != 4 { design = true }
+            }
+        }
+    }
+    if drive {
+        s.drive = color_db(s.current[3])
+        s.bias = 0.08 * ((s.drive - 1.0) / 15.0).clamp(0.0, 1.0)
+        s.offset = s.bias.tanh()
+        s.norm = s.drive.pow(0.55)
+    }
+    if design {
+        s.preset = preset
+        for ch in 0..2 {
+            let m = s.current[2] + (if ch == 0 { s.current[5] } else { -s.current[5] })
+            for j in 0..3 {
+                s.coefficients[ch][j] = color_stage(3 * preset + j, m, s.current[0], s.current[1], rate)
+            }
+        }
+    }
+    let wet = [0.0f64; 2]
+    for ch in 0..2 {
+        let v = x[ch]
+        if s.drive > 1.001 && v != 0.0 { v = ((v * s.drive + s.bias).tanh() - s.offset) / s.norm }
+        for j in 0..3 { v = color_limit(color_svf(mut s.stages[ch][j], s.coefficients[ch][j], v)) }
+        wet[ch] = color_flush(v - s.dc_in[ch] + s.dc_pole * s.dc_out[ch])
+        s.dc_in[ch] = v
+        s.dc_out[ch] = wet[ch]
+    }
+    color_mix(x, wet, s.current[4])
+}

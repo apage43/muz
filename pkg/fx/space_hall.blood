@@ -1,0 +1,103 @@
+namespace fx
+
+priv const SPACE_HALL_LEN: [f32; 8] = [1559.0, 1789.0, 2027.0, 2293.0, 2579.0, 2879.0, 3191.0, 3539.0]
+priv const SPACE_HALL_MOD: [f64; 8] = [0.18, 0.23, 0.29, 0.34, 0.39, 0.43, 0.48, 0.53]
+priv const SPACE_HALL_DEPTH: [f32; 8] = [6.5, 8.0, 9.5, 11.0, 12.0, 13.0, 13.5, 14.0]
+priv const SPACE_HALL_DIFF: [f32; 4] = [137.0, 193.0, 257.0, 331.0]
+
+priv struct SpaceFeedback {
+    delay: RoomLine
+    delta: f64
+    depth: f32
+    phase: f64
+    length: f32 = 0.0
+    gain: f32 = 0.0
+    low_gain: f32 = 0.0
+    high: f32 = 0.0
+    low: f32 = 0.0
+}
+
+priv struct SpaceNetwork {
+    line: Vec<SpaceFeedback> = []
+    scatter: Vec<RoomLine> = []
+    pre: Vec<RoomLine> = []
+    hp: [f32; 2] = [0.0; 2]
+    hp_alpha: f32
+    low_alpha: f32
+    alpha: f32 = 0.0
+    predelay: f32 = 0.0
+}
+
+priv fn stage_alpha(hz: f64, rate: f64) -> f32 needs { dsp.Math } {
+    (1.0 - dsp.Math.exp64(-std.f64.TAU * hz / rate)).to_f32()
+}
+
+priv fn space_network(rate: f32) -> SpaceNetwork needs { dsp.Math } {
+    let scale = rate / 48000.0
+    let r = rate.to_f64()
+    let net = SpaceNetwork { hp_alpha: stage_alpha(85.0, r), low_alpha: stage_alpha(360.0, r) }
+    let margin = (20.0 * scale).ceil().to_u64() + 12
+    for i in 0..8 {
+        let n = (SPACE_HALL_LEN[i] * (scale * 1.9)).ceil().to_u64() + margin
+        net.line.push(SpaceFeedback {
+            delay: room_line(n), delta: SPACE_HALL_MOD[i] * (1.0 / r), phase: i.to_f64() * 0.125,
+            depth: (SPACE_HALL_DEPTH[i].to_f64() * (r / 48000.0)).to_f32(),
+        })
+        let length = (SPACE_HALL_DIFF[i % 4] * scale).round().max(8.0).to_u64()
+        net.scatter.push(room_line(length + 11 * (i / 4)))
+    }
+    for _ in 0..2 { net.pre.push(room_line((rate * 0.08).ceil().to_u64() + 8)) }
+    net
+}
+
+priv fn space_hall_tune(mut net: SpaceNetwork, rate: f64, size: f64, rt60: f64, damp: f64) needs { dsp.Math } {
+    let scale = (rate / 48000.0) * (0.65 + 0.55 * size)
+    net.alpha = stage_alpha((8200.0 - damp * 5200.0).clamp(1800.0, rate * 0.42), rate)
+    net.predelay = ((0.022 * size).clamp(0.016, 0.070) * rate).to_f32().clamp(1.0, (net.pre[0].cells.len() - 3).to_f32())
+    for i in 0..8 {
+        let depth = net.line[i].depth
+        let upper = ((net.line[i].delay.cells.len() - 3).to_f32() - depth - 2.0).max(16.0)
+        let length = (SPACE_HALL_LEN[i].to_f64() * scale).to_f32().clamp((depth + 4.0).min(upper), upper)
+        let seconds = length.to_f64() / rate
+        net.line[i].length = length
+        net.line[i].gain = dsp.Math.pow64(10.0, -3.0 * seconds / rt60).min(0.996).to_f32()
+        net.line[i].low_gain = dsp.Math.pow64(10.0, -3.0 * seconds / (rt60 * 1.18)).min(0.997).to_f32()
+    }
+}
+
+priv fn stage_scatter(mut line: RoomLine, x: f32, g: f32) -> f32 {
+    let y = room_read(line, line.cells.len() - 1) - g * x
+    room_push(mut line, x + g * y)
+    y
+}
+
+priv fn space_hall_in(mut net: SpaceNetwork, ch: u64, early: f32) -> f32 {
+    let x = room_tap(net.pre[ch], net.predelay)
+    let hp = x - fx_low(mut net.hp[ch], x, net.hp_alpha)
+    let y = hp * 0.72 + early * 0.28
+    for j in 0..4 { y = stage_scatter(mut net.scatter[4 * ch + j], y, 0.55) }
+    y
+}
+
+priv fn space_network_tick(mut net: SpaceNetwork, l: f32, r: f32) -> (f32, f32) needs { dsp.Math } {
+    let left = space_hall_in(mut net, 0, l)
+    let right = space_hall_in(mut net, 1, r)
+    let tap = [0.0f32; 8]
+    let sum = 0.0f32
+    for i in 0..8 {
+        let phase = time_phase(mut net.line[i].phase, net.line[i].delta)
+        let offset = dsp.Math.sin64(std.f64.TAU * phase).to_f32() * net.line[i].depth
+        tap[i] = room_tap(net.line[i].delay, net.line[i].length + offset)
+        sum += tap[i]
+    }
+    sum *= 0.25
+    for i in 0..8 {
+        let mixed = tap[i] - sum
+        let low = fx_low(mut net.line[i].low, mixed, net.low_alpha)
+        let high = fx_low(mut net.line[i].high, mixed - low, net.alpha)
+        let feedback = low * net.line[i].low_gain + high * net.line[i].gain
+        let x = if i % 2 == 0 { left } else { right }
+        room_push(mut net.line[i].delay, x * 0.34 + feedback)
+    }
+    ((tap[0] - tap[2] + tap[4] - tap[6]) * 0.42, (tap[1] - tap[3] + tap[5] - tap[7]) * 0.42)
+}

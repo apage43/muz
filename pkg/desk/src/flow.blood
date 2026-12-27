@@ -1,0 +1,275 @@
+namespace desk
+
+priv fn flow_color(kind: FlowKind) -> u32 {
+    match kind { .Main => 0x788da6, .Send => 0xb09bdd, .Key => MINT }
+}
+
+priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
+    let t = s.live.strips[i]
+    let chosen = i == s.strip
+    let cost = mix_strip_cost(t, s.live.devices, !s.live.history_playing.is_empty())
+    let state = flow_state(t)
+    let color = if chosen { LIME } else { INK }
+    let bg = if chosen { ACTIVE } else if mix_master(t) { RAISED } else if i % 2 == 0 { PLANE } else { PANEL }
+    v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, bg) }) { mut v =>
+        v.row("choose", ui.Box { h: .Fill, align: .Center, gap: 5.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+            v.on_click(.Strip(i))
+            v.rect("tint", ui.Box { w: .Fixed(3.0), h: .Fixed(19.0), style: surface(mut v, if chosen { ACCENT } else { family(i) }) })
+            label(mut v, "number", two(i + 1), 12.0, DIM, ui.FACE_MONO)
+            mix_label(mut v, "name", t.id, color)
+            mix_label(mut v, "destination", if mix_master(t) { "› Output" } else { "› ${t.output}" }, BLUE)
+            if width >= 1000.0 {
+                let taps = if t.sends.is_empty() && t.sidechains.is_empty() { "" } else { "${t.sends.len()} sends    ${t.sidechains.len()} keys" }
+                v.row("branches", ui.Box { w: .Fixed(138.0), align: .Center }) { mut v => mix_label(mut v, "taps", taps, DIM) }
+            }
+            v.row("cost", ui.Box { w: .Fixed(118.0), align: .Center }) { mut v =>
+                mix_label(mut v, "time", flow_cost(cost), if cost.live { MINT } else { DIM })
+            }
+            v.row("state", ui.Box { w: .Fixed(110.0), align: .Center }) { mut v =>
+                mix_label(mut v, "summary", state, if t.frozen || !t.captured.is_empty() { BLUE } else { DIM })
+            }
+        }
+        tl_button(mut v, "chain", "Chain", 56.0, 26.0, false, .Console(.Chain(i)))
+        if t.captured.is_empty() {
+            tl_button(mut v, "mute", "M", 28.0, 26.0, t.mute, .Switch { strip: i, solo: false })
+            tl_button(mut v, "solo", "S", 28.0, 26.0, t.solo, .Switch { strip: i, solo: true })
+        }
+        let cut = mix_freeze_target(s.live.strips, i)
+        if !mix_master(t) && (s.live.strips[cut].frozen || s.live.strips[cut].freeze_reason.is_empty()) {
+            tl_button(mut v, "freeze", if s.live.strips[cut].frozen { "Unfreeze" } else { "Freeze" }, 76.0, 26.0, false, .Freeze { strip: cut, redo: false })
+        } else { v.rect("spacer", ui.Box { w: .Fixed(76.0), h: .Fixed(1.0) }) }
+    }
+}
+
+priv fn flow_devices(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, page: u64, body: f32) {
+    v.row("ranking", ui.Box { h: .Fixed(MIX_TOOLS), pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, align: .Center }) { mut v =>
+        mix_label(mut v, "order", "Highest processing time first    /    Live where measured, otherwise offline", DIM)
+        if !rows.is_empty() { mix_pager(mut v, pos, rows.len(), page) }
+    }
+    let first = mix_first(pos, rows.len(), page)
+    v.col("ranked", ui.Box { h: .Fixed(body) }) { mut v =>
+        if rows.is_empty() { label(mut v, "empty", "No processors in the signal path", 14.0, DIM, ui.FACE_MEDIUM) }
+        for j in first..std.num.min(rows.len(), first + page) {
+            let row = rows[j]
+            let d = s.live.devices[row.index]
+            let t = s.live.strips[d.strip]
+            let selected = j == pos
+            let color = if selected { LIME } else { INK }
+            v.row_ix(row.index, ui.Box { h: .Fixed(36.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0),
+                    style: surface(mut v, if selected { ACTIVE } else if j % 2 == 0 { PLANE } else { PANEL }) }) { mut v =>
+                v.row("pick", ui.Box { h: .Fill, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+                    v.on_click(.Console(.Focus(row.index)))
+                    v.rect("strip", ui.Box { w: .Fixed(3.0), h: .Fixed(19.0), style: surface(mut v, if selected { ACCENT } else { family(d.strip) }) })
+                    label(mut v, "rank", two(j + 1), 12.0, DIM, ui.FACE_MONO)
+                    v.row("cost", ui.Box { w: .Fixed(122.0), align: .Center }) { mut v =>
+                        mix_label(mut v, "time", flow_cost(row.cost), if row.cost.live { MINT } else { DIM })
+                    }
+                    mix_label(mut v, "path", d.path, color)
+                    mix_label(mut v, "name", d.id, if selected { INK } else { DIM })
+                    if row.replay { label(mut v, "replay", "Needs replay", 12.0, ROSE, ui.FACE_SEMIBOLD) }
+                    if t.frozen || !t.captured.is_empty() { label(mut v, "frozen", "Frozen", 12.0, BLUE, ui.FACE_MEDIUM) }
+                }
+                tl_button(mut v, "inspect", "Inspect", 67.0, 26.0, false, .Device(row.index))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FlowGrid {
+    h: f32, card: f32, gap: f32, pitch: f32, page: u64
+}
+
+priv fn flow_count(stage: FlowStage, grid: FlowGrid) -> u64 {
+    std.num.min(grid.page, stage.members.len() - stage.first)
+}
+
+priv fn flow_top(stage: FlowStage, grid: FlowGrid) -> f32 {
+    26.0 + (grid.h - 44.0 - flow_count(stage, grid).to_f32() * grid.pitch) * 0.5
+}
+
+@derive(Copy)
+priv struct FlowCable {
+    x: f32, y: f32, end: f32, tip: f32, kind: FlowKind, bypass: bool, hot: bool
+}
+
+priv fn flow_cables(graph: FlowMap, grid: FlowGrid, focus: u64, links: [FlowLink], at: u64) -> Vec<FlowCable> {
+    let wires: Vec<FlowCable> = []
+    let bright: Vec<FlowCable> = []
+    for col in 0..graph.columns.len() {
+        let stage = graph.stages[graph.columns[col]]
+        let n = flow_count(stage, grid)
+        for j in 0..n {
+            let i = stage.members[stage.first + j]
+            let src = graph.vertices[i]
+            for edge in src.next {
+                let dst = graph.vertices[edge.to]
+                let bank = graph.stages[dst.stage]
+                if !bank.visible || dst.row < bank.first || dst.row >= bank.first + grid.page { continue }
+                let .Some(next) = graph.columns.find_index({ k => k == dst.stage }) else { continue }
+                let port = match edge.kind { .Main => 0.0f32, .Send => -8.0f32, .Key => 8.0f32 }
+                let fan = ((j.to_f32() + 0.5) / n.to_f32() - 0.5) * std.f32.min(26.0, grid.pitch * 0.35)
+                let selected = !links.is_empty() && links[at].kind == edge.kind &&
+                    (if links[at].input { i == links[at].strip && edge.to == focus } else { i == focus && edge.to == links[at].strip })
+                let hot = selected || (src.path && edge.kind == .Main)
+                let cable = FlowCable {
+                    x: col.to_f32() * (grid.card + grid.gap) + grid.card
+                    y: flow_top(stage, grid) + (j.to_f32() + 0.5) * grid.pitch + port
+                    end: next.to_f32() * (grid.card + grid.gap)
+                    tip: flow_top(bank, grid) + ((dst.row - bank.first).to_f32() + 0.5) * grid.pitch + port + fan
+                    kind: edge.kind, bypass: next > col + 1, hot
+                }
+                if hot { bright.push(cable) } else { wires.push(cable) }
+            }
+        }
+    }
+    wires.append_copy(bright)
+    wires
+}
+
+priv fn flow_wire(mut g: ui.canvas.Ctx, c: FlowCable, grid: FlowGrid) {
+    let color = if c.hot && c.kind == .Main { ACCENT } else { flow_color(c.kind) }
+    let weight = if c.hot { 2.6f32 } else { 1.4f32 }
+    if c.bypass {
+        // A direct route around a bus never crosses another card.
+        let clearance = match c.kind { .Main => 6.0f32, .Send => 10.0f32, .Key => 14.0f32 }
+        let bottom = grid.h - clearance
+        let a = c.x + grid.gap * 0.32
+        let b = c.end - grid.gap * 0.32
+        line(mut g, c.x, c.y, a - 4.0, c.y, weight, color)
+        line(mut g, a - 4.0, c.y, a, c.y + 4.0, weight, color)
+        line(mut g, a, c.y + 4.0, a, bottom - 4.0, weight, color)
+        line(mut g, a, bottom - 4.0, a + 4.0, bottom, weight, color)
+        line(mut g, a + 4.0, bottom, b - 4.0, bottom, weight, color)
+        line(mut g, b - 4.0, bottom, b, bottom - 4.0, weight, color)
+        line(mut g, b, bottom - 4.0, b, c.tip + 4.0, weight, color)
+        line(mut g, b, c.tip + 4.0, b + 4.0, c.tip, weight, color)
+        line(mut g, b + 4.0, c.tip, c.end, c.tip, weight, color)
+    } else {
+        let x = c.x
+        let y = c.y
+        for k in 1..13u64 {
+            let t = k.to_f32() / 12.0
+            let right = c.x + grid.gap * t
+            let down = c.y + (c.tip - c.y) * t * t * (3.0 - 2.0 * t)
+            line(mut g, x, y, right, down, weight, color)
+            x = right
+            y = down
+        }
+    }
+    line(mut g, c.end - 6.0, c.tip - 3.5, c.end, c.tip, weight, color)
+    line(mut g, c.end - 6.0, c.tip + 3.5, c.end, c.tip, weight, color)
+}
+
+priv fn flow_card(mut v: ui.View<Msg>, s: Studio, i: u64, path: bool, target: u64, grid: FlowGrid) {
+    let t = s.live.strips[i]
+    let chosen = i == s.strip
+    let master = mix_master(t)
+    let edge = if chosen || i == target { ACCENT } else if path { BLUE } else if master { MINT } else { EDGE }
+    let tint = if master { MINT } else if t.kind == "bus" { ACCENT } else { family(i) }
+    let h = grid.pitch - std.f32.min(10.0, grid.pitch * 0.1)
+    let style = v.style(ui.Style { bg: .Some(rgb(if chosen { ACTIVE } else { PLANE })),
+        border: .Some(rgb(edge)), border_w: if chosen { 1.5 } else { 1.0 }, radius: 5.0,
+        hover_bg: .Some(rgb(RAISED)), clip_children: true })
+    v.row_ix(i, ui.Box { h: .Fixed(h), gap: 7.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
+        v.rect("track", ui.Box { w: .Fixed(3.0), h: .Fixed(std.f32.min(29.0, h - 10.0)), style: surface(mut v, tint) })
+        v.col("node", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            if !chosen { v.on_click(.Console(.Follow(i))) }
+            mix_text(mut v, "title", if master { "Master" } else { t.id.clone() }, 13.5, if chosen { LIME } else { INK }, ui.FACE_SEMIBOLD)
+            let route = if master { "Output" } else if t.output.is_empty() { t.kind.clone() } else { "› ${t.output}" }
+            mix_text(mut v, "route", "$route   ·   ${db(t.db)}", 11.5, DIM, ui.FACE_MEDIUM)
+            if h >= 56.0 {
+                let cost = mix_strip_cost(t, s.live.devices, !s.live.history_playing.is_empty())
+                let key = if t.sidechains.is_empty() { "" } else if t.sidechains.len() == 1 { "   ·   1 key" } else { "   ·   ${t.sidechains.len()} keys" }
+                let timing = if cost.ns > 0 { "   ·   ${flow_cost(cost)}" } else { "" }
+                mix_text(mut v, "state", "${flow_state(t)}$key$timing", 11.5, if t.mute { ROSE } else if t.solo || !t.sidechains.is_empty() { MINT } else { DIM }, ui.FACE_MEDIUM)
+            }
+        }
+        tl_button(mut v, "chain", "Chain", 50.0, 24.0, false, .Console(.Chain(i)))
+    }
+}
+
+priv fn flow_stage(mut v: ui.View<Msg>, s: Studio, graph: FlowMap, grid: FlowGrid, k: u64, target: u64) {
+    let stage = graph.stages[k]
+    let count = flow_count(stage, grid)
+    let t = s.live.strips[stage.members[stage.first]]
+    let mixed = stage.members.any { i => s.live.strips[i].kind != t.kind }
+    let role = if mixed { "Routes" } else if mix_master(t) { "Output" } else if t.kind == "bus" { "Buses" } else if t.kind == "pad" { "Pads" } else { "Tracks" }
+    let name = if graph.columns.len() < graph.stages.len() { "${k + 1}  /  $role" } else { role.clone() }
+    let gap = std.f32.min(10.0, grid.pitch * 0.1)
+    v.col_ix(k, ui.Box { w: .Fixed(grid.card), h: .Fill }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+            caption(mut v, "role", name)
+            v.space()
+            if count < stage.members.len() {
+                caption(mut v, "range", "${stage.first + 1}–${stage.first + count} / ${stage.members.len()}")
+            }
+        }
+        v.col("nodes", ui.Box { h: .Fill, gap, pad: ui.Insets { top: flow_top(stage, grid) - 26.0 + gap * 0.5 } }) { mut v =>
+            for j in stage.first..stage.first + count {
+                let i = stage.members[j]
+                flow_card(mut v, s, i, graph.vertices[i].path, target, grid)
+            }
+        }
+    }
+}
+
+priv fn flow_graph(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32, page: u64) {
+    let strips = s.live.strips
+    let t = strips[s.strip]
+    let links = flow_links(strips, s.strip)
+    let at = std.num.min(s.console.edge, links.len().saturating_sub(1))
+    let target = if links.is_empty() { s.strip } else { links[at].strip }
+    v.row("drill", ui.Box { h: .Fixed(MIX_TOOLS), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        tl_button(mut v, "back", if s.console.trail.is_empty() { "‹ List" } else { "‹ Back" }, 62.0, 26.0, false, .Console(.Back))
+        if !mix_master(t) {
+            if (strips.find_index { item => mix_master(item) }) is .Some(i) {
+                tl_button(mut v, "root", "Master", 65.0, 26.0, false, .Console(.Follow(i)))
+            }
+        }
+        for kind in [FlowKind.Main, FlowKind.Send, FlowKind.Key] {
+            let name = match kind { .Main => "Main", .Send => "Send", .Key => "Key" }
+            v.rect("line-$name", ui.Box { w: .Fixed(12.0), h: .Fixed(2.0), style: surface(mut v, flow_color(kind)) })
+            label(mut v, name, name, 11.5, DIM, ui.FACE_MEDIUM)
+        }
+        if links.is_empty() { mix_label(mut v, "hint", "No connected strips", DIM) }
+        else {
+            v.key(.Enter, ui.Mods {}, .Console(.Follow(target)))
+            v.key(.Right, ui.Mods {}, .Console(.Follow(target)))
+            let role = match links[at].kind { .Main => "Main", .Send => "Send", .Key => "Sidechain" }
+            let dir = if links[at].input { "from" } else { "to" }
+            let hint = if width >= 1060.0 { "   ·   Enter to follow" } else { "" }
+            mix_label(mut v, "hint", "$role $dir ${strips[target].id}$hint", BLUE)
+            tl_button(mut v, "go", "Follow", 59.0, 26.0, false, .Console(.Follow(target)))
+            mix_pager(mut v, at, links.len(), page)
+        }
+    }
+    let panel = if width >= 1200.0 { std.f32.min(390.0, width * 0.28) } else { 0.0f32 }
+    let gutter = if panel > 0.0 { 10.0f32 } else { 0.0f32 }
+    let w = width - 24.0 - panel - gutter
+    let capacity = std.num.max(3u64, ((w + 44.0) / 204.0).to_u64())
+    let graph = flow_map(strips, s.strip, target, page, capacity)
+    let rows = 1u64
+    for k in graph.columns { rows = std.num.max(rows, std.num.min(graph.stages[k].members.len(), page)) }
+    let gap = std.f32.min(std.f32.min(130.0, w * 0.105),
+        (w - 160.0 * graph.columns.len().to_f32()) / std.num.max(1u64, graph.columns.len() - 1).to_f32())
+    let card = (w + gap) / graph.columns.len().to_f32() - gap
+    let grid = FlowGrid { h: body, card, gap, pitch: std.f32.min(84.0, (body - 44.0) / rows.to_f32()), page }
+    let cables = flow_cables(graph, grid, s.strip, links, at)
+    v.row("graph", ui.Box { h: .Fixed(body), gap: gutter, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.stack("map", ui.Box.fixed(w, body)) { mut v =>
+            let start = 0u64
+            while start < cables.len() {
+                let end = std.num.min(cables.len(), start + ui.canvas.CTX_STROKES / 14)
+                v.canvas_static("routes-$start", ui.Size { w, h: body }) { mut g =>
+                    for j in start..end { flow_wire(mut g, cables[j], grid) }
+                }
+                start = end
+            }
+            v.row("stages", ui.Box { h: .Fill, gap }) { mut v =>
+                for k in graph.columns { flow_stage(mut v, s, graph, grid, k, target) }
+            }
+        }
+        if panel > 0.0 { mix_selected(mut v, s, panel, body) }
+    }
+}

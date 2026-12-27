@@ -1,0 +1,137 @@
+namespace session
+
+// One replaceable slot per entry/strip. Both the expected identity and a
+// checksum of identity + stereo payload travel with the file, so renaming a
+// different cut into this slot cannot attach the wrong audio on reopen.
+priv const FREEZE_LIMIT: u64 = 2147483648
+priv const FREEZE_HEADER: u64 = 64
+priv const FREEZE_OVERHEAD: u64 = 128
+priv const FREEZE_BLOCK: u64 = 65536
+
+priv struct FreezeAudio { digest: str, pcm: Vec<f32> }
+
+priv fn freeze_invalid(path: str) -> std.sys.IoError {
+    std.sys.IoError { path: path.clone(), kind: .Invalid }
+}
+
+priv fn freeze_anchor(dir: std.os.Fd) -> str { "/proc/self/fd/${dir.borrow().raw_fd()}/." }
+
+// The project root is already canonical. Pin it and the private subdirectory
+// separately: neither a symlink nor replacing the directory during a render
+// should redirect a cache write. Readers only see complete renamed slots.
+priv fn freeze_folder(root: str, create: bool) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move project)
+    let path = "${freeze_anchor(project)}/.bmz-freeze"
+    if create {
+        try { std.sys.Fs.create_dir_mode(path, 448u32)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => {},
+            _ => ?
+        }
+    }
+    let dir = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    let info = std.sys.Fs.stat_fd(dir)?
+    if info.kind != .Dir || info.mode & 63u16 != 0 { fail freeze_invalid(path) }
+    move dir
+}
+
+priv fn freeze_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        _ => ?
+    }
+    if !cache_private(info) { fail freeze_invalid(path) }
+    info.len
+}
+
+// Account for every other project slot, including cuts belonging to a
+// different score in the same directory. Never evict another active strip.
+priv fn freeze_space(dir: std.os.Fd, slot: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = freeze_anchor(dir)
+    let left = FREEZE_LIMIT - FREEZE_OVERHEAD
+    for entry in std.sys.Fs.list(root)? {
+        let size = freeze_size("$root/${entry.name}")?
+        if entry.name != slot { left = left.saturating_sub(size) }
+    }
+    left / 4
+}
+
+priv fn freeze_remove(dir: std.os.Fd, slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${freeze_anchor(dir)}/$slot"
+    let _ = freeze_size(path)?
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?
+    }
+    std.sys.Fs.sync(dir, .Stable)?
+}
+
+priv fn freeze_store(dir: std.os.Fd, slot: str, key: str, pcm: [f32]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = freeze_anchor(dir)
+    let (pid, seed) = std.sys.Fs.temp_seed(slot)
+    let tmp = "$base/.cut-$pid-$seed"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+    errdefer { try { std.sys.Fs.remove(tmp)? } catch { _ => {} } }
+    let hash = std.hash.Blake3.new()
+    let checksum = ""
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, key)?
+        hash.update(key)
+        let buffer = std.bytes.Bytes.with_capacity(FREEZE_BLOCK)
+        let at = 0u64
+        while at < pcm.len() {
+            let end = std.num.min(pcm.len(), at + FREEZE_BLOCK / 4)
+            buffer.clear()
+            for sample in pcm[at..end] { buffer.push_u32_le(sample.to_bits()) }
+            hash.update(buffer)
+            std.sys.Fs.write_all(fd, buffer)?
+            at = end
+        }
+        checksum = std.enc.hex_32(hash.finish())
+        std.sys.Fs.write_all(fd, checksum)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(tmp, "$base/$slot")?
+    std.sys.Fs.sync(dir, .Stable)?
+    checksum
+}
+
+priv fn freeze_read(dir: std.os.Fd, slot: str, key: str, left: u64) -> Option<FreezeAudio>
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${freeze_anchor(dir)}/$slot"
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !cache_private(info) || info.len <= FREEZE_OVERHEAD || info.len > left || info.len % 8 != 0 {
+        fail freeze_invalid(path)
+    }
+    let header = std.sys.Fs.read_exact_at(fd, 0, FREEZE_HEADER)?
+    if !std.bytes.eq(header, key) { fail freeze_invalid(path) }
+    let hash = std.hash.Blake3.new()
+    hash.update(header)
+    let pcm = Vec.with_capacity<f32>((info.len - FREEZE_OVERHEAD) / 4)
+    let buffer = std.bytes.Bytes.with_capacity(FREEZE_BLOCK)
+    let at = FREEZE_HEADER
+    let end = info.len - FREEZE_HEADER
+    while at < end {
+        buffer.clear()
+        let n = std.num.min(end - at, FREEZE_BLOCK)
+        if std.sys.Fs.read_at(fd, at, n, mut buffer)? != n { fail freeze_invalid(path) }
+        hash.update(buffer)
+        for i in 0..n / 4 {
+            let sample = std.f32.from_bits(std.bytes.load_u32_le(buffer, i * 4))
+            if !sample.is_finite() { fail freeze_invalid(path) }
+            pcm.push(sample)
+        }
+        at += n
+    }
+    let checksum = std.enc.hex_32(hash.finish())
+    let trailer = std.sys.Fs.read_exact_at(fd, end, FREEZE_HEADER)?
+    if !std.bytes.eq(trailer, checksum) { fail freeze_invalid(path) }
+    .Some(FreezeAudio { digest: move checksum, pcm: move pcm })
+}

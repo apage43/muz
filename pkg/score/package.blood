@@ -1,0 +1,15 @@
+Package {
+    name: "score"
+    caps: []
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "device" }
+        Dep { name: "roll" }
+        Dep { name: "syntax" }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "muse", allow_ffi: true }
+        Dep { name: "notate" }
+        Dep { name: "perform", allow_ffi: true }
+        Dep { name: "wire", allow_ffi: true }
+    ]
+}

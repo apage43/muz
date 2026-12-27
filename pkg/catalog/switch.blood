@@ -1,0 +1,105 @@
+namespace catalog
+
+priv fn position(index: Index, path: str) -> Option<u64> {
+    for i in 0..index.nodes.len() {
+        if index.nodes[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reveal(mut lib: Library, i: u64) {
+    if lib.query != "" {
+        if !lib.visible.contains(i) {
+            lib.query = ""
+            lib.filtered_folds.clear()
+            apply_expansions(mut lib)
+        }
+    }
+    let parent = lib.index.nodes[i].parent
+    while parent != std.u64.MAX {
+        lib.expansions.insert(lib.index.nodes[parent].path.clone(), true)
+        lib.index.nodes[parent].expanded = true
+        parent = lib.index.nodes[parent].parent
+    }
+    let path = lib.index.nodes[i].path.clone()
+    rebuild(mut lib, path)
+}
+
+/// Leave the working graph, history and per-target state untouched until the
+/// caller receives an install action from finish. Each request supersedes all
+/// older requests, even on retrying the very same path.
+pub fn begin(mut lib: Library, path: str) -> u64 {
+    lib.generation = lib.generation + 1
+    lib.pending = path.clone()
+    lib.moved = false
+    lib.generation
+}
+
+pub fn cancel(mut lib: Library) {
+    lib.pending = ""
+}
+
+priv fn same_bars(a: [u64], b: [u64]) -> bool {
+    if a.len() < 2 || a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] || (i > 0 && a[i] <= a[i - 1]) { return false }
+    }
+    true
+}
+
+/// The form signature identifies pickup, ordered section occurrences and their
+/// bar counts; the edges include the exclusive end. Tempo is intentionally not
+/// part of compatibility. A project/revision relationship is required as well.
+/// "preserve" transfers the current (not request-time) playhead, loop, mix,
+/// selection and camera. "reset" pauses and returns to bar one. Neither stale
+/// nor failed results authorize the caller to replace a graph.
+pub fn decision(lib: Library, ticket: u64, error: str, bar_edges: [u64], form: str) -> str {
+    if ticket != lib.generation || lib.pending.is_empty() { return "stale" }
+    if !error.is_empty() { return "failed" }
+    if form != lib.form || !same_bars(lib.edges, bar_edges) { return "reset" }
+    if lib.active == lib.pending { return "preserve" }
+    if position(lib.index, lib.pending) is .Some(i) {
+        let n = lib.index.nodes[i]
+        if (!n.project.is_empty() && n.project == lib.project) || (!n.spine.is_empty() && n.spine == lib.spine) {
+            return "preserve"
+        }
+    }
+    "reset"
+}
+
+// Commit history only after the caller has prepared and installed the graph.
+pub fn finish_form(mut lib: Library, ticket: u64, error: str, bar_edges: [u64], form: str) -> str {
+    let verdict = decision(lib, ticket, error, bar_edges, form)
+    if verdict == "stale" { return verdict }
+    let path = std.mem.take(mut lib.pending)
+    if error != "" {
+        lib.failures.insert(move path, error.clone())
+        return "failed"
+    }
+    let _ = lib.failures.remove(path)
+    let project = ""
+    let spine = ""
+    if position(lib.index, path) is .Some(i) {
+        project = lib.index.nodes[i].project.clone()
+        spine = lib.index.nodes[i].spine.clone()
+        if !lib.moved { reveal(mut lib, i) }
+    }
+    if !lib.moved { lib.focused = false }
+    if lib.active != path {
+        if lib.active != "" {
+            lib.previous = std.mem.take(mut lib.active)
+            lib.saved.insert(lib.previous.clone(), std.mem.replace(mut lib.local, Local {}))
+        }
+        lib.active = path
+        lib.local = lib.saved.remove(lib.active) ?? Local {}
+    }
+    lib.project = project
+    lib.spine = spine
+    lib.form = form.clone()
+    lib.edges = std.slice.to_vec(bar_edges)
+    verdict
+}
+
+pub fn finish(mut lib: Library, ticket: u64, error: str, bar_edges: [u64]) -> str {
+    finish_form(mut lib, ticket, error, bar_edges, "")
+}

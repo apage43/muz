@@ -1,0 +1,69 @@
+namespace desk
+
+priv fn press(mut scene: ui.Scene<Nav>, mut c: Camera, key: ui.KeyIn) {
+    scene.input_with(mut c, .Key { key }, dense_draw, navigate)
+}
+
+priv fn paint(mut scene: ui.Scene<Nav>, c: Camera) {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(c, mut shell, ui.OutlineText {}, dense_draw)
+}
+
+priv fn event_rect(scene: ui.Scene<Nav>, track: u64) -> ui.Rect {
+    let key = ui.key("desk").child("body").child("lanes").index(track).child("events")
+    let .Some(r) = scene.rect_of(key) else { return ui.Rect.zero() }
+    r
+}
+
+test "dense frame routes keyboard, resize and last painted note without geometry loss" {
+    let scene = ui.Scene.open<Nav>(512, 1440.0, 900.0)
+    let c = Camera {}
+    paint(mut scene, c)
+    let old = event_rect(scene, 0)
+    assert old.w == lane_width(1440.0)
+    assert old.y == STRIP
+    assert old.h == LANE
+    assert rows(900.0) * (c.span / TICK) > 256
+    assert geometry_ok(scene)
+    press(mut scene, mut c, .Char('-'))
+    paint(mut scene, c)
+    assert c.span == 128 * TICK
+    press(mut scene, mut c, .Char(']'))
+    paint(mut scene, c)
+    assert c.left > 0
+    press(mut scene, mut c, .Char('='))
+    paint(mut scene, c)
+    assert c.span == 64 * TICK
+    for _ in 0..3u64 { press(mut scene, mut c, .PageDown); paint(mut scene, c) }
+    assert c.track == LANES - 1
+    press(mut scene, mut c, .End)
+    paint(mut scene, c)
+    assert c.event == STEPS - 1
+    assert c.left + c.span == DURATION
+    scene.input_with(mut c, .Resize { width: 800.0, height: 560.0 }, dense_draw, navigate)
+    paint(mut scene, c)
+    let r = event_rect(scene, LANES - 1)
+    assert r.x == LABEL
+    assert r.x + r.w == 800.0
+    assert r.y + r.h <= 560.0 - FOOT
+    assert geometry_ok(scene)
+    press(mut scene, mut c, .Left)
+    paint(mut scene, c)
+    assert c.event == STEPS - 2
+    let note = dense_mark(c.track, STEPS - 1)
+    let y = r.y + note_y(note, r.h)
+    scene.input_with(mut c, .Down { x: 799.5, y }, dense_draw, navigate)
+    scene.input_with(mut c, .Up { x: 799.5, y }, dense_draw, navigate)
+    assert c.event == STEPS - 1
+}
+
+test "half-open clipped notes do not capture gaps or adjacent lanes" {
+    let c = Camera { left: 100, span: 200 }
+    let mark = Mark { start: 90, end: 200, key: 60 }
+    assert visible(c, mark)
+    assert hit(c, 400.0, LANE, mark, 0.0, LANE / 2.0)
+    assert !hit(c, 400.0, LANE, mark, 200.0, LANE / 2.0)
+    assert !hit(c, 400.0, LANE, mark, 100.0, LANE)
+    assert !visible(c, Mark { end: 100, ..mark })
+    assert !visible(c, Mark { start: 300, end: 310, ..mark })
+}

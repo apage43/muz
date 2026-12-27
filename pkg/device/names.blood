@@ -1,0 +1,126 @@
+namespace device
+
+priv fn issue(site: roll.Site, code: str, move message: str) -> roll.Error {
+    roll.Error { code: code.clone(), message, site }
+}
+
+pub fn index(id: str) -> Option<u64> {
+    for i in 0..CATALOGUE.len() {
+        if CATALOGUE[i].id == id || CATALOGUE[i].aliases.contains(id) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn known(id: str) -> bool { index(id).is_some() }
+
+pub fn canonical(id: str) -> str {
+    if index(id) is .Some(i) { return CATALOGUE[i].id.clone() }
+    id.clone()
+}
+
+priv fn require(id: str, site: roll.Site) -> u64 fails { roll.Error } {
+    if index(id) is .Some(i) { return i }
+    fail issue(site, "E0340", "Unknown built-in device `$id`.")
+}
+
+pub fn instrument(id: str) -> bool {
+    if index(id) is .Some(i) { return CATALOGUE[i].category is "Instrument" | "VocalSynth" }
+    false
+}
+
+pub fn require_role(id: str, as_instrument: bool, site: roll.Site) fails { roll.Error } {
+    let i = require(id, site)?
+    let source = CATALOGUE[i].category is "Instrument" | "VocalSynth"
+    if source != as_instrument {
+        let wanted = if as_instrument { "an instrument" } else { "an effect" }
+        fail issue(site, "E0351", "Expected $wanted, got `${CATALOGUE[i].id}` (${CATALOGUE[i].category}).")
+    }
+}
+
+pub fn short_name(id: str) -> str {
+    let name = canonical(id)
+    if name.starts_with("fx.") { return name[3..name.len()].clone() }
+    if name.starts_with("synth.") { return name[6..name.len()].clone() }
+    if name.starts_with("sampler.") { return name[8..name.len()].clone() }
+    name
+}
+
+/// Names belong to one owner. Same-named devices may coexist until targeted.
+pub fn resolve_name(names: [str], name: str, site: roll.Site) -> u64 fails { roll.Error } {
+    let hit = names.len()
+    for i in 0..names.len() {
+        if names[i] != name { continue }
+        if hit != names.len() {
+            fail issue(site, "E0305", "Several devices are named `$name`. Give each a unique .id(\"...\").")
+        }
+        hit = i
+    }
+    if hit == names.len() { fail issue(site, "E0305", "No device named `$name` on this target.") }
+    hit
+}
+
+priv fn slot(d: Spec, name: str) -> Option<u64> {
+    for p in d.params { if p.id == name { return .Some(p.index) } }
+    .None
+}
+
+/// Exact IDs take precedence, e.g. transient.attack, stutter.rate and woodwind.cutoff.
+priv fn find_slot(d: Spec, name: str) -> Option<u64> {
+    if slot(d, name) is .Some(i) { return .Some(i) }
+    let alias = match name {
+        "gain" if d.id == "fx.amp_crunch" => "drive",
+        "level" if d.id == "fx.amp_crunch" => "output_db",
+        "gain" | "level" => "gain_db",
+        "cutoff" | "freq" => if d.id is "fx.eq" | "fx.allpass" | "fx.dynamic_eq" { "frequency_hz" } else { "cutoff_hz" },
+        "q" | "res" => if slot(d, "q").is_some() { "q" } else { "resonance" },
+        "thresh" | "threshold" => "threshold_db",
+        "up_threshold_db" | "up_thresh" => "upward_threshold_db",
+        "up_ratio" => "upward_ratio",
+        "ceiling" => "ceiling_db",
+        "makeup" => "makeup_db",
+        "knee" => "knee_db",
+        "attack" => if slot(d, "attack_ms").is_some() { "attack_ms" } else { "attack_s" },
+        "decay" | "decay_s" if d.id == "fx.reverb" => "feedback",
+        "damping_hz" if d.id == "fx.reverb" => "damping",
+        "decay" => "decay_s",
+        "release_ms" if d.id == "sampler.zones" => "release_s",
+        "release" => if slot(d, "release_ms").is_some() { "release_ms" } else { "release_s" },
+        "predelay_ms" | "predelay" | "pre_delay" => "pre_delay_ms",
+        "time" => "time_s",
+        "slice" => "slice_s",
+        "lookahead" => "lookahead_ms",
+        "hold" => "hold_ms",
+        "range" => "range_db",
+        "tone" => "tone_hz",
+        "bias" if d.id == "fx.drive" => "asymmetry",
+        "drive_db" if d.id is "fx.drive" | "fx.morph_filter" => "drive",
+        "attack_db" if d.id == "fx.transient" => "attack",
+        "sustain_db" if d.id == "fx.transient" => "sustain",
+        "output" => "output_db",
+        "rate" => "rate_hz",
+        "depth" => "depth_ms",
+        "delay" => "delay_ms",
+        "window" => "window_ms",
+        "grain" => "grain_ms",
+        "pitch" => "pitch_st",
+        "speed" => "speed_hz",
+        _ => return .None,
+    }
+    slot(d, alias)
+}
+
+pub fn param(id: str, name: str) -> Option<Param> {
+    let .Some(i) = index(id) else { return .None }
+    let .Some(j) = find_slot(CATALOGUE[i], name) else { return .None }
+    .Some(CATALOGUE[i].params[j].clone())
+}
+
+priv fn position(d: Spec, at: u64, unit: str) -> u64 {
+    if at == 0 && unit == "Hz" && (d.id is "synth.studio" | "sampler.clean_strat") { return 1 }
+    at
+}
+
+pub fn positional(id: str, index: u64, unit: str) -> Option<Param> {
+    let .Some(i) = device.index(id) else { return .None }
+    CATALOGUE[i].params.get_cloned(position(CATALOGUE[i], index, unit))
+}

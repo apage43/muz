@@ -1,0 +1,154 @@
+namespace session
+
+// The slot identifies the graph. Its sealed event table identifies the
+// performance at *each* boundary, without making a later note (or a source
+// location) a dependency of every earlier sample. Rows are in renderer order
+// per track, not globally sorted; filtering preserves equal-time order.
+priv const EVENT_BYTES: u64 = 40
+priv const EVENT_LIMIT: u64 = 16777216
+
+priv struct CacheShape {
+    graph: str = ""
+    realization: str = ""
+    events: std.bytes.Bytes = std.bytes.Bytes.new()
+    active: Vec<bool> = []
+    opaque: bool = false
+    covered: bool = true
+    fallback: bool = false
+    last: u64 = 0
+}
+
+priv fn cache_call(mut hash: std.hash.Blake3, v: muse.Value) {
+    cache_field(mut hash, v.kind)
+    cache_field(mut hash, v.text)
+    cache_field(mut hash, v.dim)
+    hash.update("${v.n.to_bits()}:${v.id}:${v.items.len()}:")
+    cache_field(mut hash, std.json.encode(v.keys))
+    for item in v.items { cache_call(mut hash, item) }
+}
+
+priv fn cache_clock(mut hash: std.hash.Blake3, p: Project, opts: sound.Options) {
+    let clock = p.music.env.clock
+    hash.update("bmz/signal/3:${opts.rate}:${opts.block}:${opts.interpreted}:${opts.pre}:")
+    cache_field(mut hash, p.engine)
+    hash.update("${clock.end}:${clock.tail.to_bits()}:${clock.tail_explicit}:${clock.pickup}:")
+    if opts.tail is .Some(tail) { hash.update("tail:${tail.to_bits()}:") }
+    for t in clock.tempo {
+        let tempo = t
+        tempo.site = roll.Site {}
+        cache_field(mut hash, std.json.encode(tempo))
+    }
+    for b in clock.bars { hash.update("bar:${b.start}:${b.end}:${b.num}:${b.den}:${b.number}:") }
+    cache_field(mut hash, std.json.encode(opts.only))
+    cache_field(mut hash, std.json.encode(opts.outputs))
+}
+
+priv fn event_signature(mut shape: CacheShape, mut performed: std.crypto.Sha256, frame: u64, id: str, value: str) {
+    let hash = std.hash.Blake3.new()
+    cache_field(mut hash, id)
+    cache_field(mut hash, value)
+    let row = hash.finish()
+    performed.update(row)
+    if shape.events.len() <= EVENT_LIMIT {
+        shape.events.push_u64_le(frame)
+        shape.events.push_bytes(row)
+    }
+}
+
+priv fn cache_plan(mut shape: CacheShape, mut performed: std.crypto.Sha256, plan: perform.Plan, id: str, rate: u64) {
+    event_signature(mut shape, mut performed, 0, id, std.json.encode(plan.player))
+    // Physical preparation and syllable grouping can consult neighbouring
+    // gestures. Commit that preparation at zero, rather than claiming causal
+    // replay for a performance with a changed bow allocation or phrase.
+    let global = !plan.strings.is_empty() || !plan.winds.is_empty() || !plan.syllables.is_empty()
+    if global {
+        event_signature(mut shape, mut performed, 0, id, std.json.encode(plan.strings))
+        event_signature(mut shape, mut performed, 0, id, std.json.encode(plan.winds))
+        for s in plan.syllables {
+            event_signature(mut shape, mut performed, 0, id, "${s.onset.to_bits()}:${s.release.to_bits()}:${std.json.encode(s.tones)}:${s.text}")
+        }
+    }
+    for t in plan.tones {
+        let at = (t.onset.max(0.0) * rate.to_f64()).round().to_u64()
+        shape.last = std.num.max(shape.last, (t.release.max(0.0) * rate.to_f64()).round().to_u64())
+        let value = "tone:${t.index}:${t.id}:${t.group}:${t.at}:${t.dur}:${t.onset.to_bits()}:${t.release.to_bits()}:${t.pitch.to_bits()}:${t.velocity.to_bits()}:${t.voice}:${t.legato}:${t.tie_from}:${t.glide_s.to_bits()}:${t.sustained}:${t.derived_from}:${t.strummed}:${t.vibrato_rate.to_bits()}:${t.vibrato_depth.to_bits()}:${t.vibrato_delay.to_bits()}:${t.articulation.len()}:${t.articulation}:${t.extra.len()}:${t.extra}:${t.lyric}"
+        event_signature(mut shape, mut performed, if global { 0u64 } else { at }, id, value)
+    }
+    for c in plan.controls {
+        let at = (c.at.max(0.0) * rate.to_f64()).round().to_u64()
+        let value = "control:${c.kind}:${c.at.to_bits()}:${c.number}:${c.value.to_bits()}:${c.duration.to_bits()}:${c.tone}:${c.voice}:${c.shape}:${c.lane}"
+        event_signature(mut shape, mut performed, if global { 0u64 } else { at }, id, value)
+    }
+}
+
+priv fn cache_inputs(mut hash: std.hash.Blake3, d: sound.Device) {
+    cache_field(mut hash, d.path)
+    cache_field(mut hash, d.id)
+    cache_field(mut hash, d.digest)
+    cache_field(mut hash, d.realization)
+    cache_field(mut hash, d.singing_key)
+    hash.update("${d.hosted}:${d.fallback}:${d.synced}:")
+    cache_field(mut hash, std.json.encode(d.values))
+    cache_field(mut hash, sound.cache_setup(d))
+    cache_call(mut hash, d.call)
+}
+
+priv fn cache_shape(p: Project, opts: sound.Options, move active: Vec<bool>) -> CacheShape {
+    let shape = CacheShape { active }
+    let graph = std.hash.Blake3.new()
+    cache_clock(mut graph, p, opts)
+    let performed = std.crypto.Sha256.new()
+    performed.update("bmz/performance/1")
+    for i in p.rig.order {
+        if !shape.active[i] { continue }
+        let r = p.rig.routes[i]
+        cache_field(mut graph, r.id)
+        let pre = opts.pre && opts.outputs.len() == 1 && r.id == opts.outputs[0]
+        graph.update("${r.note}:${r.choke}:")
+        if !pre { graph.update("${r.db.to_bits()}:${r.pan.to_bits()}:") }
+        if r.source != std.u64.MAX { cache_plan(mut shape, mut performed, score.playing(p.music, r.track, r.id), r.id, opts.rate) }
+        for k in r.devices {
+            let d = p.rig.devices[k]
+            cache_inputs(mut graph, d)
+            if d.hosted { shape.opaque = true }
+            if d.fallback { shape.fallback = true }
+            if d.unavailable.is_some() || (d.hosted && !d.authorized) ||
+                    ((d.hosted || !d.sung.is_empty()) && d.digest.is_empty()) { shape.covered = false }
+        }
+    }
+    for edge in p.music.routing.edges {
+        cache_field(mut graph, "${edge.kind}:${edge.tap}:${edge.db.to_bits()}:${edge.pre}:")
+        cache_field(mut graph, edge.from)
+        cache_field(mut graph, edge.to)
+        cache_field(mut graph, edge.stage)
+    }
+    for lane in p.music.routing.automation {
+        cache_field(mut graph, lane.name)
+        cache_field(mut graph, lane.shape)
+        cache_field(mut graph, std.json.encode(lane.points))
+    }
+    for m in p.music.routing.mutes {
+        cache_field(mut graph, m.target)
+        graph.update("${m.start}:${m.end}:${m.ramp}:${m.floor_db.to_bits()}:${m.silent}:")
+    }
+    shape.realization = std.enc.hex_32(performed.finish())
+    if shape.events.len() > EVENT_LIMIT {
+        // Large performances remain eligible for full-identity hits only.
+        shape.events.clear()
+        graph.update("whole:${shape.realization}")
+    }
+    shape.graph = std.enc.hex_32(graph.finish())
+    shape
+}
+
+priv fn cache_prefix(key: str, events: [u8], before: u64) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(key)
+    hash.update(":$before:")
+    let at = 0u64
+    while at < events.len() {
+        if std.bytes.load_u64_le(events, at) < before { hash.update(events[at..at + EVENT_BYTES]) }
+        at += EVENT_BYTES
+    }
+    std.enc.hex_32(hash.finish())
+}

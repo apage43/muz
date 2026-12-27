@@ -1,0 +1,223 @@
+namespace fx
+
+// Geometry is evaluated in double precision, then stored in sample-domain
+// f32 coefficients. The history and all mic paths use those rounded values.
+priv struct SpaceStage {
+    rate: f64
+    crossover: f32
+    ears: Vec<SpaceEar> = []
+    sub: RoomLine
+    net: SpaceNetwork
+    key: [f32; 5] = [std.f32.NAN; 5]
+    pan_x: f32 = -2.0
+    gain: DynamicsDb = DynamicsDb {}
+    direct: f32 = 0.0
+    tree_delay: f32 = 0.0
+    wide_delay: f32 = 0.0
+    tree_gain: f32 = 0.0
+    wide_gain: f32 = 0.0
+    tree_alpha: f32 = 0.0
+    wide_alpha: f32 = 0.0
+    early_alpha: f32 = 0.0
+    hall_audible: bool = false
+    tail_energy: f32 = 0.0
+    tail: u64 = 0
+}
+
+priv struct SpaceEar {
+    hi: RoomLine
+    split: [f32; 3] = [0.0; 3]
+    scatter: Vec<RoomLine> = []
+    spot_pan: f32 = 0.0
+    tree_pan: f32 = 0.0
+    tree_dir: f32 = 0.0
+    tree_diff: f32 = 0.0
+    wide: f32 = 0.0
+    early_lp1: f32 = 0.0
+    early_lp2: f32 = 0.0
+    image_delay: [f32; 8] = [0.0; 8]
+    image_gain: [f32; 8] = [0.0; 8]
+}
+
+priv const SPACE_EAR_DIFF: [f32; 12] = [163.0, 293.0, 227.0, 401.0, 191.0, 313.0, 191.0, 331.0, 257.0, 443.0, 223.0, 353.0]
+
+priv fn space_stage(rate: f32, p: [f64]) -> SpaceStage needs { dsp.Math } {
+    let wc = dsp.Math.tan64((std.f64.PI * 180.0 / rate.to_f64()).clamp(1e-5, 1.4))
+    let s = SpaceStage {
+        rate: rate.to_f64(), crossover: (wc / (1.0 + wc)).to_f32(), net: space_network(rate),
+        sub: room_line((0.075 * rate).ceil().to_u64() + 8),
+    }
+    for ch in 0..2 {
+        let ear = SpaceEar { hi: room_line(8192) }
+        for i in 0..6 {
+            let n = (SPACE_EAR_DIFF[6 * ch + i] * (rate / 48000.0)).round().max(8.0).to_u64()
+            ear.scatter.push(room_line(n))
+        }
+        s.ears.push(move ear)
+    }
+    space_stage_tail(mut s, p[7].to_f32(), p[8].to_f32().clamp(0.4, 6.0))
+    s
+}
+
+priv fn space_stage_tail(mut s: SpaceStage, hall: f32, rt60: f32) {
+    s.hall_audible = hall > 0.0001
+    let seconds = if s.hall_audible { 0.4 + 1.5 * 1.18 * rt60.to_f64() } else { 0.4f64 }
+    s.tail = (seconds * s.rate).ceil().to_u64()
+}
+
+priv fn space_distance(dx: f64, dy: f64, dz: f64) -> f64 { (dx * dx + dy * dy + dz * dz).sqrt().max(1.2) }
+
+priv fn space_image(mut ear: SpaceEar, i: u64, rate: f64, x: f64, y: f64, z: f64, strength: f64) needs { dsp.Math } {
+    let d = space_distance(x, y - 0.35, z - 3.2).max(2.0)
+    let time = (d - 1.2) / 343.0
+    let late = if time > 0.040 { dsp.Math.exp64(-(time - 0.040) / 0.018) } else { 1.0f64 }
+    ear.image_delay[i] = (time * rate).clamp(4.0, 8188.0).to_f32()
+    ear.image_gain[i] = (strength * dsp.Math.pow64(3.8 / d, 0.95) * late).to_f32()
+}
+
+priv fn space_geometry(mut s: SpaceStage, sx: f64, sy: f64, size: f64, damping: f64) needs { dsp.Math } {
+    let x = sx * 7.2 * size
+    let y = (2.1 + sy * 8.2) * size
+    let z = 1.25 + sy * 0.55
+    let tree = space_distance(x + 1.15, y - 0.25, z - 3.15) / 3.0 + space_distance(x, y - 1.35, z - 3.25) / 3.0 + space_distance(x - 1.15, y - 0.25, z - 3.15) / 3.0
+    let wide = space_distance(x + 4.65, y - 0.45, z - 3.35) * 0.5 + space_distance(x - 4.65, y - 0.45, z - 3.35) * 0.5
+    let direct_s = ((tree - 1.2) / 343.0).clamp(1.0 / s.rate, 0.065)
+    s.direct = (direct_s * s.rate).to_f32().clamp(1.0, (s.sub.cells.len() - 3).to_f32().min(8128.0))
+    s.tree_delay = (s.direct + (0.0038 * size * s.rate).to_f32()).clamp(2.0, 8188.0)
+    s.wide_delay = (s.direct + (0.0065 * size * s.rate).to_f32()).clamp(2.0, 8188.0)
+    s.tree_gain = dsp.Math.pow64(3.8 / tree, 0.72).clamp(0.28, 1.35).to_f32()
+    s.wide_gain = dsp.Math.pow64(3.8 / wide, 0.72).clamp(0.28, 1.35).to_f32()
+    s.tree_alpha = stage_alpha((17500.0 - 720.0 * tree - 2800.0 * damping).max(3800.0).min(0.44 * s.rate), s.rate)
+    s.wide_alpha = stage_alpha((15500.0 - 680.0 * wide - 3000.0 * damping).max(3200.0).min(0.44 * s.rate), s.rate)
+    s.early_alpha = stage_alpha((5200.0 - 3000.0 * damping).clamp(1600.0, 0.42 * s.rate), s.rate)
+    let ceiling = 24.0 * size - z
+    for ch in 0..2 {
+        let offset = if ch == 0 { -2.2f64 } else { 2.2f64 }
+        let left = -22.0 * size - x - offset
+        let right = 22.0 * size - x - offset
+        space_image(mut s.ears[ch], 0, s.rate, x - offset, y, -z, 0.52)
+        space_image(mut s.ears[ch], 1, s.rate, x - offset, y, ceiling, -0.44)
+        space_image(mut s.ears[ch], 2, s.rate, left, y, z, 0.46)
+        space_image(mut s.ears[ch], 3, s.rate, right, y, z, -0.46)
+        space_image(mut s.ears[ch], 4, s.rate, x - offset, 32.0 * size - y, z, 0.42)
+        space_image(mut s.ears[ch], 5, s.rate, x - offset, -2.5 - y, z, -0.36)
+        space_image(mut s.ears[ch], 6, s.rate, left, y, ceiling, 0.32)
+        space_image(mut s.ears[ch], 7, s.rate, right, y, ceiling, -0.32)
+    }
+}
+
+priv fn space_stage_tune(mut s: SpaceStage, p: [f64], hall: f32) needs { dsp.Math } {
+    let sx = p[0].to_f32().clamp(-1.0, 1.0)
+    let sy = p[1].to_f32().clamp(0.0, 1.0)
+    let size = p[2].to_f32().clamp(0.5, 2.0)
+    let rt60 = p[8].to_f32().clamp(0.4, 6.0)
+    let damping = p[9].to_f32().clamp(0.0, 1.0)
+    // The position key is quantized, not the underlying geometry. Direct
+    // panning still tracks every control sample between geometry refreshes.
+    let key = [(sx * 1000.0).round(), (sy * 1000.0).round(), (size * 1000.0).round(), (rt60 * 1000.0).round(), (damping * 1000.0).round()]
+    if key[3] != s.key[3] || s.hall_audible != (hall > 0.0001) { space_stage_tail(mut s, hall, rt60) }
+    if key[0] != s.key[0] || key[1] != s.key[1] || key[2] != s.key[2] || key[3] != s.key[3] || key[4] != s.key[4] {
+        s.key = key
+        space_geometry(mut s, sx.to_f64(), sy.to_f64(), size.to_f64(), damping.to_f64())
+        space_hall_tune(mut s.net, s.rate, size.to_f64(), rt60.to_f64(), damping.to_f64())
+    }
+    if sx != s.pan_x {
+        s.pan_x = sx
+        let spot = (sx * 0.72 + 1.0) * (std.f32.PI * 0.25)
+        let tree = (sx * 0.65 + 1.0) * (std.f32.PI * 0.25)
+        s.ears[0].spot_pan = dsp.Math.cos(spot)
+        s.ears[1].spot_pan = dsp.Math.sin(spot)
+        s.ears[0].tree_pan = dsp.Math.cos(tree)
+        s.ears[1].tree_pan = dsp.Math.sin(tree)
+    }
+}
+
+priv fn space_tpt(mut z: f32, x: f32, a: f32) -> f32 {
+    let v = (x - z) * a
+    let lp = v + z
+    z = lp + v
+    lp
+}
+
+priv fn space_stage_in(mut ear: SpaceEar, x: f32, a: f32) -> (f32, f32) {
+    let lo = space_tpt(mut ear.split[0], x, a)
+    let hi = x - lo
+    let sub = space_tpt(mut ear.split[1], lo, a)
+    let high = -(hi - space_tpt(mut ear.split[2], hi, a))
+    (sub, high)
+}
+
+priv fn space_mic_diffuse(mut ear: SpaceEar, base: u64, x: f32, g: f32) -> f32 {
+    let first = stage_scatter(mut ear.scatter[base], x, g)
+    stage_scatter(mut ear.scatter[base + 1], first, g)
+}
+
+priv fn space_mic(mut s: SpaceStage, ch: u64, mix: [f32; 4]) -> (f32, f32) {
+    let other = 1 - ch
+    let side = if ch == 0 { -s.pan_x } else { s.pan_x }
+    let a = room_tap(s.ears[ch].hi, s.direct)
+    let b = room_tap(s.ears[other].hi, s.direct)
+    let spot = if mix[0] > 0.0001 { (0.78 * a + 0.22 * b) * s.ears[ch].spot_pan * 1.414 } else { 0.0f32 }
+    let tree = 0.0f32
+    if mix[1] > 0.0001 {
+        let raw = (0.72 * a + 0.28 * b) * s.ears[ch].tree_pan * 1.414 * s.tree_gain
+        let direct = fx_low(mut s.ears[ch].tree_dir, raw, s.tree_alpha)
+        let pickup = 0.65 * room_tap(s.ears[ch].hi, s.tree_delay) + 0.35 * room_tap(s.ears[other].hi, s.tree_delay)
+        let diff = fx_low(mut s.ears[ch].tree_diff, pickup * s.tree_gain * (1.0 + 0.16 * side), s.tree_alpha)
+        tree = direct * 0.82 + space_mic_diffuse(mut s.ears[ch], 0, diff, 0.42) * 0.18
+    }
+    let wide = 0.0f32
+    if mix[2] > 0.0001 {
+        let lateral = 0.72 * room_tap(s.ears[ch].hi, s.wide_delay) + 0.28 * room_tap(s.ears[other].hi, s.wide_delay)
+        let air = fx_low(mut s.ears[ch].wide, lateral * s.wide_gain * (1.0 + 0.22 * side), s.wide_alpha)
+        wide = space_mic_diffuse(mut s.ears[ch], 2, air, 0.46) * 0.26
+    }
+    let early = 0.0f32
+    if mix[3] > 0.0001 {
+        let sum = 0.0f32
+        for i in 0..8 {
+            // Each source channel travels to its own image receiver before
+            // crossfeeding the opposite ear. The two delays are not equal.
+            let own = room_tap(s.ears[ch].hi, s.ears[ch].image_delay[i])
+            let cross = room_tap(s.ears[other].hi, s.ears[other].image_delay[i])
+            sum += (0.65 * own + 0.35 * cross) * s.ears[ch].image_gain[i]
+        }
+        let first = fx_low(mut s.ears[ch].early_lp1, sum * 0.22, s.early_alpha)
+        let second = fx_low(mut s.ears[ch].early_lp2, first, s.early_alpha)
+        early = space_mic_diffuse(mut s.ears[ch], 4, second, 0.45) * mix[3]
+    }
+    (spot * mix[0] + tree * mix[1] + wide * mix[2] + early, early)
+}
+
+priv fn space_stage_tick(mut s: SpaceStage, p: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    let mix = [p[3].to_f32().clamp(0.0, 1.0), p[4].to_f32().clamp(0.0, 1.0), p[5].to_f32().clamp(0.0, 1.0), p[6].to_f32().clamp(0.0, 1.0)]
+    let hall_mix = p[7].to_f32().clamp(0.0, 1.0)
+    space_stage_tune(mut s, p, hall_mix)
+    let l = space_stage_in(mut s.ears[0], x.left, s.crossover)
+    let r = space_stage_in(mut s.ears[1], x.right, s.crossover)
+    // Sub and hall taps are relative to the advanced write cursor. The
+    // high-band taps are relative to the current frame, one sample later.
+    room_push(mut s.sub, 0.5 * (l.0 + r.0))
+    let sub = room_tap(s.sub, s.direct) * (mix[0] + mix[1] * s.tree_gain * 0.78 + mix[2] * s.wide_gain * 0.1)
+    room_push(mut s.net.pre[0], x.left)
+    room_push(mut s.net.pre[1], x.right)
+    let left = space_mic(mut s, 0, mix)
+    let right = space_mic(mut s, 1, mix)
+    room_push(mut s.ears[0].hi, l.1)
+    room_push(mut s.ears[1].hi, r.1)
+    let a = left.0
+    let b = right.0
+    if hall_mix > 0.0001 {
+        let hall = space_network_tick(mut s.net, left.1, right.1)
+        a += hall.0 * hall_mix
+        b += hall.1 * hall_mix
+    }
+    let mid = 0.5 * (a + b)
+    let side = 0.5 * (a - b) * p[10].to_f32().clamp(0.0, 1.5)
+    let gain = dynamics_gain(mut s.gain, p[11].to_f32())
+    let out_l = (sub + mid + side) * gain
+    let out_r = (sub + mid - side) * gain
+    let peak = out_l.abs().max(out_r.abs()).max(x.left.abs()).max(x.right.abs())
+    s.tail_energy = (s.tail_energy * 0.9992).max(peak)
+    (out_l, out_r)
+}

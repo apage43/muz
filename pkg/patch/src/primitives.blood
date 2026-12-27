@@ -1,0 +1,173 @@
+namespace patch
+
+// Every lexical state slot is voice-local. DelayRead and its DelayWrite
+// deliberately share a slot. Immutable mipmaps and shapes live in Program.
+priv struct OpSlot {
+    v: [f32; 6] = [0.0; 6]
+    // ADAA integral or MSEG segment length in samples.
+    precise: f64 = 0.0
+    cursor: u64 = 0
+    rng: u32 = 0
+    line: Vec<f32> = []
+    reader: sampling.Reader = sampling.Reader {}
+}
+
+priv struct Memory {
+    rate: f32
+    age: u64 = 0
+    // Two contiguous words per graph slot, shared with native code.
+    fast: Vec<f32>
+    slots: Vec<OpSlot>
+    held: [f64; 64] = [1.0e10; 64]
+    held_count: u64 = 0
+}
+
+priv fn op_error(p: Program, n: u64, msg: str) -> roll.Error {
+    let site = if n < p.graph.nodes.len() { p.graph.nodes[n].site } else { p.graph.site }
+    roll.Error { code: "E0249", message: msg.clone(), site: site.clone() }
+}
+
+priv fn memory(p: Program, rate: u64) -> Memory fails { roll.Error } {
+    let count = 0u64
+    for i in p.code {
+        if i.op is .Shape | .Hold | .Bow | .DelayRead | .String | .Mseg | .ZoneReader | .Wavetable {
+            count = std.num.max(count, i.slot.to_u64() + 1)
+        }
+    }
+    let m = Memory { rate: rate.to_f32(), fast: Vec.filled<f32>(2 * p.slots, 0.0), slots: Vec.filled<OpSlot>(count, OpSlot {}) }
+    let total = 0u64
+    for n in 0..p.code.len() {
+        let i = p.code[n]
+        if i.op == .ZoneReader && i.index >= p.banks.len() {
+            fail op_error(p, n, "zone_reader requires a loaded sample bank")
+        }
+        if i.op != .String && i.op != .DelayRead { continue }
+        let size = if i.op == .String { 4096u64 } else { (rate.to_f64() * i.constants[0].to_f32().to_f64()).ceil().to_u64() + 4 }
+        total += size
+        if total > 67108864 { fail op_error(p, n, "delay memory exceeds 256 MiB per voice") }
+        m.slots[i.slot.to_u64()].line = Vec.filled<f32>(size, 0.0)
+    }
+    m
+}
+
+priv fn reset_memory(mut m: Memory) {
+    m.age = 0
+    for v in mut m.fast { v = 0.0 }
+    for i in 0..m.slots.len() {
+        m.slots[i].v = [0.0; 6]
+        m.slots[i].precise = 0.0
+        m.slots[i].cursor = 0
+        m.slots[i].rng = 0
+        m.slots[i].reader = sampling.Reader {}
+        for j in 0..m.slots[i].line.len() { m.slots[i].line[j] = 0.0 }
+    }
+}
+
+priv fn same_slot(a: OpSlot, b: OpSlot) -> bool {
+    if a.precise.to_bits() != b.precise.to_bits() { return false }
+    if a.cursor != b.cursor || a.rng != b.rng || a.line.len() != b.line.len() || !sampling.same_reader(a.reader, b.reader) { return false }
+    for i in 0..6 { if a.v[i].to_bits() != b.v[i].to_bits() { return false } }
+    for i in 0..a.line.len() { if a.line[i].to_bits() != b.line[i].to_bits() { return false } }
+    true
+}
+
+priv fn same_memory(a: Memory, b: Memory) -> bool {
+    if a.rate != b.rate || a.slots.len() != b.slots.len() || a.held_count != b.held_count { return false }
+    if a.age != b.age || a.fast.len() != b.fast.len() { return false }
+    for i in 0..a.fast.len() { if a.fast[i].to_bits() != b.fast[i].to_bits() { return false } }
+    for i in 0..a.held_count { if a.held[i].to_bits() != b.held[i].to_bits() { return false } }
+    for i in 0..a.slots.len() { if !same_slot(a.slots[i], b.slots[i]) { return false } }
+    true
+}
+
+priv fn op_finite(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
+priv fn op_cycle(x: f32) -> f32 { x - x.floor() }
+priv fn reader_pitch(input: Input) -> f64 {
+    if input.pitch.is_finite() { return input.pitch.to_f32().to_f64() }
+    69.0 + 12.0 * (input.freq / 440.0).max(1.0e-20).log2()
+}
+
+priv fn op_expr(input: Input, slot: u64) -> f32 {
+    if slot < 8 && input.expr[slot].is_finite() { return input.expr[slot].to_f32() }
+    match slot {
+        0 => input.velocity.to_f32(), 2 => input.expression.to_f32(), 3 => input.tuning.to_f32(), 4 => 1.0, 5 => 0.5,
+        6 => if input.brightness.is_finite() { input.brightness.to_f32() } else { input.velocity.to_f32() },
+        7 => if input.pressure >= 0.0 { input.pressure.to_f32() } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn op_held(m: Memory, gap: f64) -> f32 {
+    let count = 0.0f32
+    for i in 0..m.held_count { if m.held[i] < gap { count += 1.0 } }
+    count
+}
+
+// The interpreter and the generated call sites use this same kernel. The
+// exhaustive tag match also makes adding an IR op without semantics an error.
+priv fn kernel(p: Program, mut m: Memory, index: u64, regs: [f32], values: [f64], input: Input) -> f32 needs { Jit } {
+    op_eval(p, mut m, p.code[index], regs, values, input)
+}
+
+priv fn op_eval(p: Program, mut m: Memory, i: Instruction, r: [f32], values: [f64], input: Input) -> f32 needs { Jit } {
+    let rate = m.rate
+    match i.op {
+        .Number => i.value.to_f32(),
+        .Param => if i.fixed || i.index >= values.len() { i.value.to_f32() } else { values[i.index].to_f32() },
+        .Output => r[i.args[0]],
+        .Left => input.left.to_f32(), .Right => input.right.to_f32(), .Rate => rate,
+        .Freq => input.freq.to_f32(), .TargetFreq => input.target_freq.to_f32(), .Velocity => input.velocity.to_f32(),
+        .Gate => if input.gate { 1.0 } else { 0.0 }, .Age => input.age.to_f32(),
+        .Brightness => op_expr(input, 6), .Pressure => op_expr(input, 7),
+        .Expression => op_expr(input, 2), .Tuning => op_expr(input, 3), .Expr => op_expr(input, i.constants[0].to_u64()),
+        .Beats => input.beats.to_f32(), .Seconds => input.seconds.to_f32(), .Tempo => input.bpm.to_f32(),
+        .KeysHeld => op_held(m, i.constants[0].to_f32().to_f64()),
+        .Add | .Sub | .Mul | .Div | .Neg | .Sin | .Cos | .Tanh | .Min | .Max | .Clamp | .Clip
+        | .Abs | .Recip | .Pow | .Exp | .Exp2 | .Log | .Log2 | .Sqrt | .DbToLin | .LinToDb
+        | .MidiToHz | .HzToMidi | .Detune => op_math(i, r),
+        .Lfo => op_lfo(input.beats.to_f32(), r[i.args[0]], i.constants[0], r[i.args[1]]),
+        .Osc | .Noise | .Resonator | .SvfLp | .SvfHp | .SvfBp | .Notch | .OnePoleLp | .OnePoleHp | .Allpass | .Adsr | .Slew => {
+            let at = 2 * i.slot.to_u64()
+            op_fast(mut m.fast[at..at + 2], i, r, rate, input, m.age)
+        },
+        .Wavetable => op_wave(mut m.slots[i.slot.to_u64()], p.assets.tables[i.index], i, r, rate),
+        .Shape => op_shape(mut m.slots[i.slot.to_u64()], p.tables[i.index], p.assets.tables[i.index], op_finite(r[i.args[0]]), i.constants[0] != 0.0 && i.constants[1] != 0.0),
+        .Bow => op_bow(mut m.slots[i.slot.to_u64()], i, r, rate),
+        .DelayRead => op_delay_read(mut m.slots[i.slot.to_u64()], op_finite(r[i.args[0]]) * rate, i.constants[0].to_f32() * rate, i.constants[1]),
+        .String => op_string(mut m.slots[i.slot.to_u64()], i, r, rate),
+        .DelayWrite => op_delay_write(mut m.slots[i.slot.to_u64()], i, r),
+        .Mseg => op_mseg(mut m.slots[i.slot.to_u64()], i, input.gate, rate, p.tables[i.index], p.tables[i.second]),
+        .Hold => op_hold(mut m.slots[i.slot.to_u64()], r[i.args[0]], op_finite(r[i.args[1]]) / rate),
+        .ZoneReader => sampling.read_zone(mut m.slots[i.slot.to_u64()].reader, p.banks[i.index], rate.to_f64(), reader_pitch(input), input.velocity.to_f32().to_f64(), op_finite(r[i.args[0]]).to_f64(), input.gate, i.constants[0].to_u64()).to_f32(),
+    }
+}
+
+// Authored constant expressions (indices, times, table arguments) retain
+// score precision until the resulting value crosses a DSP port.
+priv fn constant_math(i: Instruction, r: [f64]) -> f64 {
+    match i.op {
+        .Add => r[i.args[0]] + r[i.args[1]], .Sub => r[i.args[0]] - r[i.args[1]],
+        .Mul => r[i.args[0]] * r[i.args[1]], .Div => r[i.args[0]] / r[i.args[1]], .Neg => -r[i.args[0]],
+        .Sin => r[i.args[0]].sin(), .Cos => r[i.args[0]].cos(), .Tanh => r[i.args[0]].tanh(),
+        .Min => if r[i.args[0]] < r[i.args[1]] { r[i.args[0]] } else { r[i.args[1]] },
+        .Max => if r[i.args[0]] > r[i.args[1]] { r[i.args[0]] } else { r[i.args[1]] },
+        .Clamp => {
+            let a = r[i.args[1]]
+            let b = r[i.args[2]]
+            if b < a { r[i.args[0]].clamp(b, a) } else { r[i.args[0]].clamp(a, b) }
+        },
+        .Clip => r[i.args[0]].clamp(i.constants[0], i.constants[1]),
+        .Abs => r[i.args[0]].abs(),
+        .Recip => if r[i.args[0]].abs() < 1.0e-20 { 0.0 } else { 1.0 / r[i.args[0]] },
+        .Pow => r[i.args[0]].pow(r[i.args[1]]),
+        .Exp => r[i.args[0]].clamp(-69.31471805599453, 69.31471805599453).exp(),
+        .Exp2 => r[i.args[0]].clamp(-100.0, 100.0).exp2(),
+        .Log => r[i.args[0]].max(1.0e-20).ln(), .Log2 => r[i.args[0]].max(1.0e-20).log2(),
+        .Sqrt => if r[i.args[0]] > 0.0 { r[i.args[0]].sqrt() } else { 0.0 },
+        .DbToLin => 10.0f64.pow(r[i.args[0]] / 20.0),
+        .LinToDb => 20.0 * r[i.args[0]].max(1.0e-20).log10(),
+        .MidiToHz => 440.0 * 2.0f64.pow((r[i.args[0]] - 69.0) / 12.0),
+        .HzToMidi => 69.0 + 12.0 * (r[i.args[0]] / 440.0).max(1.0e-20).log2(), .Detune => 2.0f64.pow(i.constants[0] / 1200.0),
+        _ => { assert false; std.f64.NAN },
+    }
+}

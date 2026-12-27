@@ -1,0 +1,213 @@
+namespace score
+
+// Declaration offsets are not cache keys. Retain the token anchors so a reused
+// note can be attributed to the *new* file even after edits inside its producer.
+priv struct Unit {
+    site: roll.Site
+    kind: str
+    name: str
+    digest: str
+    anchors: Vec<roll.Site>
+    refs: Vec<str>
+}
+
+priv struct Reading {
+    part: str
+    stamp: str
+    first_group: u64
+    group_count: u64 = 0
+    // Moved into Score.writing once the implicit form length is known.
+    events: Vec<perform.Atom> = []
+    clips: Vec<u64> = []
+    resolved: bool = false
+    lyrics: Map<u64, str> = Map.new<u64, str>()
+    warnings: Vec<roll.Error> = []
+    dependencies: Vec<muse.Dependency> = []
+}
+
+priv struct Index {
+    units: Vec<Unit> = []
+    members: Vec<Vec<u64>> = []
+    reads: Map<str, Reading> = Map.new<str, Reading>()
+    bindings: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    clock: Vec<u64> = []
+    parts: Vec<str> = []
+    layout: str = ""
+    explicit: bool = false
+}
+
+priv struct Closure {
+    ids: Vec<u64>
+    candidates: Set<str>
+}
+
+priv fn unit(source: roll.Source, file: u64, d: roll.Decl) -> Unit {
+    let anchors: Vec<roll.Site> = []
+    let names = Set.new<str>()
+    let digest = std.hash.Blake3.new()
+    for t in syntax.lex(source.text[d.start..d.end]) {
+        if trivia(t.kind) { continue }
+        let start = d.start + t.start
+        let end = d.start + t.end
+        let chunk = source.text[start..end]
+        anchors.push(roll.Site { file, start, end })
+        digest.update("${t.kind}:${chunk.len()}:")
+        digest.update(chunk)
+        // A declaration's own label is not a read. Keeping it would put
+        // every part on the lexical dependency slow path.
+        if anchors.len() == 2 && d.kind == "part" && chunk == d.name { continue }
+        if t.kind == "StringLit" {
+            let _ = names.insert(syntax.unquote(chunk))
+        } else {
+            let c = chunk.byte(0)
+            if c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 {
+                let _ = names.insert(chunk.clone())
+            }
+        }
+    }
+    Unit { site: area(file, d), kind: d.kind.clone(), name: d.name.clone(),
+           digest: std.enc.hex_32(digest.finish()), anchors, refs: names.items_view().to_vec() }
+}
+
+priv fn scan(files: [roll.Source]) -> Index {
+    let index = Index {}
+    let shape = std.hash.Blake3.new()
+    for f in 0..files.len() {
+        let source = files[f]
+        let row: Vec<u64> = []
+        shape.update("${source.path.len()}:${source.path}:${source.role}:${source.active}:${source.clock}:${source.spine}:")
+        for imp in source.imports { shape.update("${imp.file}:${imp.alias}:") }
+        for d in source.decls {
+            let k = index.units.len()
+            row.push(k)
+            shape.update("${d.kind}:${d.name};")
+            if d.kind == "let" || d.kind == "fn" || d.kind == "asset" || d.kind == "patch" ||
+               (source.active && (d.kind == "part" || d.kind == "override")) {
+                let indices = index.bindings.remove(d.name) ?? []
+                indices.push(k)
+                index.bindings.insert(d.name.clone(), move indices)
+                if d.kind == "part" && !index.parts.contains(d.name) { index.parts.push(d.name.clone()) }
+            }
+            if source.clock && (d.kind == "form" || d.kind == "meter" || d.kind == "pickup" || d.kind == "tempo" ||
+                 d.kind == "key" || d.kind == "harmony" || d.kind == "tail") {
+                index.clock.push(k)
+                if d.kind == "form" { index.explicit = true }
+            }
+            let u = unit(source, f, d)
+            if d.kind == "use" || d.kind == "asset" { shape.update(u.digest) }
+            index.units.push(move u)
+        }
+        index.members.push(move row)
+    }
+    index.layout = std.enc.hex_32(shape.finish())
+    index
+}
+
+// Cache stamps are conservative: a matching label, shadow or name in either
+// branch may cost a hit. Use linked references, not this set, to block a part.
+priv fn closure(index: Index, name: str, parts: Set<str>) -> Closure {
+    let candidates = Set.new<str>()
+    let seen = Set.new<u64>()
+    let todo = index.clock.clone()
+    if index.bindings.get_view(name) is .Some(group) { for n in group[..] { todo.push(n) } }
+    let i = 0u64
+    while i < todo.len() {
+        let n = todo[i]
+        i += 1
+        if !seen.insert(n) { continue }
+        for key in index.units[n].refs {
+            if index.bindings.get_view(key) is .Some(group) {
+                if parts.contains(key) && !candidates.contains(key) { let _ = candidates.insert(key.clone()) }
+                for other in group[..] { if !seen.contains(other) { todo.push(other) } }
+            }
+        }
+    }
+    let result = seen.items_view().to_vec()
+    result.sort()
+    Closure { ids: move result, candidates: move candidates }
+}
+
+priv fn signature(index: Index, ids: [u64]) -> str {
+    let digest = std.hash.Blake3.new()
+    digest.update(index.layout)
+    for i in ids { digest.update("$i:"); digest.update(index.units[i].digest) }
+    std.enc.hex_32(digest.finish())
+}
+
+priv fn translate(a: Unit, b: Unit, at: u64, ending: bool) -> u64 {
+    let lo = 0u64
+    let hi = a.anchors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let edge = a.anchors[mid].end
+        if edge < at || (!ending && edge == at) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == a.anchors.len() { return b.site.end }
+    let token = a.anchors[lo]
+    b.anchors[lo].start + (at - std.num.min(at, token.start))
+}
+
+priv fn rebase(mut site: roll.Site, old: Index, next: Index) -> bool {
+    if site.start == 0 && site.end == 0 { return true }
+    if site.file >= old.members.len() { return false }
+    let row = old.members[site.file]
+    let lo = 0u64
+    let hi = row.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if old.units[row[mid]].site.end < site.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == row.len() { return false }
+    let a = old.units[row[lo]]
+    let b = next.units[row[lo]]
+    if a.digest != b.digest || site.start < a.site.start || site.end > a.site.end { return false }
+    let start = translate(a, b, site.start, false)
+    site.end = if site.start == site.end { start } else { translate(a, b, site.end, true) }
+    site.start = start
+    true
+}
+
+priv fn relocate(mut p: roll.Pattern, mut r: Reading, old: Index, next: Index) -> bool {
+    for n in mut p.notes {
+        if !rebase(mut n.written, old, next) || !rebase(mut n.pitch_site, old, next) ||
+           !rebase(mut n.call, old, next) || !rebase(mut n.placement, old, next) { return false }
+        for c in mut n.cc { if !rebase(mut c.site, old, next) { return false } }
+    }
+    for m in mut p.modifiers { if !rebase(mut m.site, old, next) { return false } }
+    for c in mut p.controls { if !rebase(mut c.site, old, next) { return false } }
+    for l in mut p.lanes { if !rebase(mut l.site, old, next) { return false } }
+    for e in mut r.warnings {
+        if !rebase(mut e.site, old, next) { return false }
+        for site in mut e.related { if !rebase(mut site, old, next) { return false } }
+    }
+    for d in mut r.dependencies {
+        if !rebase(mut d.use_site, old, next) || !rebase(mut d.declaration, old, next) { return false }
+    }
+    true
+}
+
+priv fn reuse(old: Score, index: Index, part: str, stamp: str, first: u64, ids: [u64]) -> Option<(roll.Pattern, Reading)> {
+    let .Some(r) = old.index.reads.get_view(part) else { return .None }
+    if r.stamp != stamp { return .None }
+    let .Some(v) = old.env.parts.get_view(part) else { return .None }
+    let shift = r.first_group != first
+    if shift {
+        // Only a self-contained range can be translated. An expression
+        // reading numerical groups or mixing external groups must run again.
+        for i in ids { if index.units[i].refs.contains("group") { return .None } }
+        for n in old.env.patterns[v.id].notes {
+            if n.group < r.first_group || n.group - r.first_group >= r.group_count { return .None }
+        }
+    }
+    let binding = r.to_owned()
+    let .Some(events) = old.writing.get_view(part) else { return .None }
+    binding.events = events.to_owned()
+    binding.resolved = true
+    let music = old.env.patterns[v.id].clone()
+    if shift {
+        for n in mut music.notes { n.group = first + (n.group - r.first_group) }
+        binding.first_group = first
+    }
+    if !relocate(mut music, mut binding, old.index, index) { return .None }
+    .Some((move music, move binding))
+}

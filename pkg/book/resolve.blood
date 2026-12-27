@@ -1,0 +1,192 @@
+namespace book
+
+// Keep one search context for a discovery. These are input roots, not write
+// locations: embedded modules live in the executable, never in a mutable cache.
+priv struct Search {
+    root: str
+    override_dir: str = ""
+    bin: str = ""
+    cwd: str = ""
+    data: Vec<str> = []
+}
+
+priv fn setting(key: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(value) { return value }
+    ""
+}
+
+priv fn data_roots() -> Vec<str> needs { std.sys.Env } {
+    let base = setting("XDG_DATA_HOME")
+    if base == "" {
+        let home = setting("HOME")
+        if home == "" { return [] }
+        base = std.path.join(home, ".local/share")
+    }
+    [std.path.join(base, "bmz"), std.path.join(base, "mz")]
+}
+
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+
+priv fn search(root: str) -> Search needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = setting("BMZ_STD_DIR")
+    if dir == "" { dir = setting("MZ_STD_DIR") }
+    let exe = std.sys.Process.self_path() ?? ""
+    Search {
+        root: std.sys.Fs.resolve(root) ?? root.clone(), override_dir: dir,
+        bin: parent(exe), cwd: std.sys.Fs.resolve(".") ?? "", data: data_roots()
+    }
+}
+
+priv fn library(rel: str) -> bool { rel.starts_with("std/") || rel.starts_with("packs/") }
+
+priv fn regular(path: str) -> str needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return "" }
+    if info.kind != .File && info.kind != .Symlink { return "" }
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if real != "" && info.kind == .Symlink {
+        let target = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return "" }
+        if target.kind != .File { return "" }
+    }
+    real
+}
+
+priv fn probe(dir: str, rel: str) -> str needs { std.sys.Fs } {
+    if dir == "" { return "" }
+    let path = std.path.join(dir, rel)
+    let found = regular(path)
+    if found != "" || rel.ends_with(".mz") { return found }
+    regular("$path.mz")
+}
+
+priv fn ancestors(dir: str, rel: str, depth: u64) -> str needs { std.sys.Fs } {
+    let base = dir.clone()
+    for _ in 0..depth {
+        if base == "" { break }
+        let found = probe(base, rel)
+        if found != "" { return found }
+        base = parent(base)
+    }
+    ""
+}
+
+priv fn installed(searches: Search, rel: str) -> str needs { std.sys.Fs } {
+    let dir = searches.override_dir
+    if dir != "" {
+        let found = probe(dir, rel)
+        if found == "" { found = probe(std.path.join(dir, "std"), rel) }
+        if found == "" && rel.starts_with("std/") { found = probe(dir, rel[4..rel.len()].clone()) }
+        if found != "" { return found }
+    }
+    ancestors(searches.bin, rel, 6)
+}
+
+priv fn user_copy(searches: Search, rel: str) -> str needs { std.sys.Fs } {
+    for dir in searches.data {
+        let found = probe(dir, rel)
+        if found != "" { return found }
+    }
+    ""
+}
+
+priv fn builtin_path(rel: str) -> str {
+    let key = if rel.ends_with(".mz") { rel.clone() } else { "$rel.mz" }
+    if embedded(key) is .Some(_) { return "embedded:$key" }
+    ""
+}
+
+priv fn resolve_in(ctx: Search, rel: str, importer: str, site: roll.Site) -> str needs { std.sys.Fs } fails { roll.Error } {
+    if rel == "" || rel.contains("\0") { fail roll.Error { code: "E0301", site, message: "Invalid empty or NUL-containing module path" } }
+    if rel.ends_with(".muz") { fail roll.Error { code: "E0001", site, message: "Rename $rel to use the .mz extension" } }
+    let is_lib = library(rel)
+    if is_lib {
+        for part in rel.split("/") {
+            if part == "" || part == "." || part == ".." {
+                fail roll.Error { code: "E0301", site, message: "Invalid library path $rel; name a module within std/ or packs/" }
+            }
+        }
+    }
+    let local = ""
+    if !importer.starts_with("embedded:") {
+        local = probe(parent(importer), rel)
+    } else if !is_lib && !std.path.is_abs(rel) {
+        let key = std.path.normalize(std.path.join(parent(importer[9..importer.len()]), rel))
+        if library(key) { local = builtin_path(key) }
+    }
+    if local == "" { local = probe(ctx.root, rel) }
+    if is_lib {
+        let preferred = installed(ctx, rel)
+        if preferred == "" { preferred = user_copy(ctx, rel) }
+        if preferred == "" { preferred = builtin_path(rel) }
+        if preferred != "" {
+            if local != "" && local != preferred {
+                fail roll.Error { code: "E0370", site, message: "Project file $local shadows library $rel ($preferred). Rename it or import it with an explicit relative path." }
+            }
+            return preferred
+        }
+    }
+    if local != "" { return local }
+    let found = ancestors(parent(ctx.root), rel, 7)
+    if found == "" && !is_lib { found = installed(ctx, rel) }
+    if found == "" { found = ancestors(ctx.cwd, rel, 8) }
+    if found == "" && !is_lib { found = user_copy(ctx, rel) }
+    if found == "" { fail roll.Error { code: "E0301", site, message: "Cannot resolve module $rel from $importer" } }
+    found
+}
+
+/// Resolve an import for syntax-only discovery, using the same path rules as load.
+pub fn resolve(rel: str, importer: str, root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { roll.Error } {
+    resolve_in(search(root), rel, importer, roll.Site {})?
+}
+
+priv fn inherited_recording(root: str, raw: str) -> str needs { std.sys.Fs } {
+    // An explicit parent path is relative to the project, not to every ancestor.
+    for part in raw.split("/") { if part == ".." { return "" } }
+    let base = parent(std.sys.Fs.resolve(root) ?? "")
+    for _ in 0..7 {
+        if base == "" { break }
+        let found = regular(std.path.join(base, raw))
+        if found != "" { return found }
+        let next = parent(base)
+        if next == base { break }
+        base = next
+    }
+    ""
+}
+
+priv fn asset_entry(path: str, recording: bool) -> str needs { std.sys.Fs } {
+    if recording { return regular(path) }
+    let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return "" }
+    if !(info.kind is .File | .Dir) { return "" }
+    std.sys.Fs.resolve(path) ?? ""
+}
+
+priv fn asset_in(root: str, raw: str, data: [str], recording: bool) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(raw) || raw.trim() == "" || raw.contains("\0") { return raw.clone() }
+    let local = std.path.join(root, raw)
+    let found = asset_entry(local, recording)
+    if found != "" { return found }
+    if recording {
+        let inherited = inherited_recording(root, raw)
+        if inherited != "" { return inherited }
+    }
+    for dir in data {
+        let pack = std.path.join(dir, "packs")
+        let path = asset_entry(std.path.join(pack, raw), recording)
+        if path == "" { continue }
+        let vault = std.sys.Fs.resolve(pack) ?? ""
+        if vault != "" && std.path.is_under_in(.Posix, path, vault) { return path }
+    }
+    local
+}
+
+/// Resolve a project asset or installed program directory. Missing paths stay
+/// rooted at the project, never implicitly relative to the process directory.
+pub fn asset(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    asset_in(root, raw, data_roots(), false)
+}
+
+/// Find an exact recording in the project, its nearest ancestors, or the
+/// pack vault. Both inspection and playback use the same precedence.
+pub fn recording(root: str, raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    asset_in(root, raw, data_roots(), true)
+}

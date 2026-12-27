@@ -1,0 +1,141 @@
+#pragma once
+#include <X11/Xlib.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace probe {
+inline bool fault(const char *name) {
+    auto *value = getenv("BMZ_PROBE_FAULT");
+    return value && !strcmp(name, value);
+}
+// A factory/init witness alone would miss an unsafe dlopen followed by a
+// digest rejection. Observe the very first execution of module code.
+__attribute__((constructor)) static void loaded() {
+    if (auto *path = getenv("BMZ_PROBE_LOADED")) {
+        FILE *out = fopen(path, "a");
+        if (!out) abort();
+        fputs("loaded\n", out);
+        fclose(out);
+    }
+}
+inline void started() {
+    // A noisy plugin must not corrupt controller JSON or its diagnostics.
+    puts("Probe initialized"); fflush(stdout);
+    if (fault("crash")) abort();
+    if (fault("timeout")) {
+        // A plugin helper can retain descriptors even after its parent dies.
+        // Keep a witness open so the test can detect a leaked process group.
+        if (auto *path = getenv("BMZ_PROBE_WITNESS"); path && !fork()) {
+            alarm(20);
+            sockaddr_un address{};
+            address.sun_family = AF_UNIX;
+            if (strlen(path) >= sizeof address.sun_path) _exit(1);
+            strcpy(address.sun_path, path);
+            int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0 || connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof address)) _exit(1);
+        }
+        for (;;) pause();
+    }
+}
+struct Settings {
+    double gain = .5, mode = 0;
+    bool valid() const { return gain >= 0 && gain <= 1 && (mode == 0 || mode == 1); }
+};
+// Opt-in consumer-side witness. Record the actual ABI payload at the sample
+// where the plugin applies it, not a copy of the host's scheduled events.
+struct Trace {
+    const char *path = getenv("BMZ_PROBE_EVENTS");
+    FILE *out = nullptr;
+    long long frame = 0;
+    unsigned frames = 0;
+    ~Trace() { if (out) fclose(out); }
+    void begin(long long start, unsigned count) { frame = start; frames = count; }
+    void event(unsigned offset, const char *kind, int channel, int key, int note, double value, double detail = 0) {
+        if (!path || !frames) return;
+        if (!out) {
+            out = fopen(path, "a");
+            if (!out) abort();
+            setvbuf(out, nullptr, _IOLBF, 0);
+        }
+        if (offset >= frames || fprintf(out, "%lld %u %u %s %d %d %d %.17g %.17g\n",
+            frame, frames, offset, kind, channel, key, note, value, detail) < 0) abort();
+    }
+};
+struct Voice {
+    bool instrument;
+    Trace trace;
+    Settings settings;
+    double rate = 48000, phase = 0, velocity = 0, tuning = 0, bend = 0, pressure = 1, volume = 1, mod = 1;
+    int key = 0, id = -1;
+    bool offline = false;
+    explicit Voice(bool instrument) : instrument(instrument) {}
+    void reset() { velocity = phase = tuning = bend = 0; pressure = volume = mod = 1; }
+    void note(bool down, int pitch, int note_id, double v) {
+        if (down) {
+            key = pitch; id = note_id; velocity = v;
+            tuning = phase = 0; pressure = volume = 1;
+        } else if (key == pitch && (note_id < 0 || id == note_id)) velocity = 0;
+    }
+    void parameter(unsigned id, double value) {
+        if (id == 7) settings.gain = value;
+        if (id == 8) settings.mode = std::round(value);
+        if (id == 9) mod = value;
+        if (id == 10) bend = (value * 16383 - 8192) / 4096;
+    }
+    double value(unsigned id) const {
+        if (id == 7) return settings.gain;
+        if (id == 8) return settings.mode;
+        if (id == 9) return mod;
+        return (8192 + 4096 * bend) / 16383;
+    }
+    float sample() {
+        phase += std::exp2((key + tuning + bend - 69) / 12.) * 440. / rate;
+        phase -= std::floor(phase);
+        double wave = settings.mode ? 2 * phase - 1 : std::sin(phase * 6.283185307179586);
+        return wave * velocity * settings.gain * pressure * volume * mod;
+    }
+    float effect(float main, float side) const {
+        return (settings.mode ? -main : main) * settings.gain + side * .25;
+    }
+};
+struct Editor {
+    Display *display = nullptr;
+    Window child = 0;
+    ~Editor() { close(); }
+    bool open(unsigned long parent) {
+        display = XOpenDisplay(nullptr);
+        if (!display) return false;
+        child = XCreateSimpleWindow(display, parent, 0, 0, 300, 80, 0, 0, 0x294765);
+        XSelectInput(display, child, ButtonPressMask | ExposureMask);
+        XMapWindow(display, child);
+        XSync(display, False);
+        return true;
+    }
+    bool poll(double &gain) {
+        bool changed = false;
+        while (display && XPending(display)) {
+            XEvent e;
+            XNextEvent(display, &e);
+            if (e.type == ButtonPress) { gain = std::clamp(e.xbutton.x / 300., 0., 1.); changed = true; }
+            if (e.type == Expose || changed) {
+                GC gc = DefaultGC(display, DefaultScreen(display));
+                XSetForeground(display, gc, 0xffffff);
+                constexpr char label[] = "Probe gain - click to change";
+                XDrawString(display, child, gc, 15, 40, label, sizeof(label) - 1);
+                XFlush(display);
+            }
+        }
+        return changed;
+    }
+    void close() {
+        if (display) { XDestroyWindow(display, child); XCloseDisplay(display); }
+        child = 0; display = nullptr;
+    }
+};
+} // namespace probe

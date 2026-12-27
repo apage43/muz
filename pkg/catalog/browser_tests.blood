@@ -1,0 +1,119 @@
+namespace catalog
+
+priv fn fixture() -> Index {
+    let index = Index { library: true }
+    index.nodes.push(Node { path: "/set", label: "set", folder: true, search: "set" })
+    for name in ["alpha", "beta", "gamma"] {
+        index.nodes.push(Node {
+            path: "/set/$name.mz", label: "$name.mz", depth: 1, parent: 0, kind: "playable",
+            project: "/set", search: "set/$name.mz"
+        })
+    }
+    index.nodes.push(Node { path: "/set/revisions", label: "revisions", folder: true, depth: 1, parent: 0,
+        archived: true, search: "set/revisions" })
+    index.nodes.push(Node { path: "/set/revisions/v1/alpha.mz", label: "alpha.mz", depth: 2, parent: 4,
+        archived: true, kind: "playable", project: "/set", search: "set/revisions/v1/alpha.mz" })
+    index.nodes.push(Node { path: "/elsewhere", label: "elsewhere", kind: "playable", folder: true,
+        project: "/elsewhere", search: "elsewhere" })
+    index
+}
+
+test "Drawer navigation clamps and reveals ancestors; an inline filter does not mutate saved folds" {
+    let lib = browse(fixture())
+    viewport(mut lib, 2)
+    assert key(mut lib, "Enter") == ""
+    assert lib.visible.len() == 2
+    let _ = key(mut lib, "Right")
+    let _ = key(mut lib, "Right")
+    assert selected(lib) == "/set/alpha.mz"
+    let _ = key(mut lib, "PageDown")
+    assert selected(lib) == "/set/gamma.mz" && lib.first == 2
+    let _ = key(mut lib, "Left")
+    assert selected(lib) == "/set" && lib.first == 0
+    let _ = key(mut lib, "Left")
+    filter(mut lib, "SET/v1/ALP mz")
+    assert lib.visible.len() == 3
+    let _ = key(mut lib, "End")
+    assert key(mut lib, "Enter") == "/set/revisions/v1/alpha.mz"
+    assert key(mut lib, "Space") == ""
+    let _ = key(mut lib, "Escape")
+    assert lib.visible.len() == 2
+    filter(mut lib, "v1/set")
+    assert lib.visible.is_empty() && key(mut lib, "Down") == ""
+    filter(mut lib, "")
+    let _ = key(mut lib, "Right")
+    select(mut lib, 3)
+    refresh(mut lib, fixture())
+    assert selected(lib) == "/set/gamma.mz"
+    scroll(mut lib, std.i64.MIN)
+    assert lib.first == 0
+    scroll(mut lib, std.i64.MAX)
+    assert lib.first == lib.visible.len() - 2
+}
+
+test "Out-of-order success and failure cannot replace newer requests or consume edits" {
+    let lib = browse(fixture())
+    let bars: Vec<u64> = [0, 3840000, 7680000]
+    let first = begin(mut lib, "/set/alpha.mz")
+    assert finish(mut lib, first, "", bars) == "reset"
+    lib.local.draft = "lead:unsaved"
+    lib.local.lanes.insert("lead", 92.0)
+    let _ = lib.local.collapsed.insert("master")
+    let abandoned = begin(mut lib, "/set/beta.mz")
+    let latest = begin(mut lib, "/set/gamma.mz")
+    assert finish(mut lib, abandoned, "", bars) == "stale"
+    assert lib.active == "/set/alpha.mz" && lib.pending == "/set/gamma.mz"
+    assert finish(mut lib, latest, "E0301", []) == "failed"
+    assert lib.active == "/set/alpha.mz" && lib.previous == "" && lib.local.draft == "lead:unsaved"
+    assert finish(mut lib, latest, "", bars) == "stale"
+    let next = begin(mut lib, "/set/beta.mz")
+    select(mut lib, 3)
+    assert finish(mut lib, next, "", bars) == "preserve"
+    assert lib.focused && selected(lib) == "/set/gamma.mz"
+    assert lib.local.draft == "" && lib.local.lanes.len() == 0 && !lib.local.collapsed.contains("master")
+    let prior = key(mut lib, "Previous")
+    let back = begin(mut lib, prior)
+    assert finish(mut lib, back, "", bars) == "preserve"
+    assert !lib.focused && lib.previous == "/set/beta.mz" && lib.local.draft == "lead:unsaved"
+    assert lib.local.lanes.get("lead")? == 92.0 && lib.local.collapsed.contains("master")
+    let cancelled = begin(mut lib, "/set/gamma.mz")
+    cancel(mut lib)
+    assert finish(mut lib, cancelled, "stale diagnostic", []) == "stale"
+    assert lib.failures.get("/set/gamma.mz")? == "E0301"
+}
+
+test "A picker activation can escape filtering; form changes and unrelated projects reset" {
+    let lib = browse(fixture())
+    let request = begin(mut lib, "/set/alpha.mz")
+    assert finish_form(mut lib, request, "", [0, 4, 8], "a#1:2") == "reset"
+    filter(mut lib, "beta")
+    let hits = pick(lib.index, "alpha.mz")
+    assert hits.len() == 2 && !lib.index.nodes[hits[0]].archived && lib.index.nodes[hits[1]].archived
+    let request2 = begin(mut lib, "/set/revisions/v1/alpha.mz")
+    assert finish_form(mut lib, request2, "", [0, 4, 8], "a#1:2") == "preserve"
+    assert lib.query == "" && selected(lib) == "/set/revisions/v1/alpha.mz"
+    let request3 = begin(mut lib, "/set/alpha.mz")
+    assert finish_form(mut lib, request3, "", [0, 4, 8], "a#1:1 b#1:1") == "reset"
+    let request4 = begin(mut lib, "/set/gamma.mz")
+    assert finish_form(mut lib, request4, "", [0, 3, 8], "a#1:1 b#1:1") == "reset"
+    let request5 = begin(mut lib, "/elsewhere")
+    assert finish_form(mut lib, request5, "", [0, 3, 8], "a#1:1 b#1:1") == "reset"
+}
+
+test "A late index reveals the current target exactly once and rejects superseded scans" {
+    let lib = Library {}
+    let old = begin_refresh(mut lib)
+    let request = begin(mut lib, "/set/revisions/v1/alpha.mz")
+    let latest = begin_refresh(mut lib)
+    assert finish(mut lib, request, "", [0, 4]) == "reset"
+    assert !finish_refresh(mut lib, old, Index {})
+    assert finish_refresh(mut lib, latest, fixture())
+    assert selected(lib) == "/set/revisions/v1/alpha.mz"
+    assert !finish_refresh(mut lib, latest, Index {})
+    let next = begin(mut lib, "/set/beta.mz")
+    assert finish(mut lib, next, "", [0, 4]) == "preserve"
+    let ticket = begin_refresh(mut lib)
+    let _ = key(mut lib, "Down")
+    assert finish_refresh(mut lib, ticket, fixture())
+    assert selected(lib) == "/set/gamma.mz"
+}

@@ -1,0 +1,54 @@
+#!/bin/sh
+# Keep host defaults intact. Only the GUI targets need wgpu-native.
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$(uname -sm)" != 'Linux x86_64' ]; then
+    echo 'BMZ bootstrap currently supports Linux x86_64.' >&2
+    exit 2
+fi
+mkdir -p .tools
+stage=$(mktemp -d .tools/download.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+fetch() {
+    curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/archive" "$1"
+    printf '%s  %s\n' "$2" "$stage/archive" | sha256sum -c -
+}
+if [ ! -x .tools/blood/blood ]; then
+    fetch 'https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz' \
+        '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'
+    mkdir "$stage/blood"
+    tar -xzf "$stage/archive" -C "$stage/blood"
+    mv -T "$stage/blood" .tools/blood
+fi
+# v0.0.23's Linux host needs native header access and ELF .deplibs. Only
+# vendor the matching toolkit sources, never the compiler tree or its tests.
+if [ ! -f pkg/ui/sdk/ui.blood ]; then
+    rev=f3fc22cb0beab5bef698feaf274a7d472deb61af
+    fetch "https://codeload.github.com/anomalyco/blood/tar.gz/$rev" \
+        'c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9'
+    tar -xzf "$stage/archive" --strip-components=1 --exclude='*_tests.blood' \
+        -C "$stage" "blood-$rev/LICENSE" "blood-$rev/pkg/ui"
+    mkdir "$stage/sdk"
+    mv "$stage/LICENSE" "$stage/sdk/"
+    (
+        cd "$stage/pkg/ui"
+        for f in *.blood *.h field gpu host inspect ios kit motion routing session slab text window linux mac; do
+            [ "$f" = package.blood ] || mv "$f" ../../sdk/
+        done
+        for f in authority doc handoff render_plan tokens; do
+            mkdir "../../sdk/$f"
+            for module in "$f"/*.blood; do
+                [ "$module" = "$f/package.blood" ] || mv "$module" "../../sdk/$f/"
+            done
+        done
+    )
+    mv -T "$stage/sdk" pkg/ui/sdk
+fi
+python3 tools/patch-input pkg/ui/sdk
+if [ "${1:-}" = desk ] && [ ! -f .tools/wgpu/lib/libwgpu_native.so ]; then
+    fetch 'https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip' \
+        '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a'
+    unzip -q "$stage/archive" 'include/*' lib/libwgpu_native.so -d "$stage/wgpu"
+    mv -T "$stage/wgpu" .tools/wgpu
+fi
+.tools/blood/blood pkg fetch

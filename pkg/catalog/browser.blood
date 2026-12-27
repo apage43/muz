@@ -1,0 +1,285 @@
+namespace catalog
+
+// Nodes are in preorder. Rows, picker hits and parent links are indices into one
+// immutable scan, never the identity of a target or a load in flight.
+pub struct Node {
+    path: str
+    label: str
+    depth: u64 = 0
+    parent: u64 = std.u64.MAX
+    kind: str = "container"
+    reason: str = ""
+    folder: bool = false
+    archived: bool = false
+    expanded: bool = false
+    project: str = ""
+    spine: str = ""
+    modified: i64 = 0
+    search: str = ""
+}
+
+pub struct Index {
+    nodes: Vec<Node> = []
+    launch: str = ""
+    library: bool = false
+    warnings: Vec<str> = []
+}
+
+// The sketch owner keeps the undo stack and capture behind its opaque key.
+// A failed load must not detach that key or transfer it to a sibling mix.
+pub struct Local {
+    draft: str = ""
+    lanes: Map<str, f64> = Map.new()
+    collapsed: Set<str> = Set.new()
+}
+
+pub struct Library {
+    index: Index = Index {}
+    visible: Vec<u64> = []
+    cursor: u64 = 0
+    first: u64 = 0
+    rows: u64 = 12
+    query: str = ""
+    focused: bool = false
+    active: str = ""
+    previous: str = ""
+    pending: str = ""
+    local: Local = Local {}
+    saved: Map<str, Local> = Map.new()
+    failures: Map<str, str> = Map.new()
+    expansions: Map<str, bool> = Map.new()
+    filtered_folds: Set<str> = Set.new()
+    generation: u64 = 0
+    scan_generation: u64 = 0
+    moved: bool = false
+    edges: Vec<u64> = []
+    form: str = ""
+    project: str = ""
+    spine: str = ""
+}
+
+priv struct Query { terms: Vec<Vec<str>> = [] }
+
+priv fn parse_query(lower: str) -> Query {
+    let result = Query {}
+    for term in std.text.split_whitespace(lower) {
+        result.terms.push(term.split("/"))
+    }
+    result
+}
+
+priv fn matches(text: str, query: Query) -> bool {
+    for term in query.terms {
+        let at: u64 = 0
+        for part in term {
+            if part == "" { continue }
+            let found = text.find_from(part, at) ?? std.u64.MAX
+            if found == std.u64.MAX { return false }
+            at = found + part.len()
+        }
+    }
+    true
+}
+
+// Picker searches the entire index, independently of the drawer filter/folds.
+pub fn pick(index: Index, query: str) -> Vec<u64> {
+    let lower = std.text.ascii_lower_str(query.trim())
+    let q = parse_query(lower)
+    let ranks = Vec<Vec<u64>>.filled(6, [])
+    for i in 0..index.nodes.len() {
+        let node = index.nodes[i]
+        if node.kind == "container" || !matches(node.search, q) { continue }
+        let rank: u64 = 4
+        if lower != "" {
+            let name = std.text.ascii_lower_str(node.label)
+            if name == lower { rank = 0 } else if name.starts_with(lower) { rank = 2 }
+        }
+        if node.archived { rank = rank + 1 }
+        ranks[rank].push(i)
+    }
+    let hits = Vec<u64>.new()
+    for rank in ranks {
+        for i in rank { hits.push(i) }
+    }
+    hits
+}
+
+pub fn selected(lib: Library) -> str {
+    if lib.visible.is_empty() { return "" }
+    lib.index.nodes[lib.visible[lib.cursor]].path.clone()
+}
+
+priv fn expose(mut lib: Library) {
+    let n = lib.visible.len()
+    if n <= lib.rows { lib.first = 0; return }
+    lib.first = std.num.min(lib.first, n - lib.rows)
+    if lib.cursor < lib.first { lib.first = lib.cursor }
+    if lib.cursor >= lib.first + lib.rows { lib.first = lib.cursor + 1 - lib.rows }
+}
+
+pub fn viewport(mut lib: Library, rows: u64) {
+    lib.rows = std.num.max(1, rows)
+    expose(mut lib)
+}
+
+pub fn scroll(mut lib: Library, delta: i64) {
+    let n = lib.visible.len()
+    if n <= lib.rows { return }
+    if delta < 0 {
+        lib.first = std.num.max(0, lib.first.to_i64() + delta).to_u64()
+    } else {
+        lib.first = std.num.min(n - lib.rows, lib.first + delta.to_u64())
+    }
+    lib.moved = true
+}
+
+pub fn select(mut lib: Library, row: u64) {
+    if row >= lib.visible.len() { return }
+    lib.cursor = row
+    lib.focused = true
+    lib.moved = true
+    expose(mut lib)
+}
+
+priv fn rebuild(mut lib: Library, wanted: str) {
+    let filtering = lib.query != ""
+    let nodes = lib.index.nodes
+    let keep = Vec<bool>.new()
+    if filtering {
+        let q = parse_query(std.text.ascii_lower_str(lib.query))
+        keep = Vec<bool>.filled(nodes.len(), false)
+        for n in 0..nodes.len() {
+            let i = nodes.len() - n - 1
+            if matches(nodes[i].search, q) { keep[i] = true }
+            if keep[i] && nodes[i].depth > 0 { keep[nodes[i].parent] = true }
+        }
+    }
+    lib.visible.clear()
+    lib.cursor = 0
+    let folded: u64 = std.u64.MAX
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.depth > folded || (filtering && !keep[i]) { continue }
+        if node.path == wanted { lib.cursor = lib.visible.len() }
+        lib.visible.push(i)
+        folded = if node.folder && !node.expanded { node.depth } else { std.u64.MAX }
+    }
+    expose(mut lib)
+}
+
+priv fn apply_expansions(mut lib: Library) {
+    for node in mut lib.index.nodes {
+        if node.folder {
+            node.expanded = if lib.query != "" {
+                !lib.filtered_folds.contains(node.path)
+            } else { lib.expansions.get(node.path) ?? !node.archived }
+        }
+    }
+}
+
+pub fn refresh(mut lib: Library, move index: Index) {
+    let path = selected(lib)
+    let first_sighting = lib.active != "" && position(lib.index, lib.active).is_none()
+    lib.scan_generation += 1
+    lib.index = index
+    apply_expansions(mut lib)
+    // A direct open can finish before its parent directory is indexed.
+    // Populate its switch identity once; never replace a known graph's
+    // identity with a changed disk snapshot until that graph is reloaded.
+    if first_sighting {
+        if position(lib.index, lib.active) is .Some(i) {
+            if lib.project == "" && lib.spine == "" {
+                lib.project = lib.index.nodes[i].project.clone()
+                lib.spine = lib.index.nodes[i].spine.clone()
+            }
+            if !lib.moved { reveal(mut lib, i); return }
+        }
+    }
+    rebuild(mut lib, path)
+}
+
+/// Directory enumeration and target compilation have independent epochs.
+/// A second refresh supersedes the first without cancelling an open.
+pub fn begin_refresh(mut lib: Library) -> u64 {
+    lib.scan_generation += 1
+    lib.scan_generation
+}
+
+pub fn finish_refresh(mut lib: Library, ticket: u64, move index: Index) -> bool {
+    if ticket == 0 || ticket != lib.scan_generation { return false }
+    refresh(mut lib, move index)
+    true
+}
+
+pub fn browse(move index: Index) -> Library {
+    let lib = Library { focused: index.library }
+    refresh(mut lib, move index)
+    lib
+}
+
+pub fn filter(mut lib: Library, query: str) {
+    let path = selected(lib)
+    lib.query = query.trim()
+    lib.filtered_folds.clear()
+    apply_expansions(mut lib)
+    lib.moved = true
+    rebuild(mut lib, path)
+}
+
+pub fn has_children(index: Index, i: u64) -> bool {
+    i < index.nodes.len() && i + 1 < index.nodes.len() && index.nodes[i + 1].parent == i
+}
+
+// Toggle via the chevron without opening even a playable folder.
+pub fn toggle(mut lib: Library, row: u64) {
+    if row >= lib.visible.len() { return }
+    let i = lib.visible[row]
+    if !has_children(lib.index, i) { return }
+    let path = lib.index.nodes[i].path.clone()
+    let expand = !lib.index.nodes[i].expanded
+    lib.index.nodes[i].expanded = expand
+    if lib.query == "" { lib.expansions.insert(path.clone(), expand) }
+    else if expand { let _ = lib.filtered_folds.remove(path) }
+    else { let _ = lib.filtered_folds.insert(path.clone()) }
+    lib.moved = true
+    rebuild(mut lib, path)
+}
+
+// Only an activation returns a path. Space deliberately remains transport.
+pub fn key(mut lib: Library, key: str) -> str {
+    if key == "Previous" { return lib.previous.clone() }
+    if key == "Escape" {
+        if lib.query != "" { filter(mut lib, "") } else { lib.focused = false; lib.moved = true }
+        return ""
+    }
+    if lib.visible.is_empty() { return "" }
+    let row = lib.cursor
+    let last = lib.visible.len() - 1
+    let i = lib.visible[row]
+    let branch = has_children(lib.index, i)
+    let expanded = lib.index.nodes[i].expanded
+    let parent = lib.index.nodes[i].parent
+    if key == "Enter" {
+        if lib.index.nodes[i].kind != "container" { return selected(lib) }
+        toggle(mut lib, row)
+    } else if key == "Right" && branch {
+        if !expanded { toggle(mut lib, row) }
+        else if row < last && lib.index.nodes[lib.visible[row + 1]].parent == i { select(mut lib, row + 1) }
+    } else if key == "Left" {
+        if branch && expanded { toggle(mut lib, row) }
+        else if parent != std.u64.MAX {
+            for n in 0..row {
+                if lib.visible[n] == parent { select(mut lib, n); break }
+            }
+        }
+    } else if key == "Home" { select(mut lib, 0) }
+    else if key == "End" { select(mut lib, last) }
+    else if key == "Up" || key == "PageUp" {
+        let step = if key == "Up" { 1 } else { lib.rows }
+        select(mut lib, row - std.num.min(row, step))
+    } else if key == "Down" || key == "PageDown" {
+        let step = if key == "Down" { 1 } else { lib.rows }
+        select(mut lib, row + std.num.min(last - row, step))
+    }
+    ""
+}

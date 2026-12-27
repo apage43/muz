@@ -1,0 +1,15 @@
+namespace desk
+
+test "a narrow receipt keeps the last hash and does not split a wide name or skip a line" {
+    let text = "abc琴d\n\n0123456789"
+    let narrow = ReadSize { rows: 2, cols: 4 }
+    let first = bounce_page(text, 1, narrow)
+    let (end, next) = bounce_line(text, first.start, narrow.cols)
+    assert text[first.start..end] == "abc" && text[next..next + 3] == "琴"
+    let second = bounce_page(text, 2, narrow)
+    assert first.more && second.more && text[second.start..text.len()] == "\n0123456789"
+    let third = bounce_page(text, 3, narrow)
+    assert !third.more && text[third.start..text.len()] == "456789"
+    let resized = bounce_page(text, 3, ReadSize { rows: 3, cols: 32 })
+    assert resized.number == 1 && resized.start == 0 && !resized.more
+}

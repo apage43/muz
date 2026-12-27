@@ -1,0 +1,152 @@
+namespace journal
+
+/// The payload is the stable caller-supplied command, not a regenerated
+/// candidate, revision or reply. Only its digest is retained by the journal.
+pub struct Operation { id: str = "", payload: str = "", result: str = "" }
+pub struct Outcome { revision: u64, result: str, replayed: bool }
+
+@derive(std.Json)
+priv struct Command {
+    version: u64 = 1
+    id: str
+    payload: str
+    result: str
+    operation: str
+    revision: u64
+}
+
+priv struct Receipt { path: str, text: str }
+priv struct Publication { internal: Receipt, user: Option<Receipt> }
+
+priv fn valid_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.contains("\n") && !id.contains("\r") && !id.contains("\0")
+}
+
+priv fn op_path(operation: str) -> str { "$STORE/op-${hash(operation)}" }
+priv fn command_path(id: str) -> str { "$STORE/user-${hash(id)}" }
+
+priv fn command_receipt(user: Operation, operation: str, base: u64) -> Option<Receipt> fails { Error } {
+    if user.id.is_empty() { return .None }
+    if !valid_id(user.id) || base == std.u64.MAX { fail problem(STORE, "invalid operation ID or base") }
+    let command = Command {
+        id: user.id.clone(), payload: hash(user.payload), result: user.result.clone(),
+        operation: operation.clone(), revision: base + 1
+    }
+    .Some(Receipt { path: command_path(user.id), text: std.json.encode(command) })
+}
+
+priv fn parse_command(path: str, text: str) -> Command fails { Error } {
+    let command = try { std.json.decode<Command>(text)? } catch {
+        std.json.Bad { .. } => fail problem(path, "invalid command receipt")
+    }
+    if command.version != 1 || !valid_id(command.id) || !valid_id(command.operation) ||
+        command.revision == 0 || !valid_digest(command.payload) || command_path(command.id) != path {
+        fail problem(path, "invalid command receipt identity")
+    }
+    command
+}
+
+// Bind both halves of the evidence: even a well-formed but changed reply
+// cannot be returned unless it matches the publication's independent digest.
+priv fn bind(operation: str, generation: u64, redo: str, user: Option<Receipt>) -> Receipt {
+    let version = if user is .Some(_) { 2u64 } else { 1u64 }
+    let text = "BMZ operation $version\nid: $operation\nrevision: $generation\nredo-blake3: $redo\n"
+    if user is .Some(command) {
+        text.push("command: ${command.path}\ncommand-blake3: ${hash(command.text)}\n")
+    }
+    Receipt { path: op_path(operation), text }
+}
+
+priv fn identify(operation: str, base: u64, record: [u8], move user: Option<Receipt>) -> Publication {
+    let digest = std.enc.hex_str(record[record.len() - 32..])
+    Publication { internal: bind(operation, base + 1, digest, user), user }
+}
+
+priv fn recorded(root: i32, receipt: Receipt) -> bool needs { Os } fails { Error } {
+    let .Some(bytes) = read(root, receipt.path)? else { return false }
+    if std.bytes.cmp(bytes, receipt.text) != .Equal { fail problem(receipt.path, "conflict: operation ID already used for another publication") }
+    true
+}
+
+priv fn complete(root: i32, receipts: Publication) -> bool needs { Os } fails { Error } {
+    let found = recorded(root, receipts.internal)?
+    if receipts.user is .Some(command) {
+        let saved = recorded(root, command)?
+        if found && !saved { fail problem(command.path, "missing command receipt") }
+    }
+    found
+}
+
+priv fn persist(root: i32, receipt: Receipt) needs { Os } fails { Error } {
+    if recorded(root, receipt)? { sync(root, receipt.path)? }
+    else { stage(root, receipt.path, receipt.text, "")? }
+}
+
+// This parser is also used by committed(), so an operation paired with a
+// damaged or missing command record never certifies an applied result.
+priv fn evidence(root: i32, operation: str, current: u64, move expected: Option<Receipt>, claimed: u64) -> bool needs { Os } fails { Error } {
+    let path = op_path(operation)
+    let .Some(bytes) = read(root, path)? else { return false }
+    let data = std.bytes.to_str(bytes) ?? ""
+    let lines = std.text.split_views(data, "\n")
+    if (lines.len() != 5 && lines.len() != 7) || !lines[2].starts_with("revision: ") ||
+        !lines[3].starts_with("redo-blake3: ") || lines[3].len() != 77 {
+        fail problem(path, "invalid operation receipt")
+    }
+    let generation = std.num.parse_u64(lines[2][10..lines[2].len()]) ?? 0
+    let redo = lines[3][13..77]
+    if generation == 0 || generation > current || !valid_digest(redo) { fail problem(path, "invalid publication revision or digest") }
+    let user: Option<Receipt> = .None
+    if lines.len() == 7 {
+        let prefix = "command: $STORE/user-"
+        if !lines[4].starts_with(prefix) || !valid_digest(lines[4][prefix.len()..lines[4].len()]) {
+            fail problem(path, "invalid command receipt name")
+        }
+        let name = lines[4][9..lines[4].len()].clone()
+        if expected is .Some(saved) {
+            if name != saved.path || generation != claimed { fail problem(path, "conflict: publication names a different command or revision") }
+            user = move expected
+        } else {
+            let .Some(raw) = read(root, name)? else { fail problem(name, "missing command receipt") }
+            let text = std.bytes.to_str(raw) ?? ""
+            let command = parse_command(name, text)?
+            if command.revision != generation || command.operation != operation { fail problem(name, "command does not match publication") }
+            user = .Some(Receipt { path: name, text })
+        }
+    } else if expected is .Some(_) { fail problem(path, "missing command binding") }
+    if data != bind(operation, generation, redo, user).text { fail problem(path, "invalid operation receipt or reply digest") }
+    true
+}
+
+priv fn lookup(root: i32, current: u64, id: str, payload: str) -> Option<Outcome> needs { Os } fails { Error } {
+    if id.is_empty() { return .None }
+    if !valid_id(id) { fail problem(STORE, "invalid operation ID") }
+    let path = command_path(id)
+    let .Some(bytes) = read(root, path)? else { return .None }
+    let text = std.bytes.to_str(bytes) ?? ""
+    let command = parse_command(path, text)?
+    if command.id != id || command.payload != hash(payload) { fail problem(path, "conflict: operation ID already used with a different payload") }
+    if command.revision > current || !evidence(root, command.operation, current, .Some(Receipt { path: path.clone(), text }), command.revision)? {
+        fail problem(path, "command has no committed publication")
+    }
+    .Some(Outcome { revision: command.revision, result: std.mem.take(mut command.result), replayed: true })
+}
+
+/// Look up a lost response before re-resolving a command against newer source.
+/// Publication repeats this check under lock to close the concurrent retry race.
+pub fn replay(root: str, id: str, payload: str) -> Option<Outcome> needs { Os } fails { Error } {
+    if id.is_empty() { return .None }
+    let fd = Os.lock(root)
+    check(fd, root, "lock project directory")?
+    defer Os.close(fd)
+    lookup(fd, resume(fd)?, id, payload)?
+}
+
+/// Confirm an operation whose ID includes the exact result digest. A result
+/// file alone is not evidence that the revision was published.
+pub fn committed(root: str, operation: str) -> bool needs { Os } fails { Error } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock project directory")?
+    defer Os.close(fd)
+    evidence(fd, operation, resume(fd)?, .None, 0)?
+}

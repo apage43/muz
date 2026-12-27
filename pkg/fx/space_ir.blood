@@ -1,0 +1,243 @@
+namespace fx
+
+// All synthesis and spectral calibration happen at construction, never
+// when the audio thread crosses an impulse partition.
+@derive(Copy)
+priv struct SpacePoint { hz: f32, value: f32, ordinal: u64 }
+
+priv fn space_point_order(a: SpacePoint, b: SpacePoint) -> Ordering {
+    if a.hz < b.hz { return .Less }
+    if a.hz > b.hz { return .Greater }
+    if a.ordinal < b.ordinal { return .Less }
+    if a.ordinal > b.ordinal { return .Greater }
+    .Equal
+}
+
+priv fn space_curve(spec: muse.Value, name: str) -> Vec<SpacePoint> {
+    let points = Vec.new<SpacePoint>()
+    for i in 0..spec.keys.len() {
+        if spec.keys[i] != name { continue }
+        for row in spec.items[i].items {
+            let hz = row.items[0].n.to_f32()
+            let value = row.items[1].n.to_f32()
+            if hz >= 0.0 && hz.is_finite() && value.is_finite() {
+                points.push(SpacePoint { hz, value, ordinal: points.len() })
+            }
+        }
+    }
+    points.sort_by(space_point_order)
+    let end = 0u64
+    for i in 0..points.len() {
+        if end == 0 || points[i].hz != points[end - 1].hz {
+            points[end] = points[i]
+            end += 1
+        }
+    }
+    points.truncate(end)
+    points
+}
+
+priv fn space_at(curve: [SpacePoint], hz: f32, fallback: f32) -> f32 needs { dsp.Math } {
+    if curve.is_empty() { return fallback }
+    if hz <= curve[0].hz { return curve[0].value }
+    let hi = curve.len() - 1
+    if hz >= curve[hi].hz { return curve[hi].value }
+    let lo = 0u64
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if hz < curve[mid].hz { hi = mid } else { lo = mid }
+    }
+    let a = curve[lo]
+    let b = curve[hi]
+    let u = if a.hz == 0.0 { hz / b.hz } else { dsp.Math.log(hz / a.hz) / dsp.Math.log(b.hz / a.hz) }
+    a.value + u * (b.value - a.value)
+}
+
+priv fn space_fft_size(minimum: u64) -> u64 {
+    let n = 64u64
+    while n < minimum { n *= 2 }
+    n
+}
+
+priv fn space_reverse(mut bins: [SpaceBin]) {
+    let j = 0u64
+    for i in 1..bins.len() {
+        let bit = bins.len() / 2
+        while j & bit != 0 { j ^= bit; bit >>= 1 }
+        j |= bit
+        if i < j {
+            let a = bins[i]
+            bins[i] = bins[j]
+            bins[j] = a
+        }
+    }
+}
+
+priv fn space_minphase(spec: muse.Value, rate: f64, taps: u64) -> Vec<f32> needs { dsp.Math } {
+    let curve = space_curve(spec, "points")
+    let n = space_fft_size(taps * 4)
+    let roots = space_roots(n)
+    let bins = Vec.filled<SpaceBin>(n, SpaceBin {})
+    for i in 0..=(n / 2) {
+        let hz = i.to_f64() * rate / n.to_f64()
+        let db = space_at(curve, hz.to_f32(), 0.0).clamp(-160.0, 60.0)
+        let ln_mag = db.to_f64() * 2.302585092994046 / 20.0
+        bins[i].re = ln_mag
+        if i > 0 { bins[n - i].re = ln_mag }
+    }
+    // Real cepstrum: fold negative times onto positive times, keeping DC
+    // and Nyquist once. The complex exponential recovers the causal FIR.
+    space_reverse(mut bins)
+    space_fft(mut bins, roots, true)
+    let scale = 1.0 / n.to_f64()
+    for i in 0..n {
+        let weight = if i == 0 || i == n / 2 { scale } else if i < n / 2 { 2.0 * scale } else { 0.0f64 }
+        bins[i] = SpaceBin { re: bins[i].re * weight }
+    }
+    space_fft(mut bins, roots, false)
+    for bin in mut bins {
+        let mag = dsp.Math.exp64(bin.re)
+        bin.re = mag * dsp.Math.cos64(bin.im)
+        bin.im = mag * dsp.Math.sin64(bin.im)
+    }
+    space_fft(mut bins, roots, true)
+    let pcm = Vec.with_capacity<f32>(2 * taps)
+    for i in 0..taps {
+        let y = (bins[i].re * scale).to_f32()
+        pcm.push(y); pcm.push(y)
+    }
+    pcm
+}
+
+// The modal bank, pan law and direct fraction are f32 parameters. The
+// complex oscillator itself accumulates in double precision.
+priv fn space_mode(mut pcm: [f32], rate: f64, hz: f32, gain: f32, seconds: f32, pan: f32, phase: f64, direct: f32) needs { dsp.Math } {
+    if !hz.is_finite() || !gain.is_finite() || !seconds.is_finite() || !pan.is_finite() { return }
+    if hz <= 0.0 || hz.to_f64() >= rate * 0.5 || seconds <= 0.0 || gain == 0.0 { return }
+    let angle = std.f64.TAU * hz.to_f64() / rate
+    let radius = dsp.Math.exp64(-6.907755278982137 / (seconds.to_f64() * rate))
+    let pole = SpaceBin { re: dsp.Math.cos64(angle) * radius, im: dsp.Math.sin64(angle) * radius }
+    let mode = SpaceBin { re: gain.to_f64() * dsp.Math.cos64(phase), im: gain.to_f64() * dsp.Math.sin64(phase) }
+    let left = (1.0 - pan.clamp(-1.0, 1.0)).sqrt()
+    let right = (1.0 + pan.clamp(-1.0, 1.0)).sqrt()
+    let diffuse = (1.0 - direct).to_f64()
+    for i in 0..(pcm.len() / 2) {
+        let y = (mode.im + diffuse * mode.re).to_f32()
+        pcm[2 * i] += left * y
+        pcm[2 * i + 1] += right * y
+        mode = space_mul(mode, pole)
+        if mode.re.abs() + mode.im.abs() < 1e-46 { break }
+    }
+}
+
+priv fn space_random(mut state: u64) -> f32 {
+    state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let z = std.u64.wrapping_mul(state ^ (state >> 30), 0xbf58476d1ce4e5b9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+priv fn space_plate(mut pcm: [f32], spec: muse.Value, rate: f64, lo: f32, hi: f32) needs { dsp.Math } {
+    let eta = space_curve(spec, "eta_curve")
+    let ratio = space_curve(spec, "direct_ratio")
+    let density = muse.field(spec, "density").n.to_f32().max(0.0)
+    let count = ((hi - lo).max(0.0) * density).round().min(2048.0).to_u64()
+    let seed = muse.field(spec, "seed").n
+    let rng = if seed >= std.u64.MAX.to_f64() { std.u64.MAX } else { seed.max(0.0).to_u64() }
+    let scale = 1.0 / count.to_f32().max(1.0).sqrt()
+    for i in 0..count {
+        let hz = lo + (hi - lo) * (i.to_f32() + space_random(mut rng)) / count.to_f32()
+        let t60 = 6.907755 / (std.f32.PI * hz * space_at(eta, hz, 0.008).clamp(1e-5, 1.0))
+        let blend = space_at(ratio, hz, 0.25).clamp(0.0, 1.0)
+        let gain = scale * (lo / hz).sqrt() * (0.6 + 0.8 * space_random(mut rng))
+        let phase = std.f64.TAU * space_random(mut rng).to_f64()
+        let pan = (2.0 * space_random(mut rng) - 1.0) * (1.0 - blend)
+        space_mode(mut pcm, rate, hz, gain, t60, pan, phase, blend)
+    }
+}
+
+priv fn space_power(z: SpaceBin) -> f64 { z.re * z.re + z.im * z.im }
+
+priv fn space_normalize(mut pcm: [f32], rate: f64, low: f64, high: f64, modal: bool) needs { dsp.Math } {
+    let n = space_fft_size(pcm.len())
+    let roots = space_roots(n)
+    let left = Vec.filled<SpaceBin>(n, SpaceBin {})
+    let right = Vec.filled<SpaceBin>(n, SpaceBin {})
+    for i in 0..(pcm.len() / 2) {
+        left[i].re = pcm[2 * i].to_f64()
+        right[i].re = pcm[2 * i + 1].to_f64()
+    }
+    space_fft(mut left, roots, false)
+    space_fft(mut right, roots, false)
+    space_reverse(mut left)
+    space_reverse(mut right)
+    let lo = low.clamp(20.0, 0.45 * rate)
+    let hi = high.clamp(lo, 0.49 * rate)
+    let first = (lo * n.to_f64() / rate).floor().max(1.0).to_u64()
+    let last = (hi * n.to_f64() / rate).ceil().to_u64()
+    let sum = 0.0f64
+    let weights = 0.0f64
+    let peak = 0.0f64
+    for k in 1..=(n / 2) {
+        let a = space_power(left[k])
+        let b = space_power(right[k])
+        if modal { peak = peak.max(a).max(b) }
+        if k >= first && k <= last {
+            let pair = 0.5 * (a + b)
+            let w = 1.0 / (k.to_f64() * rate / n.to_f64()).max(20.0)
+            sum += w * pair
+            weights += w
+            if !modal { peak = peak.max(pair) }
+        }
+    }
+    let target = if modal { 1.5f64 } else { 3.0f64 }
+    let rms = peak.sqrt() / target
+    if sum > 0.0 { rms = rms.max((sum / weights).sqrt()) }
+    else if rms == 0.0 {
+        let energy = 0.0f64
+        for i in 0..(pcm.len() / 2) {
+            let l = pcm[2 * i].to_f64()
+            let r = pcm[2 * i + 1].to_f64()
+            energy += l * l + r * r
+        }
+        rms = (0.5 * energy).sqrt()
+    }
+    if rms > 1e-12 {
+        let scale = (1.0 / rms).to_f32()
+        for i in 0..pcm.len() { pcm[i] *= scale }
+    }
+}
+
+priv fn space_generate(spec: muse.Value, rate: f64) -> Vec<f32> needs { dsp.Math } fails { roll.Error } {
+    let taps = muse.field(spec, "taps").n.to_u64()
+    if taps == 0 { fail muse.problem(spec.site, "E0347", "Generated impulse needs a positive tap count") }
+    if spec.text == "minphase_ir" { return space_minphase(spec, rate, taps) }
+    let modal = spec.text == "modal_ir"
+    if !modal && spec.text != "plate_body_ir" { fail muse.problem(spec.site, "E0327", "Unknown impulse generator `${spec.text}`") }
+    let pcm = Vec.filled<f32>(2 * taps, 0.0)
+    let lo = rate
+    let hi = 0.0f64
+    let key = if modal { "modes" } else { "low_modes" }
+    for i in 0..spec.keys.len() {
+        if spec.keys[i] != key { continue }
+        for row in spec.items[i].items {
+            let hz = row.items[0].n.to_f32()
+            space_mode(mut pcm, rate, hz, row.items[1].n.to_f32(), row.items[2].n.to_f32(), row.items[3].n.to_f32(), 0.0, 1.0)
+            if hz.is_finite() && hz > 0.0 && (!modal || hz.to_f64() < 0.5 * rate) {
+                lo = lo.min(hz.to_f64())
+                hi = hi.max(hz.to_f64())
+            }
+        }
+    }
+    if modal {
+        if hi > 0.0 { space_normalize(mut pcm, rate, lo, hi, true) }
+        let direct = muse.field(spec, "direct").n.to_f32()
+        if direct.is_finite() { pcm[0] += direct; pcm[1] += direct }
+    } else {
+        let start = muse.field(spec, "f_lo").n.to_f32().max(10.0)
+        let stop = muse.field(spec, "f_hi").n.to_f32().min(rate.to_f32() * 0.49)
+        space_plate(mut pcm, spec, rate, start, stop)
+        space_normalize(mut pcm, rate, lo.min(start.to_f64()), stop.to_f64(), false)
+    }
+    pcm
+}

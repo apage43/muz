@@ -1,0 +1,269 @@
+namespace fx
+
+@derive(Copy)
+priv enum TimeKind { Delay, Stutter, Chorus, Allpass, Pitch, Frequency, Sympathetic, Granular }
+
+@derive(Copy)
+priv struct TimePair { l: f32 = 0.0, r: f32 = 0.0 }
+
+// One owned history per insert. Only the selected algorithm's storage is
+// provisioned; no borrowed clock, block cursor or shared random generator.
+pub struct TimeFx {
+    priv kind: TimeKind
+    priv rate: f64
+    priv line: Vec<TimePair> = []
+    priv head: u64 = 0
+    priv phase: f64 = 0.0
+    priv phase_r: f64 = 0.0
+    priv last: TimePair = TimePair {}
+    priv capture: TimeCapture = TimeCapture {}
+    priv stages: Vec<TimeStage> = []
+    priv tuning: TimeTuning = TimeTuning {}
+    priv modes: Vec<TimeMode> = []
+    priv grains: Vec<TimeGrain> = []
+    priv random: u64 = 0x8bbf3f11
+    priv tail: u64 = 0
+}
+
+pub fn time_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: waves.Clip) -> TimeFx needs { dsp.Math } fails { roll.Error } {
+    let kind: TimeKind = match device.canonical(id) {
+        "fx.delay" => .Delay,
+        "fx.stutter" => .Stutter,
+        "fx.chorus" => .Chorus,
+        "fx.allpass" => .Allpass,
+        "fx.pitch_shift" => .Pitch,
+        "fx.freq_shift" => .Frequency,
+        "fx.sympathetic" => .Sympathetic,
+        "fx.granular" => .Granular,
+        _ => fail muse.problem(dev.site, "E0340", "Unknown time effect `$id`."),
+    }
+    let hz = rate.to_f64()
+    let s = TimeFx { kind, rate: hz }
+    let frames = match kind {
+        .Delay => 2 * rate + 3,
+        // Frozen slices, wraps and outgoing heads all share live history.
+        .Stutter => (16100.0 * 0.001 * hz).ceil().to_u64() + 16,
+        .Chorus => (0.1 * hz).ceil().to_u64() + 3,
+        .Pitch => (0.25 * hz).ceil().to_u64() + 4,
+        .Granular => 3 * rate + 4,
+        _ => 0u64,
+    }
+    if frames > 0 { s.line = Vec.filled<TimePair>(frames, TimePair {}) }
+    match kind {
+        .Delay => {
+            // A beat value is not seconds. Without the song's future tempo
+            // map, budget the full readable lag for synced echoes.
+            let seconds = values[0]
+            for v in dev.items { if v.dim == "beats" { seconds = 2.0; break } }
+            let lag = seconds.to_f32().clamp(0.0, 2.0) * rate.to_f32()
+            s.tail = time_echo_tail(lag, values[1])
+        },
+        .Stutter => {
+            s.capture.saved = Vec.filled<TimeSaved>(frames, TimeSaved {})
+            // The trigger may be automated and a captured loop never decays.
+            s.tail = std.u64.MAX
+        },
+        .Chorus => {
+            let ms = values[1].to_f32().clamp(0.0, 40.0) + values[2].to_f32().clamp(0.0, 60.0)
+            s.tail = time_echo_tail(ms * 0.001 * rate.to_f32(), values[3])
+        },
+        .Pitch => s.tail = (values[2].to_f32().clamp(5.0, 250.0) * 0.001 * rate.to_f32()).ceil().to_u64() + 2,
+        .Allpass => {
+            s.stages = Vec.filled<TimeStage>(32, TimeStage {})
+            s.tuning.glide = 1.0 - dsp.Math.exp64(-1.0 / (hz * 0.001))
+            s.tail = rate
+        },
+        .Frequency => {
+            s.stages = Vec.filled<TimeStage>(12, TimeStage {})
+            time_quadrature(mut s.stages, hz)
+            s.tail = rate
+        },
+        .Sympathetic => {
+            time_modes(mut s)
+            s.tail = (values[0] * 1.5 * hz).ceil().to_u64()
+        },
+        .Granular => {
+            s.grains = Vec.filled<TimeGrain>(16, TimeGrain {})
+            s.phase = 1.0
+            s.tail = if values[4] >= 0.5 { std.u64.MAX } else { 3 * rate }
+        },
+    }
+    s
+}
+
+// Echoes are deliberate musical offsets, not transport latency.
+pub fn time_latency(state: TimeFx) -> u64 { 0 }
+pub fn time_tail(state: TimeFx) -> u64 { state.tail }
+
+priv fn time_echo_tail(lag: f32, feedback: f64) -> u64 {
+    if feedback.abs() >= 1.0 { return std.u64.MAX }
+    let repeats = if feedback == 0.0 { 1.0 } else { (-10.361632918473205 / feedback.abs().min(0.999).ln()).ceil().max(1.0) }
+    (repeats * lag.max(1.0).to_f64()).ceil().to_u64()
+}
+
+priv fn time_safe(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-1000000.0, 1000000.0) } else { 0.0 }
+}
+
+pub fn time_tick(mut state: TimeFx, values: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    let dry = if state.kind is .Delay { TimePair { l: x.left, r: x.right } }
+        else { TimePair { l: time_safe(x.left), r: time_safe(x.right) } }
+    let y = match state.kind {
+        // Delay, unlike the creative effects, passes diagnostics through.
+        .Delay => {
+            let out = time_delay(mut state, values, dry, if x.synced { x.interval } else { values[0] })
+            return (out.l, out.r)
+        },
+        .Stutter => time_stutter(mut state, values, dry, x.synced, x.interval),
+        .Chorus => time_chorus(mut state, values, dry),
+        .Pitch => time_pitch(mut state, values, dry),
+        .Granular => time_granular(mut state, values, dry),
+        .Allpass => time_allpass(mut state, values, dry),
+        .Frequency => time_frequency(mut state, values, dry),
+        .Sympathetic => time_sympathetic(mut state, values, dry),
+    }
+    (time_safe(y.l), time_safe(y.r))
+}
+
+priv fn time_write(mut ring: [TimePair], mut head: u64, x: TimePair) {
+    ring[head] = x
+    head += 1
+    if head == ring.len() { head = 0 }
+}
+
+priv fn time_push(mut s: TimeFx, x: TimePair) { time_write(mut s.line, mut s.head, x) }
+
+priv fn time_blend(a: TimePair, b: TimePair, w: f32) -> TimePair {
+    TimePair { l: a.l + w * (b.l - a.l), r: a.r + w * (b.r - a.r) }
+}
+
+// Delay, Haas and chorus interpolate forward from floor(cursor - back).
+// Reversing the endpoints is algebraically equivalent, but rounds differently
+// on every fractional read that goes back into a feedback loop.
+priv fn time_read(ring: [TimePair], head: u64, frames: f32) -> TimePair {
+    let n = ring.len()
+    let back = frames.clamp(1.0, (n - 2).to_f32())
+    let whole = back.to_u64()
+    let newer = if head >= whole { head - whole } else { head + n - whole }
+    let fraction = back - whole.to_f32()
+    if fraction == 0.0 { return ring[newer] }
+    let older = if newer == 0 { n - 1 } else { newer - 1 }
+    time_blend(ring[older], ring[newer], 1.0 - fraction)
+}
+
+priv fn time_delay(mut s: TimeFx, p: [f64], x: TimePair, seconds: f64) -> TimePair {
+    let wet = time_read(s.line, s.head, seconds.to_f32().clamp(0.0, 2.0) * s.rate.to_f32())
+    let damping = p[4].to_f32().clamp(0.0, 0.999)
+    s.last = if damping == 0.0 { wet } else { time_blend(s.last, wet, 1.0 - damping) }
+    let cross = time_blend(s.last, TimePair { l: s.last.r, r: s.last.l }, p[3].to_f32().clamp(0.0, 1.0))
+    let f = p[1].to_f32().clamp(-0.999, 0.999)
+    time_push(mut s, TimePair { l: x.l + f * cross.l, r: x.r + f * cross.r })
+    time_blend(x, wet, p[2].to_f32().clamp(0.0, 1.0))
+}
+
+priv fn time_phase(mut phase: f64, increment: f64) -> f64 {
+    let current = phase
+    phase += increment
+    phase -= phase.floor()
+    current
+}
+
+priv fn time_chorus_tap(s: TimeFx, x: TimePair, center: f32, depth: f32, phase: f32) -> TimePair needs { dsp.Math } {
+    let ms = center + depth * dsp.Math.sin(std.f32.TAU * phase)
+    let frames = ms.max(0.0) * 0.001 * s.rate.to_f32()
+    if frames < 1.0 { return time_blend(x, time_read(s.line, s.head, 1.0), frames) }
+    time_read(s.line, s.head, frames)
+}
+
+priv fn time_chorus(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    let step = p[0].to_f32().clamp(0.0, 20.0).to_f64() / s.rate
+    let phase = time_phase(mut s.phase, step).to_f32()
+    let voices = p[4].to_f32().round().clamp(1.0, 8.0).to_u64()
+    let offset = 0.5 * p[5].to_f32().clamp(0.0, 1.0)
+    let depth = p[1].to_f32().clamp(0.0, 40.0)
+    let center = p[2].to_f32().clamp(0.0, 60.0)
+    let wet = TimePair {}
+    for i in 0..voices {
+        let ph = phase + i.to_f32() / voices.to_f32()
+        let a = time_chorus_tap(s, x, center, depth, ph)
+        let b = if depth == 0.0 || offset == 0.0 { a } else { time_chorus_tap(s, x, center, depth, ph + offset) }
+        wet.l += a.l / voices.to_f32()
+        wet.r += b.r / voices.to_f32()
+    }
+    let f = p[3].to_f32().clamp(-0.95, 0.95)
+    time_push(mut s, TimePair { l: x.l + f * wet.l, r: x.r + f * wet.r })
+    time_blend(x, wet, p[6].to_f32().clamp(0.0, 1.0))
+}
+
+priv fn time_pitch(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    let rate = s.rate.to_f32()
+    let semitones = p[0].to_f32() + p[1].to_f32() * 0.01
+    let ratio = dsp.Math.exp2(semitones.clamp(-48.0, 48.0) / 12.0)
+    let window = p[2].to_f32().clamp(5.0, 250.0) * 0.001 * rate
+    let hz = (1.0 - ratio) * rate / window.max(1.0)
+    let phase = time_phase(mut s.phase, hz.to_f64() / s.rate).to_f32()
+    let other = (phase + 0.5).fract()
+    let a = time_read(s.line, s.head, 1.0 + phase * window)
+    let b = time_read(s.line, s.head, 1.0 + other * window)
+    let w = 0.5 - 0.5 * dsp.Math.cos(std.f32.TAU * phase)
+    time_push(mut s, x)
+    let mix = p[3].to_f32() * ((ratio - 1.0).abs() * 100.0).min(1.0)
+    time_blend(x, time_blend(b, a, w), mix.clamp(0.0, 1.0))
+}
+
+@derive(Copy)
+priv struct TimeGrain {
+    pos: f64 = 0.0
+    age: u64 = 0
+    length: u64 = 0
+    step: f64 = 0.0
+    pan: f32 = 0.0
+}
+
+priv fn time_random(mut seed: u64) -> f32 {
+    seed = (seed * 1664525 + 1013904223) & 0xffffffff
+    (seed >> 8).to_f32() / 16777216.0
+}
+
+priv fn time_granular(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    // The clocks accumulate in f64, but the instrument supplies f32
+    // increments. Dividing in f64 can move a spawn across a sample boundary.
+    let rate = s.rate.to_f32()
+    let capacity = s.line.len().to_f64()
+    if s.phase >= 1.0 {
+        s.phase -= s.phase.floor()
+        for i in 0..s.grains.len() {
+            if s.grains[i].length > 0 { continue }
+            let length = (p[0].to_f32().clamp(5.0, 300.0) * 0.001 * rate).round().max(2.0)
+            let step = dsp.Math.exp2(p[2].to_f32().clamp(-24.0, 24.0) / 12.0).to_f64()
+            let spray = p[3].to_f32().clamp(0.0, 1.0) * rate * time_random(mut s.random)
+            let back = (step.max(1.0) * length.to_f64() + spray.to_f64() + 2.0).min(capacity - 2.0)
+            let pan = 0.6f32 * (2.0 * time_random(mut s.random) - 1.0)
+            s.grains[i] = TimeGrain { pos: s.head.to_f64() - back, length: length.to_u64(), step, pan }
+            break
+        }
+    }
+    s.phase += (p[1].to_f32().clamp(0.0, 150.0) / rate).to_f64()
+    let wet = TimePair {}
+    let weight = 0.0f32
+    for g in mut s.grains {
+        if g.length == 0 { continue }
+        let phase = g.age.to_f32() / g.length.to_f32()
+        let w = 0.5f32 - 0.5 * dsp.Math.cos(std.f32.TAU * phase)
+        // Grains start behind the writer and stop short of overtaking it.
+        // Wrap the read, not the accumulator for a fractional pitch.
+        let pos = if g.pos < 0.0 { g.pos + capacity } else { g.pos }
+        let i = pos.to_u64()
+        let j = if i + 1 == s.line.len() { 0u64 } else { i + 1 }
+        let grain = time_blend(s.line[i], s.line[j], (pos - i.to_f64()).to_f32())
+        wet.l += grain.l * (1.0 - g.pan.max(0.0)) * w
+        wet.r += grain.r * (1.0 + g.pan.min(0.0)) * w
+        weight += w
+        g.pos += g.step
+        g.age += 1
+        if g.age >= g.length { g.length = 0 }
+    }
+    if p[4].to_f32() < 0.5 { time_push(mut s, x) }
+    let divisor = weight.max(1.0)
+    time_blend(x, TimePair { l: wet.l / divisor, r: wet.r / divisor }, p[5].to_f32().clamp(0.0, 1.0))
+}

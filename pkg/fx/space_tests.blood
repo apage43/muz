@@ -1,0 +1,494 @@
+namespace fx
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn space_probe(mut s: Space, p: [f64], l: f32, r: f32) -> (f32, f32) needs { dsp.Math } {
+    space_tick(mut s, p, Frame { left: l, right: r })
+}
+
+test "stereo IR superposition across 64-frame partitions, a partial final block and mid-block restore" {
+    provide { dsp.Math } {
+        let ir = waves.Clip { frames: 1031, rate: 48000, pcm: Vec.filled<f32>(2062, 0.0) }
+        for i in 0..ir.frames {
+            ir.pcm[2 * i] = ((i * 7 % 31).to_f32() - 15.0) * 0.02
+            ir.pcm[2 * i + 1] = ((i * 13 % 19).to_f32() - 9.0) * 0.05
+        }
+        let p: [f64; 2] = [1.0, 6.020599913279624]
+        let s = space_new("fx.convolution", 48000, p, muse.Value {}, ir)?
+        assert space_latency(s) == 0 && space_tail(s) == 1030
+        let copy = s.clone()
+        for i in 0..1120 {
+            if i == 333 { copy = s.clone() }
+            let x = if i == 0 { 1.0f32 } else if i == 71 { -0.25f32 } else { 0.0f32 }
+            let y = space_probe(mut s, p, x, -0.5 * x)
+            if i >= 333 {
+                let z = space_probe(mut copy, p, x, -0.5 * x)
+                assert y.0 == z.0 && y.1 == z.1
+            }
+            let a = 0.0f32
+            let b = 0.0f32
+            if i < ir.frames { a = ir.pcm[2 * i]; b = ir.pcm[2 * i + 1] }
+            if i >= 71 && i - 71 < ir.frames {
+                a -= 0.25 * ir.pcm[2 * (i - 71)]
+                b -= 0.25 * ir.pcm[2 * (i - 71) + 1]
+            }
+            assert (y.0 - 2.0 * a).abs() < 0.000001 && (y.1 + b).abs() < 0.000001
+        }
+    }
+}
+
+test "convolution rounds each tap into the preceding tail before wet interpolation" {
+    provide { dsp.Math } {
+        // Unit contributions straddle a quarter-ULP tap. In the left
+        // channel the first unit comes from the spectral tail; in the
+        // right channel all three contributions come from the FIR head.
+        let ir = waves.Clip { frames: 65, rate: 48000, pcm: Vec.filled<f32>(130, 0.0) }
+        let small = 1.0f32 / 33554432.0
+        ir.pcm[128] = 1.0
+        ir.pcm[2] = small
+        ir.pcm[4] = -1.0
+        ir.pcm[3] = 1.0
+        ir.pcm[5] = small
+        ir.pcm[7] = -1.0
+        let p = [1.0f64, 0.0]
+        let s = space_new("fx.convolution", 48000, p, muse.Value {}, ir)?
+        for i in 0..64 {
+            let v = if i == 0 || i >= 61 { 1.0f32 } else { 0.0f32 }
+            let _ = space_probe(mut s, p, v, v)
+        }
+        let y = space_probe(mut s, p, 0.0, 0.0)
+        assert y.0 == 0.0 && y.1 == 0.0
+
+        // At full mix the kernel still adds the wet-minus-dry difference
+        // to dry; returning wet directly would leak the sub-ULP impulse.
+        let tiny = waves.Clip { frames: 1, rate: 48000, pcm: [small, -small] }
+        let effect = space_new("fx.convolution", 48000, p, muse.Value {}, tiny)?
+        let z = space_probe(mut effect, p, 1.0, -1.0)
+        assert z.0 == 0.0 && z.1 == 0.0
+    }
+}
+
+test "file impulse uses original rate, exact wet automation and independent sides; missing input fails" {
+    provide { dsp.Math } {
+        let p: [f64; 2] = [1.0, 0.0]
+        let missing = muse.Value { site: roll.Site { file: 9, start: 12, end: 28 } }
+        assert (try space_new("fx.convolution", 48000, p, missing, waves.Clip {})).is_err()
+        let ir = waves.Clip { frames: 2, rate: 24000, pcm: [1.0, 0.0, 0.0, -0.5] }
+        let s = space_new("fx.convolution", 48000, p, missing, ir)?
+        assert space_tail(s) == 3
+        let y = space_probe(mut s, [0.0, 0.0], 1.0, 1.0)
+        assert y.0 == 1.0 && y.1 == 1.0
+        let z = space_probe(mut s, p, 0.0, 0.0)
+        assert z.0 == 0.5 && z.1 == -0.25
+        let last = space_probe(mut s, [0.25, 0.0], 0.0, 0.0)
+        assert last.0 == 0.0 && last.1 == -0.125
+    }
+}
+
+priv fn space_ir_test_device(name: str) -> muse.Value {
+    let dev = muse.Value { kind: "device", text: "fx.convolution" }
+    let spec = muse.Value { kind: "ir", text: name.clone() }
+    muse.put(mut spec, "taps", muse.num(361.0))
+    if name == "minphase_ir" {
+        muse.put(mut spec, "points", muse.list([muse.list([muse.num(0.0), muse.num(-6.020599913279624)])]))
+    } else if name == "modal_ir" {
+        muse.put(mut spec, "direct", muse.num(0.25))
+        muse.put(mut spec, "modes", muse.list([muse.list([muse.num(733.0), muse.num(0.4), muse.num(0.07), muse.num(0.85)])]))
+    } else {
+        muse.put(mut spec, "f_lo", muse.num(420.0)); muse.put(mut spec, "f_hi", muse.num(6500.0))
+        muse.put(mut spec, "density", muse.num(0.004)); muse.put(mut spec, "seed", muse.num(11.0))
+        muse.put(mut spec, "eta_curve", muse.list([muse.list([muse.num(6500.0), muse.num(0.06)]), muse.list([muse.num(420.0), muse.num(0.01)])]))
+    }
+    muse.put(mut dev, "ir", move spec)
+    dev
+}
+
+test "generated IR: minimum phase flat gain, modal direct plus pan, deterministic stereo plate" {
+    provide { dsp.Math } {
+        let p: [f64; 2] = [1.0, 0.0]
+        for name in ["minphase_ir", "modal_ir", "plate_body_ir"] {
+            let dev = space_ir_test_device(name)
+            let s = space_new("fx.convolution", 44100, p, dev, waves.Clip {})?
+            let other = space_new("fx.convolution", 44100, p, dev, waves.Clip {})?
+            let tail = 0.0f32
+            let side = 0.0f32
+            for i in 0..405 {
+                let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+                let y = space_probe(mut s, p, x, x)
+                let z = space_probe(mut other, p, x, x)
+                assert y.0 == z.0 && y.1 == z.1
+                if i == 0 && name == "modal_ir" { assert y.0 == 0.25 && y.1 == 0.25 }
+                if i == 0 && name == "minphase_ir" { assert (y.0 - 0.5).abs() < 0.000001 && y.0 == y.1 }
+                if i > 65 { tail += y.0.abs() + y.1.abs() }
+                if i >= 361 { assert y.0.abs() + y.1.abs() < 0.000001 }
+                side += (y.0 - y.1).abs()
+            }
+            if name == "minphase_ir" { assert tail < 0.000001 && side < 0.000001 }
+            else { assert tail > 0.01 && side > 0.01 }
+        }
+    }
+}
+
+test "modal bank quantizes mode parameters before combining antiphase gains" {
+    provide { dsp.Math } {
+        let spec = muse.Value { kind: "ir", text: "modal_ir" }
+        muse.put(mut spec, "taps", muse.num(128.0))
+        muse.put(mut spec, "direct", muse.num(0.125))
+        // The two source frequencies round to the same f32 control.
+        // Using the unrounded doubles leaves a residual that spectral
+        // normalization amplifies into a spurious ringing tail.
+        muse.put(mut spec, "modes", muse.list([
+            muse.list([muse.num(1024.00001), muse.num(0.5), muse.num(0.07), muse.num(0.3)]),
+            muse.list([muse.num(1024.0), muse.num(-0.5), muse.num(0.07), muse.num(0.3)]),
+        ]))
+        let ir = space_generate(spec, 48000.0)?
+        assert ir[0] == 0.125 && ir[1] == 0.125
+        for sample in ir[2..] { assert sample == 0.0 }
+    }
+}
+
+test "plate loss curves keep the first of coincident frequency controls" {
+    provide { dsp.Math } {
+        let spec = muse.Value { kind: "ir", text: "plate_body_ir" }
+        muse.put(mut spec, "taps", muse.num(256.0))
+        muse.put(mut spec, "f_lo", muse.num(400.0))
+        muse.put(mut spec, "f_hi", muse.num(2400.0))
+        muse.put(mut spec, "density", muse.num(0.003))
+        muse.put(mut spec, "seed", muse.num(29.0))
+        // Frequencies become equal when stored in the device. Sorting
+        // the source doubles instead would pick the much larger loss.
+        let first = muse.list([muse.num(4096.0001), muse.num(0.02)])
+        let other = spec.clone()
+        muse.put(mut spec, "eta_curve", muse.list([first.clone()]))
+        muse.put(mut other, "eta_curve", muse.list([move first, muse.list([muse.num(4096.0), muse.num(0.6)])]))
+        let a = space_generate(spec, 44100.0)?
+        let b = space_generate(other, 44100.0)?
+        let energy = 0.0f32
+        for i in 0..a.len() {
+            assert a[i] == b[i]
+            energy += a[i] * a[i]
+        }
+        assert energy > 0.0
+    }
+}
+
+test "reverb pre-delay and early controls precede a true stereo recirculating tail" {
+    provide { dsp.Math } {
+        let p: [f64; 7] = [0.82, 0.35, 1.0, 1.0, 20.0, 1.0, 40.0]
+        let s = space_new("fx.reverb", 48000, p, muse.Value {}, waves.Clip {})?
+        assert space_latency(s) == 0 && space_tail(s) > 48000
+        let tail = 0.0f32
+        let cross = 0.0f32
+        for i in 0..12000 {
+            let y = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+            if i < 1094 { assert y.0 == 0.0 && y.1 == 0.0 }
+            if i == 1094 { assert y.0 > 0.3 && y.1 == 0.0 }
+            if i < 3400 { assert y.1 == 0.0 }
+            if i > 5000 { tail += y.0.abs(); cross += y.1.abs() }
+        }
+        assert tail > 0.1 && cross > 0.1
+        p[0] = 1.0; p[2] = 0.0
+        let dry = space_probe(mut s, p, 0.625, -0.75)
+        assert dry.0 == 0.625 && dry.1 == -0.75 && space_tail(s) == std.u64.MAX
+    }
+}
+
+test "first room return tracks the accumulated triangular modulation at each rate" {
+    provide { dsp.Math } {
+        let p = [0.82f64, 0.35, 1.0, 1.0, 0.0, 0.0, 40.0]
+        for rate in [44100u64, 48000, 96000] {
+            let s = space_new("fx.reverb", rate, p, muse.Value {}, waves.Clip {})?
+            // Isolate the leading edge of the 1423-frame line. The impulse
+            // passes four -0.6 diffusers and a 0.35 send before the half-gain
+            // output tap. The other lines and feedback have not yet arrived.
+            let at = if rate == 44100 { 1308u64 } else if rate == 48000 { 1424u64 } else { 2848u64 }
+            let first = if rate == 44100 { 0.006441215f32 } else if rate == 48000 { 0.012298177f32 } else { 0.0024734624f32 }
+            for i in 0..=at {
+                let (l, r) = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+                assert r == 0.0
+                if i < at { assert l == 0.0 } else { assert (l - first).abs() < 1e-7 }
+            }
+        }
+    }
+}
+
+test "disabled early reflections do not charge the damping filter before automation" {
+    provide { dsp.Math } {
+        let p = [0.82f64, 0.85, 1.0, 1.0, 0.0, 0.0, 40.0]
+        let s = space_new("fx.reverb", 48000, p, muse.Value {}, waves.Clip {})?
+        // The positive leading reflection is at 134. Enable the return one
+        // sample later: only the high-pass filter's negative lobe is present.
+        for i in 0..135 {
+            let (l, r) = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+            assert l == 0.0 && r == 0.0
+        }
+        p[5] = 1.0
+        let (l, r) = space_probe(mut s, p, 0.0, 0.0)
+        let pole = (-std.f64.TAU * 180.0 / 48000.0).exp()
+        let expected = -(1.0 - pole) * pole * 0.9 * 0.66 * 0.15
+        assert (l.to_f64() - expected).abs() < 1e-7 && r == 0.0
+    }
+}
+
+test "spring dispersion and coupled delays emit a stereo decay with no dry leakage" {
+    provide { dsp.Math } {
+        let p: [f64; 4] = [0.65, 0.0, 0.4, 1.0]
+        let s = space_new("fx.spring", 44100, p, muse.Value {}, waves.Clip {})?
+        let other = s.clone()
+        let changed: [f64; 4] = [0.2, 0.9, 0.9, 1.0]
+        let difference = 0.0f32
+        let right = 0.0f32
+        let late = 0.0f32
+        for i in 0..9000 {
+            let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+            let a = space_probe(mut s, p, x, 0.0)
+            let b = space_probe(mut other, changed, x, 0.0)
+            if i < 1397 { assert a.0 == 0.0 && a.1 == 0.0 }
+            difference += (a.0 - b.0).abs()
+            right += a.1.abs()
+            if i > 4200 { late += a.0.abs() }
+        }
+        assert difference > 0.5 && right > 0.05 && late > 0.01
+        assert space_tail(s) > space_tail(other) && space_latency(s) == 0
+    }
+}
+
+test "the first modulated spring return includes the eight dispersive input stages" {
+    provide { dsp.Math } {
+        let p = [0.65f64, 0.9, 0.4, 1.0]
+        for rate in [44100u64, 48000] {
+            let s = space_new("fx.spring", rate, p, muse.Value {}, waves.Clip {})?
+            // The first line alone has returned. Its initial write is the
+            // high-passed, saturated impulse times c^8 and the 0.35 feed.
+            let at = if rate == 44100 { 1399u64 } else { 1523u64 }
+            let first = if rate == 44100 { 0.0051647802f32 } else { 0.00796955f32 }
+            for i in 0..=at {
+                let (l, r) = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+                assert r == 0.0
+                if i < at { assert l == 0.0 } else { assert (l - first).abs() < 1e-8 }
+            }
+        }
+    }
+}
+
+test "stage advances the sub cursor before the hi-band arrival and only sleeps on whole silent spans" {
+    provide { dsp.Math } {
+        let p = [0.75f64, 0.2, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.2, 0.45, 1.0, 0.0]
+        let samples = [0.0f32, 0.0, 0.0, 1.0]
+        for rate in [44100u64, 48000] {
+            let s = space_new("fx.stage", rate, p, muse.Value {}, waves.Clip {})?
+            assert space_skip_silent(s, samples[..3], samples[..3])
+            assert !space_skip_silent(s, samples, samples)
+            let silent = [0.0f32; 4]
+            assert !space_skip_silent(s, silent, samples)
+            assert !space_skip_silent(s, samples, silent)
+            // Mean geometric distance to the three Tree mics, minus 1.2 m,
+            // gives 686.4953 / 747.20575 frames. The sub read follows its push.
+            let start = if rate == 44100 { 685u64 } else { 746u64 }
+            let sub = if rate == 44100 { 0.00008090599f32 } else { 0.00010769276f32 }
+            for i in 0..=start + 1 {
+                let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+                let (l, r) = space_probe(mut s, p, x, x)
+                if i < start { assert l == 0.0 && r == 0.0 }
+                if i == start { assert l == r && (l - sub).abs() < 1e-9 }
+                if i > start { assert r.abs() > l.abs() * 2.0 }
+            }
+            assert !space_skip_silent(s, samples[..3], samples[..3])
+        }
+    }
+}
+
+test "one-sided stage reflections crossfeed only after reaching the source-side image receiver" {
+    provide { dsp.Math } {
+        let p = [-0.7f64, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.2, 0.45, 1.0, 0.0]
+        let s = space_new("fx.stage", 48000, p, muse.Value {}, waves.Clip {})?
+        let first_l = 0u64
+        let first_r = 0u64
+        for i in 0..1800 {
+            let (l, r) = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+            if l != 0.0 && first_l == 0 { first_l = i }
+            if r != 0.0 && first_r == 0 { first_r = i }
+        }
+        assert first_l > 0 && first_l == first_r
+    }
+}
+
+test "stage mics: seat side, distance, independent early and wide feeds, zero width" {
+    provide { dsp.Math } {
+        let p: [f64; 12] = [-0.8, 0.2, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.2, 0.45, 1.0, 0.0]
+        let front = 0u64
+        for mic in 3..7 {
+            p[3] = 0.0; p[mic] = 1.0
+            let s = space_new("fx.stage", 48000, p, muse.Value {}, waves.Clip {})?
+            let l = 0.0f32
+            let r = 0.0f32
+            let first = 5000u64
+            for i in 0..5000 {
+                let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+                let y = space_probe(mut s, p, x, x)
+                if y.0.abs() + y.1.abs() > 0.00001 && first == 5000 { first = i }
+                l += y.0 * y.0; r += y.1 * y.1
+            }
+            assert l > 0.00001 && r > 0.00001 && first > 500
+            if mic == 3 { assert l > r * 4.0; front = first }
+            if mic == 4 { assert l > r * 2.0 && first == front }
+            p[mic] = 0.0
+        }
+        p[0] = 0.8; p[1] = 0.95; p[3] = 1.0; p[10] = 0.0
+        let rear = space_new("fx.stage", 48000, p, muse.Value {}, waves.Clip {})?
+        let peak = 0.0f32
+        for i in 0..2400 {
+            let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+            let y = space_probe(mut rear, p, x, x)
+            assert y.0 == y.1
+            if i <= front + 200 { assert y.0 == 0.0 }
+            peak = peak.max(y.0.abs())
+        }
+        assert peak > 0.1
+    }
+}
+
+test "stage hall first return counts the active block's silent prefix but not skipped blocks" {
+    provide { dsp.Math } {
+        let p = [0.0f64, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 0.4, 1.0, 0.0]
+        for rate in [44100u64, 48000] {
+            let s = space_new("fx.stage", rate, p, muse.Value {}, waves.Clip {})?
+            let block = [0.0f32; 256]
+            assert space_skip_silent(s, block, block)
+            assert space_skip_silent(s, block, block)
+            let onset = 58u64
+            block[onset] = 1.0
+            assert !space_skip_silent(s, block, block)
+            // First excitation of line 0: fractional pre-delay (read
+            // after push), high-pass, four allpasses and a 0.34 send.
+            let r = rate.to_f64()
+            let pre = (0.022 * r).to_f32()
+            let start = onset + pre.to_u64() - 1
+            let input = 1.0 - (pre - pre.floor())
+            let hp = (1.0 - dsp.Math.exp64(-std.f64.TAU * 85.0 / r)).to_f32()
+            let write = (input - hp * input) * 0.72
+            for _ in 0..4 { write *= -0.55 }
+            write *= 0.34
+            let center = (1559.0 * ((r / 48000.0) * 1.2)).to_f32()
+            let depth = (6.5 * (r / 48000.0)).to_f32()
+            let heard = false
+            for i in 0..(start + center.to_u64() + 3) {
+                let (l, right) = space_probe(mut s, p, if i == onset { 1.0 } else { 0.0 }, 0.0)
+                let phase = i.to_f64() * 0.18 / r
+                let delay = center + depth * dsp.Math.sin64(std.f64.TAU * phase).to_f32()
+                assert right == 0.0
+                if i == start + delay.to_u64() {
+                    let tap = write + (delay - delay.floor()) * -write
+                    assert l == tap * 0.42
+                    heard = true
+                    break
+                }
+                assert l == 0.0
+            }
+            assert heard
+        }
+    }
+}
+
+test "shared stage hall: summed sends, silent pre-delay, modulated tail and exact checkpoint" {
+    provide { dsp.Math } {
+        let p: [f64; 12] = [0.0, 0.45, 1.18, 0.0, 0.0, 0.0, 0.0, 1.0, 2.65, 0.44, 1.1, 0.0]
+        let shared = space_new("fx.stage", 48000, p, muse.Value {}, waves.Clip {})?
+        let a = shared.clone()
+        let b = shared.clone()
+        let copy = shared.clone()
+        assert space_latency(shared) == 0 && space_tail(shared) > 127200
+        let energy = 0.0f32
+        let stereo = 0.0f32
+        for i in 0..12000 {
+            if i == 6001 { copy = shared.clone() }
+            let l = if i == 0 { 1.0f32 } else { 0.0f32 }
+            let r = if i == 517 { 0.5f32 } else { 0.0f32 }
+            let y = space_probe(mut shared, p, l, r)
+            let x = space_probe(mut a, p, l, 0.0)
+            let z = space_probe(mut b, p, 0.0, r)
+            assert (y.0 - x.0 - z.0).abs() + (y.1 - x.1 - z.1).abs() < 0.000001
+            if i < 2800 { assert y.0 == 0.0 && y.1 == 0.0 }
+            if i > 6000 {
+                let restored = space_probe(mut copy, p, l, r)
+                assert restored.0 == y.0 && restored.1 == y.1
+                energy += y.0 * y.0 + y.1 * y.1
+                stereo += (y.0 - y.1).abs()
+            }
+        }
+        assert energy > 0.001 && stereo > 0.1
+    }
+}
+
+test "reverb drains through pre-delay, sleeps without subnormals and wakes on a new attack" {
+    provide { dsp.Math } {
+        let p: [f64; 7] = [0.35, 0.35, 1.0, 1.0, 500.0, 0.0, 40.0]
+        let s = space_new("fx.reverb", 8000, p, muse.Value {}, waves.Clip {})?
+        let peak = 0.0f32
+        for i in 0..24000 {
+            let y = space_probe(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+            assert y.0 == 0.0 || y.0.abs() >= 1.17549435e-38
+            assert y.1 == 0.0 || y.1.abs() >= 1.17549435e-38
+            if i < 4000 { assert y.0 == 0.0 && y.1 == 0.0 }
+            if i > 22000 { assert y.0 == 0.0 && y.1 == 0.0 }
+            peak = peak.max(y.0.abs())
+        }
+        assert peak > 0.01
+        let restored = s.clone()
+        p[4] = 0.0
+        peak = 0.0
+        for i in 0..1600 {
+            let x = if i == 0 { 0.5f32 } else { 0.0f32 }
+            let y = space_probe(mut s, p, 0.0, x)
+            let z = space_probe(mut restored, p, 0.0, x)
+            assert y.0 == z.0 && y.1 == z.1
+            peak = peak.max(y.1.abs())
+        }
+        assert peak > 0.01
+    }
+}
+
+test "minimum-phase frequency shape preserves bass and attenuates Nyquist, even with unsorted points" {
+    provide { dsp.Math } {
+        let spec = muse.Value { kind: "ir", text: "minphase_ir" }
+        muse.put(mut spec, "taps", muse.num(256.0))
+        muse.put(mut spec, "points", muse.list([
+            muse.list([muse.num(6000.0), muse.num(-24.0)]),
+            muse.list([muse.num(1200.0), muse.num(0.0)]),
+            muse.list([muse.num(0.0), muse.num(0.0)]),
+        ]))
+        let h = space_generate(spec, 48000.0)?
+        let dc = 0.0f32
+        let nyquist = 0.0f32
+        let first = 0.0f32
+        let last = 0.0f32
+        for i in 0..256 {
+            let x = h[i * 2]
+            assert x == h[i * 2 + 1]
+            dc += x
+            if i % 2 == 0 { nyquist += x } else { nyquist -= x }
+            if i < 32 { first += x * x } else { last += x * x }
+        }
+        assert (dc - 1.0).abs() < 0.01 && (nyquist - 0.063096).abs() < 0.001
+        assert first > 20.0 * last
+    }
+}
+
+test "stage off-centre bass remains phase coherent at a hard left seat" {
+    provide { dsp.Math } {
+        let p: [f64; 12] = [-1.0, 0.5, 1.0, 0.42, 0.64, 0.38, 0.36, 0.0, 2.2, 0.44, 1.0, 0.0]
+        let s = space_new("fx.stage", 48000, p, muse.Value {}, waves.Clip {})?
+        let ll = 0.0f64
+        let rr = 0.0f64
+        let lr = 0.0f64
+        for i in 0..15000 {
+            let x = (std.f64.TAU * 98.0 * i.to_f64() / 48000.0).sin().to_f32()
+            let y = space_probe(mut s, p, x, x)
+            if i >= 7000 {
+                ll += y.0.to_f64() * y.0.to_f64()
+                rr += y.1.to_f64() * y.1.to_f64()
+                lr += y.0.to_f64() * y.1.to_f64()
+            }
+        }
+        assert ll > 1.0 && rr > 1.0 && lr > 0.95 * (ll * rr).sqrt()
+    }
+}

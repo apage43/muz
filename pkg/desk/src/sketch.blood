@@ -1,0 +1,228 @@
+namespace desk
+
+priv fn sketch_has_selection(s: Studio) -> bool {
+    if s.pencil.stroke is .Some(_) { return true }
+    for n in s.pad.notes { if n.selected { return true } }
+    false
+}
+
+priv fn sk_history(mut s: Studio, redo: bool) {
+    let before = s.keys.captured.len()
+    let changed = if redo { sketch.redo_capture(mut s.pad, mut s.keys.captured) }
+        else { sketch.undo_capture(mut s.pad, mut s.keys.captured) }
+    if !changed {
+        s.live.status = if redo { "No redo available · moved captures must be unchanged" }
+            else { "No undo available · check room in Keys for moved captures" }
+    } else if s.keys.captured.len() != before {
+        keys_reset_history(mut s.keyboard)
+        s.live.status = if redo { "Moved the notes back into Sketch" } else { "Returned the notes to Keys" }
+    } else { s.live.status = if redo { "Redid Sketch edit" } else { "Undid Sketch edit" } }
+}
+
+priv fn sketch_action(mut s: Studio, action: SketchAction)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    if action is .Scope(mode) { sketch_scope(mut s, mode); return }
+    if s.pad.view.end <= s.pad.view.start { return }
+    let view = s.pad.view
+    if s.pencil.stroke is .Some(_) {
+        match action {
+            .Motion { .. } | .Cancel | .Leave | .Clear => {}
+            .Scroll { .. } => return
+            _ => sk_cancel(mut s.pad, mut s.pencil)
+        }
+    }
+    let reply = SketchReply.None
+    match action {
+        .Scope(_) => return
+        .Press { point, button } => reply = sk_press(mut s.pad, mut s.pencil, point, button, s.live.tracks[s.live.selected].ink)
+        .Motion { point, finish } => reply = sk_motion(mut s.pad, mut s.pencil, point, finish, s.live.tracks[s.live.selected].ink)
+        .Cancel => sk_cancel(mut s.pad, mut s.pencil)
+        .Leave => s.pencil.hover = .None
+        .Scroll { point, dx, dy } => {
+            s.pencil.hover = .Some(point)
+            sk_scroll(mut s.pad, point, dx, dy)
+        }
+        .Grid => s.pad.grid = sketch.grid(sk_grid_name(s.pad.grid, true))
+        .Guide => s.pad.guide = match s.pad.guide { "off" => "scale", "scale" => "chord", _ => "off" }
+        .Draw => s.pad.draw = !s.pad.draw
+        .Clear => {
+            if s.pencil.stroke is .Some(_) { sk_cancel(mut s.pad, mut s.pencil) }
+            else { sketch.clear(mut s.pad) }
+        }
+        .All => sketch.select_all(mut s.pad)
+        .Delete => {
+            if !sketch.erase(mut s.pad) { s.live.status = "Select editable notes to delete" }
+        }
+        .Undo => sk_history(mut s, false)
+        .Redo => sk_history(mut s, true)
+        .Quantize => {
+            if s.pad.grid == 0 { s.live.status = "Choose a grid before quantizing" }
+            else if !sketch.quantize(mut s.pad) { s.live.status = "Nothing quantized · check selection and scope edges" }
+        }
+        .Level(delta) => {
+            if s.pad.notes.find_index({ n => n.selected }) is .Some(i) {
+                let level = s.pad.notes[i].velocity + delta
+                let _ = sketch.velocity(mut s.pad, level)
+            } else { s.live.status = "Select notes to change velocity" }
+        }
+        .Listen => s.pencil.listen = !s.pencil.listen
+        .Preview => {
+            if s.pad.notes.find_index({ n => n.selected }) is .Some(i) { reply = .Attack(s.pad.notes[i].id) }
+            else { s.live.status = "Select a note or play the piano keys on the left" }
+        }
+        .Mute => sketch_mute(mut s)
+        .Boundary => {
+            if !s.pad.incoming.is_empty() {
+                s.pad.boundary = if s.pad.boundary == "clip" { "protect" } else { "clip" }
+                s.live.status = if s.pad.boundary == "clip" { "Incoming notes will stop at the start of this edit" }
+                    else { "Incoming notes protected · move the window or trim held notes to stage" }
+            }
+        }
+        .Stage => sketch_stage(mut s)
+        .Fit => sketch.fit(mut s.pad)
+        .Zoom(inward) => sk_zoom(mut s.pad, view.start + (view.end - view.start) / 2, inward)
+        .Pan { horizontal, pitches } => {
+            let step = std.num.max(1u64, (view.end - view.start) / 4).to_i64()
+            sk_pan(mut s.pad, view, horizontal * step, pitches)
+        }
+    }
+    match reply {
+        .None => {}
+        .Locked => s.live.status = "Held notes cannot be edited until released"
+        .Attack(id) => sketch_preview(mut s, id)
+        .Pitch(midi) => sketch_pitch(mut s, midi)
+    }
+}
+
+priv fn sketch_keys(mut v: ui.View<Msg>, s: Studio) {
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    let alt = ui.Mods { opt: true }
+    v.key(.Char('1'), alt, .Sketch(.Scope(0)))
+    v.key(.Char('2'), alt, .Sketch(.Scope(1)))
+    v.key(.Char('3'), alt, .Sketch(.Scope(2)))
+    v.key(.Char('z'), ctrl, .Sketch(.Undo))
+    v.key(.Char('z'), ui.Mods { cmd: true, shift: true }, .Sketch(.Redo))
+    v.key(.Char('a'), ctrl, .Sketch(.All))
+    v.key(.Delete, none, .Sketch(.Delete))
+    v.key(.Backspace, none, .Sketch(.Delete))
+    v.key(.Enter, ctrl, .Sketch(.Stage))
+    v.key(.Enter, none, .Sketch(.Preview))
+    v.key(.Home, none, .Sketch(.Fit))
+    v.key(.PageUp, none, .Sketch(.Pan { horizontal: 0, pitches: 6 }))
+    v.key(.PageDown, none, .Sketch(.Pan { horizontal: 0, pitches: -6 }))
+    v.key(.Left, ctrl, .Sketch(.Pan { horizontal: -1, pitches: 0 }))
+    v.key(.Right, ctrl, .Sketch(.Pan { horizontal: 1, pitches: 0 }))
+    v.key(.Char('-'), none, .Sketch(.Zoom(false)))
+    v.key(.Char('='), none, .Sketch(.Zoom(true)))
+    v.key(.Char('+'), ui.Mods { shift: true }, .Sketch(.Zoom(true)))
+    if !s.keys.armed {
+        v.key(.Char('d'), none, .Sketch(.Draw))
+        v.key(.Char('g'), none, .Sketch(.Grid))
+        v.key(.Char('h'), none, .Sketch(.Guide))
+        v.key(.Char('m'), none, .Sketch(.Mute))
+        v.key(.Char('q'), none, .Sketch(.Quantize))
+    }
+}
+
+priv fn sk_tools(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let pad = s.pad
+    let mode = s.pencil.mode
+    let wide = width >= 1060.0
+    v.row("sketch-scope", ui.Box { h: .Fixed(40.0), gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        let context = s.live.tracks[s.live.selected].name.clone()
+        if !pad.scope.occurrence.is_empty() {
+            if s.live.clock.sections.find_index({ section => section.id == pad.scope.occurrence }) is .Some(i) {
+                context.push("   /   ${section_title(s.live.clock, i)}")
+            }
+        }
+        text_block(mut v, "track", context, 14.0, INK, ui.FACE_SEMIBOLD)
+        if pad.dirty { label(mut v, "unsaved", "Draft", 12.0, LIME, ui.FACE_SEMIBOLD) }
+        if wide { caption(mut v, "scope", "Scope") }
+        button(mut v, "whole", "Whole", mode == 0, .Sketch(.Scope(0)))
+        button(mut v, "section", "Section", mode == 1, .Sketch(.Scope(1)))
+        button(mut v, "selection", "Selection", mode == 2, .Sketch(.Scope(2)))
+        button(mut v, "mute", if pad.muted { "Score muted" } else { "Mute score" }, pad.muted, .Sketch(.Mute))
+        button(mut v, "stage", "Stage + attach", pad.dirty, .Sketch(.Stage))
+    }
+    v.row("sketch-tools", ui.Box { h: .Fixed(38.0), gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
+        button(mut v, "mode", if pad.draw { "Draw" } else { "Select" }, pad.draw, .Sketch(.Draw))
+        button(mut v, "grid", "Grid  ${sk_grid_name(pad.grid, false)}", false, .Sketch(.Grid))
+        button(mut v, "guide", "Guide  ${pad.guide}", pad.guide != "off", .Sketch(.Guide))
+        button(mut v, "all", if wide { "Select all" } else { "All" }, false, .Sketch(.All))
+        button(mut v, "delete", "Delete", false, .Sketch(.Delete))
+        button(mut v, "undo", "Undo", false, .Sketch(.Undo))
+        button(mut v, "redo", "Redo", false, .Sketch(.Redo))
+        v.space()
+        if width >= 1020.0 { caption(mut v, "wheel", "Wheel  Zoom     Shift + wheel  Pan") }
+        button(mut v, "out", "−", false, .Sketch(.Zoom(false)))
+        button(mut v, "fit", "Fit", false, .Sketch(.Fit))
+        button(mut v, "in", "+", false, .Sketch(.Zoom(true)))
+    }
+}
+
+priv fn sk_detail(pad: sketch.Sketch, pencil: Pencil, width: f32) -> str {
+    let selected = 0u64
+    let held = 0u64
+    let velocity = 0u64
+    for n in pad.notes {
+        if n.selected { selected += 1; velocity = (n.velocity * 100.0).round().to_u64() }
+        if n.held { held += 1 }
+    }
+    let info = if selected == 0 { "${pad.notes.len()} notes" } else { "$selected selected" }
+    if selected == 1 { info.push("  ·  vel $velocity%") }
+    if held > 0 { info.push("  ·  $held held") }
+    if pad.outgoing > 0 { info.push("  ·  ${pad.outgoing} beyond scope") }
+    if pencil.hover is .Some(point) && point.y >= 0.0 {
+        let pitch = sk_midi(pad.view, point)
+        let tick = sk_tick(pad.view, point)
+        let degree = sketch.tint(pad, tick, pitch)
+        info.push("   /   ${keys.note_name(pitch)}")
+        if degree > 0 { info.push("  ·  degree $degree") }
+        if width >= 1120.0 { info.push("  ·  tick $tick") }
+    } else if width >= 1150.0 && pad.notes.is_empty() { info.push("   /   Draw on the roll or move notes from Keys") }
+    info
+}
+
+priv fn sketch_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+    sk_tools(mut v, s, width)
+    let pad = s.pad
+    if pad.view.start >= pad.view.end {
+        v.col("no-sketch", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+            label(mut v, "title", "No editable passage", 18.0, INK, ui.FACE_SEMIBOLD)
+            caption(mut v, "help", "Choose a written part and a scope of complete bars.")
+        }
+        return
+    }
+    let hints = height >= 480.0
+    let dynamics = if height >= 540.0 { (height * 0.065).min(54.0) } else { 0.0f32 }
+    let roll_height = height - 78.0 - 40.0 - dynamics - (if hints { 26.0 } else { 0.0 })
+    sk_canvas(mut v, pad, s.pencil, width, roll_height, studio_tick(s), s.live.tracks[s.live.selected].ink)
+    v.on_input() { move e =>
+        match sk_input(e) { .Some(action) => .Send(.Sketch(action)), .None => .Pass }
+    }
+    if dynamics > 0.0 { sk_velocity(mut v, pad, width, dynamics) }
+    v.row("sketch-detail", ui.Box { h: .Fixed(40.0), gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        text_block(mut v, "selection", sk_detail(pad, s.pencil, width), 13.0, INK, ui.FACE_MEDIUM)
+        if !pad.incoming.is_empty() {
+            let count = pad.incoming.len()
+            let clip = pad.boundary == "clip"
+            let button_text = if clip { "$count trimmed · protect" } else { "$count held · trim" }
+            button(mut v, "incoming", button_text, clip, .Sketch(.Boundary))
+        }
+        button(mut v, "listen", "Audition", s.pencil.listen, .Sketch(.Listen))
+        button(mut v, "preview", "Hear", false, .Sketch(.Preview))
+        button(mut v, "quantize", "Quantize", false, .Sketch(.Quantize))
+        if width >= 1000.0 { caption(mut v, "velocity", "Velocity") }
+        button(mut v, "softer", if width >= 1000.0 { "−" } else { "Vel −" }, false, .Sketch(.Level(-0.05)))
+        button(mut v, "louder", if width >= 1000.0 { "+" } else { "Vel +" }, false, .Sketch(.Level(0.05)))
+    }
+    if hints {
+        v.row("sketch-hints", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            if !s.keys.armed { caption(mut v, "mode", "D  Draw / select") }
+            caption(mut v, "edit", "Shift  Add     Alt  Free     Drag end  Resize     Ruler  Pan")
+            if width >= 930.0 { caption(mut v, "pitch", "Ctrl + wheel  Pitch zoom") }
+            if width >= 1140.0 { v.space(); caption(mut v, "stage", "Ctrl + Enter  Stage and attach") }
+        }
+    }
+}

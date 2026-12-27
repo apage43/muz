@@ -1,0 +1,222 @@
+namespace patch
+
+priv fn op_fast(mut s: [f32], i: Instruction, r: [f32], rate: f32, input: Input, age: u64) -> f32 needs { Jit } {
+    match i.op {
+        .Osc => op_osc(mut s, i, r, rate, input.voice),
+        .Noise => op_white(mut s, i.index.to_u32(), input.voice),
+        .Resonator => op_resonator(mut s, op_finite(r[i.args[0]]), op_finite(r[i.args[1]]), op_finite(r[i.args[2]]), rate),
+        .SvfLp | .SvfHp | .SvfBp => op_svf(mut s, i.op, r[i.args[0]], r[i.args[1]], r[i.args[2]], rate),
+        .Notch => op_svf(mut s, i.op, op_finite(r[i.args[0]]), op_finite(r[i.args[1]]), op_finite(r[i.args[2]]), rate),
+        .OnePoleLp => op_filter(mut s, i.op, r[i.args[0]], r[i.args[1]], rate),
+        .OnePoleHp | .Allpass => op_filter(mut s, i.op, op_finite(r[i.args[0]]), op_finite(r[i.args[1]]), rate),
+        .Adsr => op_adsr(mut s, i, input.gate, age, rate),
+        .Slew => op_slew(mut s, i, r, rate),
+        _ => { assert false; std.f32.NAN },
+    }
+}
+
+priv fn phase_mod(x: f32) -> f32 {
+    let r = x - x.trunc()
+    if r == 0.0 { return std.f32.from_bits(x.to_bits() & 0x80000000) }
+    if r < 0.0 { r + 1.0 } else { r }
+}
+
+priv fn op_lfo(beats: f32, ticks: f32, wave: f64, offset: f32) -> f32 needs { Jit } {
+    let cycles = beats / (ticks.clamp(1.0, std.f32.MAX) / roll.PPQ.to_f32()) + offset
+    let phase = if wave == 3.0 { cycles + 0.25 } else { cycles }
+    let u = phase_mod(0.0 + op_finite(phase))
+    if wave == 0.0 { return dsp.Math.sin(std.f32.TAU * u) }
+    if wave == 1.0 { return 2.0 * u - 1.0 }
+    if wave == 2.0 { return if u < 0.5 { 1.0 } else { -1.0 } }
+    1.0 - 2.0 * (2.0 * u - 1.0).abs()
+}
+
+@overflow(wrap)
+priv fn op_hash(x: u32) -> u32 {
+    let h = (x ^ (x >> 16)) * 0x7feb352d
+    h = (h ^ (h >> 15)) * 0x846ca68b
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+priv fn op_white(mut s: [f32], slot: u32, voice: u64) -> f32 {
+    let x = s[0].to_bits()
+    if x == 0 {
+        x = op_hash(((voice.to_u32() + 1) << 16) ^ ((slot + 1) * 0x9e3779b9))
+        if x == 0 { x = 0x6d2b79f5 }
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    s[0] = std.f32.from_bits(x)
+    op_hash(x).to_i32().to_f32() / 2147483648.0
+}
+
+priv fn op_blep(u: f32, dt: f32) -> f32 {
+    if dt == 0.0 { return 0.0 }
+    if u < dt {
+        let x = u / dt
+        return 2.0 * x - x * x - 1.0
+    }
+    if u > 1.0 - dt {
+        let x = (u - 1.0) / dt
+        return x * x + 2.0 * x + 1.0
+    }
+    0.0
+}
+
+priv fn advance_phase(u: f32, dt: f32) -> f32 {
+    let next = u + dt
+    if next >= 1.0 { next - 1.0 } else { next }
+}
+
+priv fn op_osc(mut s: [f32], i: Instruction, r: [f32], rate: f32, voice: u64) -> f32 needs { Jit } {
+    let wave = i.constants[0]
+    if wave == 4.0 { return op_white(mut s, i.index.to_u32(), voice) }
+    let general = i.count == 4
+    let freq = if general { r[i.args[0]] + r[i.args[2]] } else { r[i.args[0]] }
+    let dt = (op_finite(freq) / rate).clamp(0.0, if general || wave == 3.0 { 0.45 } else { 0.5 })
+    let u = if general { phase_mod(s[0] + op_finite(r[i.args[3]])) } else { s[0] }
+    s[0] = advance_phase(s[0], dt)
+    if wave == 0.0 { return dsp.Math.sin(std.f32.TAU * u) }
+    if wave == 1.0 { return 2.0 * u - 1.0 - op_blep(u, dt) }
+    let width = if wave == 2.0 { op_finite(r[i.args[1]]).clamp(0.02, 0.98) } else { 0.5 }
+    let shifted = if wave == 3.0 { (u + 0.5).fract() } else if general { (u + 1.0 - width).fract() }
+                  else { phase_mod(u - width) }
+    let square = (if u < width { 1.0f32 } else { -1.0f32 }) + op_blep(u, dt) - op_blep(shifted, dt)
+    if wave == 2.0 { return square }
+    let leak = 4.0 * dt
+    s[1] = leak * square + (1.0 - leak) * s[1]
+    s[1]
+}
+
+priv fn op_filter(mut s: [f32], op: Op, x: f32, hz: f32, rate: f32) -> f32 needs { Jit } {
+    if op == .Allpass {
+        let t = dsp.Math.tan(std.f32.PI * (hz / rate).clamp(0.00001, 0.49))
+        let a = (t - 1.0) / (t + 1.0)
+        let y = a * x + s[0]
+        s[0] = x - a * y
+        return y
+    }
+    s[0] += (x - s[0]) * -dsp.Math.expm1(-std.f32.TAU * (hz / rate).clamp(0.0, 0.5))
+    if op == .OnePoleHp { x - s[0] } else { s[0] }
+}
+
+priv fn op_svf(mut s: [f32], op: Op, x: f32, hz: f32, q: f32, rate: f32) -> f32 needs { Jit } {
+    let g = dsp.Math.tan(std.f32.PI * (hz / rate).clamp(0.00001, 0.48))
+    let resonance = q.clamp(0.1, 30.0)
+    let k = 1.0 / resonance
+    let bp = (s[0] + g * (x - s[1])) / (1.0 + g * (g + k))
+    let lp = s[1] + g * bp
+    s[0] = 2.0 * bp - s[0]
+    s[1] = 2.0 * lp - s[1]
+    if op == .SvfLp { return lp }
+    if op == .SvfBp { return bp }
+    if op == .SvfHp { x - k * bp - lp } else { x - bp / resonance }
+}
+
+priv fn op_resonator(mut s: [f32], x: f32, hz: f32, decay: f32, rate: f32) -> f32 needs { Jit } {
+    let w = std.f32.TAU * (hz / rate).clamp(0.0, 0.49)
+    let radius = dsp.Math.exp(-6.907755 / (decay.max(0.00001) * rate))
+    let c = dsp.Math.cos(w)
+    let d = dsp.Math.sin(w)
+    let re = radius * (c * s[0] - d * s[1]) + x
+    s[1] = radius * (d * s[0] + c * s[1])
+    s[0] = re
+    re
+}
+
+priv fn op_slew(mut s: [f32], i: Instruction, r: [f32], rate: f32) -> f32 needs { Jit } {
+    let x = op_finite(r[i.args[0]])
+    let time = op_finite(if x > s[0] { r[i.args[1]] } else { r[i.args[2]] }).clamp(0.0, 60.0)
+    let k = if s[1] == 0.0 || time == 0.0 { 1.0f32 } else { -dsp.Math.expm1(-1.0 / (time * rate)) }
+    s[0] += (x - s[0]) * k
+    s[1] = 1.0
+    s[0]
+}
+
+priv fn op_hold(mut s: OpSlot, x: f32, increment: f32) -> f32 {
+    if s.v[0] >= 1.0 || s.v[1] == 0.0 {
+        s.v[0] = s.v[0].fract()
+        s.v[1] = 1.0
+        s.v[2] = x
+    }
+    s.v[0] += increment.clamp(0.0, 1.0)
+    s.v[2]
+}
+
+priv fn op_adsr(mut s: [f32], i: Instruction, gate: bool, age: u64, rate: f32) -> f32 needs { Jit } {
+    if gate || i.constants[4] != 0.0 {
+        let t = age.to_f32() / rate
+        let attack = i.constants[0].to_f32().clamp(0.0, 30.0)
+        let decay = i.constants[1].to_f32().clamp(0.0001, 60.0)
+        let sustain = i.constants[2].to_f32().clamp(0.0, 1.0)
+        s[0] = if t < attack { t / attack } else {
+            sustain + (1.0 - sustain) * dsp.Math.exp(-5.0 * (t - attack) / decay)
+        }
+        s[1] = 0.0
+        return s[0]
+    }
+    let elapsed = s[1].to_bits()
+    if elapsed < std.u32.MAX { elapsed += 1 }
+    s[1] = std.f32.from_bits(elapsed)
+    let t = elapsed.to_f32() / rate
+    s[0] * dsp.Math.exp(-5.0 * t / i.constants[3].to_f32().clamp(0.0001, 30.0))
+}
+
+priv fn op_mseg(mut s: OpSlot, i: Instruction, gate: bool, rate: f32, attack: Table, release: Table) -> f32 needs { Jit } {
+    let shot = i.constants[1] != 0.0
+    if !gate && !shot && s.v[3] == 0.0 {
+        s.v[3] = 1.0
+        s.v[0] = 0.0
+        s.v[1] = s.v[2]
+        s.cursor = 0
+        s.precise = 0.0
+    }
+    // A held sustain or a finished one-shot stays fixed until release or
+    // retrigger. Do not traverse its table again on each oversampled tick.
+    if s.precise < 0.0 { return s.v[2] }
+    if s.v[3] != 0.0 { return op_segment(mut s, release, rate, false, 0.0) }
+    op_segment(mut s, attack, rate, !shot, i.constants[0].to_f32())
+}
+
+priv fn op_segment(mut s: OpSlot, table: Table, rate: f32, sustain: bool, level: f32) -> f32 needs { Jit } {
+    // Entering a segment is the only point at which its table is needed.
+    // Retain the rounded f64 denominator (not a rounded reciprocal), the
+    // f32 delta and the curve so a checkpoint resumes the same operation.
+    if s.cursor == 0 {
+        while true {
+            let index = s.v[0].to_u64()
+            if index >= table.rows.len() {
+                s.precise = -1.0
+                if sustain { s.v[2] = level }
+                return s.v[2]
+            }
+            let seg: view Vec<f64> = table.rows[index]
+            let frames = (seg[0].to_f32().to_f64() * rate.to_f64()).round()
+            let target = seg[1].to_f32()
+            if frames > 0.0 {
+                s.precise = frames
+                s.v[4] = target - s.v[1]
+                s.v[5] = if seg.len() > 2 { seg[2].round().to_f32() } else { 0.0 }
+                break
+            }
+            s.v[2] = target
+            s.v[1] = target
+            s.v[0] += 1.0
+        }
+    }
+    s.cursor += 1
+    let u = (s.cursor.to_f64() / s.precise).to_f32()
+    let curve = s.v[5]
+    let t = if curve == 1.0 { u * u * (3.0 - 2.0 * u) } else if curve == 2.0 {
+        -dsp.Math.expm1(-5.0 * u) / 0.9932620530009145f32
+    } else { u }
+    s.v[2] = s.v[1] + s.v[4] * t
+    if s.cursor.to_f64() >= s.precise {
+        s.v[1] = s.v[2]
+        s.v[0] += 1.0
+        s.cursor = 0
+    }
+    s.v[2]
+}

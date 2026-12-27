@@ -1,0 +1,74 @@
+namespace sound
+
+test "pedal on a release frame holds the gate until lift, even between irregular blocks" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece pedal
+form a:1
+part line in a : Poly { score { | c4:w | } }
+patch key() { out stereo(note.gate * 0.25) }
+track t = line -> key() -> master @ 0dB
+"#)?
+        let p = prepare(mut m, "test")?
+        let opts = Options { rate: 8000, block: 127, end: 400 }
+        load(mut m, mut p, ".", "test", opts)?
+        m.tracks[0].tones[0].release = 127.0 / 8000.0
+        m.tracks[0].controls = [
+            perform.Control { kind: "cc", at: 127.0 / 8000.0, number: 64, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 299.0 / 8000.0, number: 64, value: 0.0, site: roll.Site {} }]
+        let held = listen_to(m, p, opts.clone())?
+        assert held[2 * 127] == 0.25 && held[2 * 298] == 0.25 && held[2 * 299] == 0.0
+        m.tracks[0].controls.clear()
+        m.tracks[0].tones[0].release = 0.0
+        let pulse = listen_to(m, p, opts)?
+        assert pulse[0] == 0.25 && pulse[2] == 0.0
+    }
+}
+
+test "releasing the foreground mono note restores a held slot's most recent expression" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece fallback
+form a:1
+part line in a : MonoLegato { score { | c4:h g4:h | } }
+patch key() { out stereo(note.gate * 0.25) }
+track t = line -> key() -> master @ 0dB
+"#)?
+        let p = prepare(mut m, "test")?
+        let opts = Options { rate: 8000, block: 127, end: 500 }
+        load(mut m, mut p, ".", "test", opts)?
+        m.tracks[0].tones[0].release = 0.05
+        m.tracks[0].tones[1].onset = 0.01
+        m.tracks[0].tones[1].release = 0.03
+        m.tracks[0].tones[1].voice = 1
+        m.tracks[0].controls = [perform.Control { kind: "expression", lane: "pan", at: 0.02,
+            tone: m.tracks[0].tones[0].id, voice: 0, value: -1.0, site: roll.Site {} }]
+        let pcm = listen_to(m, p, opts)?
+        assert pcm[400] == 0.25 && pcm[401] == 0.25
+        assert pcm[480] > 0.35 && pcm[481] == 0.0
+        assert pcm[800] == 0.0 && pcm[801] == 0.0
+    }
+}
+
+test "seek restores a held lane and remaining slope but not the stolen note; its scheduled off still arrives" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"piece retrigger
+form a:1
+part line in a : Poly { score { | c4:h g4:h | } }
+track t = line -> synth.studio() -> master
+"#)?
+        let p = prepare(mut m, "test")?
+        m.tracks[0].tones[0].release = 1.5
+        m.tracks[0].tones[1].voice = 0
+        let id = m.tracks[0].tones[1].id
+        m.tracks[0].controls = [
+            perform.Control { kind: "expression", lane: "pressure", at: 1.0, tone: id, value: 0.25, site: roll.Site {} },
+            perform.Control { kind: "expression", lane: "pressure", at: 1.0, tone: id, value: 0.75,
+                duration: 0.5, endpoint: 1.5, previous: 0.25, target: 0.75, sequence: 1, site: roll.Site {} }]
+        let s = Player { kind: .Hosted, rate: 8000 }
+        schedule(mut s, m.tracks[0], m.routing, p.routes[0], 10000)
+        assert s.events.len() == 5 && s.events[0].chased && s.events[0].index == 1
+        assert s.events[1].value == 0.5 && s.events[1].duration == 0
+        assert s.events[2].value == 0.75 && s.events[2].duration == 2000
+        assert s.events[3].frame == 12000 && s.events[3].order == 0 && s.events[3].index == 0
+        assert s.events[4].order == 0 && s.events[4].index == 1
+    }
+}

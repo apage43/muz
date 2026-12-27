@@ -1,0 +1,247 @@
+namespace book
+
+pub struct Snapshot {
+    files: Vec<roll.Source>
+    entry: u64
+    root: str
+    isolated: bool
+    warnings: Vec<roll.Error> = []
+    imported_by: Vec<Vec<u64>> = []
+    assumed_tracks: Vec<str> = []
+    assumed_parts: Vec<str> = []
+    assumed_buses: Vec<str> = []
+    // For diagnostics only. Not a source, an import, or a dependency of the piece.
+    providers: Vec<Provider> = []
+    // Only directory opens and isolated route inference depend on membership.
+    members: Option<Vec<str>> = .None
+    siblings: Vec<Sibling> = []
+}
+
+pub struct Provider { name: str, path: str }
+@derive(std.Json)
+pub struct Sibling { path: str, digest: str }
+
+priv const NONE: u64 = std.u64.MAX
+
+priv struct Graph {
+    files: Vec<roll.Source> = []
+    ids: Map<str, u64> = Map.new<str, u64>()
+    stack: Vec<str> = []
+    spine_path: str = ""
+    spine: u64 = NONE
+}
+
+priv fn standalone(source: roll.Source) -> bool {
+    for d in source.decls { if d.kind == "piece" || d.kind == "form" { return true } }
+    false
+}
+
+priv fn value(kind: str) -> bool {
+    kind == "let" || kind == "fn" || kind == "asset" || kind == "patch"
+}
+
+priv fn has_music(source: roll.Source) -> bool {
+    for d in source.decls { if !value(d.kind) && d.kind != "use" { return true } }
+    false
+}
+
+priv fn is_library(source: roll.Source) -> bool {
+    source.role == "library" || source.role == "embedded_library"
+}
+
+priv fn role_for(path: str, is_lib: bool) -> str {
+    if path.starts_with("embedded:") { return "embedded_library" }
+    if is_lib { return "library" }
+    "import"
+}
+
+priv fn cycle(graph: Graph, path: str, site: roll.Site, root: str) -> roll.Error {
+    let chain: Vec<str> = []
+    for p in graph.stack {
+        if p == path || !chain.is_empty() { chain.push(std.path.relative(root, p)) }
+    }
+    chain.push(std.path.relative(root, path))
+    roll.Error { code: "E0369", site, message: "Import cycle: ${std.text.join(chain, " -> ")}" }
+}
+
+// A helper next to another piece does not import that piece merely by being
+// there. Pull in its spine only for the shared definitions this module reads.
+priv fn neighbor(mut graph: Graph, ctx: Search, source: roll.Source) -> u64 needs { std.sys.Fs } fails { roll.Error } {
+    if source.role != "import" || standalone(source) { return NONE }
+    let path = regular(std.path.join(parent(source.path), "spine.mz"))
+    if path == "" || path == graph.spine_path || graph.stack.contains(path) { return NONE }
+    for edge in source.imports { if graph.files[edge.file].path == path { return NONE } }
+    if graph.ids.lookup(path) is .Some(index) {
+        if needs_neighbor(graph.files, source, graph.files[index]) { return index }
+        return NONE
+    }
+    let provider = try { parse_module(path, "external_spine")? } catch { roll.Error { .. } => return NONE }
+    if !needs_neighbor(graph.files, source, provider) { return NONE }
+    provider.active = false
+    provider.clock = false
+    visit(mut graph, ctx, move provider)?
+}
+
+// Postorder ensures an importer never sees a partially initialized module.
+// Edges store the spelling site in their importer (not in the shared target).
+priv fn visit(mut graph: Graph, ctx: Search, move source: roll.Source) -> u64 needs { std.sys.Fs } fails { roll.Error } {
+    if graph.stack.len() >= 128 { fail path_error(source.path, "imports nest deeper than 128 modules") }
+    graph.stack.push(source.path.clone())
+    // A symlink used as a piece member belongs to the directory where it
+    // was selected. Keep the canonical path for identity and edit boundaries.
+    let seed_file = source.role == "entry" || source.role == "spine" || source.role == "directory_member"
+    let origin = if seed_file && parent(source.path) != ctx.root {
+        std.path.join(ctx.root, std.path.file_name(source.path) ?? source.path.clone())
+    } else { source.path.clone() }
+    for d in source.decls {
+        if d.kind == "asset" { source.assets.push(asset_value(ctx, source.text, d)?) }
+        if d.kind != "use" { continue }
+        let rel = use_path(source.text, d)?
+        let site = location(0, d)
+        let target = resolve_in(ctx, rel, origin, site)?
+        if graph.stack.contains(target) { fail cycle(graph, target, site, ctx.root) }
+        let index = graph.ids.get(target) ?? NONE
+        if index == NONE {
+            let child = parse_module(target, role_for(target, is_library(source) || library(rel)))?
+            index = visit(mut graph, ctx, move child)?
+        }
+        source.imports.push(roll.Import { file: index, alias: d.name.clone(), site })
+    }
+    if graph.spine != NONE && !is_library(source) && source.role != "external_spine" &&
+        (seed_file || std.path.is_under_in(.Posix, source.path, ctx.root)) && !standalone(source) {
+        source.spine = graph.spine
+    } else {
+        source.spine = neighbor(mut graph, ctx, source)?
+    }
+    let index = graph.files.len()
+    for edge in mut source.imports { edge.site.file = index }
+    graph.ids.insert(source.path.clone(), index)
+    graph.files.push(move source)
+    graph.stack.pop() ?? ""
+    index
+}
+
+priv fn seed(mut graph: Graph, ctx: Search, path: str, role: str) -> u64 needs { std.sys.Fs } fails { roll.Error } {
+    if graph.ids.lookup(path) is .Some(index) { return index }
+    let source = parse_module(path, role)?
+    visit(mut graph, ctx, move source)?
+}
+
+priv fn route(mut names: Vec<str>, name: str) {
+    if name != "" && !names.contains(name) { names.push(name.clone()) }
+}
+
+priv fn index_sibling(mut snap: Snapshot, path: str, decls: [roll.Decl], valid: bool) {
+    for d in decls { if d.kind == "piece" || d.kind == "form" { return } }
+    for d in decls {
+        if d.kind == "track" { route(mut snap.assumed_tracks, d.name) }
+        if d.kind == "bus" { route(mut snap.assumed_buses, d.name) }
+        if d.kind == "part" { route(mut snap.assumed_parts, d.name) }
+        if valid && value(d.kind) { snap.providers.push(Provider { name: d.name.clone(), path: path.clone() }) }
+    }
+}
+
+// A sibling may end halfway through a bus chain. Recover only top-level
+// route headers, never a partial expression, import or executable definition.
+priv fn route_headers(text: str) -> Vec<roll.Decl> {
+    let headers: Vec<roll.Decl> = []
+    let depth = 0u64
+    let start = true
+    let pending = ""
+    for token in syntax.lex(text) {
+        let k = token.kind
+        if k == "Newline" || k == "Semi" { start = true; pending = ""; continue }
+        if trivia(k) { continue }
+        if depth == 0 && start && (k == "KwPiece" || k == "KwForm") { return [] }
+        if pending != "" && (k == "Ident" || k == "PitchLit" || k.starts_with("Kw")) {
+            headers.push(roll.Decl { kind: pending.clone(), name: text[token.start..token.end].clone(), start: token.start, end: token.end })
+        }
+        pending = ""
+        if depth == 0 && start && (k == "KwTrack" || k == "KwPart" || k == "KwBus") {
+            pending = text[token.start..token.end].clone()
+        }
+        if k is "LBrace" | "LBracket" | "LParen" | "HashLBrace" { depth += 1 }
+        if depth > 0 && (k is "RBrace" | "RBracket" | "RParen") { depth -= 1 }
+        start = false
+    }
+    headers
+}
+
+priv fn scan_siblings(mut snap: Snapshot, loaded: Map<str, u64>) needs { std.sys.Fs } {
+    let paths = files_in(snap.root) ?? []
+    snap.members = .Some(basenames(paths))
+    for path in paths {
+        if loaded.contains(path) { continue }
+        let text = try { read_module(path)? } catch { roll.Error { .. } => continue }
+        snap.siblings.push(Sibling { path: path.clone(), digest: std.enc.hex_32(std.hash.blake3(text)) })
+        try {
+            let decls = syntax.declarations(text, 0)?
+            index_sibling(mut snap, path, decls, true)
+        } catch {
+            roll.Error { .. } => index_sibling(mut snap, path, route_headers(text), false)
+        }
+    }
+    snap.assumed_buses.sort()
+    snap.assumed_tracks.sort()
+    snap.assumed_parts.sort()
+    let entry = snap.entry
+    snap.files[entry].assumed_buses = snap.assumed_buses.clone()
+    snap.files[entry].assumed_tracks = snap.assumed_tracks.clone()
+    snap.files[entry].assumed_parts = snap.assumed_parts.clone()
+}
+
+priv fn basenames(paths: [str]) -> Vec<str> {
+    let names = Vec.with_capacity<str>(paths.len())
+    for path in paths { names.push(std.path.file_name(path) ?? "") }
+    names
+}
+
+priv fn collect(ctx: Search, path: str, directory: bool) -> Snapshot needs { std.sys.Fs } fails { roll.Error } {
+    let graph = Graph {}
+    let entry = NONE
+    let members: Option<Vec<str>> = .None
+    let isolated = false
+    let spine = regular(std.path.join(ctx.root, "spine.mz"))
+    if directory {
+        let paths = files_in(ctx.root)?
+        members = .Some(basenames(paths))
+        if paths.is_empty() { fail path_error(path, "directory contains no .mz files") }
+        graph.spine_path = spine.clone()
+        for item in paths {
+            let role = if item == spine { "spine" } else { "directory_member" }
+            let id = seed(mut graph, ctx, item, role)?
+            if item == spine { graph.spine = id }
+            if entry == NONE { entry = id }
+        }
+    } else {
+        let source = parse_module(path, if path == spine { "spine" } else { "entry" })?
+        if spine != "" && (path == spine || !standalone(source)) {
+            graph.spine_path = spine.clone()
+            if path != spine {
+                isolated = true
+                let id = seed(mut graph, ctx, spine, "spine")?
+                graph.spine = id
+            }
+        }
+        entry = graph.ids.get(path) ?? NONE
+        if entry == NONE { entry = visit(mut graph, ctx, move source)? }
+        else { graph.files[entry].role = "entry" }
+        if path == spine { graph.spine = entry }
+    }
+    let snap = Snapshot { root: ctx.root.clone(), files: std.mem.take(mut graph.files), entry, isolated, members }
+    if isolated { scan_siblings(mut snap, graph.ids) }
+    classify(mut snap, graph.spine, directory)?
+    snap
+}
+
+/// Discover fresh membership on every open, including the partial-project route index.
+pub fn load(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { roll.Error } {
+    if path.ends_with(".muz") { fail path_error(path, "rename the file to use the .mz extension") }
+    let target = try { std.sys.Fs.resolve(path)? } catch { _ => fail path_error(path, "cannot resolve path") }
+    let info = try { std.sys.Fs.stat(target)? } catch { _ => fail path_error(path, "cannot stat path") }
+    if info.kind != .Dir && info.kind != .File { fail path_error(path, "expected a regular .mz file or a directory") }
+    let base = parent(path)
+    let root = if info.kind == .Dir { target.clone() }
+        else { std.sys.Fs.resolve(if base == "" { "." } else { base }) ?? parent(target) }
+    collect(search(root), target, info.kind == .Dir)?
+}

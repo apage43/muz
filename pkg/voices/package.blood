@@ -1,0 +1,10 @@
+Package {
+    name: "voices"
+    caps: []
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "roll" }
+        Dep { name: "device" }
+        Dep { name: "perform", allow_ffi: true }
+    ]
+}

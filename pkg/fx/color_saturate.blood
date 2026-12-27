@@ -1,0 +1,202 @@
+namespace fx
+
+// DC-normalized Kaiser (beta 8), sinc(pi*m/2) for m = -16..16.
+// The even phase is not an exact impulse. Keep the binary32 coefficients
+// (including the small sidelobes) and accumulate in increasing tap order.
+priv const COLOR_TAPS: [f32; 33] = [
+    -4.55859106e-20, -0.000203711883, 4.61834995e-19, 0.00115671323,
+    -1.61267349e-18, -0.00382544403, 3.83438043e-18, 0.00976838078,
+    -7.19161082e-18, -0.0214565732, 1.13075449e-17, 0.0437977016,
+    -1.53734958e-17, -0.0929263234, 1.83803486e-17, 0.313688725,
+    0.500001073,
+    0.313688725, 1.83803486e-17, -0.0929263234, -1.53734958e-17,
+    0.0437977016, 1.13075449e-17, -0.0214565732, -7.19161082e-18,
+    0.00976838078, 3.83438043e-18, -0.00382544403, -1.61267349e-18,
+    0.00115671323, 4.61834995e-19, -0.000203711883, -4.55859106e-20,
+]
+
+priv struct ColorHalf {
+    up: [TimePair; 17] = [TimePair {}; 17]
+    down: [TimePair; 34] = [TimePair {}; 34]
+    at: u64 = 0
+}
+
+priv fn color_up(mut h: ColorHalf, x: TimePair) -> [TimePair; 2] {
+    // Store only the nonzero input phase of the zero-stuffed signal.
+    h.up[h.at] = TimePair { l: 2.0 * x.l, r: 2.0 * x.r }
+    let even = TimePair {}
+    let odd = TimePair {}
+    for i in 0..16 {
+        let v = h.up[(h.at + i) % 17]
+        even.l += COLOR_TAPS[2 * i] * v.l
+        even.r += COLOR_TAPS[2 * i] * v.r
+        odd.l += COLOR_TAPS[2 * i + 1] * v.l
+        odd.r += COLOR_TAPS[2 * i + 1] * v.r
+    }
+    let last = h.up[(h.at + 16) % 17]
+    even.l += COLOR_TAPS[32] * last.l
+    even.r += COLOR_TAPS[32] * last.r
+    [even, odd]
+}
+
+priv fn color_down(mut h: ColorHalf, pair: [TimePair; 2]) -> TimePair {
+    // Decimate on the even frame, before writing its following odd frame.
+    let first = 2 * h.at
+    h.down[first] = pair[0]
+    let y = TimePair {}
+    for i in 0..33 {
+        let v = h.down[(first + i) % 34]
+        y.l += COLOR_TAPS[i] * v.l
+        y.r += COLOR_TAPS[i] * v.r
+    }
+    h.at = (h.at + 16) % 17
+    h.down[2 * h.at + 1] = pair[1]
+    y
+}
+
+priv struct ColorSaturation {
+    stages: Vec<ColorHalf> = []
+    drive: f32 = 0.0
+    mode: u64 = 0
+    bias: f32 = 0.0
+    offset: f32 = 0.0
+    norm: f32 = 1.0
+    gain: f32 = 1.0
+    unity: bool = false
+    crunch: bool = false
+    tone: f32 = 0.0
+    low: [f32; 2] = [0.0; 2]
+    dc_pole: f32 = 0.0
+    dc_in: [f32; 2] = [0.0; 2]
+    dc_out: [f32; 2] = [0.0; 2]
+}
+
+priv fn color_curve(x: f32, mode: u64) -> f32 needs { dsp.Math } {
+    match mode {
+        1 => if x >= 0.0 { -dsp.Math.expm1(-x) } else { 0.5 * dsp.Math.expm1(2.0 * x) }
+        2 => x.clamp(-1.0, 1.0)
+        3 => 1.0 - ((x + 1.0).rem_euclid(4.0) - 2.0).abs()
+        4 => x.abs().min(1.0)
+        _ => dsp.Math.tanh(x)
+    }
+}
+
+priv fn color_shape(mut s: ColorSaturation, x: TimePair) -> TimePair needs { dsp.Math } {
+    if s.unity { return x }
+    if s.crunch {
+        // The amp's tone stack runs inside its 4x circuit and is the only
+        // one of these shapers that flushes the recursive state to zero.
+        let samples = [x.l, x.r]
+        for ch in 0..2 {
+            let v = fx_low(mut s.low[ch], dsp.Math.tanh(s.drive * samples[ch]), s.tone)
+            if v.abs() < 1e-20 { s.low[ch] = 0.0 }
+        }
+        return TimePair { l: s.low[0], r: s.low[1] }
+    }
+    TimePair {
+        l: (color_curve(x.l * s.drive + s.bias, s.mode) - s.offset) / s.norm,
+        r: (color_curve(x.r * s.drive + s.bias, s.mode) - s.offset) / s.norm,
+    }
+}
+
+priv fn color_oversample(mut s: ColorSaturation, x: TimePair) -> TimePair needs { dsp.Math } {
+    if s.stages.is_empty() { return color_shape(mut s, x) }
+    let outer = color_up(mut s.stages[0], x)
+    for i in 0..2 {
+        if s.stages.len() == 1 { outer[i] = color_shape(mut s, outer[i]) }
+        else {
+            let inner = color_up(mut s.stages[1], outer[i])
+            inner[0] = color_shape(mut s, inner[0])
+            inner[1] = color_shape(mut s, inner[1])
+            outer[i] = color_down(mut s.stages[1], inner)
+        }
+    }
+    color_down(mut s.stages[0], outer)
+}
+
+priv fn color_tape_ms(wow: f32, flutter: f32) -> f32 {
+    if wow == 0.0 && flutter == 0.0 { 0.0 } else { 1.0 + wow + flutter }
+}
+
+priv fn color_delayed(mut line: ColorLine, x: TimePair, back: f32) -> TimePair {
+    let dry = time_read(line.data, line.cursor, back)
+    time_write(mut line.data, mut line.cursor, x)
+    dry
+}
+
+priv fn color_tape(mut s: Color, p: [f64], x: TimePair, saturated: TimePair) -> TimePair needs { dsp.Math } {
+    let rate = s.rate.to_f32()
+    let wow_hz = p[1].to_f32().clamp(0.0, 20.0)
+    let flutter_hz = p[3].to_f32().clamp(0.0, 150.0)
+    let wow = std.f32.TAU * time_phase(mut s.phase[0], wow_hz.to_f64() / s.rate).to_f32()
+    let flutter = std.f32.TAU * time_phase(mut s.phase[1], flutter_hz.to_f64() / s.rate).to_f32()
+    let depth = [p[2].to_f32().clamp(0.0, 10.0), p[4].to_f32().clamp(0.0, 5.0)]
+    let center = color_tape_ms(depth[0], depth[1]) * rate * 0.001
+    let dry = color_delayed(mut s.dry, x, 16.0 + center)
+    time_write(mut s.line.data, mut s.line.cursor, saturated)
+    let wet = [saturated.l, saturated.r]
+    for ch in 0..2 {
+        if center > 0.0 {
+            let wobble = if wow_hz > 0.0 { depth[0] * dsp.Math.sin(wow + ch.to_f32() * 0.19) } else { 0.0f32 }
+            if flutter_hz > 0.0 { wobble += depth[1] * dsp.Math.sin(flutter + ch.to_f32() * 0.4) }
+            let tap = time_read(s.line.data, s.line.cursor, 1.0 + center + wobble * rate * 0.001)
+            wet[ch] = if ch == 0 { tap.l } else { tap.r }
+        }
+        if p[6].to_f32() < 19500.0 {
+            wet[ch] = fx_low(mut s.saturation.low[ch], wet[ch], s.saturation.tone)
+        } else { s.saturation.low[ch] = wet[ch] }
+        wet[ch] += s.noise * (2.0 * time_random(mut s.rng) - 1.0)
+    }
+    time_blend(dry, TimePair { l: wet[0], r: wet[1] }, p[7].to_f32().clamp(0.0, 1.0))
+}
+
+priv fn color_drive(mut s: ColorSaturation, p: [f64], dry: TimePair, shaped: TimePair) -> TimePair {
+    let wet = if s.unity { [dry.l, dry.r] } else { [shaped.l, shaped.r] }
+    for ch in 0..2 {
+        if s.bias != 0.0 {
+            let blocked = wet[ch] - s.dc_in[ch] + s.dc_pole * s.dc_out[ch]
+            s.dc_in[ch] = wet[ch]
+            s.dc_out[ch] = blocked
+            wet[ch] = blocked
+        }
+        if p[2].to_f32() < 19500.0 { wet[ch] = fx_low(mut s.low[ch], wet[ch], s.tone) }
+        else { s.low[ch] = wet[ch] }
+    }
+    let y = time_blend(dry, TimePair { l: wet[0], r: wet[1] }, p[4].to_f32().clamp(0.0, 1.0))
+    TimePair { l: y.l * s.gain, r: y.r * s.gain }
+}
+
+priv fn color_saturate(mut s: Color, p: [f64], x: TimePair, changed: bool) -> TimePair needs { dsp.Math } {
+    if changed {
+        let rate = s.rate.to_f32()
+        if s.kind == .Crunch {
+            s.saturation.drive = p[0].to_f32()
+            s.saturation.crunch = true
+            let cutoff = (p[1].to_f32() / (rate * 4.0)).clamp(0.00001, 0.11)
+            s.saturation.tone = -dsp.Math.expm1(-std.f32.TAU * cutoff)
+            s.saturation.gain = dynamics_db(p[2].to_f32())
+        } else if s.kind == .Tape {
+            s.saturation.drive = p[0].to_f32().clamp(0.01, 64.0)
+            s.saturation.norm = dsp.Math.tanh(s.saturation.drive).max(0.01)
+            s.saturation.tone = fx_pole(p[6].to_f32(), rate)
+            s.noise = dynamics_db(p[5].to_f32().clamp(-160.0, -12.0))
+        } else {
+            let drive = p[0].to_f32().clamp(0.0, 64.0)
+            let mode = p[1].to_f32().round().to_u64()
+            let bias = p[3].to_f32().clamp(-1.0, 1.0)
+            s.saturation.drive = drive
+            s.saturation.mode = mode
+            s.saturation.bias = bias
+            s.saturation.offset = color_curve(bias, mode)
+            s.saturation.unity = mode == 0 && drive == 1.0 && bias == 0.0
+            s.saturation.norm = if mode == 0 { dsp.Math.tanh(drive).max(1e-8) } else { 1.0f32 }
+            s.saturation.gain = dynamics_db(p[5].to_f32().clamp(-96.0, 36.0))
+            s.saturation.tone = fx_pole(p[2].to_f32(), rate)
+        }
+    }
+    let wet = color_oversample(mut s.saturation, x)
+    if s.kind == .Tape { return color_tape(mut s, p, x, wet) }
+    if s.kind == .Crunch { return TimePair { l: wet.l * s.saturation.gain, r: wet.r * s.saturation.gain } }
+    let dry = if s.latency == 0 { x } else { color_delayed(mut s.dry, x, s.latency.to_f32()) }
+    color_drive(mut s.saturation, p, dry, wet)
+}

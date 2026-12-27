@@ -1,0 +1,71 @@
+namespace sound
+
+@derive(Copy)
+priv struct Chase { event: Event, from: f32 }
+
+// The control kernel samples at frame zero of the ramp. A cold start uses
+// the line's position there, not every intermediate command since note-on.
+priv fn ramp_position(from: f32, to: f32, elapsed: u64, duration: u64) -> f32 {
+    if elapsed >= duration { return to }
+    from + (to - from) * (elapsed.to_f32() / duration.to_f32())
+}
+
+priv fn chase_value(c: Chase, frame: u64) -> f32 {
+    let e = c.event
+    ramp_position(c.from, e.value.to_f32(), frame.saturating_sub(e.frame), e.duration)
+}
+
+priv fn schedule_controls(mut out: Player, plan: perform.Plan, start: u64, held: Map<u64, u64>) {
+    let channel = [std.u64.MAX; 130]
+    let active = Map.new<str, Chase>()
+    for i in 0..plan.controls.len() {
+        let c = plan.controls[i]
+        if c.kind is "string" | "lane" { continue }
+        let at = sample_at(c.at, out.rate)
+        let before = c.kind is "ks" | "cc"
+        let lane = if c.kind == "bend" { 8u64 } else { lane_id(c.lane) }
+        if !before && lane == std.u64.MAX { continue }
+        let e = Event { frame: at, order: if before { 1u64 } else { 4u64 }, index: i, lane,
+            value: c.value.to_f32().to_f64(), sequence: c.sequence }
+        if c.kind == "expression" {
+            let .Some((value, duration)) = perform.sampled(c, out.rate) else { continue }
+            e.value = value
+            e.duration = duration
+        }
+        if at >= start { out.events.push(e); continue }
+        if c.kind == "cc" { channel[c.number.to_u64()] = i }
+        else if c.kind == "ks" { channel[128] = i }
+        else if c.kind == "bend" { channel[129] = i }
+        else if held.lookup(c.tone) is .Some(owner) {
+            let key = "${c.tone}:${c.lane}"
+            let prior = if active.lookup(key) is .Some(p) { chase_value(p, at) }
+                        else if lane == 0 || lane == 2 || lane == 4 { 1.0f32 } else { 0.0f32 }
+            e.sequence = owner * 16 + std.num.min(lane, 15u64)
+            active.insert(move key, Chase { event: e, from: prior })
+        }
+    }
+    if start == 0 { return }
+    for j in 0..130u64 {
+        let i = channel[j]
+        if i == std.u64.MAX { continue }
+        out.events.push(Event { frame: start, order: if j == 129 { 4u64 } else { 1u64 }, index: i,
+            lane: if j == 129 { 8u64 } else { 0u64 }, value: plan.controls[i].value.to_f32().to_f64(),
+            sequence: j, chased: true })
+    }
+    for prior in active.values_view() { append_chase(mut out.events, prior, start) }
+}
+
+priv fn append_chase(mut events: Vec<Event>, prior: Chase, start: u64) {
+    let e = prior.event
+    let remaining = e.duration.saturating_sub(start - e.frame)
+    e.frame = start
+    e.chased = true
+    e.duration = 0
+    e.value = chase_value(prior, start).to_f64()
+    events.push(e)
+    if remaining > 0 {
+        e.duration = remaining
+        e.value = prior.event.value
+        events.push(e)
+    }
+}

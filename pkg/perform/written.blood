@@ -1,0 +1,287 @@
+namespace perform
+
+/// A declaration can be placed more than once. Its label and local clock,
+/// not source offsets or the evaluator's group counter, seed the performance.
+pub struct Placement { scope: u64, start: u64, label: str }
+
+/// Indexed by the original pattern row. Split kit parts project these atoms
+/// before running their own modifiers and allocation, never minting new IDs.
+@derive(Copy)
+pub struct Atom {
+    id: u64 = 0
+    group: u64 = 0
+    order: u64 = 0
+    dur: u64 = 0
+    gate: f64 = 0.0
+    tie_from: u64 = 0
+    glide: f64 = 0.0
+    ring: bool = false
+}
+
+@overflow(wrap)
+priv fn scope_seed(part: str, label: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for i in 0..part.len() { h = (h ^ part.byte(i).to_u64()) * 0x100000001b3u64 }
+    h = (h ^ 255) * 0x100000001b3u64
+    for i in 0..label.len() { h = (h ^ label.byte(i).to_u64()) * 0x100000001b3u64 }
+    h
+}
+
+@overflow(wrap)
+priv fn written_id(seed: u64, kind: u64, tick: u64, ordinal: u64, member: u64) -> u64 {
+    let h = (seed ^ kind) * 0x100000001b3u64
+    // Little-endian i64 tick, u32 voicing ordinal and u32 member index.
+    for word in [tick, ordinal | (member << 32)] {
+        let bits = word
+        for _ in 0..8 { h = (h ^ (bits & 255)) * 0x100000001b3u64; bits = bits >> 8 }
+    }
+    std.num.max(1u64, h >> 4)
+}
+
+priv fn same_pitch(a: roll.Note, b: roll.Note) -> bool {
+    ((a.pitch.to_f64() + a.detune) - (b.pitch.to_f64() + b.detune)).abs() < 0.000000001
+}
+
+// Match in written sibling order, before low-to-high performance sorting.
+// Each entry in starts points at the first member of one voicing in rows.
+priv fn connect(notes: [roll.Note], rows: [u64], starts: Vec<u64>, mut atoms: Vec<Atom>) {
+    let ends = Vec.with_capacity<u64>(starts.len() - 1)
+    for g in 0..starts.len() - 1 { ends.push(g) }
+    ends.sort_by { a, b =>
+        let i = rows[starts[a]]
+        let j = rows[starts[b]]
+        let x = notes[i].at + atoms[i].dur
+        let y = notes[j].at + atoms[j].dur
+        if x != y { x.cmp(y) } else { b.cmp(a) }
+    }
+    let cursor = 0u64
+    let prev = 0u64
+    let first = 0u64
+    let taken = Set.new<u64>()
+    while first < ends.len() {
+        let at = notes[rows[starts[first]]].at
+        let last = first + 1
+        while last < ends.len() && notes[rows[starts[last]]].at == at { last += 1 }
+        while cursor < ends.len() {
+            let i = rows[starts[ends[cursor]]]
+            if notes[i].at + atoms[i].dur >= at { break }
+            cursor += 1
+        }
+        let exact = cursor
+        while cursor < ends.len() {
+            let i = rows[starts[ends[cursor]]]
+            if notes[i].at + atoms[i].dur != at { break }
+            cursor += 1
+        }
+        let changed = false
+        let rest = false
+        if exact != cursor {
+            let g = ends[exact]
+            for pos in starts[g]..starts[g + 1] {
+                let i = rows[pos]
+                if !notes[i].tie { continue }
+                let found = false
+                for k in starts[first]..starts[last] {
+                    if same_pitch(notes[i], notes[rows[k]]) { found = true; break }
+                }
+                if !found { changed = true; break }
+            }
+        } else {
+            for g in prev..first {
+                let i = rows[starts[g]]
+                if notes[i].at + atoms[i].dur < at { rest = true; break }
+            }
+        }
+        for g in first..last {
+            for pos in starts[g]..starts[g + 1] {
+                let i = rows[pos]
+                let member = pos - starts[g]
+                let from = 0u64
+                for j in exact..cursor {
+                    let prior = ends[j]
+                    for k in starts[prior]..starts[prior + 1] {
+                        let old = rows[k]
+                        if notes[old].tie && same_pitch(notes[old], notes[i]) { from = atoms[old].id; break }
+                    }
+                    if from != 0 { break }
+                }
+                if from == 0 && exact != cursor && (notes[i].slur || changed) {
+                    let prior = ends[exact]
+                    let k = starts[prior] + member
+                    if k < starts[prior + 1] { from = atoms[rows[k]].id }
+                } else if from == 0 && notes[i].slur && exact == cursor && !rest {
+                    let best = std.u64.MAX
+                    for prior in prev..first {
+                        let k = starts[prior] + member
+                        if k >= starts[prior + 1] { continue }
+                        let old = rows[k]
+                        let end = notes[old].at + atoms[old].dur
+                        if end > at && end <= best && !taken.contains(atoms[old].id) {
+                            best = end
+                            from = atoms[old].id
+                        }
+                    }
+                    if from != 0 { taken.insert(from) }
+                }
+                atoms[i].tie_from = from
+                if from != 0 { atoms[i].glide = notes[i].glide_s }
+            }
+        }
+        prev = first
+        first = last
+    }
+}
+
+priv fn place_notes(notes: [roll.Note], mut rows: Vec<u64>, mut atoms: Vec<Atom>, seed: u64, start: u64, mut sequence: u64) {
+    let ties = false
+    let edges = false
+    for i in rows {
+        if notes[i].tie { ties = true }
+        if notes[i].slur { edges = true }
+    }
+    if ties {
+        let attacks = Set.new<u64>()
+        for i in rows { attacks.insert(notes[i].at) }
+        for i in rows { atoms[i].ring = notes[i].tie && !attacks.contains(notes[i].at + atoms[i].dur) }
+    }
+    rows.sort_by { i, j =>
+        let a = notes[i]
+        let b = notes[j]
+        if a.at != b.at { a.at.cmp(b.at) }
+        else if a.group != b.group { a.group.cmp(b.group) }
+        else if atoms[i].dur != atoms[j].dur { atoms[i].dur.cmp(atoms[j].dur) }
+        else if atoms[i].ring == atoms[j].ring { .Equal }
+        else if atoms[i].ring { .Greater } else { .Less }
+    }
+    let starts = Vec.new<u64>()
+    let ordinal = 0u64
+    let first = 0u64
+    while first < rows.len() {
+        let i = rows[first]
+        let at = notes[i].at
+        let gate = notes[i].gate
+        let last = first + 1
+        while last < rows.len() {
+            let j = rows[last]
+            if notes[j].at != at || notes[j].group != notes[i].group || atoms[j].dur != atoms[i].dur || atoms[j].ring != atoms[i].ring { break }
+            gate = gate.max(notes[j].gate)
+            last += 1
+        }
+        if first == 0 || notes[rows[first - 1]].at != at { ordinal = 0 } else { ordinal += 1 }
+        let group = written_id(seed, 1, at - start, ordinal, 0)
+        for k in first..last {
+            let row = rows[k]
+            atoms[row].id = written_id(seed, 2, at - start, ordinal, k - first)
+            atoms[row].group = group
+            atoms[row].gate = gate.to_f32().to_f64()
+            atoms[row].order = sequence
+        }
+        sequence += 1
+        if edges || ties { starts.push(first) }
+        first = last
+    }
+    if edges || ties {
+        starts.push(rows.len())
+        connect(notes, rows, starts, mut atoms)
+    }
+}
+
+priv fn let_ring(notes: [roll.Note], mut atoms: Vec<Atom>, end: u64) {
+    let order = Vec.with_capacity<u64>(notes.len())
+    for i in 0..notes.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if notes[a].at != notes[b].at { notes[a].at.cmp(notes[b].at) } else { atoms[a].order.cmp(atoms[b].order) }
+    }
+    // All cross-placement links are against the original graph. The
+    // last matching voicing wins; its first matching sibling supplies the ID.
+    let first = order.len()
+    while first > 0 {
+        let past = first
+        first -= 1
+        while first > 0 && atoms[order[first - 1]].order == atoms[order[first]].order { first -= 1 }
+        let i = order[first]
+        if !atoms[i].ring { continue }
+        let written_end = notes[i].at + atoms[i].dur
+        let lo = 0u64
+        let hi = order.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if notes[order[mid]].at < written_end { lo = mid + 1 } else { hi = mid }
+        }
+        let until = if lo < order.len() { notes[order[lo]].at } else { end }
+        if until > written_end {
+            for k in first..past {
+                atoms[order[k]].dur = until - notes[i].at
+                atoms[order[k]].gate = 1.0
+            }
+        } else {
+            while lo < order.len() && notes[order[lo]].at == written_end {
+                let j = order[lo]
+                if atoms[j].tie_from == 0 {
+                    for k in first..past {
+                        if same_pitch(notes[order[k]], notes[j]) { atoms[j].tie_from = atoms[order[k]].id; break }
+                    }
+                }
+                lo += 1
+            }
+        }
+    }
+}
+
+/// Link attacks within their original declarations before an override
+/// removes any voicings. Missing successors are not a new let-ring mark.
+pub fn prepare_local(part: str, pattern: roll.Pattern, places: [Placement]) -> Vec<Atom> fails { roll.Error } {
+    let rows = Vec.filled<Vec<u64>>(std.num.max(1u64, places.len()), [])
+    let by_scope = Map.new<u64, u64>()
+    for i in 0..places.len() { by_scope.insert(places[i].scope, i) }
+    let atoms = Vec.with_capacity<Atom>(pattern.notes.len())
+    for i in 0..pattern.notes.len() {
+        let n = pattern.notes[i]
+        let dur = std.num.max(1u64, n.dur)
+        if n.at >= 9223372036854775808 || dur > 9223372036854775807 - n.at || !n.gate.is_finite() || n.gate < 0.0 {
+            fail issue(n.written, "E0519", "written note duration is not representable")
+        }
+        let place = 0u64
+        if !places.is_empty() {
+            let k = n.scopes.len()
+            while k > 0 && !by_scope.contains(n.scopes[k - 1]) { k -= 1 }
+            if k == 0 { fail issue(n.written, "E0519", "note outside its placement") }
+            place = by_scope.lookup(n.scopes[k - 1]) ?? 0
+        }
+        rows[place].push(i)
+        atoms.push(Atom { dur })
+    }
+    let sequence = 0u64
+    for i in 0..rows.len() {
+        if rows[i].is_empty() { continue }
+        let seed = if places.is_empty() { scope_seed(part, "decl 0 in the form") } else { scope_seed(part, places[i].label) }
+        let start = if places.is_empty() { 0u64 } else { places[i].start }
+        place_notes(pattern.notes, mut rows[i], mut atoms, seed, start, mut sequence)
+    }
+    atoms
+}
+
+pub fn clipped_gate(gate: f64, dur: u64, room: u64) -> f64 {
+    let sounding = gate.to_f32().to_f64() * dur.to_f64()
+    (sounding.min(room.to_f64()) / room.to_f64()).to_f32().to_f64()
+}
+
+/// Only unresolved ties bridge placements. An incoming clip applies again
+/// here to catch sustains extended into the window by a let-ring mark.
+pub fn finish_writing(pattern: roll.Pattern, mut atoms: Vec<Atom>, end: u64, clips: [u64]) {
+    if atoms.any({ a => a.ring }) { let_ring(pattern.notes, mut atoms, end) }
+    for start in clips {
+        for i in 0..atoms.len() {
+            let at = pattern.notes[i].at
+            if at >= start || atoms[i].dur <= start - at { continue }
+            atoms[i].gate = clipped_gate(atoms[i].gate, atoms[i].dur, start - at)
+            atoms[i].dur = start - at
+        }
+    }
+}
+
+pub fn prepare(part: str, pattern: roll.Pattern, places: [Placement], end: u64) -> Vec<Atom> fails { roll.Error } {
+    let atoms = prepare_local(part, pattern, places)?
+    finish_writing(pattern, mut atoms, end, [])
+    atoms
+}

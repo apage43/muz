@@ -1,0 +1,84 @@
+namespace plugs
+
+priv fn publish(path: str, data: [u8], replace: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    try { staged.write_all(data)? } catch {
+        e => { std.sys.AtomicFile.abort(move staged); fail e }
+    }
+    if replace { return std.sys.AtomicFile.commit_durable(move staged, .Stable)? }
+    // A separate exists() check would race a concurrent save. Publish the
+    // complete inode with link(2), which cannot replace a file or symlink.
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(tmp) }
+    try { std.sys.Fs.sync(fd, .Stable)? } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path))?
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, name: str, at: u64, len: u64) {
+    out.push_str(name)
+    out.push_u64_le(at)
+    out.push_u64_le(len)
+}
+
+priv fn vst_preset(data: [u8], id: str) -> std.bytes.Bytes fails { Error } {
+    let class_id = id.replace("-", "")
+    if class_id.len() != 32 { fail invalid("expected a 32-digit VST3 class ID") }
+    let size = std.bytes.load_u32_le(data, 4).to_u64()
+    let tail = data.len() - 8 - size
+    let count = if tail == 0 { 1u32 } else { 2u32 }
+    let list = 48 + data.len() - 8
+    let len = list + 8 + 20 * count.to_u64()
+    if len > MAX_STATE { fail invalid(".vstpreset exceeds limit") }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_str("VST3")
+    out.push_u32_le(1)
+    out.push_str(class_id)
+    out.push_u64_le(list)
+    out.push_bytes(data[8..])
+    out.push_str("List")
+    out.push_u32_le(count)
+    chunk(mut out, "Comp", 48, size)
+    if tail != 0 { chunk(mut out, "Cont", 48 + size, tail) }
+    let _ = preset(out, id)?
+    out
+}
+
+priv fn write_state(path: str, format: str, plugin_id: str, data: [u8], replace: bool)
+        needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if data.len() > MAX_STATE { fail invalid("save exceeds limit") }
+    if format == "Vst3" {
+        if data.len() < 8 || tag(data) != 0x4d5a5633 || std.bytes.load_u32_le(data, 4).to_u64() > data.len() - 8 {
+            fail invalid("host returned an invalid MZV3 frame")
+        }
+    } else if format != "Clap" { fail invalid("unknown plugin format") }
+    let ext = extension(path)
+    if ext == "vstpreset" {
+        if format != "Vst3" { fail invalid(".vstpreset requires VST3") }
+        let preset = vst_preset(data, plugin_id)?
+        return publish(path, preset, replace)?
+    }
+    if ext == "clap-preset" {
+        if format != "Clap" || plugin_id.is_empty() || plugin_id.contains("\0") { fail invalid(".clap-preset requires a CLAP plugin ID") }
+        let len = 8 + plugin_id.len() + data.len()
+        if len > MAX_STATE { fail invalid(".clap-preset exceeds limit") }
+        let preset = std.bytes.Bytes.with_capacity(len)
+        preset.push_str("clap")
+        preset.push_u32_be(plugin_id.len().to_u32())
+        preset.push_str(plugin_id)
+        preset.push_bytes(data)
+        return publish(path, preset, replace)?
+    }
+    publish(path, data, replace)?
+}
+
+/// Only the explicit user save action calls this. Generic state files preserve
+/// the host capture verbatim; a preset suffix requests an interchange wrapper.
+pub fn save(path: str, format: str, plugin_id: str, data: [u8], replace: bool) needs { std.sys.Fs } fails { Error } {
+    try { write_state(path, format, plugin_id, data, replace)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cannot save plugin state $path ($kind)" },
+        _ => ?
+    }
+}

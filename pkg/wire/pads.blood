@@ -1,0 +1,73 @@
+namespace wire
+
+priv fn expanded(r: Routing, track: Track) -> bool {
+    for pad in track.pads {
+        if !pad.sends.is_empty() || !pad.effects.is_empty() { return true }
+        if !pad.sample && pad.origin.end == 0 { return true }
+        for e in r.edges { if e.kind == "sidechain" && e.from == pad.id { return true } }
+        for cut in r.mutes { if cut.target == pad.id { return true } }
+        let prefix = "${pad.id}."
+        for lane in r.automation { if lane.name.starts_with(prefix) { return true } }
+    }
+    false
+}
+
+priv fn after_hit(times: [u64], at: u64) -> u64 {
+    let lo = 0u64
+    let hi = times.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if times[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < times.len() { times[lo] } else { std.u64.MAX }
+}
+
+// Expand each note once per matching pad. Chokes are based on the next
+// strictly later onset, so simultaneous hits never truncate one another.
+priv fn split_pads(p: roll.Pattern, pads: [Pad]) -> Vec<roll.Pattern> {
+    let split = Vec.with_capacity<roll.Pattern>(pads.len())
+    let by_midi = Vec.filled<Vec<u64>>(128, [])
+    let onsets = Vec.filled<Vec<u64>>(17, [])
+    for i in 0..pads.len() {
+        by_midi[pads[i].midi_note].push(i)
+        split.push(roll.Pattern { span: p.span, bars: p.bars.clone(), music: p.music.clone(), controls: p.controls.clone(),
+            lanes: p.lanes.clone(), modifiers: p.modifiers.clone() })
+    }
+    for note in p.notes {
+        let midi = (note.pitch.to_f64() + note.detune).round().clamp(0.0, 127.0).to_u64()
+        for i in by_midi[midi] {
+            split[i].notes.push(note.clone())
+            let group = pads[i].choke_group
+            if group > 0 { onsets[group].push(note.at) }
+        }
+    }
+    for times in mut onsets { times.sort() }
+    for i in 0..pads.len() {
+        split[i].notes.sort_by { a, b => a.at.cmp(b.at) }
+        let group = pads[i].choke_group
+        if group == 0 { continue }
+        for note in mut split[i].notes {
+            let width = after_hit(onsets[group], note.at) - note.at
+            if note.dur > width { note.dur = width; note.gate = note.gate.min(1.0) }
+        }
+    }
+    split
+}
+
+priv fn bind_pads(mut env: muse.Env, mut r: Routing) {
+    for n in 0..r.tracks.len() {
+        if !expanded(r, r.tracks[n]) { continue }
+        r.tracks[n].expanded = true
+        let track: view Track = r.tracks[n]
+        let .Some(source) = env.parts.lookup(track.part) else { continue }
+        let parts = split_pads(env.patterns[source.id], track.pads)
+        let i = 0u64
+        for p in move parts {
+            let v = muse.pattern(mut env, move p)
+            v.dim = "Poly"
+            v.site = track.pads[i].site
+            muse.bind(mut env, track.site.file, track.pads[i].id, move v)
+            i += 1
+        }
+    }
+}

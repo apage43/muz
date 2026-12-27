@@ -1,0 +1,5 @@
+Package {
+    name: "conductor"
+    caps: []
+    deps: [Dep { name: "roll" }, Dep { name: "syntax" }, Dep { name: "dsp", allow_ffi: true }]
+}

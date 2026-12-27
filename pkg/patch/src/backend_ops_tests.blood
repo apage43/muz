@@ -1,0 +1,81 @@
+namespace patch
+
+// The fixture uses real decoded PCM, not a reader with an unbound bank. The
+// first sample is audible, and the entire clip outlasts the exchanged prefix.
+priv fn zone_wave() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); b.push_u32_le(4132); b.push_str("WAVEfmt ")
+    b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(1)
+    b.push_u32_le(44100); b.push_u32_le(88200); b.push_u16_le(2); b.push_u16_le(16)
+    b.push_str("data"); b.push_u32_le(4096)
+    for n in 0..2048 { b.push_u16_le((5000 + n * 43 % 19000).to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn synthesis_source() -> str {
+    r#"patch bow(amount: Ratio = 30%, attack: Time = 1ms) : Instrument {
+        oversample(1)
+        node time = note.age * note.freq + song.seconds * 1Hz + song.beats + song.tempo / 120bpm
+        node played = note.pressure + note.brightness + note.expression + note.tuning + note.expr(1)
+        node control = (note.velocity + played) * note.gate + keys_held(30ms) + note.freq / audio.sample_rate
+        node modulator = osc.sine(note.freq * 2.0)
+        node carrier = osc("square", note.target_freq, duty = 0.4, fm = modulator * 8Hz, phase = 0.1)
+        node noise = noise.white()
+        node phase = lfo.sync(1beats, wave = "triangle", phase = 0.125)
+        node wave = wavetable([[0, 1, 0, -1], [0, 0.4, 0, -0.4]], note.freq, amount, "bend", 0.3)
+        node shaped = shape(wave + noise * 0.03, [[-1, -0.8], [0, 0], [1, 0.9]], adaa = true)
+        node bowing = bow_junction(shaped, 0.2, 0.4)
+        node ring = resonator(bowing, note.freq, 90ms)
+        node string = waveguide.string(shaped, note.freq)
+        node mem = delay.read(0.5ms, max_s = 5ms)
+        delay.write(mem, shaped + mem * 0.6)
+        node lp = filter.svf_lp(carrier, note.freq, 1.0)
+        node hp = filter.svf_hp(lp, 300Hz)
+        node bp = filter.svf_bp(hp, 800Hz)
+        node notch = filter.notch(bp, 200Hz)
+        node filtered = filter.allpass1(filter.one_pole_hp(filter.one_pole_lp(notch, 4kHz), 20Hz), 500Hz)
+        node attack_env = env.adsr(attack, 1ms, 60%, 4ms)
+        node shape_env = env.mseg([[1ms, 1, "smooth"]], [[5ms, 0, "exp"]], 0.6)
+        node steps = hold(slew(phase, 2ms, 1ms), 1200Hz)
+        node sample = zone_reader([{path: "voice.wav", root_midi: 64}], channel = 0, speed = 1.0)
+        node x = abs(phase) + 0.01
+        node nonlinear = sqrt(pow(x, 2)) + exp(-x) + exp2(-x) + log(x) + log2(x) + recip(x)
+        node normalized = min(1.0, max(-1.0, sin(time) + cos(control))) - clip(steps, -0.2, 0.2)
+        node pitch = midi_to_hz(hz_to_midi(note.freq)) / note.freq * detune(12)
+        node gain = db_to_lin(lin_to_db(amount)) * clamp(pitch, 0.5, 2.0)
+        node tone = (filtered + normalized * 0.1 + mem + string + ring * 0.01 + nonlinear * 0.001) * gain
+        out stereo(tanh(tone * attack_env), (sample + shaped) * shape_env)
+    }"#
+}
+
+priv fn has_op(p: Program, op: Op) -> bool {
+    for i in p.code { if i.op == op { return true } }
+    false
+}
+
+test "every operator: compiled voice and effect exchange sample cursors, envelopes and feedback at both rates and all factors" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let dir = std.r#test.TempDir.with_prefix("patch-ops")?
+        defer dir.close()?
+        let source = synthesis_source()
+        assert (try fixture_program(source, "bow()", dir.path(), "Bow", "r1")).is_err()
+        std.sys.Fs.write(dir.join("voice.wav")?, zone_wave())?
+        let fx = air_program(fixture()?)?
+        let ops: Vec<Op> = [
+            .Number, .Param, .Output, .Left, .Right, .Rate, .Freq, .TargetFreq, .Velocity, .Gate,
+            .Age, .Brightness, .Pressure, .Expression, .Tuning, .Expr, .Beats, .Seconds, .Tempo,
+            .KeysHeld, .Add, .Sub, .Mul, .Div, .Neg, .Sin, .Cos, .Tanh, .Min, .Max, .Clamp, .Clip,
+            .Abs, .Recip, .Pow, .Exp, .Exp2, .Log, .Log2, .Sqrt, .DbToLin, .LinToDb, .MidiToHz,
+            .HzToMidi, .Detune, .Lfo, .Osc, .Noise, .Wavetable, .Shape, .Bow, .Resonator, .String,
+            .DelayRead, .DelayWrite, .SvfLp, .SvfHp, .SvfBp, .Notch, .OnePoleLp, .OnePoleHp,
+            .Allpass, .Adsr, .Mseg, .Slew, .Hold, .ZoneReader,
+        ]
+        for factor in [1u64, 2, 4] {
+            let text = source.replace("oversample(1)", "oversample($factor)")
+            let p = fixture_program(text, "bow()", dir.path(), "Bow", "r1")?
+            assert p.graph.instrument && p.graph.nodes[1].fixed
+            for op in ops { assert has_op(p, op) || has_op(fx, op) }
+            for rate in [44100u64, 48000] { drive_exchange(p, rate)? }
+        }
+    }
+}

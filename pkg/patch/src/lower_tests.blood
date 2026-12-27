@@ -1,0 +1,84 @@
+namespace patch
+
+priv fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("examples/decision/tape_warmth.mz")?
+}
+
+priv fn fixture_program(source: str, call: str, root: str, scope: str, revision: str) -> Program
+    needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let file = roll.Source { path: "source.mz", text: source.clone(), decls: syntax.declarations(source, 0)? }
+    let decl = file.decls[file.decls.len() - 1]
+    let site = roll.Site { start: decl.start, end: decl.end }
+    let env = muse.initialize([move file], conductor.Clock {})?
+    let dev = if call.is_empty() { muse.Value {} } else { muse.probe(mut env, 0, call)? }
+    build(mut env, site, dev, root, scope, revision)?
+}
+
+priv fn air_program(text: str) -> Program needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    fixture_program(text, "tape_warmth(tone = 8kHz)", ".", "Air", "r1")?
+}
+
+priv fn graph_index(g: Graph, name: str) -> u64 fails { std.NotFound } {
+    for n in 0..g.nodes.len() { if g.nodes[n].name == name { return n } }
+    fail std.NotFound {}
+}
+
+test "Air inspection traces shared tone, exact nested expressions and separate output histories" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let source = fixture()?
+        let p = air_program(source)?
+        let g = inspect(p)
+        let defaults = inspect(fixture_program(source, "", ".", "definition", "r1")?)
+        assert g.scope == "Air" && g.revision == "r1" && g.oversample == 2
+        let tone = graph_index(g, "tone")?
+        let drive = graph_index(g, "drive")?
+        assert g.nodes[tone].value == 8000.0 && g.nodes[tone].default_value == 11500.0
+        assert g.nodes[tone].overridden && g.nodes[tone].origin == "Air call"
+        assert g.nodes[tone].unit == "Hz" && g.nodes[tone].expression.contains("11.5kHz")
+        assert defaults.nodes[tone].value == 11500.0 && !defaults.nodes[tone].overridden
+        assert g.nodes[drive].value == 0.22 && !g.nodes[drive].overridden
+        for side in ["l", "r"] {
+            let filter = graph_index(g, "lpf_$side")?
+            let output = graph_index(g, "out_$side")?
+            let input = g.nodes[filter].inputs[0]
+            assert g.nodes[input].expression == "audio.in_$side"
+            assert g.nodes[filter].inputs == [input, tone]
+            assert g.nodes[filter].slot == (if side == "l" { 0 } else { 1 })
+            assert g.nodes[output].op == "output" && g.nodes[output].inputs.len() == 1
+            let clip = g.nodes[output].inputs[0]
+            let product = g.nodes[clip].inputs[0]
+            assert p.code[product].op == .Mul && g.nodes[product].inputs[0] == filter
+            let sum = g.nodes[product].inputs[1]
+            assert p.code[sum].op == .Add
+            let gain = g.nodes[sum].inputs[1]
+            assert g.nodes[gain].inputs[0] == drive
+            assert g.nodes[clip].expression == "tanh(lpf_$side * (1.0 + drive * 2.0))"
+        }
+        for n in g.nodes { assert source[n.start..n.end] == n.expression }
+    }
+}
+
+test "reject wrong units, invalid parameter domains, unsupported oversampling and incomplete bodies" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let source = fixture()?
+        for bad in [source.replace("Ratio", "Freq"), source.replace("11.5kHz", "11.5%"),
+                    source.replace("22%", "122%"), source.replace("oversample(2)", "oversample(3)"),
+                    source.replace("in_l, tone", "in_l, drive"), source.replace("}", ""),
+                    source.replace("lpf_l *", "absent *"), source.replace("tanh(", "unknown_op(")] {
+            assert (try air_program(bad)).is_err()
+        }
+        assert (try fixture_program(source, "tape_warmth(tone = -2Hz)", ".", "Air", "r1")).is_err()
+    }
+}
+
+test "backend reports LLVM parse and lookup failures at the original patch, never an interpreter fallback" {
+    provide { Jit } {
+        let site = roll.Site { file: 2, start: 19, end: 56 }
+        for text in ["bad native module", "define void @other() { ret void }"] {
+            let result = try jit_compile(text, site)
+            if move result is .Err(e) {
+                assert e.code == "E0249" && e.site == site && e.message.contains("cannot compile patch")
+            } else { assert false }
+        }
+    }
+}

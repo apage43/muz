@@ -1,0 +1,139 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum BrowseField { Filter, Find, Open, Root, Name, Part, Bars, Top, Bottom, Tempo, Destination }
+
+@derive(Copy, Eq)
+priv enum BrowseMode { Tree, Picker, Open, Root, New, Split }
+
+@derive(Copy)
+priv enum BrowseAction {
+    Toggle
+    Quick
+    Previous
+    New
+    Open
+    Root
+    Examples
+    Save
+    Split
+    Submit
+    Cancel
+    Search
+    Clear
+    Blur
+    Navigate { key: ui.KeyIn, rows: u64 }
+    Choose { row: u64, rows: u64, fold: bool }
+    Scroll { dy: f32, rows: u64 }
+}
+
+priv struct BrowseBlank {
+    path: str = "untitled.mz"
+    part: str = "melody"
+    bars: str = "4"
+    top: str = "4"
+    bottom: str = "4"
+    bpm: str = "120"
+}
+
+@derive(Copy)
+priv struct BrowseSettings { bars: u64, top: u64, bottom: u64, bpm: u64 }
+
+priv fn browse_settings(blank: BrowseBlank) -> BrowseSettings fails { roll.Error } {
+    let name = std.path.file_name(blank.path) ?? ""
+    if name.len() <= 3 || name == "spine.mz" || !blank.path.ends_with(".mz") {
+        fail roll.problem(0, 0, "E0001", "Choose a standalone .mz filename other than spine.mz.")
+    }
+    let values = BrowseSettings {
+        bars: std.text.parse_u64(blank.bars.trim()) ?? 0
+        top: std.text.parse_u64(blank.top.trim()) ?? 0
+        bottom: std.text.parse_u64(blank.bottom.trim()) ?? 0
+        bpm: std.text.parse_u64(blank.bpm.trim()) ?? 0
+    }
+    let _ = catalog.new_piece(values.bars, values.top, values.bottom, values.bpm, blank.part)?
+    values
+}
+
+// The picker is flat, ranked and independent of the tree's cursor, filter and folds.
+priv struct BrowsePicker {
+    query: str = ""
+    hits: Vec<u64> = []
+    cursor: u64 = 0
+    first: u64 = 0
+    rows: u64 = 0
+}
+
+priv fn browse_find(index: catalog.Index, move query: str) -> BrowsePicker {
+    let hits = catalog.pick(index, query)
+    BrowsePicker { query: move query, hits: move hits }
+}
+
+priv const BROWSE_ROW: f32 = 32.0
+
+priv fn browse_rows(height: f32) -> u64 {
+    // Toolbar, filter and footer reserve 56, 52 and 44 points respectively.
+    std.f32.max(1.0, (height - 152.0) / BROWSE_ROW).to_u64()
+}
+
+priv fn browse_first(first: u64, cursor: u64, count: u64, rows: u64) -> u64 {
+    if count <= rows { return 0 }
+    if cursor < first { return cursor }
+    if cursor >= first + rows { return cursor + 1 - rows }
+    std.num.min(first, count - rows)
+}
+
+priv fn browse_resize(mut picker: BrowsePicker, rows: u64) {
+    if picker.rows == rows { return }
+    picker.first = browse_first(picker.first, picker.cursor, picker.hits.len(), rows)
+    picker.rows = rows
+}
+
+priv fn browse_seek(mut picker: BrowsePicker, key: ui.KeyIn, rows: u64) {
+    if picker.hits.is_empty() { return }
+    browse_resize(mut picker, rows)
+    let last = picker.hits.len() - 1
+    let i = picker.cursor
+    picker.cursor = match key {
+        .Home => 0
+        .End => last
+        .Up => i - std.num.min(i, 1)
+        .Down => std.num.min(i + 1, last)
+        .PageUp => i - std.num.min(i, rows)
+        .PageDown => std.num.min(i + rows, last)
+        _ => i
+    }
+    picker.first = browse_first(picker.first, picker.cursor, last + 1, rows)
+}
+
+priv fn browse_nav_name(key: ui.KeyIn) -> str {
+    match key {
+        .Enter => "Enter"
+        .Up => "Up"
+        .Down => "Down"
+        .Left => "Left"
+        .Right => "Right"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PageUp"
+        .PageDown => "PageDown"
+        _ => ""
+    }
+}
+
+priv struct BrowsePreview {
+    project: str = ""
+    revision: str = ""
+    paths: Vec<str> = []
+}
+
+priv fn browse_preview(files: [roll.Source], entry: u64, project: str, revision: str) -> BrowsePreview fails { roll.Error } {
+    if entry >= files.len() { fail roll.problem(0, 0, "E0001", "Open a standalone .mz file first.") }
+    let src = files[entry]
+    if src.role != "entry" || src.spine != std.u64.MAX {
+        fail roll.problem(0, 0, "E0001", "Split is for a standalone score, not a project or isolated part.")
+    }
+    let preview = BrowsePreview { project: project.clone(), revision: revision.clone() }
+    let parts = catalog.split(src.text)?
+    for p in mut parts { preview.paths.push(std.mem.take(mut p.path)) }
+    preview
+}

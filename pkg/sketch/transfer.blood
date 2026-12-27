@@ -1,0 +1,82 @@
+namespace sketch
+
+/// This is both the placement preview and the input to transfer. Snap before
+/// measuring overflow, so a right-edge attack is skipped, not moved earlier.
+pub fn landing(s: Sketch, capture: Vec<keys.Capture>, at: u64, free: bool) -> keys.Transfer {
+    let plan = keys.placement(capture, at, std.u64.MAX)
+    let result = keys.Transfer { skipped: plan.skipped }
+    for i in 0..plan.notes.len() {
+        let n = plan.notes[i]
+        let p = snapped(s, Note { start: n.at, end: n.at + n.dur, midi: n.pitch.to_u64(), velocity: n.velocity }, free)
+        if p.start < s.scope.start || p.start >= s.scope.end {
+            result.skipped += 1
+            continue
+        }
+        if p.end > s.scope.end { result.clipped += 1 }
+        result.notes.push(roll.Note { at: p.start, dur: std.num.min(s.scope.end, p.end) - p.start, pitch: n.pitch, velocity: n.velocity })
+        result.ids.push(plan.ids[i])
+    }
+    result
+}
+
+pub fn transfer(mut s: Sketch, mut capture: Vec<keys.Capture>, at: u64, free: bool, clip: bool) -> bool {
+    if at < s.scope.start || at >= s.scope.end { return false }
+    let plan = landing(s, capture, at, free)
+    if plan.notes.is_empty() || (!clip && plan.clipped != 0) { return false }
+    let action = Edit {}
+    deselect(s, mut action)
+    for n in plan.notes {
+        action.added.push(Note { id: s.next + action.added.len(), start: n.at, end: n.at + n.dur,
+            midi: n.pitch.to_u64(), velocity: n.velocity, selected: true })
+    }
+    let ids = Set.new<u64>()
+    for id in plan.ids { ids.insert(id) }
+    for i in 0..capture.len() {
+        if ids.contains(capture[i].id) { action.taken.push(Taken { index: i, note: capture[i] }) }
+    }
+    capture.retain { n => !ids.contains(n.id) }
+    commit(mut s, move action)
+}
+
+/// New releases since the transfer must survive undo. Do not evict another
+/// capture to make room, or restore an id twice if the buffer has been reset.
+pub fn undo_capture(mut s: Sketch, mut capture: Vec<keys.Capture>) -> bool {
+    if s.history.is_empty() { return false }
+    let taken = s.history[s.history.len() - 1].taken
+    if !taken.is_empty() {
+        if capture.len() + taken.len() > keys.LIMIT { return false }
+        for t in taken {
+            if capture.find_index({ n => n.id == t.note.id }).is_some() { return false }
+        }
+        let restored = Vec.with_capacity<keys.Capture>(capture.len() + taken.len())
+        let cursor: u64 = 0
+        for t in taken {
+            while cursor < capture.len() && restored.len() < t.index {
+                restored.push(capture[cursor])
+                cursor += 1
+            }
+            restored.push(t.note)
+        }
+        for i in cursor..capture.len() { restored.push(capture[i]) }
+        capture = move restored
+    }
+    previous(mut s)
+}
+
+/// A freshly transposed, trimmed or re-recorded attack is not the one the
+/// original transfer consumed. Keep both buffers intact on a conflict.
+pub fn redo_capture(mut s: Sketch, mut capture: Vec<keys.Capture>) -> bool {
+    if s.future.is_empty() { return false }
+    let taken = s.future[s.future.len() - 1].taken
+    if !taken.is_empty() {
+        let ids = Set.new<u64>()
+        for t in taken {
+            let .Some(i) = capture.find_index { n => n.id == t.note.id } else { return false }
+            let original = keys.Capture { selected: capture[i].selected, ..t.note }
+            if capture[i] != original { return false }
+            ids.insert(t.note.id)
+        }
+        capture.retain { n => !ids.contains(n.id) }
+    }
+    following(mut s)
+}

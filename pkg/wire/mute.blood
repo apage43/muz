@@ -1,0 +1,154 @@
+namespace wire
+
+priv fn mute_spec(env: muse.Env, site: roll.Site) -> (Vec<str>, roll.Site) fails { roll.Error } {
+    let w = words(env, site)
+    let targets = Vec.new<str>()
+    let many = token(w, 1) == "["
+    let i = if many { 2u64 } else { 1u64 }
+    while i < w.marks.len() && token(w, i) != "]" {
+        let start = i
+        i += 1
+        while token(w, i) == "." { i += 2 }
+        targets.push(path_text(w, start, i))
+        if !many || token(w, i) != "," { break }
+        i += 1
+    }
+    if many { i += 1 }
+    if targets.is_empty() || !(token(w, i) is "during" | "in" | "=") { fail issue(site, "E0308", "Mute needs targets and a window.") }
+    (move targets, span(w, i + 1, w.marks.len()))
+}
+
+priv fn mute_tick(v: muse.Value, site: roll.Site) -> u64 fails { roll.Error } {
+    let offset = beat_offset(v, site, "E0308")?
+    if offset < 0 { 0 } else { offset.to_u64() }
+}
+
+priv fn one_mute(target: str, v: muse.Value, site: roll.Site) -> Mute fails { roll.Error } {
+    let cut = Mute { target: target.clone(), site, start: 0, end: 0 }
+    if v.kind == "list" && v.items.len() == 2 {
+        cut.start = mute_tick(v.items[0], site)?
+        cut.end = mute_tick(v.items[1], site)?
+    } else if v.kind == "record" {
+        cut.start = mute_tick(muse.field(v, "start"), site)?
+        cut.end = mute_tick(muse.field(v, "end"), site)?
+        let ramp = muse.field(v, "ramp")
+        if ramp.kind != "null" { cut.ramp = mute_tick(ramp, site)? }
+        let floor = either(v, "floor_db", "floor")
+        if floor.kind != "null" {
+            if floor.kind != "num" || (floor.dim != "" && floor.dim != "dB") || !floor.n.is_finite() || floor.n < -160.0 || floor.n > 0.0 {
+                fail issue(site, "E0308", "Mute floor must be in -160dB..0dB.")
+            }
+            cut.floor_db = floor.n
+        }
+        let silent = muse.field(v, "silent")
+        if silent.kind != "null" && silent.kind != "bool" { fail issue(site, "E0308", "Mute `silent` must be a boolean.") }
+        cut.silent = silent.n != 0.0
+    } else { fail issue(site, "E0308", "Expected a start/end pair, window, or list of windows.") }
+    cut
+}
+
+priv fn mute(mut env: muse.Env, c: Catalog, site: roll.Site, mut cuts: Vec<Mute>) needs { dsp.Math } fails { roll.Error } {
+    let (targets, at) = mute_spec(env, site)?
+    let v = try { muse.eval(mut env, at)? } catch {
+        roll.Error { code, message, site: origin, related, recording, mono } => {
+            if !recording.is_empty() { fail roll.Error { code, message, site: origin, related, recording, mono } }
+            fail issue(at, "E0308", "Invalid mute window: $message")
+        },
+    }
+    let several = v.kind == "list" && !(v.items.len() == 2 && v.items[0].kind == "num" && v.items[1].kind == "num")
+    for target in targets {
+        let known = c.routes.contains(target)
+        if !known && !assumed_route(env, target) { fail issue(site, "E0308", "Unknown mute target `$target`. Available: ${std.text.join(c.routes, ", ")}.") }
+        if several {
+            for x in v.items {
+                let cut = one_mute(target, x, site)?
+                if known { cuts.push(move cut) }
+            }
+        } else {
+            let cut = one_mute(target, v, site)?
+            if known { cuts.push(move cut) }
+        }
+    }
+}
+
+priv fn merge_mutes(mut cuts: Vec<Mute>) {
+    // Clip preroll to the origin and discard empty cuts before merging, so
+    // an out-of-range silent cut cannot deepen an adjacent finite window.
+    cuts.retain { cut => cut.end > cut.start }
+    cuts.sort_by { a, b =>
+        if a.target != b.target { std.text.cmp(a.target, b.target) } else { a.start.cmp(b.start) }
+    }
+    let n = 0u64
+    for i in 0..cuts.len() {
+        if n > 0 && cuts[n - 1].target == cuts[i].target && cuts[i].start <= cuts[n - 1].end {
+            cuts[n - 1].end = std.num.max(cuts[n - 1].end, cuts[i].end)
+            cuts[n - 1].floor_db = cuts[n - 1].floor_db.min(cuts[i].floor_db)
+            cuts[n - 1].ramp = std.num.min(cuts[n - 1].ramp, cuts[i].ramp)
+            cuts[n - 1].silent = cuts[n - 1].silent || cuts[i].silent
+        } else {
+            if n != i { cuts.swap(n, i) }
+            n += 1
+        }
+    }
+    cuts.truncate(n)
+}
+
+// A window is an independent gain stage just before the output fader.
+// Its two parameters can mix holds and linear ramps in the same lane.
+priv fn mute_ports(mut ports: Catalog, cuts: [Mute]) fails { roll.Error } {
+    for i in 0..cuts.len() {
+        let cut = cuts[i]
+        if i != 0 && cut.target == cuts[i - 1].target { continue }
+        let path = "${cut.target}.mute"
+        add_port(mut ports, Port { owner: cut.target.clone(), kind: "mute", id: "mute",
+            path: path.clone(), address: move path, schema: "fx.gain" }, cut.site)?
+    }
+}
+
+priv fn mute_lanes(cuts: [Mute], mut lanes: Vec<roll.Lane>) {
+    let first = 0u64
+    while first < cuts.len() {
+        let last = first + 1
+        while last < cuts.len() && cuts[last].target == cuts[first].target { last += 1 }
+        for silent in [false, true] {
+            let key = if silent { "gain_linear" } else { "gain_db" }
+            let unity = if silent { 1.0 } else { 0.0 }
+            let points = Vec.new<roll.Point>()
+            for i in first..last {
+                let cut = cuts[i]
+                if cut.silent != silent { continue }
+                if points.is_empty() && cut.start > 0 { points.push(roll.Point { at: 0, value: unity, hold: true }) }
+                let floor = if silent { 0.0 } else { cut.floor_db.to_f32().to_f64() }
+                let ramp = std.num.min(cut.ramp, (cut.end - cut.start) / 2)
+                if ramp == 0 {
+                    points.push(roll.Point { at: cut.start, value: floor, hold: true })
+                } else {
+                    points.push(roll.Point { at: cut.start, value: unity })
+                    if cut.start + ramp < cut.end - ramp {
+                        points.push(roll.Point { at: cut.start + ramp, value: floor, hold: true })
+                    }
+                    points.push(roll.Point { at: cut.end - ramp, value: floor })
+                }
+                points.push(roll.Point { at: cut.end, value: unity, hold: true })
+            }
+            if points.is_empty() { continue }
+            lanes.push(roll.Lane { name: "${cuts[first].target}.mute.$key", shape: "window",
+                unit: if silent { "" } else { "dB" }, site: cuts[first].site, points: move points })
+        }
+        first = last
+    }
+}
+
+/// Independent pre-fader gain. A silent window ramps linearly to exact zero;
+/// finite floors ramp in dB, including when the window extends into the tail.
+pub fn mute_gain(r: Routing, target: str, at: u64) -> f64 {
+    for cut in r.mutes {
+        if cut.target != target || at < cut.start || at >= cut.end { continue }
+        let ramp = std.num.min(cut.ramp, (cut.end - cut.start) / 2)
+        let edge = std.num.min(at - cut.start, cut.end - at)
+        let depth = if edge >= ramp { 1.0 } else { edge.to_f64() / ramp.to_f64() }
+        if cut.silent { return 1.0 - depth }
+        return 10.0f64.pow(cut.floor_db * depth / 20.0)
+    }
+    1.0
+}

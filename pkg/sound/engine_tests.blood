@@ -1,0 +1,101 @@
+namespace sound
+
+priv fn input_score(move text: str) -> score.Score needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process } fails { roll.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bmz-stream")?
+    defer dir.close_quiet()
+    let path = dir.join("voice.mz")?
+    std.sys.write_text(path, text)?
+    let files = book.load(path)?
+    score.compile(move files.files, files.entry, files.isolated, [], .None)?
+}
+
+priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let e: Engine = begin(m, rig, move options, [])?
+    defer close(mut e)
+    let pcm: Vec<f32> = []
+    while !e.done {
+        let _ = step(m, rig, mut e, [])?
+        pcm.append_copy(e.signals[0].pcm)
+    }
+    pcm
+}
+
+test "a live move glides for twenty milliseconds; a scheduled step does not" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece fades
+tempo 120bpm
+form a:1
+tail 0s
+part line in a : Poly { score { | c4:w | } }
+patch constant() { out stereo(0.5, -0.25) }
+track left = line -> constant() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "test")?
+        let opts = Options { block: 127, first: 4, end: 1300, changes: [Change { path: "left.gain_db", value: -12.0, previous: .Some(0.0), at: 20 }] }
+        load(mut m, mut rig, ".", "test", opts)?
+        let result = listen_to(m, rig, move opts)?
+        assert result.len() == 2592 && result[0] == 0.5 && result[1] == -0.25
+        assert result[32] == 0.5 && result[34] < 0.5
+        assert (result[992] - 0.2505936).abs() < 0.000001
+        assert (result[1952] - 0.1255943).abs() < 0.000001 && result[1952] == result[2588]
+        let stepper = Curve { initial: 0.0, points: [Point { at: 20, value: -12.0 }] }
+        assert dial(mut stepper, Time { frame: 19, tick: 779 }) == 0.0
+        assert dial(mut stepper, Time { frame: 20, tick: 800 }) == -12.0
+    }
+}
+
+test "selected track retains detector input but never sums its dry signal" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece detector
+form a:1
+tail 0s
+part one in a : Poly { score { | c4:w | } }
+patch side() { out stereo(0, 0.9) }
+patch tone() { out stereo(0.1, 0) }
+track key = one -> side() -> master @ 0dB
+track voice = one -> tone() -> [fx.comp(sidechain = "key", threshold_db = -32dB, ratio = 12, attack_ms = 0.1ms)] -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "key")?
+        let opts = Options { first: 1024, end: 1536, only: ["voice"], block: 7 }
+        load(mut m, mut rig, ".", "key", opts)?
+        let audio = listen_to(m, rig, opts.clone())?
+        opts.muted.push("key")
+        let dry = listen_to(m, rig, move opts)?
+        assert dry[0] > 0.09 && audio[0] > 0.0 && audio[0] < 0.02
+        for i in 0..512u64 { assert audio[i * 2 + 1] == 0.0 && dry[i * 2 + 1] == 0.0 }
+    }
+}
+
+test "send gain multiplies its dB level by a linear envelope on the selected tap" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece send_level
+tempo 120bpm
+form a:1
+tail 0s
+part line in a : Poly { score { | c4:w | } }
+patch signal() { out stereo(0.5, -0.25) }
+track tone = line -> signal() -> fx.gain() -> master @ -6dB, sends = {late: -6dB, early: {gain: -12dB, pre: true}}
+bus late = -> master
+bus early = -> master
+automate tone.gain.gain_linear = curve([[0, 50%]])
+automate tone.gain_db = curve([[0, -12dB]])
+automate tone.send.late.gain_linear = curve([[0.5beats, 0%], [1.5beats, 100%]])
+automate tone.send.late.gain_db = curve([[1beats, 0dB]])
+automate tone.send.early.gain = curve([[0, -6dB], [2beats, -18dB]])
+"#)?
+        let rig = prepare(mut m, "send")?
+        let opts = Options { rate: 8000, block: 127, end: 6001, outputs: ["late"] }
+        load(mut m, mut rig, ".", "send", opts)?
+        let post = listen_to(m, rig, opts.clone())?
+        assert (post[2000] - 0.031473135).abs() < 0.000001
+        assert post[4000] == 0.0 && post[4001] == 0.0
+        assert (post[6000] - 0.007868284).abs() < 0.000001
+        assert (post[8000] - 0.03139858).abs() < 0.000001
+        assert (post[12000] - 0.06279716).abs() < 0.000001
+        opts.outputs[0] = "early"
+        let pre = listen_to(m, rig, move opts)?
+        // The reference advances (target - current) / remaining in f32.
+        // Halfway through 8000 samples this is -12.0005188 dB, not -12.
+        assert (pre[8000] - 0.06279341).abs() < 0.000001
+    }
+}

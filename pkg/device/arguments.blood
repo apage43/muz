@@ -1,0 +1,164 @@
+namespace device
+
+/// A constructed control bank, in catalogue order. The score retains structured
+/// inputs (kit pads, rack branches, assets, etc.) alongside this bank.
+pub struct Instance {
+    id: str
+    name: str = ""
+    voice_mode: str = ""
+    beats: bool = false
+    values: Vec<f64> = []
+}
+
+priv fn wrong(d: Spec, key: str, expected: str, site: roll.Site) -> roll.Error {
+    issue(site, "E0327", "`${d.id}.$key` expects $expected.")
+}
+
+priv fn vocal_option(d: Spec, a: roll.Arg, site: roll.Site) -> bool fails { roll.Error } {
+    let unit = match a.name {
+        "voice" | "voice_id" | "prompt_wav" | "prompt" | "prompt_text" | "control_mode" | "control" => "str",
+        "depends" => "list",
+        "opts" | "synth_opts" => "record",
+        "phrase_gap" | "phrase_gap_s" | "vibrato_delay" | "vibrato_delay_s" => "s",
+        "vibrato_delay_ms" => "ms",
+        "vibrato_rate" | "vibrato_rate_hz" => "Hz",
+        "scoop" | "scoop_cents" | "fall" | "fall_cents" | "vibrato_depth" | "vibrato_depth_cents" => "c",
+        "take" | "steps" | "seed" | "cfg" => "",
+        _ => return false,
+    }
+    if unit is "str" | "list" | "record" {
+        if a.unit != unit { fail wrong(d, a.name, unit, site) }
+    } else {
+        let x = number(d.id, a.name, unit, a, site)?
+        if a.name == "take" && (a.unit != "" || x < 0.0 || x > 4294967295.0 || x != x.round()) {
+            fail wrong(d, a.name, "a non-negative whole take number", site)
+        }
+        if (a.name == "steps" && x < 1.0) || (x < 0.0 && !(a.name is "cfg" | "scoop" | "scoop_cents" | "fall" | "fall_cents")) {
+            fail issue(site, "E0347", "Invalid value for `${d.id}.${a.name}`: $x.")
+        }
+    }
+    true
+}
+
+/// The evaluator flattens option records, but leaves structured device inputs
+/// tagged by kind. Their nested fields are checked before this boundary.
+priv fn option(d: Spec, a: roll.Arg, mut out: Instance, site: roll.Site) -> bool fails { roll.Error } {
+    match a.name {
+        "id" => {
+            if a.unit != "str" { fail wrong(d, a.name, "an ID string", site) }
+            if !a.text.is_empty() { out.name = a.text.clone() }
+        },
+        "voice_mode" => {
+            if a.unit != "str" || !(a.text is "Poly" | "Mono" | "MonoLegato" | "PolyLegato") {
+                fail wrong(d, a.name, "Poly, Mono, MonoLegato or PolyLegato", site)
+            }
+            if d.id == "synth.woodwind" && !(a.text is "Mono" | "MonoLegato") {
+                fail issue(site, "E0348", "Solo woodwinds require Mono or MonoLegato.")
+            }
+            out.voice_mode = a.text.clone()
+        },
+        "sidechain" => {
+            if d.sidechain == 0 { fail issue(site, "E0341", "`${d.id}` has no sidechain input.") }
+            if !(a.unit is "send" | "pattern") && !(a.unit == "str" && !a.text.is_empty()) {
+                fail wrong(d, a.name, "a track, bus or part name", site)
+            }
+        },
+        "asset" | "path" | "sfz" => if a.unit != "str" { fail wrong(d, a.name, "a path", site) },
+        "ir" => if !(a.unit is "str" | "ir") { fail wrong(d, a.name, "an impulse response or path", site) },
+        "voices" | "pads" if d.id == "synth.kit" => {
+            if !(a.unit is "record" | "list") { fail wrong(d, a.name, "a record or list of pads", site) }
+        },
+        "branches" | "chains" | "mods" | "modulations" if d.id == "fx.rack" => {
+            if a.unit != "list" { fail wrong(d, a.name, "a list", site) }
+        },
+        "zones" if d.id == "sampler.zones" => if a.unit != "list" { fail wrong(d, a.name, "a list of zones", site) },
+        "max_voices" if d.id is "sampler.zones" | "sampler.sfz" => {
+            if a.unit != "" || a.value < 1.0 || a.value > 1024.0 || a.value != a.value.round() {
+                fail wrong(d, a.name, "a voice count from 1 to 1024", site)
+            }
+        },
+        "defines" | "source_overlays" | "overlays" | "articulations" if d.id == "sampler.sfz" => {
+            if a.unit != "record" { fail wrong(d, a.name, "a record", site) }
+        },
+        "default_articulation" if d.id == "sampler.sfz" => if a.unit != "str" { fail wrong(d, a.name, "an articulation name", site) },
+        _ if d.id == "vocal.synth" => return vocal_option(d, a, site)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn positional_input(d: Spec, a: roll.Arg, at: u64, site: roll.Site) -> bool fails { roll.Error } {
+    match d.id {
+        "sampler.sfz" => if at > 0 || a.unit != "str" { fail wrong(d, "path", "a single .sfz path", site) },
+        "sampler.zones" => if at > 0 || a.unit != "list" { fail wrong(d, "zones", "a list of zones", site) },
+        "synth.kit" => if at > 0 || !(a.unit is "record" | "list" | "null") { fail wrong(d, "voices", "a record or list of pads", site) },
+        "fx.rack" => if at > 1 || a.unit != "list" { fail wrong(d, "branches", "a list of branches and optional list of modulations", site) },
+        "fx.convolution" => return a.unit is "ir" | "str",
+        "sampler.clean_strat" | "sampler.dir" | "vocal.synth" => return a.unit == "str",
+        _ => return false,
+    }
+    true
+}
+
+priv fn construct(d: Spec, args: [roll.Arg], bpm: f64, site: roll.Site, collect: bool) -> Instance fails { roll.Error } {
+    let out = Instance { id: d.id.clone() }
+    if d.id == "synth.woodwind" { out.voice_mode = "MonoLegato" }
+    if collect {
+        out.values = Vec.with_capacity<f64>(d.params.len())
+        for p in d.params { out.values.push(p.default_value) }
+    }
+    let seen = 0u64
+    let pos = 0u64
+    let inputs = 0u64
+    for i in 0..args.len() {
+        let a = args[i]
+        let j = 0u64
+        if a.name.is_empty() {
+            if positional_input(d, a, inputs, site)? {
+                inputs += 1
+                continue
+            }
+            j = position(d, pos, a.unit)
+            pos += 1
+            if j >= d.params.len() { fail issue(site, "E0325", "Too many arguments for `${d.id}`.") }
+            if a.unit == "null" { continue }
+        } else {
+            if a.unit == "null" { continue }
+            if option(d, a, mut out, site)? {
+                for k in 0..i {
+                    if args[k].name == a.name { fail issue(site, "E0324", "Duplicate `${d.id}.${a.name}` argument.") }
+                }
+                continue
+            }
+            let .Some(found) = find_slot(d, a.name) else { fail missing(d, a.name, "E0341", site) }
+            j = found
+        }
+        let bit = 1u64 << j
+        if seen & bit != 0 { fail issue(site, "E0324", "Parameter `${d.id}.${d.params[j].id}` supplied twice.") }
+        seen = seen | bit
+        if d.params[j].synced { out.beats = a.unit == "beats" }
+        let value = native(d, d.params[j], a.name, a, out.beats, bpm, site)?
+        if collect {
+            out.values[j] = value
+            if d.id == "fx.comp" && a.name == "up_ratio" && value > 1.0 {
+                if slot(d, "upward") is .Some(toggle) { out.values[toggle] = 1.0 }
+            }
+        }
+    }
+    if collect && out.name.is_empty() { out.name = short_name(d.id) }
+    out
+}
+
+pub fn bind(id: str, args: [roll.Arg], bpm: f64, site: roll.Site) -> Instance fails { roll.Error } {
+    let i = require(id, site)?
+    construct(CATALOGUE[i], args, bpm, site, true)?
+}
+
+pub fn validate_at(id: str, args: [roll.Arg], bpm: f64, site: roll.Site) fails { roll.Error } {
+    let i = require(id, site)?
+    let _ = construct(CATALOGUE[i], args, bpm, site, false)?
+}
+
+pub fn validate(id: str, args: [roll.Arg], site: roll.Site) fails { roll.Error } {
+    validate_at(id, args, 120.0, site)?
+}

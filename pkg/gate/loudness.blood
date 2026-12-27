@@ -1,0 +1,136 @@
+namespace gate
+
+@derive(Copy)
+priv struct Filter {
+    b0: f64 = 1.0, b1: f64 = 0.0, b2: f64 = 0.0
+    a1: f64 = 0.0, a2: f64 = 0.0
+    z1: f64 = 0.0, z2: f64 = 0.0
+}
+
+priv fn filter_sample(mut f: Filter, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+priv struct Correlation {
+    hz: f64
+    l: Filter, r: Filter
+    left: f64 = 0.0, right: f64 = 0.0, cross: f64 = 0.0
+}
+
+priv fn need_correlation(mut filters: Vec<Correlation>, rate: u64, hz: f64) {
+    for c in filters { if c.hz == hz { return } }
+    let f = Filter {}
+    if hz < 0.5 * rate.to_f64() {
+        let k = (std.f64.PI * hz / rate.to_f64()).tan()
+        let p = k * k
+        let q = 1.4142135623730951 * k
+        let d = 1.0 / (1.0 + q + p)
+        f = Filter { b0: p * d, b1: 2.0 * p * d, b2: p * d, a1: 2.0 * (p - 1.0) * d, a2: (1.0 - q + p) * d }
+    }
+    filters.push(Correlation { hz, l: f, r: f })
+}
+
+priv fn correlate(mut c: Correlation, l: f64, r: f64) {
+    let x = filter_sample(mut c.l, l)
+    let y = filter_sample(mut c.r, r)
+    c.left += x * x
+    c.right += y * y
+    c.cross += x * y
+}
+
+priv fn correlation(filters: [Correlation], hz: f64) -> f64 {
+    for c in filters {
+        if c.hz == hz && c.left > 0.0 && c.right > 0.0 {
+            return (c.cross / (c.left * c.right).sqrt()).clamp(-1.0, 1.0)
+        }
+    }
+    std.f64.NAN
+}
+
+// BS.1770-4, Annex 1. Bilinear transforms of the shelf and RLB high-pass
+// preserve the 48 kHz reference coefficients at other sample rates.
+priv struct Loudness {
+    shelf_l: Filter = Filter {}, shelf_r: Filter = Filter {}
+    high_l: Filter = Filter {}, high_r: Filter = Filter {}
+    hop: u64 = 0, count: u64 = 0, hops: u64 = 0
+    energy: f64 = 0.0
+    recent: [f64; 30] = [0.0; 30]
+    blocks: Vec<f64> = []
+    short_term: Vec<f64> = []
+    range: bool = false
+}
+
+priv fn weighting(rate: u64, range: bool) -> Loudness {
+    let scale = std.f64.PI / rate.to_f64()
+    let k = (scale * 1681.974450955533).tan()
+    let q = k / 0.7071752369554196
+    let p = k * k
+    let d = 1.0 / (1.0 + q + p)
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let shelf = Filter {
+        b0: (vh + vb * q + p) * d, b1: 2.0 * (p - vh) * d, b2: (vh - vb * q + p) * d,
+        a1: 2.0 * (p - 1.0) * d, a2: (1.0 - q + p) * d
+    }
+    let h = (scale * 38.13547087602444).tan()
+    let hq = h / 0.5003270373238773
+    let hp = h * h
+    let hd = 1.0 / (1.0 + hq + hp)
+    let high = Filter { b1: -2.0, b2: 1.0, a1: 2.0 * (hp - 1.0) * hd, a2: (1.0 - hq + hp) * hd }
+    Loudness { hop: (rate + 5) / 10, range, shelf_l: shelf, shelf_r: shelf, high_l: high, high_r: high }
+}
+
+// Store one energy per 100 ms, not one sample. Only whole 400 ms and 3 s
+// windows participate; discarded blocks never contribute to the relative gate.
+priv fn loud_sample(mut m: Loudness, l: f64, r: f64) {
+    let a = filter_sample(mut m.shelf_l, l)
+    let b = filter_sample(mut m.shelf_r, r)
+    let x = filter_sample(mut m.high_l, a)
+    let y = filter_sample(mut m.high_r, b)
+    m.energy += x * x + y * y
+    m.count += 1
+    if m.count < m.hop { return }
+    m.recent[m.hops % 30] = m.energy / m.hop.to_f64()
+    m.hops += 1
+    m.energy = 0.0
+    m.count = 0
+    if m.hops < 4 { return }
+    let sum = 0.0
+    for i in 0..4 { sum += m.recent[(m.hops - 4 + i) % 30] }
+    // 10^((-70 + 0.691) / 10) is the absolute gate in linear power.
+    if sum / 4.0 >= 1.1724653045822981e-7 { m.blocks.push(sum / 4.0) }
+    if m.range && m.hops >= 30 && m.hops % 10 == 0 {
+        let total = 0.0
+        for power in m.recent { total += power }
+        if total / 30.0 >= 1.1724653045822981e-7 { m.short_term.push(total / 30.0) }
+    }
+}
+
+priv fn gated_mean(blocks: [f64], limit: f64) -> f64 {
+    let sum = 0.0
+    let n = 0u64
+    for power in blocks { if power >= limit { sum += power; n += 1 } }
+    if n == 0 { return 0.0 }
+    sum / n.to_f64()
+}
+
+priv fn loud_result(mut m: Loudness) -> (f64, f64) {
+    if m.hops < 4 { return (std.f64.NAN, std.f64.NAN) }
+    if m.blocks.is_empty() { return (std.f64.NEG_INFINITY, std.f64.NAN) }
+    let relative = 0.1 * gated_mean(m.blocks, 0.0)
+    let integrated = -0.691 + 10.0 * gated_mean(m.blocks, relative).log10()
+    // EBU Tech 3342: 3 s windows at one-second steps, -20 LU relative
+    // threshold, 10th and 95th percentile of the surviving observations.
+    let floor = 0.01 * gated_mean(m.short_term, 0.0)
+    m.short_term.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let start = 0u64
+    while start < m.short_term.len() && m.short_term[start] < floor { start += 1 }
+    if start + 1 >= m.short_term.len() { return (integrated, 0.0) }
+    let last = m.short_term.len() - start - 1
+    let lo = m.short_term[start + (last * 10 + 50) / 100]
+    let hi = m.short_term[start + (last * 95 + 50) / 100]
+    (integrated, 10.0 * (hi / lo).log10())
+}

@@ -1,0 +1,150 @@
+namespace patch
+
+// 33-tap Blackman-windowed halfband, with unity gain on each upsampling
+// phase. Even taps are all zero except the centre (0.5). The second 2x
+// stage in 4x mode contributes half as many base-rate frames of delay.
+pub fn latency(p: Program) -> u64 {
+    let one_way = match p.factor { 4 => 12u64, 2 => 8u64, _ => 0u64 }
+    if p.graph.instrument { one_way } else { 2 * one_way }
+}
+
+priv fn halfband() -> [f32; 16] needs { Jit } {
+    let taps = [0.0f32; 16]
+    let sum = 0.0f32
+    for i in 0..16 {
+        let n = (2 * i + 1).to_f32()
+        let t = std.f32.TAU * n / 32.0
+        let w = 0.42 - 0.5 * dsp.Math.cos(t) + 0.08 * dsp.Math.cos(2.0 * t)
+        let x = std.f32.PI * (n - 16.0)
+        taps[i] = w * dsp.Math.sin(x * 0.5) / x
+        sum += taps[i]
+    }
+    for i in 0..16 { taps[i] *= 0.5 / sum }
+    taps
+}
+
+priv const QUIET: Stereo = Stereo { left: 0.0, right: 0.0 }
+
+@derive(Copy)
+priv struct Frame32 { left: f32, right: f32 }
+priv const ZERO_FRAME: Frame32 = Frame32 { left: 0.0, right: 0.0 }
+priv fn widen(x: Frame32) -> Stereo { Stereo { left: x.left.to_f64(), right: x.right.to_f64() } }
+
+priv struct Stage {
+    up: [Frame32; 16] = [ZERO_FRAME; 16]
+    even: [Frame32; 16] = [ZERO_FRAME; 16]
+    odd: [Frame32; 16] = [ZERO_FRAME; 16]
+    cursor: u64 = 0
+}
+
+priv struct Resampler {
+    outer: Stage = Stage {}
+    inner: Stage = Stage {}
+}
+
+priv fn expand(mut h: Stage, taps: [f32; 16], x: Frame32) -> (Frame32, Frame32) {
+    h.up[h.cursor] = x
+    let l = 0.0f32
+    let r = 0.0f32
+    for i in 0..16 {
+        let sample = h.up[(h.cursor + i) % 16]
+        l += taps[i] * (2.0 * sample.left)
+        r += taps[i] * (2.0 * sample.right)
+    }
+    (h.up[(h.cursor + 8) % 16], Frame32 { left: l, right: r })
+}
+
+priv fn decimate(mut h: Stage, taps: [f32; 16], a: Frame32, b: Frame32) -> Frame32 {
+    h.even[h.cursor] = a
+    let center = h.even[(h.cursor + 8) % 16]
+    let l = 0.0f32
+    let r = 0.0f32
+    // Preserve the chronological f32 reduction: eight odd taps, centre,
+    // then the other eight. In particular do not fold symmetric tap pairs.
+    for i in 0..8 {
+        let sample = h.odd[(h.cursor + 1 + i) % 16]
+        l += taps[i] * sample.left
+        r += taps[i] * sample.right
+    }
+    l += 0.5 * center.left
+    r += 0.5 * center.right
+    for i in 8..16 {
+        let sample = h.odd[(h.cursor + 1 + i) % 16]
+        l += taps[i] * sample.left
+        r += taps[i] * sample.right
+    }
+    h.odd[h.cursor] = b
+    h.cursor = (h.cursor + 15) % 16
+    Frame32 { left: l, right: r }
+}
+
+priv fn mix_pair(sum: [f32; 8], at: u64) -> Frame32 {
+    Frame32 { left: sum[at], right: sum[at + 1] }
+}
+
+/// One shared downsampler per instrument, including when its first voice
+/// has already been stolen or retired. Even inputs reach only the centre
+/// tap (+8 frames), odd inputs reach the last odd tap (+16). At 4x the
+/// inner stage contributes half that delay before the outer stage.
+pub fn mix_frame(p: Program, mut s: State, sum: [f32; 8]) -> Stereo {
+    let first = mix_pair(sum, 0)
+    if p.factor == 1 { return widen(first) }
+    let second = mix_pair(sum, 2)
+    // Inspect the longest-lived phase first. At 2x (the common case)
+    // a nonzero odd phase replaces any prior bound without a max or scan.
+    let remaining = s.history.drain
+    if remaining > 0 { remaining -= 1 }
+    if p.factor == 2 {
+        if second.left != 0.0 || second.right != 0.0 { remaining = 16 }
+        else if first.left != 0.0 || first.right != 0.0 { remaining = std.num.max(remaining, 8) }
+        else if s.history.drain == 0 { return QUIET }
+        s.history.drain = remaining
+        return widen(decimate(mut s.history.filters.outer, s.taps, first, second))
+    }
+    if sum[6] != 0.0 || sum[7] != 0.0 { remaining = 24 }
+    else if second.left != 0.0 || second.right != 0.0 { remaining = 23 }
+    else if sum[4] != 0.0 || sum[5] != 0.0 { remaining = std.num.max(remaining, 20) }
+    else if first.left != 0.0 || first.right != 0.0 { remaining = std.num.max(remaining, 12) }
+    else if s.history.drain == 0 { return QUIET }
+    s.history.drain = remaining
+    let a = decimate(mut s.history.filters.inner, s.taps, first, second)
+    let b = decimate(mut s.history.filters.inner, s.taps, mix_pair(sum, 4), mix_pair(sum, 6))
+    widen(decimate(mut s.history.filters.outer, s.taps, a, b))
+}
+
+priv fn substep(p: Program, mut s: State, values: [f64], input: Input, audio: Frame32, sub: u64) -> Frame32 needs { Jit } {
+    let x = input
+    x.left = audio.left.to_f64()
+    x.right = audio.right.to_f64()
+    if s.reads_age {
+        let rate = s.rate * p.factor
+        let age = if p.graph.instrument { (input.age * rate.to_f64() + sub.to_f64()).to_f32() } else { s.history.memory.age.to_f32() }
+        x.age = (age / rate.to_f32()).to_f64()
+    }
+    if sub != 0 && s.reads_transport {
+        let delta = sub.to_f64() / (s.rate * p.factor).to_f64()
+        x.seconds += delta
+        x.beats += delta * x.bpm / 60.0
+    }
+    step(p, mut s, values, x)
+}
+
+priv fn inner_pair(p: Program, mut s: State, values: [f64], input: Input, audio: Frame32, sub: u64) -> Frame32 needs { Jit } {
+    let (a, b) = expand(mut s.history.filters.inner, s.taps, audio)
+    let x = substep(p, mut s, values, input, a, sub)
+    let y = substep(p, mut s, values, input, b, sub + 1)
+    decimate(mut s.history.filters.inner, s.taps, x, y)
+}
+
+priv fn resample(p: Program, mut s: State, values: [f64], input: Input) -> Stereo needs { Jit } {
+    let audio = Frame32 { left: input.left.to_f32(), right: input.right.to_f32() }
+    let (a, b) = expand(mut s.history.filters.outer, s.taps, audio)
+    let (x, y) = if p.factor == 2 {
+        let left = substep(p, mut s, values, input, a, 0)
+        (left, substep(p, mut s, values, input, b, 1))
+    } else {
+        let left = inner_pair(p, mut s, values, input, a, 0)
+        (left, inner_pair(p, mut s, values, input, b, 2))
+    }
+    widen(decimate(mut s.history.filters.outer, s.taps, x, y))
+}

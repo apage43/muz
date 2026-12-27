@@ -1,0 +1,74 @@
+namespace patch
+
+// Voice age counts effective-rate samples, but retirement is evaluated once
+// per output frame. Keep the two envelope limits separate: only one-shots
+// count down from the attack, including time spent holding the note.
+priv struct Lifetime {
+    release_frames: f32 = 0.0
+    shot_frames: f32 = 0.0
+    readers: Vec<u64> = []
+}
+
+priv fn segment_length(t: Table) -> f32 {
+    let seconds = 0.0f32
+    for row in t.rows { seconds += row[0].to_f32().max(0.0) }
+    seconds
+}
+
+priv fn lifetime(p: Program, rate: u64) -> Lifetime {
+    let plan = Lifetime {}
+    if !p.graph.instrument { return plan }
+    for n in 0..p.code.len() {
+        let i = p.code[n]
+        if i.op == .Adsr {
+            if i.constants[4] != 0.0 {
+                let seconds = i.constants[0].to_f32().clamp(0.0, 30.0) + i.constants[1].to_f32().clamp(0.0001, 60.0)
+                plan.shot_frames = plan.shot_frames.max(seconds * rate.to_f32())
+            } else {
+                plan.release_frames = plan.release_frames.max(i.constants[3].to_f32().clamp(0.0, 30.0) * rate.to_f32())
+            }
+        } else if i.op == .Mseg {
+            if i.constants[1] != 0.0 {
+                plan.shot_frames = plan.shot_frames.max(segment_length(p.tables[i.index]) * rate.to_f32())
+            } else {
+                plan.release_frames = plan.release_frames.max(segment_length(p.tables[i.second]) * rate.to_f32())
+            }
+        } else if i.op == .ZoneReader { plan.readers.push(n) }
+    }
+    plan
+}
+
+/// Logical voice ownership. A decimator tail alone cannot accept a glide.
+pub fn active(s: State) -> bool { s.history.gate || s.history.tail != 0 }
+
+/// The shared FIR still holds a contribution, even if every gate is
+/// lowered before the next frame and all envelopes release immediately.
+pub fn draining(s: State) -> bool { s.history.drain != 0 }
+
+/// Lower the gate before routing subsequent events at this same frame.
+/// A matching one-shot zone defers the release clock until all readers exit.
+pub fn release(p: Program, mut s: State, key_pitch: f64, velocity: f64) -> bool {
+    if !s.history.gate { return active(s) }
+    s.history.gate = false
+    for bank in p.banks {
+        if sampling.one_shot(bank, key_pitch, velocity) {
+            s.history.tail = std.u64.MAX
+            return true
+        }
+    }
+    let elapsed = s.history.memory.age.to_f32() / p.factor.to_f32()
+    s.history.tail = s.lifetime.release_frames.max(s.lifetime.shot_frames - elapsed).ceil().to_u64()
+    active(s)
+}
+
+priv fn advance_tail(p: Program, mut s: State) {
+    if s.history.tail != std.u64.MAX {
+        s.history.tail -= 1
+        return
+    }
+    for n in s.lifetime.readers {
+        let i = p.code[n]
+        if sampling.playing(p.banks[i.index], s.history.memory.slots[i.slot.to_u64()].reader) { return }
+    }
+    s.history.tail = s.lifetime.release_frames.ceil().to_u64()
+}

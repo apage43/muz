@@ -1,0 +1,197 @@
+namespace muse
+
+priv fn pat_function_form(name: str) -> bool {
+    match name {
+        "gate" | "slice" | "transpose" | "repeat" | "express" | "meta" | "tag" | "scale_vel" | "vel_scale" | "map_notes" | "flat_map_notes" | "filter_notes" => true,
+        _ => false,
+    }
+}
+
+pub fn pattern_known(name: str) -> bool {
+    match name {
+        "note" | "chord" | "rest" | "seq" | "stack" | "drums" | "cc_event" | "cc_pattern" | "bend_event" | "ks_event" | "lane" | "span" | "notes" | "from_notes" | "disjoint" | "no_notes_in" | "part_lyrics" => true,
+        _ => pat_function_form(name) || pat_modifier_name(name),
+    }
+}
+
+priv fn pat_open_record(a: PatternArgs) -> Value {
+    let r = record()
+    for item in a.args {
+        if item.name.is_empty() { return item.value.clone() }
+        put(mut r, item.name, item.value.clone())
+    }
+    r
+}
+
+priv fn pat_expression_merge(mut p: roll.Pattern, lanes: Vec<roll.Arg>) {
+    for n in mut p.notes {
+        for lane in lanes {
+            let found = false
+            for i in 0..n.express.len() {
+                if n.express[i].name == lane.name {
+                    n.express[i] = lane.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { n.express.push(lane.clone()) }
+        }
+    }
+}
+
+priv fn pat_method(mut env: Env, id: u64, name: str, a: PatternArgs) -> Value needs { dsp.Math } fails { roll.Error } {
+    let site = a.site
+    if name == "notes" { return pat_cached(mut env, id, site)? }
+    if name == "span" { return pat_beats(env.patterns[id].span) }
+    if name == "map_notes" || name == "flat_map_notes" || name == "filter_notes" {
+        let mapped = pat_map(mut env, id, name, a.get(0), site)?
+        return pattern(mut env, move mapped)
+    }
+    if name == "repeat" {
+        let count = pat_whole(a.get(0), "n", 100000.0, site)?
+        let cost = pat_events(env.patterns[id]) * count
+        check_cost(mut env, cost, site)?
+        let repeated = pat_repeat(env.patterns[id], count, a.span_arg(1)?, site)?
+        return pattern(mut env, move repeated)
+    }
+    if name == "slice" {
+        let start = pat_offset(a.get(0), "start", site)?
+        let end = if a.get(1).kind == "null" { env.patterns[id].span.to_i64() } else { pat_offset(a.get(1), "end", site)? }
+        if end < start { fail problem(site, "E0347", "slice end is before its start") }
+        if end <= 0 { return pattern(mut env, roll.Pattern { span: (end - start).to_u64() }) }
+        let sliced = pat_slice(env.patterns[id], std.num.max(start, 0i64).to_u64(), end.to_u64(), site)?
+        if start < 0 { pat_shift(mut sliced, -start, site)? }
+        return pattern(mut env, move sliced)
+    }
+    let cost = pat_events(env.patterns[id])
+    check_cost(mut env, cost, site)?
+    let p = env.patterns[id].clone()
+    match name {
+        "shift" | "at" => { pat_shift(mut p, pat_offset(a.get(0), "offset", site)?, site)? },
+        "transpose" => {
+            let st = pat_quantity(a.get(0), "st", "semitones", site)?
+            for n in mut p.notes {
+                let pitch = n.pitch.to_f64() + n.detune + st
+                pat_pitch(mut n, pitch, site)?
+            }
+        },
+        "gate" => {
+            let gate = pat_ratio(a.get(0), "ratio", 0.01, 2.0, false, site)?
+            for n in mut p.notes { n.gate = gate }
+        },
+        "vel" | "velocity" => {
+            let velocity = pat_ratio(a.get(0), "velocity", 0.0, 1.0, a.flag(1, false), site)?
+            for n in mut p.notes { n.velocity = velocity }
+        },
+        "scale_vel" | "vel_scale" => {
+            let factor = pat_ratio(a.get(0), "factor", 0.0, 100.0, false, site)?.to_f32().to_f64()
+            let clamp = a.flag(1, true)
+            for n in mut p.notes {
+                let scaled = n.velocity.to_f32().to_f64() * factor
+                if !clamp && scaled > 1.0 { fail problem(site, "E0347", "scaled velocity exceeds 1") }
+                n.velocity = scaled.to_f32().clamp(0.0, 1.0).to_f64()
+            }
+        },
+        "tag" => {
+            check_cost(mut env, p.notes.len() * (a.get(0).text.len() / 64 + 1), site)?
+            for n in mut p.notes { pat_tag(mut n, a.get(0).text) }
+        },
+        "meta" => {
+            let r = pat_open_record(a)
+            if !r.keys.is_empty() {
+                pat_metadata(r, site)?
+                let encoded = std.json.encode(r)
+                check_cost(mut env, p.notes.len() * (encoded.len() / 64 + 1), site)?
+                for n in mut p.notes {
+                    if n.meta == "{}" { n.meta = encoded.clone() }
+                    else { pat_meta(mut n, r, true, site)? }
+                }
+            }
+        },
+        "express" => {
+            let lanes = pat_express(pat_open_record(a), site)?
+            let size = lanes.len()
+            for lane in lanes { size += lane.list.len() / 2 }
+            check_cost(mut env, p.notes.len() * size, site)?
+            pat_expression_merge(mut p, lanes)
+        },
+        "lane" => { p.lanes.push(pat_lane(a)?) },
+        "with" => {
+            for item in a.args { p.modifiers.append_move(modifiers(env, item.value, site)?) }
+        },
+        "closest_voicing" | "voice_lead" | "fold_octaves" | "in_range" => {
+            pat_voicing(mut p, name == "closest_voicing" || name == "voice_lead", a)?
+        },
+        _ => fail problem(site, "E0322", "unknown pattern method `$name`"),
+    }
+    if p.drums && !p.detached { p.detached = pat_drums_changed(env.patterns[id], p) }
+    pattern(mut env, move p)
+}
+
+pub fn pattern_call(mut env: Env, name: str, receiver: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if receiver.kind == "null" && pat_function_form(name) && !args.is_empty() && args[0].value.kind == "pattern" {
+        return pattern_call(mut env, name, args[0].value, args[1..], site)?
+    }
+    let method = receiver.kind == "pattern"
+    let signature = pattern_signature(name, method, site)?
+    let slots = check_args(name, signature, args, site)?
+    let a = PatternArgs { args, slots: move slots, site }
+    if method { return pat_method(mut env, receiver.id, name, a)? }
+    if pat_modifier_name(name) { return pat_make_modifier(env, name, a, signature)? }
+    let p = match name {
+        "note" | "chord" | "rest" => pat_basic(mut env, name, a)?,
+        "seq" | "stack" => pat_compose(mut env, name == "seq", a)?,
+        "drums" => pat_drums(mut env, a)?,
+        "cc_event" | "ks_event" | "bend_event" | "cc_pattern" | "lane" => pat_controls(env, name, a)?,
+        "from_notes" => pat_from_notes(mut env, a.get(0), a.span_arg(1)?, a.flag(2, false), site)?,
+        "span" => return pat_beats(env.patterns[a.get(0).id].span),
+        "notes" => return pat_cached(mut env, a.get(0).id, site)?,
+        "part_lyrics" => return Value { kind: "str", text: pat_lyrics(env.patterns[a.get(0).id]) },
+        "disjoint" => return boolean(pat_disjoint(env.patterns[a.get(0).id], env.patterns[a.get(1).id])),
+        "no_notes_in" => return boolean(pat_clear(env.patterns[a.get(0).id], a.tick(1, "start", 0)?, a.tick(2, "end", 0)?)),
+        _ => fail problem(site, "E0321", "unknown pattern function `$name`"),
+    }
+    pattern(mut env, move p)
+}
+
+priv fn pat_punctuation(b: u8) -> bool {
+    b is 46 | 44 | 33 | 63 | 59 | 58 | 34 | 40 | 41 | 91 | 93 | 123 | 125
+}
+
+priv fn pat_lyrics(p: roll.Pattern) -> str {
+    let order = Vec.with_capacity<u64>(p.notes.len())
+    for i in 0..p.notes.len() { order.push(i) }
+    order.sort_by { i, j => p.notes[i].at.cmp(p.notes[j].at) }
+    let words = Vec.new<str>()
+    let pending = false
+    let group: u64 = 0
+    let at: u64 = 0
+    for i in order {
+        let n = p.notes[i]
+        if n.ks >= 0 || (group != 0 && group == n.group && at == n.at) { continue }
+        if n.group != 0 { group = n.group; at = n.at }
+        let s = n.lyric.trim()
+        if s is "~" | "-" | "_" | "+" || (s.is_empty() && (n.slur || n.tie)) {
+            pending = false
+            words.push("~")
+            continue
+        }
+        if s.is_empty() { pending = false; continue }
+        let lo: u64 = 0
+        let hi = s.len()
+        while lo < hi && pat_punctuation(s.byte(lo)) { lo += 1 }
+        while hi > lo && pat_punctuation(s.byte(hi - 1)) { hi -= 1 }
+        if hi == lo { continue }
+        let joined = pending || s.byte(lo) == 45
+        pending = s.byte(hi - 1) == 45
+        while lo < hi && (s.byte(lo) == 45 || pat_punctuation(s.byte(lo))) { lo += 1 }
+        while hi > lo && (s.byte(hi - 1) == 45 || pat_punctuation(s.byte(hi - 1))) { hi -= 1 }
+        let core = s[lo..hi].clone()
+        if core.contains("-") { core = core.replace("-", "") }
+        let len = words.len()
+        if core.is_empty() { words.push("~"); pending = false }
+        else if joined && len > 0 && words[len - 1] != "~" { words[len - 1].push(core) }
+        else { words.push(move core) }
+    }
+    std.text.join(words, " ")
+}

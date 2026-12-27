@@ -1,0 +1,57 @@
+namespace bmz
+
+priv struct SyntaxFailure { status: u8, message: str }
+
+priv fn syntax_io(path: str, reason: str) -> SyntaxFailure {
+    SyntaxFailure { status: 4, message: "error[E0001] $path: $reason" }
+}
+
+priv fn syntax_text(path: str, move bytes: std.bytes.Bytes) -> str fails { SyntaxFailure } {
+    try { std.bytes.Bytes.into_str(move bytes)? } catch {
+        std.Malformed { at } => fail syntax_io(path, "invalid UTF-8 at byte $at")
+    }
+}
+
+priv fn tokens_command() -> u8 needs { std.sys.Stdio } {
+    try {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let source = syntax_text("<stdin>", move bytes)?
+        output(syntax.tokens_json(source))
+    } catch {
+        std.sys.IoError { kind, .. } => diagnostic(false, 4, "error[E0001] cannot read stdin ($kind)"),
+        SyntaxFailure { status, message } => diagnostic(false, status, message)
+    }
+}
+
+priv fn fmt_source(path: str, source: str) -> str fails { SyntaxFailure } {
+    if path.ends_with(".muz") {
+        fail SyntaxFailure { status: 3, message: "error[E0001] $path:0..0: the earlier .muz format is not supported; use .mz source" }
+    }
+    // format parses both buffers and compares non-layout tokens and structure.
+    try { syntax.format(source)? } catch {
+        roll.Error { code, message, site, related } => {
+            let text = "error[$code] $path:${site.start}..${site.end}: $message"
+            for span in related { text.push("\n  related: $path:${span.start}..${span.end}") }
+            fail SyntaxFailure { status: 3, message: move text }
+        }
+    }
+}
+
+priv fn format_command(paths: [str], check: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, journal.Os } fails { cli.Usage } {
+    try {
+        let plan = fmt_plan(paths, check)?
+        if check {
+            if plan.changed.len() != 0 {
+                let list = std.text.join(plan.changed, "\n  ")
+                return diagnostic(false, 1, "unformatted `.mz` file(s):\n  $list")
+            }
+            return output("ok: ${plan.count} `.mz` file(s) canonically formatted")
+        }
+        fmt_publish(mut plan)?
+        output("formatted ${plan.changed.len()} of ${plan.count} `.mz` file(s)")
+    } catch {
+        SyntaxFailure { status, message } => diagnostic(false, status, message),
+        _ => ?
+    }
+}

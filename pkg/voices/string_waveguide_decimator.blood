@@ -1,0 +1,139 @@
+namespace voices
+
+// Four simultaneous signals: two polarizations of in-loop radiation and
+// two components of bridge-foot force. No history is shared across channels.
+priv struct HalfbandStage {
+    coefficients: Vec<f64>
+    x: Vec<[f64; 4]>
+    y: Vec<[f64; 4]>
+    held: [f64; 4] = [0.0; 4]
+    phase: u64 = 0
+}
+
+priv struct PolyphaseDecimator { stages: Vec<HalfbandStage> = [] }
+
+priv const WAVE_PROTECTED_BAND: f64 = 0.427
+priv const WAVE_STOPBAND_DB: f64 = 96.0
+
+priv fn str_halfband_coefficients(mut coefficients: [f64], k: f64, q: f64) needs { dsp.Math } {
+    let order = (2 * coefficients.len() + 1).to_f64()
+    let root = dsp.Math.pow64(q, 0.25)
+    for index in 0..coefficients.len() {
+        let c = (index + 1).to_f64()
+        let num = 0.0f64
+        let sign = 1.0f64
+        for i in 0..64u64 {
+            let term = str_powi(q, i * (i + 1)) * dsp.Math.sin64((2 * i + 1).to_f64() * c * std.f64.PI / order) * sign
+            num += term
+            sign = -sign
+            if term.abs() < 1e-100 { break }
+        }
+        let den = 0.5f64
+        sign = -1.0
+        for i in 1..64u64 {
+            let term = str_powi(q, i * i) * dsp.Math.cos64(2.0 * i.to_f64() * c * std.f64.PI / order) * sign
+            den += term
+            sign = -sign
+            if term.abs() < 1e-100 { break }
+        }
+        let w = num * root / den
+        let ww = w * w
+        let x = ((1.0 - ww * k) * (1.0 - ww / k)).sqrt() / (1.0 + ww)
+        coefficients[index] = (1.0 - x) / (1.0 + x)
+    }
+}
+
+priv fn str_halfband_gain(coefficients: [f64], theta: f64) -> f64 needs { dsp.Math } {
+    let z2 = sc_polar(1.0, -2.0 * theta)
+    let branch: [Complex64; 2] = [Complex64 { re: 1.0 }, sc_polar(1.0, -theta)]
+    for i in 0..coefficients.len() {
+        let c = coefficients[i]
+        let numerator = Complex64 { re: c + z2.re, im: z2.im }
+        let denominator = Complex64 { re: 1.0 + c * z2.re, im: c * z2.im }
+        branch[i % 2] = sc_mul(branch[i % 2], sc_div(numerator, denominator))
+    }
+    sc_abs(sc_scale(sc_add(branch[0], branch[1]), 0.5))
+}
+
+// Choose the shortest pair of allpass branches meeting the stopband goal.
+// Only setup searches the frequency grid and allocates filter histories.
+priv fn str_halfband_new(transition: f64, stopband_db: f64) -> HalfbandStage needs { dsp.Math } {
+    let k = dsp.Math.tan64((1.0 - 2.0 * transition) * std.f64.PI / 4.0)
+    k *= k
+    let kk = dsp.Math.pow64(1.0 - k * k, 0.25)
+    let e = 0.5 * (1.0 - kk) / (1.0 + kk)
+    let e2 = e * e
+    let e4 = e2 * e2
+    let q = e * (1.0 + e4 * (2.0 + e4 * (15.0 + 150.0 * e4)))
+    let edge = STRING_TAU * (0.25 + 0.5 * transition)
+    let count = 2u64
+    let coefficients = [0.0f64; 24]
+    while true {
+        str_halfband_coefficients(mut coefficients[..count], k, q)
+        let worst = 0.0f64
+        for i in 0..513 {
+            let at = edge + (std.f64.PI - edge) * i.to_f64() / 512.0
+            worst = worst.max(str_halfband_gain(coefficients[..count], at))
+        }
+        if 20.0 * dsp.Math.log10_64(worst) <= -stopband_db || count == 24 { break }
+        count += 1
+    }
+    HalfbandStage { coefficients: coefficients[..count].to_vec(), x: Vec.filled<[f64; 4]>(count, [0.0; 4]),
+        y: Vec.filled<[f64; 4]>(count, [0.0; 4]) }
+}
+
+priv fn str_decimator_new(oversampling: u64) -> PolyphaseDecimator needs { dsp.Math } {
+    let d = PolyphaseDecimator {}
+    let ratio = oversampling
+    while ratio > 1 {
+        let transition = 0.5 - 2.0 * WAVE_PROTECTED_BAND / ratio.to_f64()
+        d.stages.push(str_halfband_new(transition, WAVE_STOPBAND_DB))
+        ratio /= 2
+    }
+    move d
+}
+
+priv fn str_halfband_branch(mut stage: HalfbandStage, input: [f64; 4], first: u64) -> [f64; 4] {
+    let frame = input
+    let i = first
+    while i < stage.coefficients.len() {
+        let c = stage.coefficients[i]
+        for ch in 0..4 {
+            let out = (frame[ch] - stage.y[i][ch]) * c + stage.x[i][ch]
+            stage.x[i][ch] = frame[ch]
+            stage.y[i][ch] = out
+            frame[ch] = out
+        }
+        i += 2
+    }
+    frame
+}
+
+priv fn str_decimator_push(mut d: PolyphaseDecimator, x: [f64; 4]) -> Option<[f64; 4]> {
+    let frame = x
+    for stage in mut d.stages {
+        if stage.phase == 0 {
+            stage.held = frame
+            stage.phase = 1
+            return .None
+        }
+        stage.phase = 0
+        // The later sample of the pair takes the branch without the delay.
+        let direct = str_halfband_branch(mut stage, frame, 0)
+        let held = stage.held
+        let delayed = str_halfband_branch(mut stage, held, 1)
+        for ch in 0..4 { frame[ch] = 0.5 * (direct[ch] + delayed[ch]) }
+    }
+    .Some(frame)
+}
+
+priv fn str_decimator_clear(mut d: PolyphaseDecimator) {
+    for stage in mut d.stages {
+        for i in 0..stage.coefficients.len() {
+            stage.x[i] = [0.0; 4]
+            stage.y[i] = [0.0; 4]
+        }
+        stage.held = [0.0; 4]
+        stage.phase = 0
+    }
+}

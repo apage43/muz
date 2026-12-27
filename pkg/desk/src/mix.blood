@@ -1,0 +1,253 @@
+namespace desk
+
+priv const TL_FADER: f32 = 40.0
+
+priv fn fader(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
+    let track = live.tracks[live.selected]
+    let value = live.candidate_db
+    let changed = value != track.db
+    let linked = track.linked.len() > 1
+    let wide = width >= 960.0
+    let rail = std.f32.min(396.0, width - (if wide { 740.0f32 } else { 648.0f32 }))
+    v.row("fader", ui.Box { h: .Fixed(TL_FADER), pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        v.row("level", ui.Box { w: .Fixed(LABEL - 16.0), h: .Fill, align: .Center }) { mut v =>
+            label(mut v, "title", "Level", 13.0, INK, ui.FACE_SEMIBOLD)
+            let state = if changed { "Saved ${db(track.db)}" } else if linked { "${track.linked.len()} linked" } else { "Saved" }
+            tl_field(mut v, "before", state, 111.0, 12.0, DIM, ui.FACE_MEDIUM)
+        }
+        tl_button(mut v, "subtract", "−", 25.0, 25.0, false, .Act(.Audition(value - 0.5)))
+        v.canvas_static("gain", ui.Size { w: rail, h: 30.0 }) { mut g =>
+            let span = rail - 16.0
+            let x = 8.0 + span * std.f32.clamp(((value + 96.0) / 120.0).to_f32(), 0.0, 1.0)
+            line(mut g, 8.0, 15.0, rail - 8.0, 15.0, 5.0, BASE)
+            line(mut g, 8.0, 15.0, x, 15.0, 3.0, if changed { MINT } else { BLUE })
+            for i in 0..11u64 {
+                let mark = 8.0 + span * i.to_f32() / 10.0
+                line(mut g, mark, 21.0, mark, if i == 8 { 27.0 } else { 24.0 }, 1.0, if i == 8 { DIM } else { EDGE })
+            }
+            if changed {
+                let saved = 8.0 + span * std.f32.clamp(((track.db + 96.0) / 120.0).to_f32(), 0.0, 1.0)
+                line(mut g, saved, 4.0, saved, 10.0, 2.0, DIM)
+            }
+            line(mut g, x, 6.0, x, 24.0, 8.0, if changed { MINT } else { INK })
+            line(mut g, x, 8.0, x, 22.0, 1.0, BASE)
+        }
+        v.on_drag() { e =>
+            if e.kind is .Start | .Move {
+                let t = (e.x - e.rect.x - 8.0) / (e.rect.w - 16.0)
+                let level = (std.f32.clamp(t, 0.0, 1.0).to_f64() * 240.0).round() / 2.0 - 96.0
+                if level != value { .Some(.Act(.Audition(level))) } else { .None }
+            } else { .None }
+        }
+        tl_button(mut v, "add", "+", 25.0, 25.0, false, .Act(.Audition(value + 0.5)))
+        label(mut v, "db", db(value), 12.5, if changed { LIME } else { INK }, ui.FACE_MONO)
+        if linked && width >= 1260.0 {
+            tl_field(mut v, "scope", "  ${track.binding}  ·  ${track.linked.len()} linked tracks", width - 1136.0, 12.0, DIM, ui.FACE_MEDIUM)
+        } else { v.space() }
+        tl_button(mut v, "saved", if wide { "V  Revert" } else { "Revert" }, if wide { 74.0 } else { 55.0 }, 25.0, false, .Act(.Revert))
+        tl_button(mut v, "local", if wide { "S  Review local" } else { "Review local" }, if wide { 108.0 } else { 86.0 }, 25.0, changed, .Act(.Stage))
+        tl_button(mut v, "linked", if wide { "L  Review linked" } else { "Review linked" }, if wide { 116.0 } else { 95.0 }, 25.0, false, .Act(.StageLinked))
+        tl_button(mut v, "review", if wide { "4  Review" } else { "Review" }, if wide { 78.0 } else { 58.0 }, 25.0, live.staged, .View(.Review))
+    }
+}
+
+priv const MIX_HEADER: f32 = 40.0
+priv const MIX_TOOLS: f32 = 36.0
+priv const MIX_FOOT: f32 = 72.0
+
+priv fn mix_page(tab: MixTab, width: f32, height: f32) -> u64 {
+    let body = height - MIX_HEADER - MIX_TOOLS - MIX_FOOT
+    match tab {
+        .Strips => mix_bank(width)
+        .List => std.num.max(1u64, ((body - 36.0) / 36.0).to_u64())
+        // Fan-out wires take at most five strokes per visible edge.
+        .Graph => std.num.clamp((body / 46.0).to_u64(), 1u64, 50u64)
+        .Devices => std.num.max(1u64, (body / 36.0).to_u64())
+        .Chain => std.num.max(1u64, (body / 44.0).to_u64())
+    }
+}
+
+priv fn mix_label(mut v: ui.View<Msg>, id: str, text: str, color: u32) {
+    v.text_box(id, text, .Fill, .Fixed(19.0), v.style(ui.Style {
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, tabular_digits: true },
+        color: .Some(rgb(color)), clip_children: true, skip_text_measure: true
+    }))
+}
+
+priv fn mix_header(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let tab = s.console.tab
+    let d = mix_device(s)
+    v.row("insert", ui.Box { h: .Fixed(MIX_HEADER), pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        tl_button(mut v, "strips", "Strips", 58.0, 28.0, tab == .Strips, .Console(.Tab(.Strips)))
+        tl_button(mut v, "flow", "Flow list", 72.0, 28.0, tab == .List, .Console(.Tab(.List)))
+        tl_button(mut v, "graph", "Graph", 59.0, 28.0, tab == .Graph, .Console(.Tab(.Graph)))
+        tl_button(mut v, "devices", "Devices", 69.0, 28.0, tab == .Devices, .Console(.Tab(.Devices)))
+        tl_button(mut v, "chain", "Chain", 54.0, 28.0, tab == .Chain, .Console(.Tab(.Chain)))
+        if d < s.live.devices.len() {
+            let dev = s.live.devices[d]
+            mix_label(mut v, "device", if width >= 1000.0 { "${dev.path}   /   ${dev.id}" } else { dev.id.clone() }, MINT)
+            let title = if dev.graph.nodes.is_empty() { "P  Inspect" } else { "P  Inspect patch" }
+            tl_button(mut v, "patch", title, 122.0, 28.0, false, .Device(d))
+        } else { mix_label(mut v, "empty", "No inserts", DIM) }
+        tl_button(mut v, "record", "Record", 65.0, 28.0, false, .View(.Record))
+    }
+}
+
+priv fn mix_pager(mut v: ui.View<Msg>, index: u64, count: u64, page: u64) {
+    let m = ui.Mods {}
+    v.key(.Home, m, .Console(.Step(-count.to_i64())))
+    v.key(.End, m, .Console(.Step(count.to_i64())))
+    v.key(.PageUp, m, .Console(.Step(-page.to_i64())))
+    v.key(.PageDown, m, .Console(.Step(page.to_i64())))
+    let at = if count == 0 { 0u64 } else { std.num.min(index + 1, count) }
+    label(mut v, "count", "$at / $count", 12.0, DIM, ui.FACE_MEDIUM)
+    if count > page {
+        tl_button(mut v, "priorBank", "‹‹", 30.0, 26.0, false, .Console(.Step(-page.to_i64())))
+    }
+    tl_button(mut v, "prior", "‹", 29.0, 26.0, false, .Console(.Step(-1)))
+    tl_button(mut v, "next", "›", 29.0, 26.0, false, .Console(.Step(1)))
+    if count > page {
+        tl_button(mut v, "nextBank", "››", 30.0, 26.0, false, .Console(.Step(page.to_i64())))
+    }
+}
+
+priv fn mix_tools(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, page: u64, width: f32) {
+    let t = s.live.strips[s.strip]
+    let f = mix_filter(s)
+    v.row("filters", ui.Box { h: .Fixed(MIX_TOOLS), pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, align: .Center }) { mut v =>
+        tl_button(mut v, "all", "All", 38.0, 26.0, f == .All, .Console(.Filter(.All)))
+        tl_button(mut v, "tracks", "Tracks", 60.0, 26.0, f == .Tracks, .Console(.Filter(.Tracks)))
+        tl_button(mut v, "buses", "Buses", 56.0, 26.0, f == .Buses, .Console(.Filter(.Buses)))
+        let member = if f is .Group(k) { k } else { s.strip }
+        if member < s.live.strips.len() && !s.live.strips[member].group.is_empty() {
+            let group = mix_abbrev(s.live.strips[member].group, 11)
+            tl_button(mut v, "group", "Only $group", 137.0, 26.0, f is .Group(_), .Console(.Filter(.Group(member))))
+        }
+        if s.console.tab == .List {
+            tl_button(mut v, "sort", if s.console.cost_order { "By cost" } else { "Routing" }, 77.0, 26.0, s.console.cost_order, .Console(.Sort))
+        }
+        if width >= 1020.0 && s.console.tab == .Strips {
+            mix_label(mut v, "hint", "Level / peak in dB   ·   Shift fine   ·   Double-click resets", DIM)
+        } else if width >= 1150.0 { mix_label(mut v, "groupName", t.group, DIM) }
+        else { v.space() }
+        mix_pager(mut v, pos, rows.len(), page)
+    }
+}
+
+priv fn mix_note(s: Studio) -> str {
+    let t = s.live.strips[s.strip]
+    if !t.captured.is_empty() { return "Captured by ${t.captured} · unfreeze that bus to edit this strip" }
+    if t.frozen { return "Frozen chain · level, pan, mute and solo stay live. Unfreeze to edit processors." }
+    if !s.live.history_playing.is_empty() { return "Playing history · strip readings are not live" }
+    if s.console.tab == .Devices || s.console.tab == .Chain {
+        let d = mix_device(s)
+        if d < s.live.devices.len() {
+            let dev = s.live.devices[d]
+            if !dev.replay.is_empty() { return "Needs replay · ${dev.replay}" }
+            return "${dev.path}   /   ${dev.id}"
+        }
+    }
+    if !t.freeze_reason.is_empty() { return "Cannot freeze · ${t.freeze_reason}" }
+    if t.track < s.live.tracks.len() {
+        let track = s.live.tracks[t.track]
+        if track.linked.len() > 1 { return "${track.binding}   ·   ${track.linked.len()} linked   /   saved ${db(t.saved_db)}" }
+    }
+    "Saved ${db(t.saved_db)}   ·   pan ${mix_pan(t.saved_pan)}   /   Shift for fine drag"
+}
+
+priv fn mix_footer(mut v: ui.View<Msg>, s: Studio) {
+    let i = s.strip
+    let t = s.live.strips[i]
+    let freeze = mix_freeze_target(s.live.strips, i)
+    let cut = s.live.strips[freeze]
+    let src = mix_source(s)
+    v.col("selection", ui.Box { h: .Fixed(MIX_FOOT), pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+        v.row("path", ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0 }) { mut v =>
+            mix_label(mut v, "route", flow_route(s.live.strips, i), LIME)
+            tl_button(mut v, "details", if s.console.details { "Close" } else { "Details" }, 66.0, 26.0, s.console.details, .Console(.Details))
+            if read_valid(s.live.files, src) { tl_button(mut v, "source", "Source", 65.0, 26.0, false, .Expression(src)) }
+            if cut.frozen || (!mix_master(cut) && cut.freeze_reason.is_empty()) {
+                let edit = s.console.tab == .Chain && cut.frozen
+                let text = if edit { "Unfreeze & edit" } else if i != freeze { "Unfreeze bus" } else if cut.frozen { "Unfreeze" } else { "Freeze" }
+                tl_button(mut v, "freeze", text, if edit { 125.0f32 } else { 98.0f32 }, 26.0, cut.frozen, .Freeze { strip: freeze, redo: false })
+                if cut.frozen { tl_button(mut v, "redo", "Refreeze", 78.0, 26.0, false, .Freeze { strip: freeze, redo: true }) }
+            }
+        }
+        v.row("context", ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0 }) { mut v =>
+            mix_label(mut v, "state", mix_note(s), if t.frozen || !t.captured.is_empty() || !t.freeze_reason.is_empty() { AMBER } else { DIM })
+            if t.captured.is_empty() {
+                tl_button(mut v, "revert", "V  Revert", 76.0, 26.0, false, .Act(.Revert))
+                tl_button(mut v, "stage", "S  Review", 92.0, 26.0, s.approval.focus.is_some(), .Act(.Stage))
+                tl_button(mut v, "linked", "L  Linked", 88.0, 26.0, false, .Act(.StageLinked))
+            }
+        }
+    }
+}
+
+priv fn mix_details(mut v: ui.View<Msg>, s: Studio) {
+    let t = s.live.strips[s.strip]
+    v.scroll("details", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        text_block(mut v, "route", flow_route(s.live.strips, s.strip), 16.0, LIME, ui.FACE_SEMIBOLD)
+        text_block(mut v, "state", "${t.kind}   /   ${flow_state(t)}   ·   ${db(t.db)}   ·   pan ${mix_pan(t.pan)}", 13.0, INK, ui.FACE_MEDIUM)
+        if !t.sends.is_empty() { text_block(mut v, "sends", "Sends   ›   ${std.text.join(t.sends, "   ·   ")}", 13.0, BLUE, ui.FACE_MEDIUM) }
+        if !t.sidechains.is_empty() { text_block(mut v, "keys", "Keyed by   ${std.text.join(t.sidechains, "   ·   ")}", 13.0, AMBER, ui.FACE_MEDIUM) }
+        if !t.freeze_reason.is_empty() { text_block(mut v, "reason", "Freeze   /   ${t.freeze_reason}", 13.0, AMBER, ui.FACE_MEDIUM) }
+        text_block(mut v, "notice", mix_note(s), 13.0, INK, ui.FACE_MEDIUM)
+        let d = mix_device(s)
+        if d < s.live.devices.len() {
+            let dev = s.live.devices[d]
+            text_block(mut v, "processor", "${dev.path}   /   ${dev.id}", 14.0, MINT, ui.FACE_SEMIBOLD)
+            if !dev.replay.is_empty() {
+                text_block(mut v, "replay", "Needs replay: ${dev.replay}. Starting partway through may require the recording or a pass from the beginning.", 13.0, AMBER, ui.FACE_MEDIUM)
+            }
+        }
+        text_block(mut v, "keys1", "Tab switches views. Arrows navigate, Enter opens a chain or follows an edge, P inspects, T opens source, B opens Record.", 12.5, DIM, ui.FACE_MEDIUM)
+        text_block(mut v, "keys2", "− / = level, comma / period pan. In Chain use left / right for knobs, − / = adjusts. Shift for fine changes. Double-click restores the source value.", 12.5, DIM, ui.FACE_MEDIUM)
+        text_block(mut v, "keys3", "A all, U tracks, J buses, Y selected group, Q list order. M mute, Alt+S solo, F freeze, Shift+F refreeze. H closes details.", 12.5, DIM, ui.FACE_MEDIUM)
+    }
+}
+
+priv fn mix(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    if s.strip >= s.live.strips.len() {
+        v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "title", "No routes in this score", 15.0, DIM, ui.FACE_MEDIUM)
+            button(mut v, "record", "Record", false, .View(.Record))
+        }
+        return
+    }
+    mix_header(mut v, s, width)
+    let body = height - MIX_HEADER - MIX_TOOLS - MIX_FOOT
+    let tab = s.console.tab
+    let page = mix_page(tab, width, height)
+    if s.console.details { mix_details(mut v, s) }
+    else if tab == .Graph { flow_graph(mut v, s, width, body, page) }
+    else if tab == .Chain { mix_chain(mut v, s, width, body, page) }
+    else {
+        let rows = mix_rows(s)
+        let pos = mix_position(rows, if tab == .Devices { mix_device(s) } else { s.strip })
+        if tab == .Devices { flow_devices(mut v, s, rows, pos, page, body) }
+        else {
+            mix_tools(mut v, s, rows, pos, page, width)
+            let last = rows.len() - 1
+            let master = mix_master(s.live.strips[rows[last].index])
+            let count = if master { last } else { rows.len() }
+            let first = mix_first(pos, count, page)
+            let end = std.num.min(first + page, count)
+            if tab == .Strips {
+                v.row("strips", ui.Box { h: .Fixed(body), gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    for j in first..end { mix_card(mut v, s, rows[j].index, body) }
+                    let rest = width - 12.0 - 111.0 * (end - first).to_f32() - (if master { 111.0f32 } else { 0.0f32 })
+                    if rest >= 335.0 { mix_selected(mut v, s, rest, body) } else { v.space() }
+                    if master { mix_card(mut v, s, rows[last].index, body) }
+                }
+            } else {
+                v.col("routes", ui.Box { h: .Fixed(body) }) { mut v =>
+                    for j in first..end { flow_row(mut v, s, rows[j].index, width) }
+                    v.space()
+                    if master { flow_row(mut v, s, rows[last].index, width) }
+                }
+            }
+        }
+    }
+    mix_footer(mut v, s)
+}

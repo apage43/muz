@@ -1,0 +1,349 @@
+namespace muse
+
+priv fn builtin_known(name: str) -> bool {
+    builtin_signature(name).is_some() || constructor_known(name)
+}
+
+priv fn builtin_call(mut env: Env, name: str, receiver: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    if receiver.kind == "list" || receiver.kind == "record" {
+        if builtin_signature(name).is_none() && !pattern_known(name) {
+            fail problem(site, "E0322", "Unknown ${receiver.kind} method `$name`")
+        }
+        let call = Vec.with_capacity<Arg>(args.len() + 1)
+        call.push(Arg { value: receiver.clone(), site: receiver.site })
+        for a in args { call.push(a.clone()) }
+        if name != "slice" && pattern_known(name) { return pattern_call(mut env, name, Value {}, call, site)? }
+        return builtin_call(mut env, name, Value {}, call, site)?
+    }
+    if receiver.kind != "null" {
+        let .Some(spec) = method_signature(receiver.kind, name) else {
+            fail problem(site, "E0322", "Unknown ${receiver.kind} method `$name`")
+        }
+        let _ = check_args(name, spec, args, site)?
+        if receiver.kind == "str" { return string_method(receiver.text, name, args, site)? }
+        if receiver.kind == "curve" { return curve_method(mut env, receiver, name, args, site)? }
+        return device_method(env, receiver, name, args, site)?
+    }
+    let .Some(spec) = builtin_signature(name) else {
+        if constructor_known(name) { return construct_device(name, args, conductor.bpm(env.clock, env.start), site)? }
+        if name.contains(".") { fail problem(site, "E0340", "Unknown device `$name`") }
+        fail problem(site, "E0321", "Unknown function `$name`")
+    }
+    let slots = check_args(name, spec, args, site)?
+    let ordered = Vec.new<Arg>()
+    for i in 0..args.len() {
+        if !args[i].name.is_empty() {
+            let length = 0u64
+            for slot in slots { length = std.num.max(length, slot.index + 1) }
+            ordered = Vec.filled<Arg>(length, Arg { value: Value {} })
+            for j in 0..args.len() {
+                ordered[slots[j].index] = Arg { name: slots[j].name.clone(), value: args[j].value.clone(), site: args[j].site }
+            }
+            break
+        }
+    }
+    if !ordered.is_empty() { return run_builtin(mut env, name, ordered, site)? }
+    run_builtin(mut env, name, args, site)?
+}
+
+priv fn run_builtin(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    match name {
+        "warn" => {
+            env.warnings.push(problem(site, "W0303", args[0].value.text))
+            Value {}
+        },
+        "fail" => fail problem(site, "E0337", args[0].value.text),
+        "memo" => args[0].value.clone(),
+        "rand" => seeded(args, site)?,
+        "range" => range_list(mut env, args, site)?,
+        "str" => string(display(env, args[0].value)),
+        "format" => format_text(env, args, site)?,
+        "json_encode" => {
+            let out = ""
+            write_json(mut out, args[0].value, site)?
+            Value { kind: "str", text: move out }
+        },
+        "curve" => make_curve(args[0].value.items, if args.len() > 1 && args[1].value.kind == "str" { args[1].value.text } else { "linear" }, site)?,
+        "curve_add" | "curve_mul" => curve_combine(mut env, if name == "curve_add" { "+" } else { "*" }, args[0].value, args[1].value, site)?,
+        "curve_map" | "curve_value" | "curve_integral" => curve_method(mut env, args[0].value, name[6..name.len()], args[1..args.len()], site)?,
+        "section" | "sections" | "harmony" | "at" | "window" => timeline(env.clock, name, args, site)?,
+        "audio_info" | "audio_onsets" => audio_query(env.audio, name, args, site)?,
+        "plate_body_ir" | "modal_ir" | "minphase_ir" => procedural_ir(name, args, site)?,
+        _ if higher_order_known(name) => higher_order(mut env, name, args, site)?,
+        "len" | "flatten" | "concat" | "zip" | "enumerate" | "reverse" | "take" | "drop" | "slice" | "sum" | "contains" | "has_tag" | "merge" | "keys" | "values" | "has" | "get" | "join" => collection(mut env, name, args, site)?,
+        _ => math_call(mut env, name, args, site)?,
+    }
+}
+
+priv fn arg_n(args: [Arg], i: u64, fallback: f64) -> f64 {
+    if i < args.len() && args[i].value.kind != "null" { args[i].value.n } else { fallback }
+}
+
+priv fn whole_count(v: Value, site: roll.Site) -> f64 fails {roll.Error} {
+    if v.kind != "num" || v.dim != "" { fail problem(site, "E0346", "Expected a plain count, got ${v.kind} ${v.dim}") }
+    if v.n.trunc() != v.n || v.n.abs() > 1.0e9 { fail problem(site, "E0347", "Expected a whole count between -1000000000 and 1000000000") }
+    v.n
+}
+
+priv fn range_list(mut env: Env, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let start = 0.0
+    let end = 0.0
+    let step = 1.0
+    if args.len() == 1 && args[0].value.kind == "range" {
+        start = whole_count(args[0].value.items[0], site)?
+        end = whole_count(args[0].value.items[1], site)?
+    } else if args.len() == 1 {
+        end = whole_count(args[0].value, site)?
+    } else {
+        start = whole_count(args[0].value, site)?
+        end = whole_count(args[1].value, site)?
+        if args.len() == 3 && args[2].value.kind != "null" { step = whole_count(args[2].value, site)? }
+    }
+    if step == 0.0 { fail problem(site, "E0335", "`range` step cannot be zero") }
+    let count = ((end - start) / step).ceil().max(0.0).to_u64()
+    if count > 65536 { fail problem(site, "E0347", "`range` would produce $count items (limit 65536)") }
+    check_cost(mut env, count, site)?
+    let values = Vec.with_capacity<Value>(count)
+    for i in 0..count { values.push(num(start + i.to_f64() * step)) }
+    list(move values)
+}
+
+priv fn extend_flat(mut env: Env, mut out: Vec<Value>, value: Value, site: roll.Site) fails {roll.Error} {
+    let count = if value.kind == "list" { value.items.len() } else { 1u64 }
+    if out.len() + count > 1048576 { fail problem(site, "E0357", "Collection expansion exceeds 1048576 items") }
+    if value.kind == "list" {
+        let cost = copy_cost(value, env.limit - env.steps)
+        check_cost(mut env, cost, site)?
+        out.append_cloned(value.items)
+    } else {
+        check_cost(mut env, 1, site)?
+        out.push(own_value(mut env, value, site)?)
+    }
+}
+
+priv fn collection(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    let out = Vec.new<Value>()
+    if name == "concat" {
+        for a in args { extend_flat(mut env, mut out, a.value, site)? }
+        return list(move out)
+    }
+    if name == "merge" {
+        let result = record()
+        for a in args {
+            for i in 0..a.value.keys.len() {
+                check_cost(mut env, 1, site)?
+                put(mut result, a.value.keys[i], own_value(mut env, a.value.items[i], site)?)
+            }
+        }
+        return result
+    }
+    let x: view Value = args[0].value
+    let n = x.items.len()
+    match name {
+        "len" => return collection_length(env, x),
+        "has" | "get" => {
+            let maybe = lookup(mut env, x, args[1].value, site)?
+            if name == "has" { return boolean(maybe.is_some()) }
+            if maybe is .Some(value) { return value }
+            if args.len() == 3 { return args[2].value.clone() }
+            return Value {}
+        },
+        "keys" | "values" => {
+            let keys = x.keys.clone()
+            keys.sort()
+            for key in keys { out.push(if name == "keys" { string(key) } else { field(x, key) }) }
+        },
+        "contains" => {
+            if x.kind == "str" && args[1].value.kind == "str" { return boolean(x.text.contains(args[1].value.text)) }
+            if x.kind != "list" { fail problem(site, "E0327", "`contains` needs a list and item or two strings") }
+            let hit = false
+            for v in x.items {
+                let equal = binary(mut env, "==", v, args[1].value, site)?
+                if equal.n != 0.0 { hit = true }
+            }
+            return boolean(hit)
+        },
+        "has_tag" => {
+            let tags = field(x, "tags")
+            if tags.kind == "null" { return boolean(false) }
+            if tags.kind != "list" { fail problem(site, "E0327", "Expected a list of tags") }
+            for tag in tags.items { if tag.kind == "str" && tag.text == args[1].value.text { return boolean(true) } }
+            return boolean(false)
+        },
+        "join" => {
+            let joined = ""
+            for i in 0..n {
+                if i > 0 && args.len() == 2 { joined.push(args[1].value.text) }
+                joined.push(display(env, x.items[i]))
+            }
+            return Value { kind: "str", text: move joined }
+        },
+        "sum" => {
+            let sum = num(0.0)
+            for i in 0..n {
+                if x.items[i].kind != "num" && x.items[i].kind != "pitch" { fail problem(site, "E0327", "`sum` expects numeric items") }
+                sum = if i == 0 { x.items[i].clone() } else { binary(mut env, "+", sum, x.items[i], site)? }
+            }
+            return sum
+        },
+        "flatten" => { for item in x.items { extend_flat(mut env, mut out, item, site)? } },
+        "zip" => {
+            for i in 0..std.num.min(n, args[1].value.items.len()) {
+                check_cost(mut env, 3, site)?
+                let a = own_value(mut env, x.items[i], site)?
+                let b = own_value(mut env, args[1].value.items[i], site)?
+                out.push(list([move a, move b]))
+            }
+        },
+        "enumerate" => {
+            for i in 0..n {
+                check_cost(mut env, 3, site)?
+                let item = own_value(mut env, x.items[i], site)?
+                out.push(list([num(i.to_f64()), move item]))
+            }
+        },
+        "reverse" => {
+            check_cost(mut env, n, site)?
+            for i in 0..n { out.push(own_value(mut env, x.items[n - 1 - i], site)?) }
+        },
+        "take" | "drop" | "slice" => {
+            let count = arg_n(args, 1, 0.0).clamp(0.0, n.to_f64()).to_u64()
+            let start = if name == "take" { 0u64 } else { count }
+            let end = if name == "take" { count } else { arg_n(args, 2, n.to_f64()).clamp(start.to_f64(), n.to_f64()).to_u64() }
+            let cost = slice_cost(x.items, SliceBounds { start, end }, env.limit - env.steps)
+            check_cost(mut env, cost, site)?
+            return list(x.items.slice(start, end))
+        },
+        _ => fail problem(site, "E0321", "Unknown collection operation `$name`"),
+    }
+    list(move out)
+}
+
+priv fn collection_length(env: Env, x: Value) -> Value {
+    if x.kind == "str" { return num(std.text.char_count(x.text).to_f64()) }
+    if x.kind == "pattern" { return num(env.patterns[x.id].notes.len().to_f64()) }
+    num(x.items.len().to_f64())
+}
+
+priv struct SortItem { n: f64, text: str, index: u64 }
+
+priv fn compare_item(a: SortItem, b: SortItem) -> Ordering {
+    if a.text != b.text { return std.text.cmp(a.text, b.text) }
+    if a.n < b.n { return .Less }
+    if a.n > b.n { return .Greater }
+    if a.index < b.index { return .Less }
+    if a.index > b.index { return .Greater }
+    .Equal
+}
+
+priv fn group_key(env: Env, v: Value) -> str {
+    match v.kind {
+        "num" | "pitch" | "str" | "bool" | "null" | "list" | "record" | "range" => display(env, v),
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn higher_order_known(name: str) -> bool {
+    name is "map" | "flat_map" | "filter" | "fold" | "reduce" | "any" | "all" | "find" | "sort_by" | "group_by" | "group_entries" | "index_by"
+}
+
+// These signatures are positional-only. Share the ordinary binder, while
+// retaining the caller's immutable collection and closure as views.
+priv fn lend_builtin(mut env: Env, name: str, local: Local, args: [Arg], site: roll.Site, count_only: bool) -> Value needs { dsp.Math } fails {roll.Error} {
+    let spec = builtin_signature(name) ?? fail problem(site, "E0321", "Unknown function `$name`")
+    let _ = check_args(name, spec, args, site, .Some(CallFrame { env, local }))?
+    let first = call_operand(args[0], local)
+    if name == "len" { return collection_length(env, loan_value(env, first)) }
+    higher_values(mut env, name, first.value, call_operand(args[1], local).value, call_operand(args[args.len() - 1], local).value, site, count_only)?
+}
+
+priv fn higher_order(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    higher_values(mut env, name, args[0].value, args[1].value, args[args.len() - 1].value, site)?
+}
+
+priv fn higher_values(mut env: Env, name: str, first: Value, second: Value, last: Value, site: roll.Site, count_only: bool = false) -> Value needs { dsp.Math } fails {roll.Error} {
+    let reversed = first.kind == "fn"
+    let xs: view Value = if reversed { second } else { first }
+    let f: view Value = if reversed { first } else { last }
+    if !(xs.kind is "list" | "global_list") || f.kind != "fn" { fail problem(site, "E0327", "`$name` expects a list and a function") }
+    let size = loan_value(env, Loan { value: xs }).items.len()
+    if name == "fold" || name == "reduce" {
+        let acc = own_loan(mut env, Loan { value: second }, site)?
+        for i in 0..size { acc = invoke_two(mut env, f, Loan { value: acc }, item_loan(xs, i), site)? }
+        return acc
+    }
+    let out = Vec.with_capacity<Value>(if name == "map" || name == "sort_by" { size } else { 0u64 })
+    let matches = 0u64
+    let slots = Map.new<str, u64>()
+    let keyed = Vec.with_capacity<SortItem>(if name == "sort_by" { size } else { 0u64 })
+    let string_key = false
+    let index = record()
+    for i in 0..size {
+        let item = item_loan(xs, i)
+        if name == "map" {
+            let index = num(i.to_f64())
+            out.push(invoke_two(mut env, f, item, Loan { value: index }, site)?)
+            continue
+        }
+        let v = invoke_one(mut env, f, item, site)?
+        match name {
+            "flat_map" => {
+                let count = if v.kind == "list" { v.items.len() } else { 1u64 }
+                if out.len() + count > 1048576 { fail problem(site, "E0357", "Collection expansion exceeds 1048576 items") }
+                check_cost(mut env, count, site)?
+                if v.kind == "list" { out.append_move(move v.items) } else { out.push(move v) }
+            },
+            "sort_by" => {
+                if i == 0 { string_key = v.kind == "str" }
+                if (string_key && v.kind != "str") || (!string_key && !arg_accepts("num", v)) {
+                    fail problem(site, "E0327", "`sort_by` keys must be all numbers or all strings")
+                }
+                keyed.push(SortItem { n: v.n, text: if string_key { v.text.clone() } else { "" }, index: i })
+            },
+            "group_by" | "group_entries" => {
+                let key = group_key(env, v)
+                let slot = slots.lookup(key) ?? out.len()
+                if slot == out.len() {
+                    slots.insert(move key, slot)
+                    if name == "group_by" { out.push(list([])) }
+                    else {
+                        let entry = record()
+                        put(mut entry, "key", move v)
+                        put(mut entry, "items", list([]))
+                        out.push(move entry)
+                    }
+                }
+                check_cost(mut env, 1, site)?
+                let copy = own_loan(mut env, item, site)?
+                if name == "group_by" { out[slot].items.push(move copy) }
+                else { out[slot].items[1].items.push(move copy) }
+            },
+            "index_by" => {
+                check_cost(mut env, 1, site)?
+                let copy = own_loan(mut env, item, site)?
+                put(mut index, group_key(env, v), move copy)
+            },
+            _ => {
+                if v.kind != "bool" { fail problem(site, "E0327", "`$name` predicate must return a boolean") }
+                if v.n != 0.0 {
+                    if name == "any" { return boolean(true) }
+                    if name == "find" { return own_loan(mut env, item, site)? }
+                    if count_only { matches += 1; continue }
+                    if name == "filter" {
+                        check_cost(mut env, 1, site)?
+                        out.push(own_loan(mut env, item, site)?)
+                    }
+                } else if name == "all" { return boolean(false) }
+            },
+        }
+    }
+    if count_only { return num(matches.to_f64()) }
+    if name == "sort_by" {
+        keyed.sort_by(compare_item)
+        for k in keyed { out.push(own_loan(mut env, item_loan(xs, k.index), site)?) }
+    }
+    if name == "index_by" { return index }
+    if name == "find" { return Value {} }
+    if name == "all" || name == "any" { return boolean(name == "all") }
+    list(move out)
+}

@@ -1,0 +1,85 @@
+namespace desk
+
+// Rebuild the two-way index only on a fold or projection. Every member of a
+// folded bus maps to the same slot; the selected member occupies it at draw.
+priv fn tl_reorder(mut t: Timeline) {
+    t.order.clear()
+    for group in t.groups {
+        let start = t.order.len()
+        for i in group.members {
+            t.lanes[i].row = if group.folded { start } else { t.order.len() }
+            if !group.folded || start == t.order.len() { t.order.push(i) }
+        }
+    }
+}
+
+priv fn tl_track(t: Timeline, selected: u64, row: u64) -> u64 {
+    if row == t.lanes[selected].row { selected } else { t.order[row] }
+}
+
+priv const TL_CURVE: f32 = 34.0
+
+@derive(Copy)
+priv struct TimelineLayout {
+    stretch: u64
+    first: u64
+    last: u64
+    room: f32
+    base: f32 = 56.0
+    extra: f32
+    lyrics: f32 = 0.0
+    remainder: f32 = 0.0
+}
+
+priv fn tl_height(t: Timeline, layout: TimelineLayout, track: u64) -> f32 {
+    let lane = t.lanes[track]
+    if lane.height > 0.0 { return std.f32.min(layout.room, lane.height + layout.extra) }
+    let h = layout.base + layout.extra
+    if lane.vocal { h += layout.lyrics }
+    if track == layout.stretch { h += layout.remainder }
+    std.f32.min(layout.room, h)
+}
+
+priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
+    let target = t.lanes[selected].row
+    let extra = if t.details { TL_CURVE } else { 0.0f32 }
+    // Admit rows at their minimum before distributing spare height. A tall
+    // resized lane must not evict a neighbour that could still fit.
+    let page = TimelineLayout { stretch: selected, first: target, last: target + 1, room, extra }
+    let spare = room - tl_height(t, page, selected)
+    // Alternate sides while whole rows fit. The selection always wins over a
+    // fixed-height neighbour, even if the window shrank after a lane resize.
+    loop {
+        let before = if page.first > 0 { tl_height(t, page, t.order[page.first - 1]) } else { room + 1.0 }
+        let after = if page.last < t.order.len() { tl_height(t, page, t.order[page.last]) } else { room + 1.0 }
+        if before > spare && after > spare { break }
+        if before <= spare && (after > spare || target - page.first < page.last - target) {
+            page.first -= 1
+            spare -= before
+        } else {
+            page.last += 1
+            spare -= after
+        }
+    }
+    let automatic = 0u64
+    let vocals = 0u64
+    for row in page.first..page.last {
+        let track = tl_track(t, selected, row)
+        let lane = t.lanes[track]
+        if lane.height > 0.0 { continue }
+        automatic += 1
+        if lane.vocal { vocals += 1 }
+        page.stretch = track
+    }
+    if vocals > 0 {
+        page.lyrics = std.f32.min(18.0, (spare / vocals.to_f32()).floor())
+        spare -= page.lyrics * vocals.to_f32()
+    }
+    if automatic > 0 {
+        // Keep row edges pixel-aligned and independent of which row is active.
+        let grow = (spare / automatic.to_f32()).floor()
+        page.base += grow
+        page.remainder = spare - grow * automatic.to_f32()
+    }
+    page
+}

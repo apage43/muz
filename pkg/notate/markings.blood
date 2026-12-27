@@ -1,0 +1,184 @@
+namespace notate
+
+// Dynamics and articulation change both this attack and (except per-tone or
+// grace markings) the inherited level. A hairpin ends only at a written level.
+priv struct Marks {
+    velocity: f64 = 0.8
+    gate_scale: f32 = 1.0
+    set: bool = false
+    hairpin: roll.Site = roll.Site {}
+    articulation: Vec<str> = []
+    glide: f64 = 0.0
+    onset: bool = false
+    slur: bool = false
+    cc: Vec<roll.Control> = []
+    bend: f64 = 0.0
+    has_bend: bool = false
+    ks: i32 = -1
+    flam: bool = false
+}
+
+priv fn dynamic(name: str) -> f64 {
+    match name {
+        "ppp" => 0.18, "pp" => 0.30, "p" => 0.45, "mp" => 0.60,
+        "mf" => 0.74, "f" => 0.86, "ff" => 0.95, "fff" => 1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn effect(name: str) -> (f64, f64) {
+    match name {
+        "accent" => (1.0, 1.15),
+        "staccato" | "stacc" | "ricochet" => (0.45, 1.0),
+        "spiccato" | "spicc" => (0.35, 1.05),
+        "sautille" => (0.48, 1.0), "tenuto" => (0.98, 1.02),
+        "loure" | "portato" => (0.92, 1.0), "detache" => (0.90, 1.0),
+        "martele" => (0.76, 1.10), "marcato" => (0.84, 1.12),
+        "tremolo" => (0.98, 1.0), "col_legno" | "clb" => (0.38, 1.0),
+        "clt" => (0.90, 0.85), "palm_mute" | "pm" => (0.55, 0.92),
+        "pizz" | "pizzicato" => (0.90, 0.95),
+        "snap" | "snap_pizz" | "bartok" => (0.45, 1.15),
+        "lh_pizz" => (0.50, 0.92), "retake" => (0.85, 1.0),
+        "slur" | "legato" => (1.02, 1.0),
+        "down" | "down_bow" | "up" | "up_bow" | "pont" | "sul_pont" | "ponticello" | "sul_ponticello" |
+        "tasto" | "sul_tasto" | "flautando" | "ord" | "ordinario" | "nat" | "harm" | "harmonic" |
+        "open" | "stopped" | "sul_c" | "sul_g" | "sul_d" | "sul_a" | "sul_e" | "sordino" | "con_sordino" |
+        "senza_sordino" | "senza_sord" | "non_vib" | "senza_vib" | "molto_vib" | "vib" => (1.0, 1.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+priv fn bad_arg(site: roll.Site, name: str, expected: str) -> roll.Error {
+    issue(site, "E0376", "`@$name` expects $expected")
+}
+
+// Callers can omit pre-evaluation for literal-only blocks. Nonliteral input
+// always uses the caller's evaluated value, never a second expression language.
+priv fn argument(s: Sheet, a: Annotation, k: u64, values: Vec<Splice>) -> roll.Arg fails { roll.Error } {
+    if k >= a.args.len() { fail bad_arg(a.site, a.name, "an argument") }
+    let site = a.args[k]
+    if supplied(values, site) is .Some(v) {
+        if v.kind == "number" || v.kind == "pitch" {
+            let n = if v.kind == "pitch" && !v.pitches.is_empty() { v.pitches[0] } else { v.value }
+            if !n.is_finite() { fail bad_arg(site, a.name, "a finite number") }
+            return roll.Arg { value: n, unit: v.unit.clone() }
+        }
+        if v.kind == "string" { return roll.Arg { text: v.text.clone(), unit: "string" } }
+        fail bad_arg(site, a.name, "a number or string")
+    }
+    let raw = s.text[site.start..site.end]
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        return roll.Arg { text: raw[1..raw.len() - 1].clone(), unit: "string" }
+    }
+    if (a.name == "ks" || a.name == "keyswitch") && !raw.is_empty() && std.text.is_ascii_alpha(raw.byte(0)) {
+        let p = conductor.pitch(raw, site) ?? -1
+        if p >= 0 { return roll.Arg { value: p.to_f64() } }
+    }
+    let end = raw.len()
+    while end > 0 && (std.text.is_ascii_alpha(raw.byte(end - 1)) || raw.byte(end - 1) == 37) { end -= 1 }
+    let unit = raw[end..raw.len()]
+    let n = try { std.num.parse_f64(raw[0..end])? } catch {
+        std.Malformed { .. } => { fail bad_arg(site, a.name, "an evaluated numeric argument") },
+    }
+    if !n.is_finite() { fail bad_arg(site, a.name, "a finite number") }
+    match unit {
+        "ms" => roll.Arg { value: n * 0.001, unit: "s" },
+        "%" => roll.Arg { value: n * 0.01, unit: "ratio" },
+        "c" => roll.Arg { value: n * 0.01, unit: "st" },
+        _ => roll.Arg { value: n, unit: unit.clone() },
+    }
+}
+
+priv fn numeric(s: Sheet, a: Annotation, k: u64, values: Vec<Splice>, unit: str) -> f64 fails { roll.Error } {
+    let v = argument(s, a, k, values)?
+    if !v.unit.is_empty() && v.unit != unit && !(unit == "ratio" && v.unit == "%") && !(unit == "pitch" && v.unit == "Pitch") {
+        fail bad_arg(a.args[k], a.name, if unit.is_empty() { "a plain number" } else { "a number in $unit" })
+    }
+    v.value
+}
+
+priv fn number_text(n: f64) -> str {
+    let result = ""
+    std.text.push_f64_trimmed(mut result, n, 12)
+    result
+}
+
+priv fn mark(s: Sheet, mut m: Marks, a: Annotation, values: Vec<Splice>, drum: bool) fails { roll.Error } {
+    let name = a.name
+    let count = a.args.len()
+    let level = dynamic(name)
+    if level >= 0.0 {
+        if count != 0 { fail bad_arg(a.site, name, "no arguments") }
+        m.velocity = level
+        m.set = true
+        return
+    }
+    if name == "vel" || name == "velocity" {
+        if count != 1 { fail bad_arg(a.site, name, "one number or percentage") }
+        let v = numeric(s, a, 0, values, "ratio")?
+        if v < 0.0 || v > 1.0 { fail issue(a.args[0], "E0378", "velocity must be in 0..1 or 0%..100%") }
+        m.velocity = v
+        m.set = true
+        return
+    }
+    if drum {
+        if name != "flam" { fail issue(a.site, "E0377", "unknown drum annotation `@$name`; use a dynamic, @vel or @flam") }
+        if count != 0 { fail bad_arg(a.site, name, "no arguments") }
+        m.flam = true
+        return
+    }
+    if name == "<" || name == ">" { m.hairpin = a.site; return }
+    if name == "cc" {
+        if count != 2 { fail bad_arg(a.site, name, "a controller number and a value") }
+        let n = numeric(s, a, 0, values, "")?
+        let value = numeric(s, a, 1, values, "ratio")?
+        m.cc.push(roll.Control { at: 0, kind: "cc", number: n.clamp(0.0, 127.0).to_i32(), value, site: a.site })
+        return
+    }
+    if count > 1 { fail bad_arg(a.site, name, "at most one argument") }
+    if name == "glide" {
+        m.glide = std.num.max(0.0, numeric(s, a, 0, values, "s")?)
+        m.onset = a.onset
+        return
+    }
+    if name == "ks" || name == "keyswitch" {
+        let v = argument(s, a, 0, values)?
+        if v.unit == "string" {
+            let key = conductor.pitch(v.text, a.args[0]) ?? -1
+            if key < 0 { fail bad_arg(a.args[0], name, "a pitch") }
+            m.ks = key.to_i32()
+        } else {
+            if !v.unit.is_empty() && v.unit != "pitch" && v.unit != "Pitch" { fail bad_arg(a.args[0], name, "a pitch") }
+            m.ks = v.value.round().clamp(0.0, 127.0).to_i32()
+        }
+        return
+    }
+    if name == "bend" { m.bend = numeric(s, a, 0, values, "st")?; m.has_bend = true; return }
+    if name == "fermata" {
+        let factor = if count == 0 { 2.0 } else { numeric(s, a, 0, values, "")? }
+        if factor < 1.0 { fail bad_arg(a.args[0], name, "one number >= 1") }
+        let token = if factor == 2.0 { "fermata" } else { "fermata(${number_text(factor)})" }
+        for t in mut m.articulation {
+            if t == "fermata" || t.starts_with("fermata(") { t = move token; return }
+        }
+        m.articulation.push(move token)
+        return
+    }
+    let change = effect(name)
+    if change.0 == 0.0 { fail issue(a.site, "E0377", "unknown score annotation `@$name`") }
+    m.gate_scale *= change.0.to_f32()
+    m.velocity = (m.velocity.to_f32() * change.1.to_f32()).clamp(0.0, 1.0).to_f64()
+    if name == "slur" || name == "legato" { m.slur = true }
+    let token = name.clone()
+    if count > 0 {
+        let v = argument(s, a, 0, values)?
+        if name == "harmonic" { token = "harm" }
+        if name == "con_sordino" { token = "sordino" }
+        let arg = if v.unit == "string" { v.text.clone() }
+            else if v.unit == "st" { "${number_text(v.value.round())}st" }
+            else if token == "harm" || name == "ricochet" || name == "tremolo" { number_text(v.value.round()) }
+            else { number_text(v.value) }
+        token.push("($arg)")
+    }
+    if !m.articulation.contains(token) { m.articulation.push(move token) }
+}

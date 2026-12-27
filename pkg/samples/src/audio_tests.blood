@@ -1,0 +1,134 @@
+namespace samples
+
+test "WAV metadata skips an odd padded chunk and mono averages signed 24-bit stereo" {
+    provide { std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-wav")?
+        defer dir.close_quiet()
+        let path = dir.join("test.wav")?
+        let bytes = Vec.new<u8>()
+        bytes.push_str("RIFF")
+        bytes.push_u32_le(58)
+        bytes.push_str("WAVEJUNK")
+        bytes.push_u32_le(1)
+        bytes.push_u16_le(255)
+        bytes.push_str("fmt ")
+        bytes.push_u32_le(16)
+        bytes.push_u16_le(1)
+        bytes.push_u16_le(2)
+        bytes.push_u32_le(44100)
+        bytes.push_u32_le(264600)
+        bytes.push_u16_le(6)
+        bytes.push_u16_le(24)
+        bytes.push_str("data")
+        bytes.push_u32_le(12)
+        bytes.push_u24_le(0x800000)
+        bytes.push_u24_le(0x400000)
+        bytes.push_u24_le(0x200000)
+        bytes.push_u24_le(0x400000)
+        std.sys.Fs.write(path, bytes)?
+        let meta = read(path, false)?
+        assert meta.frames == 2 && meta.channels == 2 && meta.rate == 44100
+        assert meta.mono.is_empty()
+        let decoded = read(path, true)?
+        assert decoded.mono == [-0.25f32, 0.375f32]
+    }
+}
+
+test "FLAC static length uses the full 36-bit field; zero means unknown" {
+    provide { std.sys.MemFs, waves.Codec } {
+        let bytes = Vec.zeroed_u8(42)
+        bytes.put_u32_be(0, 0x664c6143)
+        bytes.put_u32_be(4, 0x80000022)
+        bytes.put_u64_be(18, (48000u64 << 44) | (5u64 << 41) | (23u64 << 36) | 0x200000011)
+        std.sys.Fs.write("/test.flac", bytes)?
+        let meta = read("/test.flac", false)?
+        assert meta.frames == 0x200000011 && meta.rate == 48000 && meta.channels == 6
+        assert meta.mono.is_empty()
+        assert (try read("/test.flac", true)).is_err()
+        bytes.put_u64_be(18, 48000u64 << 44)
+        std.sys.Fs.write("/test.flac", bytes)?
+        assert (try read("/test.flac", false)).is_err()
+    }
+}
+
+test "FLAC LPC stereo left-side downmix and frame corruption" {
+    provide { std.sys.MemFs, waves.Codec } {
+        // libFLAC-encoded synthetic signal: round(10000*sin(1.2*i)), right
+        // channel offset by (i mod 3) - 1. No external decoder at runtime.
+        let bytes = Vec.new<u8>()
+        let _ = bytes.push_hex_decoded("664c6143800000221000100000003a00003a07d002f000000018f00268dbddd017d36945a6c6ae9b5ddbfff868880017654200002468b5ac843781289931bdf99dca302d8c80f835dce8a477aa9ed043fab69adb45bf1ff7d420001a69a69a69a6805b1b")?
+        std.sys.Fs.write("/test.flac", bytes)?
+        let file = read("/test.flac", true)?
+        assert file.rate == 32000 && file.channels == 2 && file.frames == 24
+        assert file.mono.len() == 24
+        assert file.mono[0] * 65536.0 == -1.0
+        assert file.mono[1] * 32768.0 == 9320.0
+        assert file.mono[10] * 32768.0 == -5366.0
+        let stereo = waves.read("/test.flac")?
+        assert stereo.pcm[0] == 0.0 && stereo.pcm[1] * 32768.0 == -1.0
+        assert stereo.pcm[46] * 32768.0 == 6244.0 && stereo.pcm[47] * 32768.0 == 6245.0
+        assert stereo.digest == std.enc.hex_32(std.crypto.sha256(bytes))
+        assert file.mono[23] * 65536.0 == 12489.0
+        bytes[99] = bytes[99] ^ 1
+        std.sys.Fs.write("/test.flac", bytes)?
+        assert (try read("/test.flac", true)).is_err()
+    }
+}
+
+test "FLAC fixed predictor and wasted low bits" {
+    let bytes = Vec.new<u8>()
+    let _ = bytes.push_hex_decoded("664c6143800000221000100000001d00001d07d002f000000020204b4d6d5b04ccf5c548ae569d2573e0fff86818001ff4153830c56801fffffff8abc18715a007ffffffe01706")?
+    let ramp = provide { waves.Codec } { waves.inspect("ramp.flac", bytes, true)? }
+    for i in 0..32u64 { assert ramp.mono[i] * 32768.0 == (i.to_f32() - 16.0) * 750.0 }
+}
+
+test "extensible float WAVE distinguishes unsupported encoding from silence" {
+    let bytes = Vec.new<u8>()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(68)
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(40)
+    bytes.push_u16_le(65534)
+    bytes.push_u16_le(1)
+    bytes.push_u32_le(48000)
+    bytes.push_u32_le(192000)
+    bytes.push_u16_le(4)
+    bytes.push_u16_le(32)
+    bytes.push_u16_le(22)
+    bytes.push_u16_le(32)
+    bytes.push_u32_le(4)
+    let _ = bytes.push_hex_decoded("0300000000001000800000aa00389b71")?
+    bytes.push_str("data")
+    bytes.push_u32_le(8)
+    bytes.push_u32_le(0x3f000000)
+    bytes.push_u32_le(0xbf800000)
+    let result = provide { waves.Codec } { waves.inspect("sample.wav", bytes, true)? }
+    assert result.rate == 48000 && result.mono == [0.5f32, -1.0f32]
+    bytes.put_u32_le(28, 384000)
+    bytes.put_u16_le(32, 8)
+    bytes.put_u16_le(34, 64)
+    bytes.put_u16_le(38, 64)
+    provide { waves.Codec } {
+        assert waves.inspect("sample.wav", bytes, false)?.frames == 1
+        assert (try waves.inspect("sample.wav", bytes, true)).is_err()
+    }
+}
+
+test "WavPack metadata and mono analysis use the original signed scale and rate" {
+    provide { std.sys.MemFs, waves.Codec } {
+        // Encoded independently by wavpack --raw-pcm=22050,16,1.
+        let bytes = Vec.new<u8>()
+        let _ = bytes.push_hex_decoded("7776706ba40000001004000005000000000000000500000005190c1326fcffff21285249464652000000574156456a756e6b1c00000000000000000000000000000000000000000000000000000000000000666d742010000000010001002256000044ac000002001000646174610a000000420357574756480043030e0ef70af7000402aefb8afb0503d5070000640509020000000c6502000000002a008a02000016a1e6ff2f02815a0bf8")?
+        std.sys.Fs.write("/notes.wv", bytes)?
+        let meta = read("/notes.wv", false)?
+        assert meta.rate == 22050 && meta.channels == 1 && meta.frames == 5 && meta.mono.is_empty()
+        let signal = read("/notes.wv", true)?
+        assert signal.mono == [-1.0f32, -0.5, 0.0, 0.25, 32767.0 / 32768.0]
+        let stereo = waves.read("/notes.wv")?
+        assert stereo.channels == 1 && stereo.rate == 22050 && stereo.pcm.len() == 10
+        for i in 0..5u64 { assert stereo.pcm[2 * i] == signal.mono[i] && stereo.pcm[2 * i + 1] == signal.mono[i] }
+        bytes[158] = bytes[158] ^ 1
+        std.sys.Fs.write("/notes.wv", bytes)?
+        assert (try read("/notes.wv", true)).is_err()
+    }
+}

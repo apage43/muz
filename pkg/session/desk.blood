@@ -1,0 +1,496 @@
+namespace session
+
+@derive(std.Json)
+pub struct Section { name: str, start: u64, end: u64 }
+
+@derive(Copy)
+pub struct Hit {
+    start: u64, end: u64, through: u64, key: i32, line: u64, note: u64
+    at: u64, dur: u64, voice: u64, velocity: f64
+    written: roll.Site, pitch_site: roll.Site, call: roll.Site, placement: roll.Site
+    ink_start: u64 = 0, ink_end: u64 = 0
+    generated: bool = false
+}
+
+pub struct Lane {
+    name: str, db: f64, events: Vec<Hit> = [], binding: str, linked: Vec<str>
+    part: str, instrument: str, output: str, site: roll.Site, device: roll.Site, bus: roll.Site = roll.Site {}
+    automation: Vec<roll.Lane> = [], modifiers: Vec<Vec<roll.Site>> = []
+    peak: f32 = 0.0, mute: bool = false, solo: bool = false
+    pan: f64 = 0.0
+    ink: Vec<ContourPoint> = []
+    low_pitch: f32 = 0.0, high_pitch: f32 = 0.0, percussion: bool = false
+}
+
+@derive(Copy)
+pub enum Action {
+    Select { track: u64 }, Loop { index: u64 }, Trace { event: u64 },
+    Audition { db: f64 }, Revert, Stage, StageLinked, Compare, Apply,
+    Mute { track: u64 }, Solo { track: u64 }, Seek { frame: u64 }, Range { start: u64, end: u64 },
+    Play, Stop, Refresh, Restart
+}
+
+priv struct Pair { saved: Audio, staged: Audio, receipt: Receipt }
+
+@derive(Copy, Eq)
+pub enum Heard { Neither, Saved, Staged, Both }
+
+pub struct SourceLine { number: u64, text: str }
+
+pub struct Desk {
+    review: Review = Review {}
+    plugin_preview: PluginPreview = PluginPreview {}
+    telemetry: output.Status = output.Status {}
+    skipped_checkpoints: u64 = 0
+    fast_seek: bool = true
+    trust: bool = false
+    daemon: str = "auto"
+    sink: str = ""
+    midi_source: str = ""
+    voices: Vec<ChoirVoice> = []
+    submitted_mix: str = ""
+    consumed_mix: str = ""
+    consumed_revision: str = ""
+    consumed_frame: u64 = 0
+    reconciling: bool = false
+    priv sequence: u64 = 0
+    priv confirmed_start: u64 = 0
+    priv confirmed_end: u64 = 0
+    priv confirmed_revision: str = ""
+    priv cached_loop: Option<Audio> = .None
+    priv touched: bool = false
+    project: str
+    piece: str = ""
+    revision: str = ""
+    status: str = ""
+    tracks: Vec<Lane> = []
+    auxiliary: Vec<roll.Lane> = []
+    sections: Vec<Section> = []
+    selected: u64 = 0
+    section: u64 = 0
+    frame: u64 = 0
+    loop_start: u64 = 0
+    loop_end: u64 = 0
+    trace: str = ""
+    excerpt: Vec<SourceLine> = []
+    bpm: u64 = 0
+    clock: conductor.Clock = conductor.Clock {}
+    entry: u64 = 0
+    files: Vec<roll.Source> = []
+    notes: Vec<Vec<roll.Note>> = []
+    evidence_path: str = ""
+    evidence_text: str = ""
+    strips: Vec<StripView> = []
+    devices: Vec<DeviceView> = []
+    history_playing: str = ""
+    recorder: Recorder = Recorder {}
+    cuts: Vec<sound.Cut> = []
+    priv moves: Vec<sound.Change> = []
+    priv remix: Option<Remix> = .None
+    change: str = ""
+    diff: str = ""
+    scope: str = ""
+    summary: str = ""
+    candidate_db: f64 = 0.0
+    staged: bool = false
+    heard: Heard = .Neither
+    requested: bool = false
+    playing: bool = false
+    trial: bool = false
+    preview: bool = false
+    playable: bool = false
+    unsaved: bool = false
+    worker_failed: bool = false
+    active: bool = false
+    output_name: str = ""
+    missing: u64 = 0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    writing: Option<Draft> = .None
+    priv silent: Option<bool> = .None
+    priv comparing: bool = false
+    priv review_generation: u64 = 0
+    priv player: output.Player = output.idle()
+    priv meters: Vec<Vec<f32>> = []
+    priv comparison: Option<Pair> = .None
+    supervised: bool = false
+    priv comparing_job: Option<ComparisonJob> = .None
+    priv saved: Option<Project> = .None
+    priv pending_pause: bool = false
+    priv origin: u64 = 0
+}
+
+priv fn lines(text: str) -> Vec<u64> {
+    let result: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == 10 { result.push(i + 1) } }
+    result
+}
+
+priv fn line_index(offsets: [u64], pos: u64) -> u64 {
+    let lo = 0u64
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offsets[mid] <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn project_hits(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], offsets: [Vec<u64>],
+        clock: conductor.Clock, values: [f64]) needs { dsp.Math } {
+    let through = 0u64
+    for tone in plan.tones {
+        let end = audio_frame(tone.release)
+        through = std.num.max(through, end)
+        lane.events.push(Hit {
+            start: audio_frame(tone.onset), end, through, key: tone.pitch.round().to_i32(),
+            note: tone.index, at: tone.at, dur: tone.dur, velocity: tone.velocity, voice: tone.voice,
+            line: line_index(offsets[tone.written.file], tone.written.start), written: tone.written,
+            pitch_site: tone.pitch_site, call: tone.call, placement: tone.placement, generated: !tone.extra.is_empty()
+        })
+        lane.modifiers.push(tone.modifiers.clone())
+    }
+    lane_contours(mut lane, plan, notes, clock, values)
+}
+
+priv fn projection(mut s: Desk, p: Project) needs { dsp.Math } fails { Error } {
+    let music = p.music
+    s.piece = music.piece.clone()
+    s.revision = p.revision.clone()
+    s.bpm = conductor.bpm(music.env.clock, 0).round().to_u64()
+    s.entry = music.entry
+    s.files = music.env.sources.clone()
+    s.clock = music.env.clock.clone()
+    project_console(mut s, p)
+    s.sections = ranges(music)
+    if music.tracks.is_empty() || s.sections.is_empty() || s.clock.bars.is_empty() {
+        s.status = "Source only · choose a project with a routed track to play"
+        return
+    }
+    // A fresh score listens from the pickup through the entire form. Only
+    // an explicit passage or a compatible restore narrows the range.
+    s.loop_end = s.sections[s.sections.len() - 1].end
+    let offsets: Vec<Vec<u64>> = []
+    for src in s.files { offsets.push(lines(src.text)) }
+    let automation = route_lanes(music.routing, mut s.auxiliary)
+    for i in 0..music.tracks.len() {
+        let t = music.routing.tracks[i]
+        let lane = Lane {
+            name: t.id.clone(), db: t.db, pan: t.pan, binding: t.binding.clone(), linked: impacts(p, t.id, true)?,
+            part: t.part.clone(), site: t.site, device: t.device_site, output: t.output.clone(), instrument: t.instrument.text.clone()
+        }
+        for b in music.routing.buses { if b.id == t.output { lane.bus = b.site; break } }
+        lane.percussion = !t.pads.is_empty()
+        if !automation.is_empty() { lane.automation = std.mem.replace(mut automation[i], []) }
+        if music.env.parts.get_view(t.part) is .Some(value) {
+            let pattern = music.env.patterns[value.id]
+            lane.percussion = lane.percussion || pattern.drums
+            s.notes.push(pattern.notes.clone())
+            for a in pattern.lanes { lane.automation.push(a.clone()) }
+        } else { s.notes.push([]) }
+        let plan = music.tracks[i]
+        if plan.strings.is_empty() {
+            project_hits(mut lane, plan, s.notes[i], offsets, s.clock, [])
+        } else {
+            let source = p.rig.routes[i].source
+            project_hits(mut lane, plan, s.notes[i], offsets, s.clock, p.rig.devices[source].values)
+        }
+        performance_lanes(mut lane.automation, s.clock, plan)
+        s.tracks.push(move lane)
+    }
+    s.candidate_db = s.tracks[0].db
+    s.playable = true
+    let caption = if music.isolated { "Isolated part" } else { "Saved" }
+    let tracks = if s.tracks.len() == 1 { "1 track" } else { "${s.tracks.len()} tracks" }
+    s.status = "$caption · $tracks"
+    let warnings = music.env.warnings.len()
+    if warnings == 1 { s.status.push(" · 1 warning") }
+    else if warnings > 1 { s.status.push(" · $warnings warnings") }
+}
+
+priv fn fresh(s: Desk) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if s.unsaved { fail conflict("Save the new score first · draft retained") }
+    let p = if s.saved is .Some(base) { load_project(s.project, .Some(base.music))? } else { project(s.project)? }
+    if p.revision != s.revision { fail conflict("Source changed on disk · reopen to review; draft retained") }
+    if s.saved is .Some(base) && p.rig.digest != base.rig.digest { fail conflict("Audio inputs changed on disk · reopen to review") }
+    try { journal.check_base(p.root, p.generation, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+    authorize_review(mut p, s.trust)
+    p
+}
+
+priv fn forget_comparison(mut s: Desk) {
+    invalidate_comparison(mut s)
+    s.heard = .Neither
+    s.comparing = false
+    s.comparison = .None
+}
+
+priv fn attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    review_attach(mut s, p, id)?
+}
+
+priv fn discover(mut s: Desk, p: Project) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let dir = std.path.join(p.root, ".bmz")
+    if !exists(dir)? { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
+    let found = ""
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with("change-") || !name.ends_with(".json") || name.len() != 76 { continue }
+        let id = name[7..71]
+        let c = load_change(p.root, id)?
+        if c.base != p.revision || !pending(p.root, id)? { continue }
+        if !found.is_empty() { s.status = "Multiple drafts · reopen with --change ID"; return }
+        found = id.clone()
+    }
+    if !found.is_empty() { attach(mut s, p, found)? }
+}
+
+priv fn shell(path: str) -> Desk needs { std.sys.Env } {
+    let sink = std.sys.Env.var("BMZ_OUTPUT") ?? "pulse"
+    let s = Desk { project: path.clone() }
+    let _ = configure(mut s, sink, "", false, "auto")
+    s
+}
+
+pub fn evidence_source(mut s: Desk, path: str, message: str) needs { std.sys.Fs } {
+    let file = if path.ends_with(".mz") { path.clone() } else { std.path.join(path, "spine.mz") }
+    s.evidence_path = file.clone()
+    s.evidence_text = book.read_module(file) ?? message.clone()
+    s.status = message.clone()
+}
+
+pub fn open(path: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    let s = shell(path)
+    if path.is_empty() { s.status = "New opens an empty score · or choose a .mz file, project or library"; return s }
+    try {
+        let p = project(path)?
+        projection(mut s, p)?
+        if s.playable { discover(mut s, p)? }
+        consistent(p.root, p.generation)?
+        s.voices = choir_voices(mut p)
+        s.saved = .Some(move p)
+        review_open(mut s)
+        if s.playable { freeze_open(mut s); record_open(mut s) }
+    } catch { e => {
+        // Projection may already have populated tracks. Never advertise
+        // those rows as playable when the closure or log failed to load.
+        s.playable = false
+        evidence_source(mut s, if e.path.is_empty() { path } else { e.path }, e.message)
+    } }
+    s
+}
+
+pub fn resume(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    try { let p = fresh(s)?; attach(mut s, p, id)? } catch { e => {
+        s.change = ""; s.diff = ""; s.staged = false
+        forget_comparison(mut s)
+        s.status = e.message.clone()
+    } }
+}
+
+pub fn stop(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
+    invalidate_comparison(mut s)
+    review_leave(mut s)
+    cancel_remix(mut s)
+    record_stop(mut s)
+    s.history_playing = ""
+    output.stop(mut s.player)
+    s.requested = false
+    s.playing = false
+    s.active = false
+    s.pending_pause = false
+    s.preview = false
+    s.trial = false
+    s.comparing = false
+    s.telemetry = output.Status {}
+    s.reconciling = false
+    s.left = 0.0; s.right = 0.0
+    for t in mut s.tracks { t.peak = 0.0 }
+    for t in mut s.strips { t.peak = 0.0 }
+}
+
+priv fn refresh(mut s: Desk) needs { output.Linux } {
+    let current = output.poll(mut s.player)
+    s.telemetry = current
+    confirm_output(mut s, current)
+    s.active = current.active
+    s.missing = current.missing
+    s.playing = current.playing && !current.pending && !current.blending && !current.stale && !current.failed && s.requested
+    s.left = current.left
+    s.right = current.right
+    review_refresh(mut s, current)
+    if !current.failed && !current.pending && !current.stale && !s.review.active && (s.requested || s.pending_pause) {
+        s.frame = s.origin + current.frame
+        s.pending_pause = false
+        let slot = current.meter_frame / METER_PERIOD
+        for i in 0..s.tracks.len() {
+            s.tracks[i].peak = if s.playing && i < s.meters.len() && slot < s.meters[i].len() { s.meters[i][slot] } else { 0.0 }
+        }
+        let k = 0u64
+        for t in mut s.strips {
+            if t.kind == "master" { t.peak = current.left.max(current.right); continue }
+            t.peak = if s.playing && s.history_playing.is_empty() && k < s.meters.len() && slot < s.meters[k].len() { s.meters[k][slot] } else { 0.0 }
+            k += 1
+        }
+    }
+    if current.failed {
+        review_lost(mut s)
+        s.pending_pause = false
+        s.requested = false
+        s.worker_failed = true
+        forget_comparison(mut s)
+        let retained = if s.staged || s.writing.is_some() || s.unsaved { " · draft retained" } else { "" }
+        s.status = "${output.describe(current.code)}$retained · R to restart"
+    } else if s.playing && current.heard && s.comparing {
+        if s.trial { s.heard = if s.heard is .Saved | .Both { .Both } else { .Staged } }
+        else { s.heard = if s.heard is .Staged | .Both { .Both } else { .Saved } }
+    }
+}
+
+pub fn key(mut s: Desk, pitch: u64, velocity: u64, preview: bool) needs { output.Linux, patch.Jit, host.Worker } {
+    perform_key(mut s, pitch, velocity, preview, false)
+}
+
+pub fn quiet(mut s: Desk) needs { output.Linux } {
+    if !output.panic(mut s.player) { refresh(mut s) }
+}
+
+priv fn submit(mut s: Desk, audio: Audio, trial: bool, preview: bool, keep_position: bool, glide: bool) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    cancel_remix(mut s)
+    review_leave(mut s)
+    if s.worker_failed { fail conflict("Restart playback first · draft retained") }
+    let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
+    let offset = if s.frame >= audio.start && s.frame < audio.end { s.frame - audio.start } else { 0u64 }
+    let ok = if keep_position && s.requested && s.origin == audio.start && s.loop_end == audio.end {
+        output.replace(mut s.player, audio.pcm, glide)
+    } else { output.play(mut s.player, audio.pcm, offset, silent) }
+    s.origin = audio.start
+    s.history_playing = ""
+    s.loop_start = audio.start; s.loop_end = audio.end
+    s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
+    s.trial = trial; s.preview = preview; s.comparing = false
+    if !ok { refresh(mut s); fail conflict(s.status) }
+    submitted(mut s, if trial { "Staged" } else if preview { "Live mix" } else if s.fast_seek { "Live · chase" } else { "Live · exact" })
+}
+
+priv fn trace_hit(mut s: Desk, event: u64) {
+    s.excerpt.clear()
+    let lane = s.tracks[s.selected]
+    let pos = if event < lane.events.len() { lane.events[event].written } else { lane.site }
+    let file = s.files[pos.file]
+    let line = line_at(file.text, pos.start)
+    let label = if event < lane.events.len() { "Event ${event + 1}" } else { "Track declaration · no note here" }
+    s.trace = "${s.sections[s.section].name} · $label · ${file.path}:$line · ${lane.part} › ${lane.name} › ${lane.output}"
+    let n = 0u64
+    for row in std.text.split_views(file.text, "\n") {
+        n += 1
+        if n > line + 3 { break }
+        if n + 3 >= line { s.excerpt.push(SourceLine { number: n, text: row.to_owned() }) }
+    }
+}
+
+priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    if end <= start || end > s.sections[s.sections.len() - 1].end || frame < start || frame >= end {
+        fail conflict("Select a nonempty loop inside the form")
+    }
+    let resume = (s.requested || updating(s)) && s.history_playing.is_empty()
+    if !s.history_playing.is_empty() { s.recorder.active = "" }
+    if s.requested || !s.history_playing.is_empty() { stop(mut s) }
+    else { cancel_remix(mut s) }
+    s.loop_start = start; s.loop_end = end; s.frame = frame; s.pending_pause = false
+    for i in 0..s.sections.len() { if s.sections[i].start <= frame && frame < s.sections[i].end { s.section = i; break } }
+    forget_comparison(mut s)
+    s.trace = ""
+    let full = start == 0 && end == s.sections[s.sections.len() - 1].end
+    let range = if full { "Whole piece" } else { "Loop" }
+    s.status = "$range · ${std.text.fmt_f64_fixed((end - start).to_f64() / RATE.to_f64(), 2)} s"
+    if resume { play_saved(mut s)? }
+}
+
+priv fn decide(mut s: Desk, action: Action)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } fails { Error } {
+    if action is .Refresh { refresh(mut s); return }
+    if action is .Stop | .Play | .Audition(_) | .Revert | .Seek(_) | .Restart | .Loop(_) | .Range { .. } { cancel_comparison(mut s) }
+    if action is .Stop { stop(mut s); s.status = "Stopped"; return }
+    if !s.playable { return }
+    if action is .Play && !s.requested && updating(s) {
+        cancel_remix(mut s)
+        s.status = "Playback cancelled"
+        return
+    }
+    if action is .Play && s.requested {
+        cancel_remix(mut s)
+        record_stop(mut s)
+        if !output.pause(mut s.player) { refresh(mut s); return }
+        s.pending_pause = true; s.requested = false; s.playing = false
+        s.status = "Paused · Space to resume"
+        return
+    }
+    match action {
+        .Select(i) => select_track(mut s, i)
+        .Loop(i) => {
+            if i >= s.sections.len() { return }
+            let a = s.sections[i].start
+            let b = s.sections[i].end
+            set_range(mut s, a, b, a)?
+        }
+        .Range { start, end } => set_range(mut s, start, end, start)?
+        .Seek(frame) => {
+            let end = s.sections[s.sections.len() - 1].end
+            let at = std.num.min(frame, end - 1)
+            if at < s.loop_start || at >= s.loop_end { set_range(mut s, 0, end, at)? }
+            else { set_range(mut s, s.loop_start, s.loop_end, at)? }
+        }
+        .Mute(i) | .Solo(i) => {
+            if i >= s.tracks.len() { return }
+            switch_strip(mut s, i, action is .Solo(_))?
+        }
+        .Trace(index) => trace_hit(mut s, index)
+        .Play => { if !review_resume(mut s)? && !record_play(mut s)? { play_saved(mut s)? } }
+        .Restart => restart(mut s)?
+        .Revert => restore_mix(mut s)?
+        .Audition(db) => {
+            let i = s.selected
+            level(mut s, i, db)?
+            if !s.requested && !updating(s) && s.history_playing.is_empty() && db != s.tracks[i].db { play_saved(mut s)? }
+            if s.history_playing.is_empty() { s.status = "Audition · ${s.tracks[i].name} $db dB · V returns to saved" }
+        }
+        .Stage | .StageLinked | .Compare | .Apply => {
+            if s.writing.is_some() { fail conflict("Save or discard the pending score rewrite before staging a mix change") }
+            if action is .Apply { refresh(mut s) }
+            if action is .Compare { listen(mut s)?; return }
+            if action is .Apply && s.supervised { verify_comparison(mut s)?; return }
+            let p = fresh(s)?
+            if s.comparison.is_some() && s.review_generation != p.generation { forget_comparison(mut s) }
+            if action is .Apply {
+                if s.heard != .Both { fail conflict("Compare both saved and staged audio before applying") }
+                let .Some(pair) = s.comparison else { fail conflict("Compare the staged passage before applying") }
+                let _ = apply(p, s.change, pair.receipt)?
+                let opened = open(s.project)
+                if !opened.playable { fail conflict(opened.status) }
+                activate(mut s, move opened, true, "Applied · reopened saved source")?
+                return
+            }
+            forget_comparison(mut s)
+            let t = p.music.routing.tracks[s.selected]
+            let req = Request { job: .Stage, node: t.id.clone(), param: "gain_db", before: t.db,
+                after: s.candidate_db, linked: action is .StageLinked, summary: "Adjust ${t.id} level" }
+            let draft = stage(p, req)?
+            if draft.withdrawn {
+                s.staged = false; s.change = ""; s.diff = ""; s.status = "Withdrawn · saved value restored"
+            } else if draft.preview { s.status = "Review the linked controls first · ${draft.review}" }
+            else { attach(mut s, p, draft.change)? }
+            if s.requested || updating(s) { stop(mut s) }
+        }
+        .Refresh | .Stop => return
+    }
+}
+
+pub fn act(mut s: Desk, action: Action)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    try { decide(mut s, action)? } catch { e => {
+        if e.code == 4 || action is .Compare | .Apply { forget_comparison(mut s) }
+        s.status = e.message.clone()
+    } }
+}

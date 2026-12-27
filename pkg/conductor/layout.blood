@@ -1,0 +1,253 @@
+namespace conductor
+
+// A malformed count must not turn a short source into an unbounded bar table.
+priv const BAR_LIMIT: u64 = 1000000
+
+priv struct MeterRule {
+    target: str = ""
+    num: u64 = 4
+    den: u64 = 4
+    number: u64 = 0
+    offset: Option<u64> = .None
+    site: roll.Site = roll.Site {}
+}
+
+priv struct KeyRule { target: str, key: Key }
+
+priv struct TempoRule {
+    target: str = ""
+    bpm: f64 = 120.0
+    last: f64 = 120.0
+    law: str = "linear"
+    points: Vec<Point> = []
+    site: roll.Site = roll.Site {}
+}
+
+priv struct Local {
+    part: str
+    target: str
+    meter: Option<MeterRule> = .None
+    harmony: Progression = Progression {}
+    site: roll.Site
+}
+
+priv struct Input {
+    explicit: bool = false
+    sections: Vec<Section> = []
+    meters: Vec<MeterRule> = []
+    keys: Vec<KeyRule> = []
+    tempo: Vec<TempoRule> = []
+    harmony: Vec<Progression> = []
+    locals: Vec<Local> = []
+    pickup: u64 = 0
+    pickup_site: roll.Site = roll.Site {}
+    tail: Option<Binding> = .None
+    requests: Vec<Request> = []
+    collecting: bool = false
+    seen: Map<str, roll.Site> = Map.new<str, roll.Site>()
+}
+
+priv fn matches(target: str, section: Section) -> bool {
+    target == section.name || target == section.id
+}
+
+priv fn tempo_for(rules: [TempoRule], sec: Section) -> view TempoRule {
+    let index: u64 = 0
+    for i in 1..rules.len() {
+        if rules[i].target == sec.id { return rules[i] }
+        if rules[i].target == sec.name { index = i }
+    }
+    rules[index]
+}
+
+priv fn meter_for(rules: [MeterRule], sec: Section, default_index: u64) -> u64 {
+    let index = default_index
+    for i in 1..rules.len() {
+        let rule = rules[i]
+        if rule.number != 0 || rule.offset.is_some() { continue }
+        if rule.target == sec.id { return i }
+        if rule.target == sec.name { index = i }
+    }
+    index
+}
+
+priv fn key_for(rules: [KeyRule], sec: Section) -> Key {
+    if rules.is_empty() { return Key {} }
+    let index: u64 = 0
+    for i in 1..rules.len() {
+        if rules[i].target == sec.id { return rules[i].key.clone() }
+        if rules[i].target == sec.name { index = i }
+    }
+    rules[index].key.clone()
+}
+
+priv fn harmony_for(input: Input, sec: Section) -> Option<view Progression> {
+    let index = input.harmony.len()
+    for i in 0..input.harmony.len() {
+        let name = input.harmony[i].target
+        if name == sec.id { return .Some(input.harmony[i]) }
+        if name == sec.name || (!input.explicit && sec.start_bar != 0 && name != "pickup" && name != "pickup#1" && index == input.harmony.len()) {
+            index = i
+        }
+    }
+    if index == input.harmony.len() { return .None }
+    .Some(input.harmony[index])
+}
+
+priv fn validate(sections: [Section], name: str, site: roll.Site) fails { roll.Error } {
+    if name.is_empty() { return }
+    let known = false
+    for sec in sections {
+        if matches(name, sec) { return }
+        if name.len() > sec.name.len() && name.starts_with(sec.name) && name.byte(sec.name.len()) == '#' { known = true }
+    }
+    if known { fail issue(site, "E0361", "section occurrence `$name` is not in the form") }
+    fail issue(site, "E0360", "unknown section `$name` in conductor declaration")
+}
+
+priv fn add_section(mut clock: Clock, move sec: Section, input: Input, initial: u64, infer: u64) fails { roll.Error } {
+    if sec.bars > BAR_LIMIT - clock.bars.len() {
+        fail issue(sec.site, "E0138", "form exceeds $BAR_LIMIT bars")
+    }
+    sec.start = clock.end
+    sec.first = clock.bars.len()
+    sec.start_bar = sec.first + if clock.pickup == 0 { 1u64 } else { 0u64 }
+    sec.key = key_for(input.keys, sec)
+    let meter = initial
+    let changes = Vec.new<u64>()
+    for i in 1..input.meters.len() {
+        let rule = input.meters[i]
+        if matches(rule.target, sec) && (rule.number != 0 || rule.offset.is_some()) { changes.push(i) }
+    }
+    let count: u64 = 0
+    while count < sec.bars || (infer > 0 && clock.end < infer) {
+        if clock.bars.len() >= BAR_LIMIT { fail issue(sec.site, "E0138", "form exceeds $BAR_LIMIT bars") }
+        let pos = clock.end - sec.start
+        let specific = false
+        for i in changes {
+            let rule = input.meters[i]
+            let here = if rule.offset is .Some(t) { t == pos } else { rule.number == count + 1 }
+            if here && (!specific || rule.target == sec.id) {
+                meter = i
+                specific = rule.target == sec.id
+            }
+        }
+        let m = input.meters[meter]
+        let length = if sec.start_bar == 0 { clock.pickup } else { meter_length(m.num, m.den) }
+        for i in changes {
+            let rule = input.meters[i]
+            if rule.offset is .Some(t) && t > pos && t < pos + length {
+                fail issue(rule.site, "E0385", "meter change inside bar ${count + 1} of `${sec.id}`; start it on a barline")
+            }
+        }
+        clock.bars.push(Bar { start: clock.end, end: clock.end + length, number: sec.start_bar + count,
+            section: clock.sections.len(), num: m.num, den: m.den, site: m.site })
+        clock.end += length
+        count += 1
+    }
+    sec.bars = count
+    sec.end = clock.end
+    for i in changes {
+        let rule = input.meters[i]
+        if rule.number > count { fail issue(rule.site, "E0385", "meter change at bar ${rule.number} is past `${sec.id}` ($count bars)") }
+        if rule.offset is .Some(t) && t >= sec.end - sec.start { fail issue(rule.site, "E0385", "meter change is past `${sec.id}`") }
+    }
+    if harmony_for(input, sec) is .Some(line) {
+        harmonize(mut clock.harmony, line, clock.bars.view_of()[sec.first..], clock.sections.len(), clock.end)?
+    }
+    clock.sections.push(move sec)
+}
+
+priv fn local_scopes(mut clock: Clock, locals: [Local]) fails { roll.Error } {
+    let total: u64 = 0
+    for entry in locals { validate(clock.sections, entry.target, entry.site)? }
+    for i in 0..clock.sections.len() {
+        let sec = clock.sections[i]
+        let selected = Map.new<str, u64>()
+        // A declaration for one occurrence takes precedence over the general
+        // placement regardless of file discovery or declaration order.
+        for j in 0..locals.len() {
+            let item = locals[j]
+            if !item.target.is_empty() && !matches(item.target, sec) { continue }
+            if selected.lookup(item.part) is .Some(prev) {
+                let old = locals[prev].target
+                if old != item.target && (old == sec.id || item.target.is_empty()) { continue }
+            }
+            selected.insert(item.part.clone(), j)
+        }
+        for part in selected.keys_view() {
+            let index = selected.get(part) ?? continue
+            let item = locals[index]
+            let scope = Scope { part: part.clone(), section: i, site: item.site }
+            if item.meter is .Some(m) {
+                let width = meter_length(m.num, m.den)
+                let start = sec.start
+                while start < sec.end {
+                    if total >= BAR_LIMIT { fail issue(m.site, "E0138", "more than $BAR_LIMIT local bars") }
+                    let end = std.num.min(sec.end, start + width)
+                    scope.bars.push(Bar { start, end, number: scope.bars.len() + 1, section: i, num: m.num, den: m.den, site: m.site })
+                    start = end
+                    total += 1
+                }
+                harmonize(mut scope.harmony, item.harmony, scope.bars, i, sec.end)?
+            } else {
+                harmonize(mut scope.harmony, item.harmony, clock.bars.view_of()[sec.first..sec.first + sec.bars], i, sec.end)?
+            }
+            clock.locals.push(move scope)
+        }
+    }
+}
+
+/// `inferred` is the furthest written end tick, including any pickup. An
+/// initial pass with no explicit form uses four provisional main bars.
+pub fn build(files: [roll.Source], bindings: [Binding], inferred: u64) -> Clock needs { dsp.Math } fails { roll.Error } {
+    let input = parse(files, bindings, false)?
+    if input.meters.is_empty() { input.meters.push(MeterRule {}) }
+    if input.tempo.is_empty() { input.tempo.push(TempoRule {}) }
+    if !input.explicit {
+        input.sections.push(Section { name: "main", id: "main#1", bars: if inferred == 0 { 4 } else { 1 } })
+    }
+    let clock = Clock { num: input.meters[0].num, den: input.meters[0].den, pickup: input.pickup, pickup_site: input.pickup_site }
+    if !input.keys.is_empty() { clock.key = input.keys[0].key.clone() }
+    if clock.pickup != 0 {
+        for sec in input.sections {
+            if sec.name == "pickup" { fail issue(sec.site, "E0387", "`pickup` is reserved for bar 0 when the piece has a pickup") }
+        }
+        let up = Section { name: "pickup", id: "pickup#1", bars: 1, site: input.pickup_site }
+        let first = meter_for(input.meters, input.sections[0], 0)
+        let index = meter_for(input.meters, up, first)
+        if clock.pickup > meter_length(input.meters[index].num, input.meters[index].den) {
+            fail issue(input.pickup_site, "E0386", "pickup exceeds one bar of the opening meter")
+        }
+        add_section(mut clock, move up, input, index, 0)?
+    }
+    let sections = std.mem.take(mut input.sections)
+    for sec in move sections {
+        let initial = meter_for(input.meters, sec, 0)
+        add_section(mut clock, move sec, input, initial, if input.explicit { 0 } else { inferred })?
+    }
+    for rule in input.meters { validate(clock.sections, rule.target, rule.site)? }
+    for rule in input.tempo { validate(clock.sections, rule.target, rule.site)? }
+    for rule in input.keys { validate(clock.sections, rule.target, rule.key.site)? }
+    if input.explicit {
+        for line in input.harmony { validate(clock.sections, line.target, line.site)? }
+    }
+    local_scopes(mut clock, input.locals)?
+    tempos(mut clock, input.tempo)?
+    if input.tail is .Some(tail) {
+        clock.tail_site = tail.site
+        clock.tail_explicit = true
+        let value = if tail.value < 0.0 { 0.0 } else { tail.value }
+        clock.tail = match tail.unit {
+            "" | "s" => value,
+            "ms" => value * 0.001,
+            "beats" => value * roll.PPQ.to_f64() / roll.PPQ.to_f64() * 60.0 / bpm(clock, clock.end).max(1.0),
+            "ticks" => value / roll.PPQ.to_f64() * 60.0 / bpm(clock, clock.end).max(1.0),
+            _ => fail issue(tail.site, "E0381", "tail needs a duration in seconds or beats"),
+        }
+        if !clock.tail.is_finite() { fail issue(tail.site, "E0381", "tail must be finite") }
+    }
+    let extra = clock.tail * bpm(clock, clock.end) / 60.0 * roll.PPQ.to_f64()
+    clock.tail_end = clock.end + std.num.min(std.u64.MAX - clock.end, (extra + 0.5).to_u64())
+    clock
+}

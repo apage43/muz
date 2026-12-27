@@ -1,0 +1,203 @@
+namespace perform
+
+priv fn opted_out(n: roll.Note) -> bool {
+    for tag in n.tags {
+        let s = std.text.ascii_lower_str(tag)
+        if s == "independent" || s == "unison" || s == "allow_overlap" { return true }
+    }
+    false
+}
+
+priv fn same_meta(a: roll.Note, b: roll.Note) -> bool {
+    if a.articulation != b.articulation || a.lyric != b.lyric || a.style != b.style || a.prompt != b.prompt ||
+       a.control != b.control || a.take != b.take || a.seed != b.seed || a.has_take != b.has_take ||
+       a.has_seed != b.has_seed || a.singer != b.singer || a.vocal_depends != b.vocal_depends ||
+       a.bend.to_f32() != b.bend.to_f32() || (a.has_bend || a.bend != 0.0) != (b.has_bend || b.bend != 0.0) ||
+       a.ks != b.ks || a.cc.len() != b.cc.len() || a.express.len() != b.express.len() { return false }
+    for i in 0..a.cc.len() {
+        if a.cc[i].number != b.cc[i].number || a.cc[i].value.to_f32() != b.cc[i].value.to_f32() { return false }
+    }
+    for x in a.express {
+        if !b.express.any({ y => x.name == y.name && x.value == y.value && x.list == y.list }) { return false }
+    }
+    true
+}
+
+priv fn reconcile(mut out: Plan, pattern: roll.Pattern) {
+    let tied = Set.new<u64>()
+    for t in out.tones { if t.tie_from != 0 { tied.insert(t.tie_from) } }
+    let drop = Set.new<u64>()
+    let anchor = 0u64
+    let blank = roll.Note {}
+    for i in 0..out.tones.len() {
+        if out.tones[i].onset - out.tones[anchor].onset >= 0.000001 { anchor = i }
+        if drop.contains(i) { continue }
+        let k = i + 1
+        while k < out.tones.len() && out.tones[k].onset - out.tones[anchor].onset < 0.000001 {
+            let j = k
+            k += 1
+            if drop.contains(j) { continue }
+            let a = out.tones[i]
+            let b = out.tones[j]
+            if a.at != b.at || a.dur == b.dur || (a.pitch - b.pitch).abs() >= 0.000001 || (a.release - b.release).abs() <= 0.000001 { continue }
+            let short = if a.release < b.release { i } else { j }
+            let long = if short == i { j } else { i }
+            let x = pattern.notes[out.tones[short].index]
+            let y = pattern.notes[out.tones[long].index]
+            let generated_x = !out.tones[short].extra.is_empty()
+            let generated_y = !out.tones[long].extra.is_empty()
+            if (!generated_x && opted_out(x)) || (!generated_y && opted_out(y)) { continue }
+            let compatible = if generated_x && generated_y { true }
+                else if generated_x { same_meta(blank, y) }
+                else if generated_y { same_meta(x, blank) }
+                else { same_meta(x, y) }
+            if !tied.contains(out.tones[short].id) && out.tones[short].tie_from == 0 && compatible {
+                out.tones[long].velocity = out.tones[short].velocity.max(out.tones[long].velocity)
+                drop.insert(short)
+                if short == i { break }
+            } else {
+                out.warnings.push(roll.Error { site: x.written, related: [y.written], code: "W0371",
+                    message: "independent unison at ${a.onset} s with unequal releases may be cut short by a pitch-keyed device" })
+            }
+        }
+    }
+    if !drop.is_empty() {
+        let keep = Vec.with_capacity<Tone>(out.tones.len() - drop.len())
+        let k = 0u64
+        let tones = std.mem.take(mut out.tones)
+        for t in move tones {
+            if !drop.contains(k) { keep.push(move t) }
+            k += 1
+        }
+        out.tones = move keep
+    }
+}
+
+priv fn prefer(a: Tone, b: Tone, target: Tone) -> bool {
+    if (a.group == target.group) != (b.group == target.group) { return a.group != target.group }
+    let held = a.release > target.onset
+    if held != (b.release > target.onset) { return !held }
+    if held { a.onset < b.onset } else { a.release < b.release }
+}
+
+priv fn allocate(mut out: Plan) {
+    let cap = out.player.max_voices
+    let tail = out.player.release_tail
+    let slots = Vec.with_capacity<u64>(cap)
+    for i in 0..out.tones.len() {
+        let t = out.tones[i]
+        let voice = slots.len()
+        let glide = false
+        let candidate = 0u64
+        for j in 0..slots.len() {
+            let old = out.tones[slots[j]]
+            if old.id == t.tie_from {
+                voice = j
+                glide = true
+                break
+            }
+            if voice == slots.len() && old.group != t.group && tail >= 0.0 && old.release + tail <= t.onset { voice = j }
+            if prefer(old, out.tones[slots[candidate]], t) { candidate = j }
+        }
+        if voice == cap {
+            voice = candidate
+            let old = out.tones[slots[voice]]
+            let held = old.release > t.onset
+            out.stolen.push(Steal { voice, tone: old.id, by: t.id, at: t.onset, held })
+            if held {
+                out.warnings.push(roll.Error { site: old.written, related: [t.written], code: "W0359", message: "voice $voice holding pitch ${old.pitch} stolen at ${t.onset} s by ${t.pitch}" })
+            }
+        }
+        if glide {
+            let prior = slots[voice]
+            out.tones[prior].sustained = true
+        }
+        if voice == slots.len() { slots.push(i) } else { slots[voice] = i }
+        out.tones[i].voice = voice
+        out.tones[i].legato = glide
+    }
+}
+
+/// Text belongs to the principal note, but leading graces and continuation
+/// notes contribute to the sung interval. Performance jitter never reorders words.
+priv fn syllables(mut out: Plan, pattern: roll.Pattern) {
+    let sung = false
+    for n in pattern.notes { if !n.lyric.is_empty() { sung = true; break } }
+    if !sung { return }
+    let order = Vec.new<u64>()
+    for i in 0..out.tones.len() {
+        if out.tones[i].extra.is_empty() { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let x = out.tones[a]
+        let y = out.tones[b]
+        if x.at != y.at { x.at.cmp(y.at) } else { x.index.cmp(y.index) }
+    }
+    let start = 0u64
+    let previous_text = 0u64
+    for k in 0..order.len() {
+        let i = order[k]
+        let n = pattern.notes[out.tones[i].index]
+        if n.grace || n.tags.contains("grace") { continue }
+        let sibling = k > 0 && out.tones[order[k - 1]].group == out.tones[i].group
+        let word = n.lyric.trim()
+        let first = 0u64
+        while first < word.len() && word.byte(first) == '-' { first += 1 }
+        let extend = if word.is_empty() { sibling || out.tones[i].tie_from != 0 }
+                     else { word is "_" | "~" | "+" || first == word.len() }
+        if !extend && !out.syllables.is_empty() {
+            let last = out.syllables.len() - 1
+            if out.syllables[last].start < n.at {
+                out.syllables[last].end = std.num.min(out.syllables[last].end, n.at)
+            }
+            if first != 0 && !out.syllables[last].text.ends_with("-") {
+                out.syllables[last].text.push("-")
+                out.tones[previous_text].lyric.push("-")
+            }
+        }
+        if word.is_empty() && !extend { out.tones[i].lyric = ""; start = k + 1; continue }
+        if !extend {
+            previous_text = i
+            out.tones[i].lyric = word[first..].clone()
+            out.syllables.push(Syllable { text: out.tones[i].lyric.clone(), start: out.tones[order[start]].at,
+                text_at: n.at, end: n.at + n.dur, onset: out.tones[i].onset,
+                release: out.tones[i].release, tones: [], site: n.written })
+        } else { out.tones[i].lyric = "" }
+        if !out.syllables.is_empty() {
+            let last = out.syllables.len() - 1
+            for j in start..=k {
+                let t = out.tones[order[j]]
+                out.syllables[last].onset = out.syllables[last].onset.min(t.onset)
+                out.syllables[last].release = out.syllables[last].release.max(t.release)
+                out.syllables[last].end = std.num.max(out.syllables[last].end, t.at + t.dur)
+                out.syllables[last].tones.push(t.id)
+            }
+        }
+        start = k + 1
+    }
+}
+
+priv fn wind_plan(mut out: Plan, pattern: roll.Pattern, player: Player) fails { roll.Error } {
+    match player.profile {
+        "flute" | "oboe" | "clarinet" | "bass_clarinet" | "bassoon" => {},
+        _ => fail issue(roll.Site {}, "E0347", "unknown solo woodwind profile `${player.profile}`"),
+    }
+    let breath = 0u64
+    let previous: f64 = 0.0
+    for i in 0..out.tones.len() {
+        let t = out.tones[i]
+        if !t.legato { breath += 1 }
+        let pressure = t.velocity
+        if t.extra.is_empty() {
+            for arg in pattern.notes[t.index].express {
+                if expression_name(arg.name) == "pressure" { pressure = if arg.list.len() >= 2 { arg.list[1] } else { arg.value } }
+            }
+        }
+        let end = if i + 1 == out.tones.len() { t.release }
+            else if t.sustained { out.tones[i + 1].onset }
+            else { t.release.min(out.tones[i + 1].onset) }
+        out.winds.push(Wind { tone: t.id, profile: player.profile.clone(), breath, tongue: !t.legato,
+            pressure, pitch: t.pitch, previous_pitch: if t.legato { previous } else { t.pitch }, end })
+        previous = t.pitch
+    }
+}

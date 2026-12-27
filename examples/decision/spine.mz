@@ -1,0 +1,26 @@
+piece decision
+use "tape_warmth.mz" as mix
+meter 4/4
+tempo 120bpm
+form refrain:4 refrain:4
+tail 0s
+
+let winds = -12dB
+
+part reed_line in refrain : Poly {
+  score {
+    | d4:q f4:e a4:e e4:h | r:e g4:q f4:e c4:q e4:q
+    | a3:q d4:q g4:e a4:e f4:q | e4:h d4:q r:q |
+  }
+}
+
+part flute_line in refrain : Poly {
+  score {
+    | r:q c5:h a4:q | b4:q r:q g4:h
+    | f5:e e5:e c5:q r:q a4:q | g4:q c5:q a4:h |
+  }
+}
+
+bus air = [mix.tape_warmth(tone = 8kHz)] -> master
+track reed = reed_line -> synth.studio() -> air @ winds
+track flute = flute_line -> synth.studio() -> air @ winds

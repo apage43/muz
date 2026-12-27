@@ -1,0 +1,334 @@
+namespace conductor
+
+priv fn source(text: str) -> roll.Source fails { roll.Error } {
+    roll.Source { path: "probe.mz", text: text.clone(), decls: syntax.declarations(text, 0)? }
+}
+
+priv fn read_clock(text: str) -> Clock needs { dsp.Math } fails { roll.Error } {
+    let files: Vec<roll.Source> = [source(text)?]
+    build(files, [], 0)?
+}
+
+priv fn rejected(text: str) -> str needs { dsp.Math } {
+    try { let _ = read_clock(text)?; "accepted" } catch { e => e.code }
+}
+
+test "one piece ramp across repeated sections, inverse and tail" {
+    provide { dsp.Math } {
+        let c = read_clock("tempo ramp(60bpm -> 120bpm)\nform a:2 a:2\ntail 3beats\n")?
+        assert c.sections[1].id == "a#2"
+        assert c.sections[1].bpm == 90.0
+        assert (seconds(c, c.end) - 16.0 * 0.6931471805599453).abs() < 1e-9
+        assert (seconds(c, 8 * roll.PPQ) - 16.0 * 0.4054651081081644).abs() < 1e-9
+        assert c.tail == 1.5
+        assert c.tail_end == 19 * roll.PPQ
+        for i in 0u64..=38 {
+            let t = (i * roll.PPQ) / 2
+            assert tick(c, seconds(c, t)) == t
+        }
+        assert frame(c, c.sections[0].end, 48000) == 311397
+        assert frame(c, c.end, 48000) == 532338
+    }
+}
+
+test "a rounded beat frame belongs to that beat, including section boundaries" {
+    provide { dsp.Math } {
+        let c = read_clock("meter 4/4\ntempo 137bpm\nform intro:4 verse:2\n")?
+        for i in 1u64..24 {
+            let at = i * roll.PPQ
+            let f = frame(c, at, 48000)
+            assert frame_tick(c, f, 48000) == at
+            assert frame_tick(c, f - 1, 48000) < at
+            assert frame_tick(c, f + 1, 48000) > at
+        }
+        assert bar(c, "", frame_tick(c, frame(c, c.sections[1].start, 48000), 48000)).number == 5
+    }
+}
+
+test "local chopped bars, change of meter, and repeated harmony share the pickup clock" {
+    provide { dsp.Math } {
+        let text = r#"pickup 1beats
+meter 4/4, b [bar 3]: 3/4, b#2 @ 8beats: 5/4
+tempo 100bpm, a: 120bpm, b: ramp(120bpm -> 90bpm)
+form a:2 b:4 b:4
+harmony b = | C | F | G7 | C Am |
+part poly in a : Poly {
+  meter 5/8
+  harmony | NC | F | * 2
+  score { | c4:q | }
+}
+"#
+        let c = read_clock(text)?
+        assert c.sections[0].id == "pickup#1"
+        assert c.bars[0].number == 0
+        assert c.bars[1].start == roll.PPQ
+        assert seconds(c, roll.PPQ) == 0.5
+        assert c.sections[2].start == 9 * roll.PPQ
+        assert c.sections[2].end == 23 * roll.PPQ
+        assert c.end == 41 * roll.PPQ
+        assert c.harmony[3].start == 20 * roll.PPQ
+        assert c.harmony[4].start == 43 * roll.PPQ / 2
+        assert c.harmony[4].end == 23 * roll.PPQ
+        let at = 35 * roll.PPQ / 4
+        assert bar(c, "poly", at).start == 17 * roll.PPQ / 2
+        assert bar(c, "poly", at).end == 9 * roll.PPQ
+        assert bar(c, "", at).start == 5 * roll.PPQ
+        assert c.locals[0].harmony[3].root == 5
+        let actual = tick(c, frame(c, at, 48000).to_f64() / 48000.0)
+        assert actual == at
+        assert bar(c, "poly", actual).number == 4
+    }
+}
+
+test "compound chord grammar keeps interval classes and slash bass distinct" {
+    provide { dsp.Math } {
+        let c = read_clock("form a:4\nharmony a = | G7(b9, #11)/E | C(6/9) | Cm(maj7) C7sus2 | Em(add9) % |\n")?
+        assert c.harmony[0].bass == 4
+        let altered: Vec<i64> = [0, 4, 7, 10, 13, 18]
+        let sixth: Vec<i64> = [0, 4, 7, 9, 14]
+        let minor: Vec<i64> = [0, 3, 7, 11]
+        let sus: Vec<i64> = [0, 2, 7, 10]
+        assert c.harmony[0].intervals == altered
+        assert c.harmony[1].intervals == sixth
+        assert c.harmony[2].intervals == minor
+        assert c.harmony[3].intervals == sus
+        assert c.harmony[5].symbol == "Em(add9)"
+        assert c.harmony[5].site.start > c.harmony[4].site.start
+        assert rejected("form a:1\nharmony a = | Cm() |\n") == "E0106"
+    }
+}
+
+test "degree fallback follows section keys and local silence masks the section" {
+    provide { dsp.Math } {
+        let c = read_clock(r#"key C major, b: E minor
+form a:1 b:1 c:1 d:1
+harmony a = | Em |
+harmony b = | Em |
+harmony c = | C |
+harmony d = | Cdim7 |
+part alt in a { harmony | NC % G7 - |
+ score { | c4:w | } }
+"#)?
+        let src = roll.Site { file: 1, start: 8, end: 10 }
+        assert degree(c, "", 0, 2, 0, 4, src)? == 65
+        assert degree(c, "", 4 * roll.PPQ, 2, 0, 4, src)? == 66
+        assert degree(c, "", 8 * roll.PPQ, 7, 0, 4, src)? == 71
+        assert degree(c, "", 8 * roll.PPQ, 0, 0, 4, src)? == 59
+        assert degree(c, "", 12 * roll.PPQ, 5, 0, 4, src)? == 66
+        assert degree(c, "", 12 * roll.PPQ, 7, 0, 4, src)? == 69
+        assert degree(c, "alt", 2 * roll.PPQ, 3, -1, 4, src)? == 70
+        let result = try degree(c, "alt", roll.PPQ, 3, 0, 4, src)
+        assert result is .Err(e) && e.code == "E0383" && e.site == src && e.related[0] == c.locals[0].harmony[0].site
+        let silent = read_clock("form a:4\nharmony a = | Am | NC | % | F |\n")?
+        assert silent.harmony[0].end == 4 * roll.PPQ
+        assert silent.harmony[1].end == 12 * roll.PPQ
+        let repeated = try degree(silent, "lead", 8 * roll.PPQ, 1, 0, 4, src)
+        assert repeated is .Err(e) && e.code == "E0383" && e.message.contains("bar 3")
+        assert pitch("b#4", src)? == 72
+        assert pitch("cb4", src)? == 59
+        assert pitch("c##4", src)? == 62
+        assert pitch("dbb4", src)? == 60
+        assert (try pitch("cb-1", src)).is_err()
+    }
+}
+
+test "expression sites preserve bytes, curve origins and interpolation multiplicity" {
+    provide { dsp.Math } {
+        let text = r#"// élan
+form a:1 b:2
+tempo base, b: curve([[0beats, 60bpm], [8beats, 120bpm]])
+tail if ring { 3s } else { 0s }
+harmony b = | #{ chords(1, 2) } | % |
+"#
+        let files: Vec<roll.Source> = [source(text)?]
+        let req = expressions(files)?
+        assert req.len() == 4
+        assert text[req[0].site.start..req[0].site.end] == "base"
+        assert text[req[2].site.start..req[2].site.end] == "if ring { 3s } else { 0s }"
+        assert text[req[3].site.start..req[3].site.end] == "chords(1, 2)"
+        let bindings: Vec<Binding> = [
+            Binding { site: req[0].site, unit: "bpm", value: 120.0 },
+            Binding { site: req[1].site, unit: "curve", points: [Point { at: 0, bpm: 60.0 }, Point { at: 8 * roll.PPQ, bpm: 120.0 }] },
+            Binding { site: req[2].site, unit: "s", value: 3.0 },
+            Binding { site: req[3].site, unit: "harmony", symbols: ["Am7", "G/B"] },
+        ]
+        let c = build(files, bindings, 0)?
+        assert (seconds(c, c.end) - 2.0 - 8.0 * 0.6931471805599453).abs() < 1e-9
+        assert c.harmony[1].start == 6 * roll.PPQ
+        assert c.harmony[2].bass == 11
+        assert c.tail == 3.0
+        bindings[1].interp = "step"
+        let step = build(files, bindings, 0)?
+        assert seconds(step, step.end) == 10.0
+        assert bpm(step, step.end - 1) == 60.0
+        assert bpm(step, step.end) == 120.0
+        assert step.tail_end == step.end + 6 * roll.PPQ
+        assert seconds(step, step.tail_end) == 13.0
+        bindings[3].symbols[0] = "Zzz9"
+        let result = try build(files, bindings, 0)
+        assert result is .Err(e) && e.code == "E0382" && e.site == req[3].site
+    }
+}
+
+test "off-grid meter edits, duplicate entries and missing occurrences report stable reasons" {
+    provide { dsp.Math } {
+        assert rejected("meter 4/4, a @ 6beats: 3/4\nform a:4\n") == "E0385"
+        assert rejected("meter 4/4, a [bar 5]: 3/4\nform a:4\n") == "E0385"
+        assert rejected("tempo 120bpm, a: 80bpm, a: 85bpm\nform a:2\n") == "E0384"
+        assert rejected("form a:1\nkey C major, a#2: G major\n") == "E0361"
+        assert rejected("form a:1\nkey C major, b: G major\n") == "E0360"
+        assert rejected("pickup 5beats\nform a:1\n") == "E0386"
+        assert rejected("pickup 0beats\nform a:1\n") == "E0386"
+        assert rejected("pickup 1beats\nform pickup:1\n") == "E0387"
+    }
+}
+
+test "inferred form rounds up against the supplied meter, skipping imported clocks" {
+    provide { dsp.Math } {
+        let ignored = source("tempo 80bpm\nform other:10\n")?
+        ignored.clock = false
+        let files: Vec<roll.Source> = [source("meter 5/8\npickup 1beats\ntempo 90bpm\n")?, move ignored]
+        let c = build(files, [], 6 * roll.PPQ + 1)?
+        assert c.sections[1].bars == 3
+        assert c.end == 17 * roll.PPQ / 2
+        assert bpm(c, 0) == 90.0
+    }
+}
+
+test "multiple nonlinear tempo laws preserve their integrated shape" {
+    provide { dsp.Math } {
+        let laws: [str; 6] = ["linear", "ease_in", "ease_out", "exp", "log", "ease_in_out"]
+        let times = Vec.new<f64>()
+        for law in laws {
+            let c = read_clock("tempo ramp(120bpm -> 60bpm, $law)\nform a:2\n")?
+            let mid = 4 * roll.PPQ
+            times.push(seconds(c, mid))
+            assert tick(c, seconds(c, mid + 1)) == mid + 1
+            assert bpm(c, c.end) == 60.0
+        }
+        assert times[1] < times[0] && times[0] < times[2]
+        assert times[3] > times[0] && times[4] > times[0]
+        assert (times[5] - times[0]).abs() < 0.15
+    }
+}
+
+test "partial tempo ramps use the instantaneous endpoint for score seconds" {
+    provide { dsp.Math } {
+        let c = read_clock("tempo ramp(90bpm -> 138bpm)\nform a:3\n")?
+        let at = 5 * roll.PPQ
+        let expected = 3.0100604319322688
+        assert seconds(c, at) == expected
+        assert tick(c, expected) == at
+        let end = 6.4116602224040946
+        assert seconds(c, c.end + roll.PPQ) == end + 60.0 / 138.0
+    }
+}
+
+test "fermata holds share the maximum across parts and release at half-open boundaries" {
+    provide { dsp.Math } {
+        let c = read_clock("form a:1\n")?
+        let notes: Vec<roll.Note> = [
+            roll.Note { at: roll.PPQ, dur: 2 * roll.PPQ, articulation: "accent+fermata" },
+            roll.Note { dur: 2 * roll.PPQ, articulation: "fermata(3)+tenuto", gate: 0.1 },
+            roll.Note { dur: roll.PPQ, articulation: "fermata" },
+        ]
+        holds(mut c, notes)?
+        assert c.sections[0].bpm == 40.0
+        assert seconds(c, roll.PPQ) == 1.5
+        assert seconds(c, 2 * roll.PPQ) == 3.0
+        assert seconds(c, 3 * roll.PPQ) == 4.0
+        assert seconds(c, c.end) == 4.5
+        assert bpm(c, 2 * roll.PPQ) == 60.0
+        assert bpm(c, 3 * roll.PPQ) == 120.0
+        assert tick(c, frame(c, 2 * roll.PPQ, 48000).to_f64() / 48000.0) == 2 * roll.PPQ
+    }
+}
+
+test "fermata ends incoming ramps one tick before each tempo step and restores the tail" {
+    provide { dsp.Math } {
+        let c = read_clock("form a:1\ntempo ramp(60bpm -> 120bpm)\n")?
+        let mid = 2 * roll.PPQ
+        let notes: Vec<roll.Note> = [roll.Note { at: mid, dur: mid, articulation: "fermata" }]
+        holds(mut c, notes)?
+        assert bpm(c, mid - 1) == 90.0 && bpm(c, mid) == 45.0
+        assert bpm(c, c.end - 1) == 60.0
+        let beats = (mid - 1).to_f64() / roll.PPQ.to_f64()
+        let step = 1.0 / roll.PPQ.to_f64() * 60.0
+        let middle = beats * 60.0 * 0.40546510810816438 / 30.0 + step / 90.0
+        let finish = middle + beats * 60.0 * 0.28768207245178085 / 15.0 + step / 60.0
+        assert seconds(c, mid) == middle && seconds(c, c.end) == finish
+        assert bpm(c, c.end) == 120.0
+        assert tick(c, seconds(c, c.end) + 4.5) == c.end + 9 * roll.PPQ
+        assert tick(c, seconds(c, mid + 120)) == mid + 120
+        let invalid: Vec<roll.Note> = [roll.Note { articulation: "fermata(0.5)" }]
+        let result = try holds(mut c, invalid)
+        assert result is .Err(e) && e.code == "E0376"
+    }
+}
+
+test "specific occurrences replace general conductor data without leaking to the reprise" {
+    provide { dsp.Math } {
+        let c = read_clock(r#"meter 4/4, A#2: 7/8, A: 3/4
+tempo 120bpm, A#2: 90bpm, A: 60bpm
+key F# DORIAN, A#2: Ab lydian
+form A:1 A:1 A:1
+harmony A#2 { | D/F# | }
+harmony A = | Em |
+"#)?
+        assert c.sections[0].start == 0
+        assert c.sections[1].start == 3 * roll.PPQ
+        assert c.sections[2].start == 13 * roll.PPQ / 2
+        assert c.sections[2].key.mode == "dorian"
+        assert c.sections[1].key.root == 8
+        assert c.sections[1].bpm == 90.0
+        assert c.sections[2].bpm == 60.0
+        assert c.harmony[1].bass == 6
+        assert c.harmony[2].root == 4
+    }
+}
+
+test "duplicate clock declarations identify both source files and inactive clocks are ignored" {
+    provide { dsp.Math } {
+        let one = source("tempo 120bpm\n")?
+        let two = source("tempo 90bpm\n")?
+        let files: Vec<roll.Source> = [move one, move two]
+        let result = try build(files, [], 0)
+        assert result is .Err(e) && e.code == "E0384" && e.site.file == 1 && e.related[0].file == 0
+        files[0].active = false
+        let c = build(files, [], 0)?
+        assert c.tempo[0].site.file == 1
+        assert bpm(c, 0) == 90.0
+    }
+}
+
+test "a transport frame in a ramp selects the same global and polymetric bars" {
+    provide { dsp.Math } {
+        let c = read_clock(r#"piece transport
+pickup 0.5beats
+meter 4/4, a#1 [bar 2]: 3/8
+tempo ramp(160bpm -> 97bpm)
+tail 0.25s
+form a:2 a:1
+part poly in a#1 : Poly {
+  meter 5/8
+  score { | c4:q. e4:q | }
+}
+"#)?
+        let at = 13 * roll.PPQ / 4
+        let sample = frame(c, at, 48000)
+        let position = tick(c, sample.to_f64() / 48000.0)
+        assert frame(c, position, 48000) == sample
+        let local_bar = bar(c, "poly", position)
+        let global_bar = bar(c, "", position)
+        assert local_bar.start == 3 * roll.PPQ
+        assert local_bar.end == 11 * roll.PPQ / 2
+        assert global_bar.start == roll.PPQ / 2
+        assert global_bar.end == 9 * roll.PPQ / 2
+        let last = bar(c, "poly", local_bar.end)
+        assert last.start == local_bar.end && last.end == 6 * roll.PPQ
+        assert frame(c, last.end, 48000) == frame(c, c.sections[2].start, 48000)
+        assert bar(c, "poly", last.end).num == 4
+        assert c.end == 10 * roll.PPQ
+        assert c.tail_end == c.end + 388000
+    }
+}

@@ -1,0 +1,172 @@
+namespace notate
+
+priv fn bar_index(starts: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let m = lo + (hi - lo) / 2
+        if starts[m] <= at { lo = m } else { hi = m }
+    }
+    lo
+}
+
+priv fn moved(at: u64, old: Vec<u64>, placed: Vec<u64>, old_span: u64, span: u64) -> u64 {
+    if at == std.u64.MAX { return at }
+    if at >= old_span { return span + (at - old_span) }
+    let k = bar_index(old, at)
+    placed[k] + (at - old[k])
+}
+
+priv fn misaligned(mut warnings: Vec<roll.Error>, site: roll.Site, bar: u64, clock: conductor.Clock) {
+    warn(mut warnings, site, "W0317", "pattern no longer follows its written ${clock.num}/${clock.den} bars at bar ${bar + 1}; retaining its beat timing")
+}
+
+/// Retain written durations and move each event with the bar where it starts.
+/// Drum hits instead retain a rational cell within their destination bar.
+pub fn relayout(mut pat: roll.Pattern, site: roll.Site, clock: conductor.Clock, part: str, start: u64, mut warnings: Vec<roll.Error>) {
+    if pat.bars.is_empty() { return }
+    if pat.music.len() != pat.bars.len() || pat.bars[0] != 0 { misaligned(mut warnings, site, 0, clock); return }
+    let placed = Vec.with_capacity<u64>(pat.bars.len())
+    let lengths = Vec.with_capacity<u64>(pat.bars.len())
+    let span: u64 = 0
+    let changed = false
+    let default_ticks = conductor.meter_length(clock.num, clock.den)
+    for k in 0..pat.bars.len() {
+        if (k > 0 && pat.bars[k] <= pat.bars[k - 1]) || (!pat.detached && pat.bars[k] >= pat.span) { misaligned(mut warnings, site, k, clock); return }
+        let bar = grid_bar(clock, part, start + span)
+        let width = bar.end - bar.start
+        let length = pat.music[k]
+        if pat.bars[k] != span || (pat.drums && length != width) {
+            if pat.detached { misaligned(mut warnings, site, k, clock); return }
+            changed = true
+        }
+        if !pat.detached && !pat.drums && length > width + 64 && length <= default_ticks + 64 {
+            let beats = number_text(length.to_f64() / roll.PPQ.to_f64())
+            warn(mut warnings, site, "W0301", "part `$part`: pattern bar ${k + 1} lasts $beats quarter-note beats, longer than its ${bar.num}/${bar.den} bar")
+        }
+        placed.push(span)
+        lengths.push(width)
+        span += if pat.drums { width } else { std.num.max(width, length) }
+    }
+    if pat.detached || (!changed && span == pat.span) { return }
+    if pat.drums {
+        for n in pat.notes {
+            let key = if n.flam && n.grace { n.at + n.dur } else { n.at }
+            let k = bar_index(pat.bars, key)
+            if n.steps == 0 || n.step >= n.steps || n.steps > lengths[k] { misaligned(mut warnings, site, k, clock); return }
+            if !n.grace && !n.tags.is_empty() {
+                let meter = grid_bar(clock, part, start + placed[k])
+                if !fits(n.steps, meter.num) {
+                    warn(mut warnings, site, "W0314", "${n.tags[0]}: ${n.steps} steps do not divide a ${meter.num}/${meter.den} bar evenly")
+                }
+            }
+        }
+    }
+    for n in mut pat.notes {
+        if pat.drums {
+            let key = if n.flam && n.grace { n.at + n.dur } else { n.at }
+            let k = bar_index(pat.bars, key)
+            // An independent block's initial flam steals room after zero.
+            // A repeated bar inside the same block instead anticipates its hit.
+            if n.flam && n.step == 0 && (n.at > pat.bars[k] || (n.grace && n.at == pat.bars[k])) {
+                set_step(mut n, 0, lengths[k])
+                n.at += placed[k]
+            } else { set_step(mut n, placed[k], lengths[k]) }
+        } else { n.at = moved(n.at, pat.bars, placed, pat.span, span) }
+    }
+    for c in mut pat.controls { c.at = moved(c.at, pat.bars, placed, pat.span, span) }
+    for l in mut pat.lanes {
+        for p in mut l.points { p.at = moved(p.at, pat.bars, placed, pat.span, span) }
+    }
+    for m in mut pat.modifiers {
+        m.start = moved(m.start, pat.bars, placed, pat.span, span)
+        m.end = moved(m.end, pat.bars, placed, pat.span, span)
+    }
+    if pat.drums { pat.music = move lengths; order_notes(mut pat.notes) }
+    pat.span = span
+    pat.bars = move placed
+}
+
+priv fn voicing_pitch(s: Sheet, mut i: u64) -> f64 fails { roll.Error } {
+    let token = word(s, i)
+    let site = spot(s, i)
+    i += 1
+    if !token.is_empty() && std.text.is_ascii_alpha(token.byte(0)) { return conductor.pitch(token, site)?.to_f64() }
+    let n = std.num.parse_f64(token) ?? -1.0
+    if !n.is_finite() || n < 0.0 || n > 127.0 { fail issue(site, "E0109", "expected a voicing pitch in 0..127") }
+    n
+}
+
+/// Local `voicing` is a default. A policy already applied by a pattern
+/// expression takes precedence over it.
+pub fn voicing(mut pat: roll.Pattern, text: str, site: roll.Site) fails { roll.Error } {
+    let s = sheet(text, site)?
+    let i: u64 = if word(s, 0) == "voicing" { 1 } else { 0 }
+    let mode = word(s, i)
+    let closest = mode is "closest" | "voice_lead" | "voicelead"
+    if !closest && !(mode is "window" | "range" | "fold") { fail issue(site, "E0109", "expected voicing window or closest") }
+    i += 1
+    expect(s, mut i, "(")?
+    let first = voicing_pitch(s, mut i)?
+    let low = if closest { -1.0 } else { first }
+    let high = -1.0
+    if !closest { expect(s, mut i, ",")?; high = voicing_pitch(s, mut i)? }
+    else if word(s, i) == "," {
+        i += 1
+        low = voicing_pitch(s, mut i)?
+        if word(s, i) == "," || word(s, i) == ".." { i += 1; high = voicing_pitch(s, mut i)? }
+    }
+    expect(s, mut i, ")")?
+    if i != s.sites.len() { fail issue(spot(s, i), "E0109", "unexpected voicing argument") }
+    if high >= 0.0 && high < low { let swap = low; low = high; high = swap }
+    for n in mut pat.notes {
+        if !n.is_degree || !n.voicing.is_empty() { continue }
+        n.voicing = if closest { "closest" } else { "window" }
+        n.center = first
+        n.low = low
+        n.high = high
+    }
+}
+
+priv fn fold(midi: f64, target: f64, low: f64, high: f64) -> f64 {
+    let k = ((target - midi) / 12.0).round()
+    let min = ((low - midi) / 12.0).ceil()
+    let max = ((high - midi) / 12.0).floor()
+    if low >= 0.0 && high >= 0.0 && min > max { k = (((low + high) * 0.5 - midi) / 12.0).round() }
+    else {
+        if low >= 0.0 { k = std.num.max(k, min) }
+        if high >= 0.0 { k = std.num.min(k, max) }
+    }
+    midi + 12.0 * k
+}
+
+/// Resolve at each note's onset, not at the declaration's first chord. Retain
+/// transposition made while the degree was read in the key before placement.
+pub fn resolve(mut pat: roll.Pattern, clock: conductor.Clock, part: str, start: u64) fails { roll.Error } {
+    let sorted = true
+    for i in 1..pat.notes.len() { if pat.notes[i - 1].at > pat.notes[i].at { sorted = false; break } }
+    if !sorted { order_notes(mut pat.notes) }
+    let onset: u64 = 0
+    let sum = 0.0
+    let count: u64 = 0
+    let previous: Option<f64> = .None
+    for n in mut pat.notes {
+        if !n.is_degree { continue }
+        if n.at != onset {
+            if count > 0 { previous = .Some(sum / count.to_f64()) }
+            sum = 0.0
+            count = 0
+            onset = n.at
+        }
+        let p = conductor.degree(clock, part, start + n.at, n.degree, n.accidental, n.degree_octave, n.pitch_site)?
+        let raw = p.to_f64() + n.pitch.to_f64() - n.key_pitch.to_f64()
+        let result = if n.voicing == "closest" {
+            let pitch = fold(raw, previous ?? n.center, n.low, n.high)
+            sum += pitch
+            count += 1
+            pitch
+        } else if n.voicing == "window" { fold(raw, raw, n.low, n.high) } else { raw }
+        n.pitch = result.to_i32()
+        n.is_degree = false
+    }
+}

@@ -1,0 +1,138 @@
+namespace session
+
+// A declaration names the written target, not necessarily its output route.
+// Validate the whole list before opening files, even for out-of-scope rules.
+priv fn check_references(mut capture: gate.Acoustics, checks: gate.Report, specs: [str])
+        needs { std.sys.Fs, waves.Codec } fails { Error } {
+    if specs.is_empty() { return }
+    let paths = Map.new<str, str>()
+    for spec in specs {
+        let pair = try { spec.split_once("=")? } catch { _ => fail Error { code: 2, message: "--reference expects TARGET=WAV" } }
+        let target = pair.before.trim()
+        if target.is_empty() || pair.after.trim().is_empty() { fail Error { code: 2, message: "--reference expects TARGET=WAV" } }
+        if paths.contains(target) { fail Error { code: 2, message: "repeated --reference for '$target'" } }
+        if checks.rules.find_index({ r => r.name == "stem_null" && r.target == target }).is_none() {
+            fail Error { code: 2, message: "--reference $target=...: no stem_null rule is declared on '$target'" }
+        }
+        paths.insert(target.clone(), pair.after.clone())
+    }
+    for i in 0..capture.references.len() {
+        let target = capture.references[i].clone()
+        let .Some(path) = paths.remove(target) else { continue }
+        try {
+            let clip = waves.read(path)?
+            gate.reference(mut capture, target, move clip)?
+        } catch {
+            e => fail Error { message: "--reference $target: ${e.code} · ${e.message}", detail: std.json.encode(e) }
+        }
+    }
+}
+
+priv fn measure(p: Project, move opts: sound.Options, mut capture: gate.Acoustics)
+        needs { patch.Jit, host.Worker } fails { roll.Error } {
+    opts.outputs = capture.signals.clone()
+    let engine: sound.Engine = sound.begin(p.music, p.rig, move opts, [])?
+    defer sound.close(mut engine)
+    while !engine.done {
+        // Exact preroll advances the graph, not the meters or null references.
+        if sound.step(p.music, p.rig, mut engine, [])? == 0 { continue }
+        for i in 0..engine.signals.len() { gate.block(mut capture, i, engine.signals[i].pcm) }
+    }
+}
+
+// Baselines fingerprint all compiled inputs, including imported modules and
+// staged source buffers. Use byte length prefixes to disambiguate boundaries.
+priv fn baseline_source(files: [roll.Source]) -> str {
+    let order = Vec.with_capacity<u64>(files.len())
+    for i in 0..files.len() { order.push(i) }
+    order.sort_by { i, j => std.text.cmp(files[i].path, files[j].path) }
+    let sha = std.crypto.Sha256.new()
+    let length = Vec.zeroed_u8(8)
+    for i in order {
+        length.put_u64_le(0, files[i].path.len())
+        sha.update(length)
+        sha.update(files[i].path)
+        length.put_u64_le(0, files[i].text.len())
+        sha.update(length)
+        sha.update(files[i].text)
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn checking_executable() -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    try {
+        let path = std.sys.Process.self_path()?
+        let exe = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer exe.close()?
+        std.enc.hex_32(std.crypto.sha256(exe.view_of()))
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read the checking executable for --save-baseline" },
+        std.os.Errno { .. } => fail Error { message: "cannot release the checking executable mapping" },
+    }
+}
+
+priv fn save_baseline(path: str, data: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let parent = std.path.parent(path) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        // Publish the completed file without replacing archived measurements.
+        let file = std.sys.AtomicFile.create(path, 420u32)?
+        defer std.sys.AtomicFile.abort(move file)
+        file.write_all(data)?
+        std.sys.Fs.link_os(file.temp_path(), std.path.OsPath.from_str(path))?
+    } catch { e => fail io_error(e) }
+}
+
+priv fn check_baselines(req: Request, piece: str, files: [roll.Source], mut checks: gate.Report)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    if !req.baseline.is_empty() {
+        let saved = try { std.sys.Fs.read_text(req.baseline)? } catch {
+            std.Malformed { at } => fail Error { code: 1, message: "${req.baseline}: invalid UTF-8 at byte $at" },
+            e => fail io_error(e),
+        }
+        let note = try { gate.compare(mut checks, piece, saved)? } catch {
+            e => fail Error { code: 1, message: "${req.baseline}: ${e.message}" }
+        }
+        if !note.is_empty() { std.sys.Stdio.eprintln(note) }
+    }
+    if !req.save_baseline.is_empty() {
+        let source = baseline_source(files)
+        let saved = gate.baseline(checks, piece, source, checking_executable()?)
+        save_baseline(req.save_baseline, saved)?
+    }
+}
+
+priv fn check_reply(checks: gate.Report, exit: u8) -> Reply {
+    Reply { text: gate.human(checks), json: gate.json(checks), exit: if checks.failed && exit == 0 { 1 } else { exit } }
+}
+
+priv fn acoustics(p: Project, req: Request, _base: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, waves.Codec, host.Worker } fails { Error } {
+    if req.preview { fail Error { code: 2, message: "check requires exact audio; --preview is for audition only" } }
+    if !req.audio && req.section.is_empty() && req.references.is_empty() && req.baseline.is_empty() && req.save_baseline.is_empty() {
+        return check_reply(p.checks, 0)
+    }
+    let opts = options(p, req)?
+    let section = scope_name(p, req)?
+    let capture = gate.acoustics(p.checks, p.music.routing, opts.rate, opts.first, section)
+    check_references(mut capture, p.checks, req.references)?
+    let checks = p.checks.clone()
+    try {
+        measure(p, move opts, mut capture)?
+        gate.finish(mut capture, mut checks, p.music.env.sources)
+    } catch {
+        e => {
+            if e.code != "E0399" { fail Error { message: "${e.code} · ${e.message}", path: e.path.clone(), detail: std.json.encode(e) } }
+            std.sys.Stdio.eprintln("error[${e.code}]: ${e.message}")
+            gate.non_finite(mut checks, e.path, section)
+        }
+    }
+    // Keep the actual readings on stdout, including when comparison fails.
+    try { check_baselines(req, p.music.piece, p.music.env.sources, mut checks)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return check_reply(checks, e.code)
+        }
+    }
+    check_reply(checks, 0)
+}

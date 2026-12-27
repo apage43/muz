@@ -1,0 +1,248 @@
+namespace desk
+
+priv struct ReadTrace {
+    stops: Vec<ReadStop> = []
+    tones: Vec<u64> = []
+    sounding: Vec<u64> = []
+    event: u64 = std.u64.MAX
+    frame: u64 = 0
+    tone: u64 = 0
+    selected: u64 = 0
+    tick: u64 = 0
+    track: roll.Site = roll.Site {}
+    bus: roll.Site = roll.Site {}
+}
+
+// A meter freezes an instant, rather than the next attack. A sustained note
+// may have started many events earlier, including in a previous section.
+priv fn read_tones(events: [session.Hit], frame: u64) -> Vec<u64> {
+    let active: Vec<u64> = []
+    let range = tl_window(events, Camera { left: frame, span: 1 })
+    for i in range.start..range.end {
+        if events[i].start <= frame && frame < events[i].end { active.push(i) }
+    }
+    active
+}
+
+priv fn read_trace(s: Studio) -> ReadTrace needs { dsp.Math } {
+    let live = s.live
+    let files = live.files
+    let reader = s.reader
+    let trace = ReadTrace {}
+    if read_valid(files, reader.bus) {
+        trace.bus = reader.bus
+        read_link(mut trace.stops, files, "Bus", reader.bus)
+        return trace
+    }
+    if live.selected >= live.tracks.len() { return trace }
+    let lane = live.tracks[live.selected]
+    let events = lane.events
+    trace.track = if read_valid(files, lane.site) { lane.site } else { read_decl(files, "track", lane.name, roll.Site {}) }
+    trace.bus = if read_valid(files, lane.bus) { lane.bus } else { read_decl(files, "bus", lane.output, roll.Site {}) }
+    let following = reader.follow && live.playing
+    let exact = !following && reader.meter.is_none() && s.event < events.len()
+    trace.frame = if following { live.frame } else if reader.meter is .Some(frame) { frame }
+        else if exact { events[s.event].start } else { live.frame }
+    let inspect = exact || following || reader.meter.is_some()
+    if inspect {
+        trace.tones = read_tones(events, trace.frame)
+        if exact { trace.event = s.event }
+        else if !trace.tones.is_empty() { trace.event = trace.tones[0] }
+        for i in 0..trace.tones.len() {
+            if trace.tones[i] == s.event { trace.event = s.event; trace.tone = i; break }
+        }
+    }
+    if live.playing && (!inspect || trace.frame != live.frame) { trace.sounding = read_tones(events, live.frame) }
+    let placement = roll.Site {}
+    if trace.event < events.len() {
+        let hit = events[trace.event]
+        trace.tick = hit.at
+        placement = hit.placement
+        read_link(mut trace.stops, files, "Written", hit.written)
+        read_link(mut trace.stops, files, "Pitch argument", hit.pitch_site)
+        read_link(mut trace.stops, files, "Caller", hit.call)
+        if trace.event < lane.modifiers.len() {
+            for site in lane.modifiers[trace.event] { read_link(mut trace.stops, files, "Modifier", site) }
+        }
+        read_link(mut trace.stops, files, "Placement", placement)
+    } else {
+        trace.tick = conductor.frame_tick(live.clock, trace.frame, 48000)
+        read_link(mut trace.stops, files, "Track", trace.track)
+    }
+    let part = read_decl(files, "part", lane.part, placement)
+    read_link(mut trace.stops, files, "Part", part)
+    if trace.event < events.len() { read_link(mut trace.stops, files, "Track", trace.track) }
+    read_link(mut trace.stops, files, "Device", lane.device)
+    read_link(mut trace.stops, files, "Bus", trace.bus)
+    let bar = conductor.bar(live.clock, lane.part, trace.tick)
+    read_link(mut trace.stops, files, "Meter", bar.site)
+    if bar.section < live.clock.sections.len() { read_link(mut trace.stops, files, "Section", live.clock.sections[bar.section].site) }
+    if conductor.chord_at(live.clock, lane.part, trace.tick) is .Some(chord) { read_link(mut trace.stops, files, "Harmony", chord.site) }
+    if reader.origin < trace.stops.len() { trace.selected = reader.origin }
+    trace
+}
+
+priv fn read_document(s: Studio, trace: ReadTrace) -> ReadDoc from { s } {
+    let live = s.live
+    let tab = s.reader.tab
+    if s.link is .Some(link) && read_valid(live.files, link.site) {
+        let file = live.files[link.site.file]
+        return ReadDoc { tab, path: file.path, text: file.text, site: link.site, number: 1, count: 1 }
+    }
+    if tab == .Evidence || (tab == .Trace && trace.stops.is_empty() && !live.playable) {
+        return ReadDoc { tab: .Evidence, path: live.evidence_path, text: live.evidence_text }
+    }
+    if tab == .Diff { return ReadDoc { tab, path: "Pending changes · saved to staged", text: live.diff } }
+    if tab == .Trace {
+        if !trace.stops.is_empty() {
+            let site = trace.stops[trace.selected].site
+            let file = live.files[site.file]
+            return ReadDoc { tab, path: file.path, text: file.text, site, number: 1, count: 1 }
+        }
+        if !live.files.is_empty() { return read_file(live.files, .Piece, 0) }
+        return ReadDoc { tab, path: "No source selected", text: "" }
+    }
+    let doc = read_file(live.files, tab, s.reader.file)
+    if s.reader.device is .Some(i) && i < live.devices.len() {
+        if read_device_site(live.devices[i], doc.site.file) is .Some(site) { doc.site = site }
+    }
+    doc
+}
+
+priv fn read_hot(s: Studio, trace: ReadTrace, doc: ReadDoc) -> (Vec<roll.Site>, bool) {
+    let live = s.live
+    let hits: Vec<roll.Site> = []
+    if !live.playing || doc.count == 0 { return (move hits, false) }
+    if read_valid(live.files, s.reader.bus) { return ([s.reader.bus], true) }
+    if live.selected >= live.tracks.len() { return (move hits, false) }
+    let events = live.tracks[live.selected].events
+    let sounding = if trace.frame == live.frame && !trace.tones.is_empty() { trace.tones.view_of() } else { trace.sounding.view_of() }
+    for index in sounding {
+        let hit = events[index]
+        for site in [hit.written, hit.pitch_site, hit.call] {
+            if read_valid(live.files, site) { hits.push(site) }
+        }
+    }
+    if hits.is_empty() && read_valid(live.files, trace.track) { return ([trace.track], true) }
+    (move hits, false)
+}
+
+priv fn read_pin(mut s: Studio) {
+    if s.reader.follow && s.live.playing { s.reader.meter = .Some(s.live.frame) }
+    s.reader.follow = false
+}
+
+priv fn read_action(mut s: Studio, action: ReadAction) needs { dsp.Math } {
+    s.page = .Source
+    if !(action is .Scroll { .. } | .Edge { .. }) { s.reader.device = .None }
+    match action {
+        .Evidence => s.reader = Reader { tab: .Evidence }
+        .Tab(tab) => {
+            if tab == .Trace { s.reader = Reader {} }
+            else { read_pin(mut s); s.reader.tab = tab; s.reader.manual = .None; s.reader.file = 0 }
+        }
+        .File(delta) => {
+            let tab = if s.reader.tab == .Trace { read_document(s, read_trace(s)).tab } else { s.reader.tab }
+            if tab is .Piece | .Modules | .Library | .Packs {
+                s.reader.tab = tab
+                s.reader.file = read_adjacent(s.live.files, tab, s.reader.file, delta)
+                s.reader.manual = .None
+            }
+        }
+        .Choose(file) => {
+            s.reader.tab = read_group(s.live.files[file])
+            s.reader.file = file
+            s.reader.manual = .None
+        }
+        .Locate { file, device } => {
+            read_pin(mut s)
+            s.reader.tab = read_group(s.live.files[file])
+            s.reader.file = file
+            s.reader.device = .Some(device)
+            s.reader.manual = .None
+        }
+        .Scroll { size, y, x } => {
+            let trace = read_trace(s)
+            let doc = read_document(s, trace)
+            let pos = read_scroll(doc.text, size, read_position(doc, s.reader, size), y, x)
+            read_pin(mut s)
+            s.reader.manual = .Some(pos)
+        }
+        .Edge { size, last } => {
+            let trace = read_trace(s)
+            let doc = read_document(s, trace)
+            let top = if last { read_last(doc.text, size) } else { 0u64 }
+            read_pin(mut s)
+            s.reader.manual = .Some(ReadOffset { top })
+        }
+        .Origin(index) => {
+            read_pin(mut s)
+            s.reader.tab = .Trace
+            s.reader.origin = index
+            s.reader.manual = .None
+        }
+        .Step(delta) => {
+            let trace = read_trace(s)
+            if trace.stops.is_empty() { return }
+            let index = read_cycle(trace.selected, delta, trace.stops.len())
+            read_action(mut s, .Origin(index))
+        }
+        .Meter => {
+            s.reader = Reader { meter: .Some(s.live.frame) }
+            let trace = read_trace(s)
+            if trace.event != std.u64.MAX { s.event = trace.event }
+        }
+        .Bus(site) => s.reader = Reader { bus: site }
+        .Track => {
+            s.reader = Reader {}
+            let trace = read_trace(s)
+            for i in 0..trace.stops.len() {
+                if trace.stops[i].title == "Track" { s.reader.origin = i; break }
+            }
+        }
+        .Tone(delta) => {
+            let trace = read_trace(s)
+            if trace.tones.is_empty() { return }
+            let index = read_cycle(trace.tone, delta, trace.tones.len())
+            s.event = trace.tones[index]
+            s.reader = Reader { meter: .Some(trace.frame) }
+        }
+        .Follow => {
+            if s.reader.follow { read_pin(mut s) }
+            else { s.reader = Reader { follow: true } }
+        }
+    }
+}
+
+priv fn read_keys(mut v: ui.View<Msg>, s: Studio) {
+    let live = s.live
+    let size = read_size(v.width(), desk_body(s, v.height()))
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+    let alt = ui.Mods { opt: true }
+    v.key(.Up, plain, .Read(.Scroll { size, y: -1, x: 0 }))
+    v.key(.Down, plain, .Read(.Scroll { size, y: 1, x: 0 }))
+    v.key(.PageUp, plain, .Read(.Scroll { size, y: 1 - size.rows.to_i64(), x: 0 }))
+    v.key(.PageDown, plain, .Read(.Scroll { size, y: size.rows.to_i64() - 1, x: 0 }))
+    v.key(.Home, plain, .Read(.Edge { size, last: false }))
+    v.key(.End, plain, .Read(.Edge { size, last: true }))
+    v.key(.Left, alt, .Read(.Scroll { size, y: 0, x: -12 }))
+    v.key(.Right, alt, .Read(.Scroll { size, y: 0, x: 12 }))
+    v.key(.Char(','), plain, .Read(.File(-1)))
+    v.key(.Char('.'), plain, .Read(.File(1)))
+    if live.selected >= live.tracks.len() { return }
+    v.key(.Up, shift, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))
+    v.key(.Down, shift, .Act(.Select(offset(live.selected, 1, live.tracks.len()))))
+    v.key(.Left, plain, .Event(-1))
+    v.key(.Right, plain, .Event(1))
+    v.key(.Left, ctrl, .Read(.Step(-1)))
+    v.key(.Right, ctrl, .Read(.Step(1)))
+    v.key(.Left, shift, .Read(.Tone(-1)))
+    v.key(.Right, shift, .Read(.Tone(1)))
+    v.key(.Char('f'), plain, .Read(.Follow))
+    v.key(.Char('m'), plain, .Read(.Meter))
+    v.key(.Char('g'), plain, .Read(.Track))
+    let bus = live.tracks[live.selected].bus
+    if read_valid(live.files, bus) { v.key(.Char('b'), plain, .Read(.Bus(bus))) }
+}

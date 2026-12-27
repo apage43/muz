@@ -1,0 +1,382 @@
+namespace voices
+
+priv const ARM_IDLE: u64 = 0
+priv const ARM_STROKE: u64 = 1
+priv const ARM_LIFTING: u64 = 2
+priv const ARM_THROWN: u64 = 3
+priv const ARM_STOPPING: u64 = 1
+priv const ARM_LEAVING: u64 = 2
+priv const ARM_LEGATO: u64 = 0
+priv const ARM_DETACHE: u64 = 1
+priv const ARM_MARCATO: u64 = 2
+priv const ARM_SPICCATO: u64 = 3
+priv const ARM_COL_LEGNO: u64 = 4
+priv const ARM_LEGATO_RISE: f64 = 0.045
+priv const ARM_MARCATO_SWELL: f64 = 1.72
+priv const ARM_DETACHE_SWELL: f64 = 0.25
+priv const ARM_LIFT_FORCE: f64 = -0.4
+priv const ARM_FOLLOW_ACCEL: f64 = 20.0
+priv const ARM_FORCE_TAU: f64 = 0.008
+
+// Bow speed, relative contact point, force and finger pull across a family's range.
+priv struct Bowing {
+    speed: (f64, f64)
+    beta: (f64, f64)
+    beta_tasto: f64 = 0.2
+    beta_ponticello: f64 = 0.045
+    start_share: (f64, f64, f64)
+    pull_m: (f64, f64)
+    fingerboard_gap_m: f64 = 0.0035
+    depth: (f64, f64, f64)
+    turn_leave_cap: Option<(f64, f64)> = .None
+}
+
+priv fn str_bowing(family: u64) -> Bowing {
+    let b = Bowing { speed: (0.065, 0.46), beta: (0.142, 0.080),
+        start_share: (0.45, 0.7, 0.95), pull_m: (0.0005, 0.003), depth: (0.10, 0.62, 0.80) }
+    if family == 1 {
+        b.beta = (0.155, 0.078)
+        b.depth = (0.10, 0.62, 0.84)
+    } else if family == 2 {
+        b.beta = (0.145, 0.076)
+        b.beta_tasto = 0.19
+        b.beta_ponticello = 0.04
+        b.pull_m = (0.0011, 0.0065)
+        b.fingerboard_gap_m = 0.006
+    } else if family == 3 {
+        b.speed = (0.068, 0.41)
+        b.beta = (0.130, 0.076)
+        b.beta_tasto = 0.19
+        b.start_share = (0.42, 0.7, 0.90)
+        b.pull_m = (0.0020, 0.0110)
+        b.fingerboard_gap_m = 0.008
+        b.depth = (0.04, 0.62, 0.78)
+        b.turn_leave_cap = .Some((0.85, 0.48))
+    }
+    b
+}
+
+@derive(Copy)
+priv struct PlayabilityMap {
+    impedance: f64
+    fundamental_hz: f64
+    mu_static: f64
+    mu_dynamic: f64
+    round_trip_loss: f64
+}
+
+priv fn str_player_playability(v: PlayerInstrument) -> PlayabilityMap {
+    PlayabilityMap { impedance: v.performer.impedance, fundamental_hz: v.performer.note_hz,
+        mu_static: v.calibration.mu_static, mu_dynamic: v.calibration.mu_dynamic, round_trip_loss: v.performer.loss }
+}
+
+// Fitted edges of the Schelleng wedge. The light edge includes the extra
+// loss needed for clean sticking even on a very lightly damped open string.
+priv fn str_arm_max_force(m: PlayabilityMap, beta: f64, speed: f64) -> f64 {
+    let upper = 2.0 * m.impedance * speed.abs() / (beta * (m.mu_static - m.mu_dynamic))
+    0.55 * upper
+}
+
+priv fn str_arm_min_force(m: PlayabilityMap, beta: f64, speed: f64) -> f64 {
+    let lower = m.impedance * speed.abs() * m.round_trip_loss / (4.0 * beta * beta * (m.mu_static - m.mu_dynamic))
+    lower * (m.round_trip_loss + 0.04) / m.round_trip_loss
+}
+
+priv fn str_player_max_force(v: PlayerInstrument, beta: f64, speed: f64) -> f64 {
+    str_arm_max_force(str_player_playability(v), beta, speed)
+}
+
+priv fn str_arm_attack_acceleration(m: PlayabilityMap, beta: f64, force: f64, periods: f64) -> f64 {
+    let grip = m.mu_static - m.mu_dynamic
+    let k = 2.0 * m.mu_static / (grip * periods.max(0.25))
+    k * k * force * beta * grip * grip * m.fundamental_hz / (4.0 * m.impedance * m.mu_static)
+}
+
+priv fn str_player_new_stroke_factors(mut v: PlayerInstrument) {
+    let h = v.performer.humanize
+    let spread: [f64; 4] = [0.09, 0.12, 0.3, 0.06]
+    for k in 0..4 {
+        let r = str_player_random(mut v)
+        v.performer.per_stroke[k] = 1.0 + spread[k] * h * r
+    }
+}
+
+priv fn str_player_bow_goal(v: PlayerInstrument) -> (f64, f64) needs { dsp.Math } {
+    let (slow, fast) = v.bowing.speed
+    let (soft, loud) = v.bowing.beta
+    let speed = slow * dsp.Math.pow64(fast / slow, v.performer.dynamic) * v.performer.per_stroke[0]
+    let ordinary = soft * dsp.Math.pow64(loud / soft, v.performer.dynamic)
+    let contact = v.performer.contact
+    let beta = if contact <= 0.5 {
+        v.bowing.beta_tasto * dsp.Math.pow64(ordinary / v.bowing.beta_tasto, contact / 0.5)
+    } else {
+        ordinary * dsp.Math.pow64(v.bowing.beta_ponticello / ordinary, (contact - 0.5) / 0.5)
+    }
+    (speed, beta * v.performer.per_stroke[3])
+}
+
+priv fn str_player_force_depth(v: PlayerInstrument) -> f64 {
+    let (soft, medium, loud) = v.bowing.depth
+    let dynamic = v.performer.dynamic.clamp(0.0, 1.0)
+    let mid = if dynamic <= 0.6 { soft + (medium - soft) * (dynamic / 0.6) }
+        else { medium + (loud - medium) * ((dynamic - 0.6) / 0.4) }
+    let color = v.performer.color
+    if color <= 0.5 { 0.06 + (mid - 0.06) * 2.0 * color }
+    else { mid + (0.88 - mid) * (2.0 * color - 1.0) }
+}
+
+priv fn str_player_force_for(v: PlayerInstrument, m: PlayabilityMap, speed: f64, beta: f64, depth: f64) -> f64 needs { dsp.Math } {
+    let high = str_arm_max_force(m, beta, speed)
+    let low = str_arm_min_force(m, beta, speed).min(high)
+    let force = low * dsp.Math.pow64(high / low, depth.clamp(0.0, 1.0))
+    (force * v.performer.per_stroke[1]).min(0.98 * high)
+}
+
+priv fn str_player_effective_start_share(v: PlayerInstrument) -> f64 {
+    let (legato, detache, marcato) = v.bowing.start_share
+    let technique = v.performer.technique
+    if technique == ARM_MARCATO { return marcato }
+    if technique == ARM_DETACHE { return detache }
+    if technique == ARM_LEGATO && v.performer.dynamic > 0.45 {
+        if v.config.family == 2 && v.performer.note_string == 0 { return legato.min(0.38) }
+        if v.config.family == 3 && v.performer.note_hz < 68.0 {
+            let blend = ((68.0 - v.performer.note_hz) / (68.0 - 41.0)).clamp(0.0, 1.0)
+            return legato - (legato - 0.34) * blend
+        }
+    }
+    legato
+}
+
+// The hair pulls the string aside until static friction breaks. Set the
+// initial speed for that first slip, then gather speed over the rise time.
+priv fn str_player_set_attack(mut v: PlayerInstrument, speed: f64, beta: f64, goal: f64, share: f64) {
+    let marcato = v.performer.technique == ARM_MARCATO
+    let (rise, swell) = if marcato { (0.025f64, 1.0 + ARM_MARCATO_SWELL) }
+        else if v.performer.technique == ARM_DETACHE { (0.035f64, 1.0 + ARM_DETACHE_SWELL) }
+        else { (ARM_LEGATO_RISE, 1.0f64) }
+    let ceiling = 0.84 * str_player_max_force(v, beta, speed * swell.min(1.5))
+    let force = (goal * share).min(ceiling)
+    let s = v.performer.note_string
+    let sounding = v.performer.note_ratio.clamp(0.05, 1.0) * v.calibration.strings[s].length_m
+    let wavelength = sounding * v.hands[s].mode_share
+    let at = (beta * wavelength).min(0.5 * sounding)
+    let stiffness = v.calibration.strings[s].tension_n * sounding / (at * (sounding - at))
+    let hold_m = v.calibration.mu_static * force / stiffness
+    let catch_time = if v.config.family < 2 { 0.0015f64 } else { 0.003f64 }
+    let wait_s = catch_time * (v.performer.note_ratio / 0.45).clamp(0.25, 1.0)
+    let variation = v.performer.per_stroke[2]
+    let base = (hold_m / wait_s * variation).min(share * speed)
+    let boost = if v.config.family == 2 { 1.5f64 } else { 1.25f64 }
+    v.performer.catch_speed = if marcato { base.max((boost * speed * variation).min(1.50 * speed)) } else { base }
+    v.performer.attack_accel = (speed * swell / rise * variation).clamp(0.5, 60.0)
+}
+
+priv fn str_arm_turn_time(hz: f64, dynamic: f64) -> f64 {
+    let loud = ((dynamic - 0.60) / 0.15).clamp(0.0, 1.0)
+    let lo = 0.022 + (0.025 - 0.022) * loud
+    let hi = 0.060 + (0.065 - 0.060) * loud
+    (6.0 / hz).clamp(lo, hi)
+}
+
+priv fn str_arm_shift(hand: Hand, rate: f64) -> f64 needs { dsp.Math } {
+    if hand.glide_left == 0 || hand.glide_len <= (0.015 * rate).to_u64() { return 0.0 }
+    let progress = 1.0 - hand.glide_left.to_f64() / hand.glide_len.to_f64()
+    dsp.Math.sin64(std.f64.PI * progress)
+}
+
+@derive(Copy)
+priv struct ArmContact { map: PlayabilityMap, beta: f64 }
+
+priv struct ArmMotion {
+    primary: ArmContact
+    secondary: Option<ArmContact>
+    primary_length: f64
+    share: f64
+    speed: f64
+    force: f64
+    follow: f64
+    start_share: f64
+    bell: f64
+}
+
+// One physical bow point for both strings. The geometric mean keeps the
+// relative contact errors symmetric in log distance. Neither force wedge
+// may be exceeded, and both strings must be able to follow the acceleration.
+priv fn str_arm_motion(v: PlayerInstrument, rate: f64, speed: f64, beta: f64) -> ArmMotion needs { dsp.Math } {
+    let s = v.performer.note_string
+    let other = v.performer.other_string
+    let bell = str_arm_shift(v.hands[s], rate)
+    if other != std.u64.MAX { bell = bell.max(str_arm_shift(v.hands[other], rate)) }
+    let relative = beta
+    if bell > 0.0 { relative *= 1.0 + 0.08 * bell }
+    let m = str_player_playability(v)
+    let primary_length = str_player_bow_length_ratio(v, s, v.performer.note_ratio)
+    let secondary: Option<ArmContact> = .None
+    if other != std.u64.MAX {
+        let l1 = v.calibration.strings[s].length_m * primary_length
+        let target = str_hand_target_ratio(v.hands[other])
+        let l2 = v.calibration.strings[other].length_m * str_player_bow_length_ratio(v, other, target)
+        let distance = (relative * (l1 * l2).sqrt()).max(0.01 * l1.max(l2)).min(0.5 * l1.min(l2))
+        relative = distance / l1
+        let map = PlayabilityMap { impedance: str_wave_impedance(v.strings[other]),
+            fundamental_hz: v.hands[other].pitch_hz, round_trip_loss: v.hands[other].round_trip_loss,
+            mu_static: m.mu_static, mu_dynamic: m.mu_dynamic }
+        secondary = .Some(ArmContact { map, beta: distance / l2 })
+    }
+    let depth = str_player_force_depth(v)
+    let first = str_player_force_for(v, m, speed, relative, depth)
+    let force = first
+    let share = 1.0f64
+    if secondary is .Some(c) {
+        force += str_player_force_for(v, c.map, speed, c.beta, depth)
+        share = first / force
+    }
+    let follow = str_arm_attack_acceleration(m, relative, 1.0, 7.0) * share
+    if secondary is .Some(c) {
+        follow = follow.min(str_arm_attack_acceleration(c.map, c.beta, 1.0, 7.0) * (1.0 - share))
+    }
+    ArmMotion { primary: ArmContact { map: m, beta: relative }, secondary, primary_length, share,
+        speed, force, follow, start_share: str_player_effective_start_share(v), bell }
+}
+
+priv fn str_arm_ceiling(a: ArmMotion, speed: f64) -> f64 {
+    let cap = str_arm_max_force(a.primary.map, a.primary.beta, speed) / a.share
+    if a.secondary is .Some(c) { return cap.min(str_arm_max_force(c.map, c.beta, speed) / (1.0 - a.share)) }
+    cap
+}
+
+priv fn str_arm_accent(p: Performer, age: f64) -> (f64, f64) needs { dsp.Math } {
+    if p.turning == ARM_STOPPING { return (1.0, 1.0) }
+    if p.technique == ARM_MARCATO {
+        return (1.0 + ARM_MARCATO_SWELL * dsp.Math.exp64(-age / 0.135), 1.0 + 0.38 * dsp.Math.exp64(-age / 0.045))
+    }
+    if p.technique == ARM_DETACHE {
+        let decay = dsp.Math.exp64(-age / 0.05)
+        return (1.0 + ARM_DETACHE_SWELL * decay, 1.0 + 0.1 * decay)
+    }
+    (1.0, 1.0)
+}
+
+priv fn str_arm_stroke(mut p: Performer, b: Bowing, a: ArmMotion, age: f64, dt: f64) needs { dsp.Math } {
+    let (swell, press) = str_arm_accent(p, age)
+    let wander = 1.0 + 0.015 * p.humanize * p.drift[0]
+    let want = p.direction * a.speed * swell * wander
+    let accel = if p.arrived == 1 { ARM_FOLLOW_ACCEL }
+        else { p.attack_accel.min((a.follow * p.force * p.per_stroke[2]).max(0.3)) }
+    if p.turning == ARM_STOPPING {
+        want = 0.0
+        accel = p.turn_accel
+        if p.speed.abs() <= accel * dt {
+            p.turning = ARM_LEAVING
+            p.direction = -p.direction
+            p.speed = p.direction * p.catch_speed
+            p.arrived = 0
+            p.age = 0
+        }
+    }
+    let step = (want - p.speed).clamp(-accel * dt, accel * dt)
+    p.speed += step
+    if p.turning != ARM_STOPPING && (want - p.speed).abs() < 1e-9 {
+        p.arrived = 1
+        p.turning = 0
+    }
+    // Keep weight during braking and catch the string still swinging the old way.
+    let loud = ((p.dynamic - 0.60) / 0.15).clamp(0.0, 1.0)
+    let stop_share = 0.48 + (0.60 - 0.48) * loud
+    let floor = if p.turning == ARM_STOPPING { stop_share } else if p.turning == ARM_LEAVING { 1.0 } else { a.start_share }
+    let share = (p.speed.abs() / a.speed).max(floor)
+    let port_force_scale = 1.0 - 0.28 * a.bell
+    let force = a.force * share * press * port_force_scale * (1.0 + 0.03 * p.humanize * p.drift[1])
+    // Lead the pressure response by its lag so an accent does not choke
+    // the string as the bow slows down.
+    if press > 1.001 || swell > 1.01 {
+        let predicted = if want.abs() < p.speed.abs() {
+            (p.speed + (want - p.speed).clamp(-accel * ARM_FORCE_TAU, accel * ARM_FORCE_TAU)).abs()
+        } else { (p.speed + step).abs() }
+        force = force.min(0.86 * str_arm_ceiling(a, predicted.max(0.22 * a.speed)))
+    } else if p.color > 0.72 {
+        force = force.min(0.96 * str_arm_ceiling(a, p.speed.abs().max(0.28 * a.speed)))
+    }
+    if p.turning == ARM_LEAVING && b.turn_leave_cap is .Some((scale, soft_floor)) {
+        let speed_floor = soft_floor + (0.30 - soft_floor) * loud
+        force = force.min(scale * str_arm_ceiling(a, p.speed.abs().max(speed_floor * a.speed)))
+    }
+    let low_blend = ((68.0 - p.note_hz) / (68.0 - 41.0)).clamp(0.0, 1.0)
+    let force_tau = ARM_FORCE_TAU + (0.022 - ARM_FORCE_TAU) * low_blend
+    if a.secondary is .Some(_) { force = force.min(str_arm_ceiling(a, p.speed.abs().max(p.catch_speed))) }
+    p.force += (force - p.force) * (dt / force_tau).min(1.0)
+    p.beta += (a.primary.beta * a.primary_length - p.beta) * (dt / 0.03).min(1.0)
+    let cross = dt / 0.035
+    p.string_angle += (p.angle_goal - p.string_angle).clamp(-cross, cross)
+    p.grip = 1.0
+}
+
+priv fn str_arm_drift(mut v: PlayerInstrument, dt: f64) {
+    // Speed, pressure and vibrato rate share the player's stroke RNG. The
+    // slower intonation and vibrato depth wander use their own stream.
+    let c = STRING_TAU * dt
+    let scale = (2.0 * c).sqrt()
+    for k in 0..3 {
+        let r = str_player_random(mut v)
+        v.performer.drift[k] += -c * v.performer.drift[k] + scale * r
+    }
+    for k in 3..5 {
+        let hz = if k == 3 { 0.35f64 } else { 0.45f64 }
+        let slow = STRING_TAU * hz * dt
+        let r = str_player_random_drift(mut v)
+        v.performer.drift[k] += -slow * v.performer.drift[k] + (2.0 * slow).sqrt() * r
+    }
+}
+
+priv fn str_player_perform(mut v: PlayerInstrument) needs { dsp.Math } {
+    let rate = v.config.sample_rate.to_f64()
+    let dt = v.interval.to_f64() / rate
+    if v.performer.humanize > 0.0 { str_arm_drift(mut v, dt) }
+    if v.performer.stroke == ARM_IDLE && v.performer.other_string == std.u64.MAX {
+        v.performer.primary_share = 1.0
+        v.performer.age += 1
+        v.performer.force = ARM_LIFT_FORCE
+        v.performer.speed = 0.0
+        return
+    }
+    let (speed, beta) = str_player_bow_goal(v)
+    // A long crescendo can leave the old pianissimo catch too slow for
+    // the new load. Refresh it just as the stick reverses.
+    if v.performer.stroke == ARM_STROKE && v.performer.turning == ARM_STOPPING &&
+        v.performer.speed.abs() <= v.performer.turn_accel * dt && speed / ARM_LEGATO_RISE > 1.5 * v.performer.attack_accel {
+        let goal = str_player_force_for(v, str_player_playability(v), speed, beta, str_player_force_depth(v))
+        let share = str_player_effective_start_share(v)
+        str_player_set_attack(mut v, speed, beta, goal, share)
+    }
+    let a = str_arm_motion(v, rate, speed, beta)
+    v.performer.primary_share = a.share
+    let age = v.performer.age.to_f64() * dt
+    v.performer.age += 1
+    if v.performer.stroke == ARM_STROKE {
+        str_arm_stroke(mut v.performer, v.bowing, a, age, dt)
+    } else if v.performer.stroke == ARM_LIFTING {
+        v.performer.force += (ARM_LIFT_FORCE - v.performer.force) * (dt / 0.010).min(1.0)
+        let speed_tau = if v.performer.normal > 0.0 { 0.20f64 } else { 0.08f64 }
+        v.performer.speed -= v.performer.speed * (dt / speed_tau).min(1.0)
+        if v.performer.normal == 0.0 && age > 0.1 {
+            v.performer.stroke = ARM_IDLE
+            v.performer.speed = 0.0
+        }
+    } else if v.performer.stroke == ARM_THROWN {
+        if v.performer.wood == 0 {
+            let boost = 1.10 + 0.10 * v.performer.dynamic
+            let want = v.performer.direction * speed * boost
+            v.performer.speed += (want - v.performer.speed).clamp(-ARM_FOLLOW_ACCEL * dt, ARM_FOLLOW_ACCEL * dt)
+        }
+        if v.performer.normal > 0.0 { v.performer.touched = 1 }
+        else if v.performer.touched == 1 {
+            v.performer.stroke = ARM_LIFTING
+            v.performer.age = 0
+            v.performer.grip = 0.6
+        }
+    } else {
+        v.performer.force = ARM_LIFT_FORCE
+        v.performer.speed = 0.0
+    }
+    v.performer.bow_point = (v.performer.bow_point + v.performer.speed * dt / v.stick_params.hair_length_m).clamp(0.04, 0.96)
+}

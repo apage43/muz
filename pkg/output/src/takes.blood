@@ -1,0 +1,135 @@
+namespace output
+
+// Monitor-only packets: never a loop replacement, freeze, render, or capture.
+// Each owner gets its own voice budget. Stealing a preview cannot release a
+// physical key, and replacing a key cannot invalidate any other mapping.
+priv const TAKE_LIMIT: u64 = 16
+
+@derive(Copy)
+priv struct Take {
+    frames: u64 = 0
+    hold: u64 = 0
+    repeat: u64 = 0
+    cursor: u64 = 0
+    strike: u64 = 0
+}
+
+priv fn valid_take(frames: u64, hold: u64) -> bool {
+    frames <= 96000 && frames % PERIOD == 0 && hold >= 6 * PERIOD && hold % PERIOD == 0 && hold < frames
+}
+
+// Find a quiet seam between two held periods of the same native note. Match
+// both channels together, with no resampling, pitch change or attack retrigger.
+// Search in the controller; the worker only needs the resulting frame index.
+priv fn sustain_point(samples: [f32], hold: u64) -> u64 {
+    let last = (hold - PERIOD) * 2
+    // An exhausted one-shot must not cycle back into a transient. Keep its
+    // silent gate open until key-up in case a release layer was authored.
+    let quiet = true
+    for x in samples[last - 2 * PERIOD..last + 2 * PERIOD] {
+        if x != 0.0 { quiet = false; break }
+    }
+    if quiet { return hold - 2 * PERIOD }
+    let best = hold - PERIOD * 2
+    let distance = std.f64.MAX
+    let candidate = (hold / PERIOD / 2) * PERIOD
+    // Keep enough variation for breath and other unpitched components.
+    let latest = std.num.min(hold - 2 * PERIOD, hold * 3 / 4)
+    while candidate <= latest {
+        let error = 0.0
+        for i in 0..PERIOD * 2 {
+            let delta = samples[candidate * 2 + i].to_f64() - samples[last + i].to_f64()
+            error += delta * delta
+            if error >= distance { break }
+        }
+        if error < distance { best = candidate; distance = error }
+        if distance == 0.0 { break }
+        candidate += PERIOD
+    }
+    best
+}
+
+priv fn take_event(mut voices: [LiveVoice], words: [u64], frames: u64, strike: u64) -> bool {
+    if words.len() != 18 { return false }
+    let slot = words[2] / 128
+    let hold = words[4]
+    let repeat = words[5]
+    if slot >= voices.len() || words[2] % 128 == 0 || !valid_take(frames, hold) ||
+        repeat % PERIOD != 0 || repeat > hold - 2 * PERIOD { return false }
+    let base = slot / 128 * 128
+    let count = 0u64
+    let oldest = slot
+    for i in base..std.num.min(base + 128, voices.len()) {
+        if i == slot || voices[i].take.frames == 0 || voices[i].gate is .Idle { continue }
+        // Prefer a tail to a depressed key, then the oldest strike.
+        let tail = voices[i].gate is .Release | .Tap
+        let old_tail = voices[oldest].gate is .Release | .Tap
+        if count == 0 || (tail && !old_tail) || (tail == old_tail && voices[i].take.strike < voices[oldest].take.strike) {
+            oldest = i
+        }
+        count += 1
+    }
+    if count >= TAKE_LIMIT { voices[oldest].gate = .Idle }
+    voices[slot].take = Take { frames, hold, repeat, strike }
+    voices[slot].gate = .Attack
+    true
+}
+
+@derive(Copy)
+priv struct Span { from: u64, blend: u64 = 0, fade: bool = false }
+
+// A jump uses a whole period of overlap, ending immediately before the
+// destination. This preserves the actual first key-up sample (notably SFZ
+// release triggers). A down/up pair in one batch still plays its onset.
+priv fn next_span(mut v: LiveVoice) -> Span {
+    let start = v.take.cursor
+    let span = Span { from: start }
+    if v.take.repeat != 0 {
+        if v.gate is .Release && start + PERIOD < v.take.hold {
+            span.blend = v.take.hold - PERIOD
+        } else if v.gate is .Held && start + PERIOD == v.take.hold {
+            span.blend = v.take.repeat
+        }
+    }
+    v.take.cursor = (if span.blend != 0 { span.blend } else { start }) + PERIOD
+    if v.take.cursor == v.take.frames { span.fade = true; v.gate = .Idle }
+    else if v.gate is .Tap { v.gate = .Release }
+    else if v.gate is .Attack { v.gate = .Held }
+    span
+}
+
+priv fn add_span(mut block: [f32], a: [f32], b: [f32], span: Span) {
+    if span.blend == 0 && !span.fade {
+        for i in 0..block.len() { block[i] += 0.35 * a[i] }
+        return
+    }
+    for i in 0..PERIOD {
+        let amount = i.to_f32() / (PERIOD - 1).to_f32()
+        for ch in 0..2 {
+            let j = 2 * i + ch
+            let target = if span.fade { 0f32 } else { b[j] }
+            block[j] += 0.35 * ((1.0 - amount) * a[j] + amount * target)
+        }
+    }
+}
+
+priv fn mix_takes(mut voices: [LiveVoice], mut block: [f32]) -> i32 needs { Worker } {
+    let live = 0i32
+    for slot in 0..voices.len() {
+        if voices[slot].take.frames == 0 { continue }
+        if !(voices[slot].gate is .Idle) {
+            let span = next_span(mut voices[slot])
+            let a = [0f32; 960]
+            let b = [0f32; 960]
+            if Worker.copy(slot, 2 * span.from, mut a) != 0 { return -1 }
+            if span.blend != 0 && Worker.copy(slot, 2 * span.blend, mut b) != 0 { return -1 }
+            add_span(mut block, a, b, span)
+            live = 1
+        }
+        if voices[slot].gate is .Idle {
+            Worker.retire(slot)
+            voices[slot].take = Take {}
+        }
+    }
+    live
+}

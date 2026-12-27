@@ -1,0 +1,119 @@
+namespace sound
+
+@derive(Copy)
+priv struct Time { frame: u64 = 0, tick: u64 = 0, seconds: f64 = 0.0, beats: f64 = 0.0, bpm: f64 = 120.0 }
+
+priv fn position(clock: conductor.Clock, frame: u64, rate: u64) -> Time needs { dsp.Math } {
+    let seconds = frame.to_f64() / rate.to_f64()
+    let (tick, beats, bpm) = conductor.playhead(clock, seconds)
+    Time { frame, tick, seconds, beats, bpm }
+}
+
+priv fn behind(at: u64, latency: u64) -> u64 { if at > latency { at - latency } else { 0 } }
+
+// Faders and automated sends are gain processors. A plain graph edge
+// instead divides by 20; those exponents can differ by one f32 ULP.
+priv fn db_gain(db: f64) -> f32 needs { dsp.Math } {
+    if db == 0.0 { 1.0 } else { dsp.Math.pow(10.0, db.to_f32().clamp(-160.0, 60.0) * 0.05) }
+}
+
+priv fn link_gain(db: f64) -> f32 needs { dsp.Math } {
+    if db == 0.0 { 1.0 } else { dsp.Math.pow(10.0, db.to_f32() / 20.0) }
+}
+
+@derive(Copy)
+priv struct Pair { l: f32 = 0.0, r: f32 = 0.0 }
+
+priv fn stereo(db: f64, pan: f64) -> Pair needs { dsp.Math } {
+    let gain = db_gain(db)
+    let p = pan.to_f32()
+    Pair { l: gain * (1.0 - p.max(0.0)), r: gain * (1.0 + p.min(0.0)) }
+}
+
+priv struct EdgeGain {
+    base: f32
+    db: Curve = Curve {}
+    linear: Curve = Curve {}
+    invert: Curve = Curve {}
+    moving: bool = false
+}
+
+priv fn edge_gain(m: score.Score, opts: Options, edge: wire.Edge) -> EdgeGain needs { dsp.Math } {
+    if edge.kind != "send" { return EdgeGain { base: link_gain(edge.db) } }
+    let db_path = "${edge.stage}.gain_db"
+    let linear_path = "${edge.stage}.gain_linear"
+    let invert_path = "${edge.stage}.invert"
+    let db = curve(m, opts, lanes(m.routing, db_path), db_path, edge.db)
+    let linear = curve(m, opts, lanes(m.routing, linear_path), linear_path, 1.0)
+    let invert = curve(m, opts, lanes(m.routing, invert_path), invert_path, 0.0)
+    let moving = !constant(db) || !constant(linear) || !constant(invert)
+    let base = if moving { db_gain(edge.db) } else { link_gain(edge.db) }
+    EdgeGain { base, db: move db, linear: move linear, invert: move invert, moving }
+}
+
+priv fn edge_level(mut gain: EdgeGain, t: Time) -> f32 needs { dsp.Math } {
+    let linear = dial(mut gain.linear, t).to_f32().clamp(0.0, 1.0)
+    let db = if constant(gain.db) { gain.base } else { db_gain(dial(mut gain.db, t)) }
+    let volume = db * linear
+    if dial(mut gain.invert, t) >= 0.5 { -volume } else { volume }
+}
+
+priv struct Dial { slot: u64, path: Curve }
+priv struct Bank { values: Vec<f64> = [], moves: Vec<Dial> = [] }
+
+priv fn controls(m: score.Score, opts: Options, d: Device) -> Bank needs { dsp.Math } {
+    let out = Bank { values: d.values.clone() }
+    for i in 0..d.knobs.len() {
+        let k = d.knobs[i]
+        if k.lanes.is_empty() && opts.changes.is_empty() { continue }
+        let path = curve(m, opts, k.lanes, "${d.path}.${k.id}", d.values[i])
+        if !constant(path) { out.moves.push(Dial { slot: i, path: move path }) }
+    }
+    out
+}
+
+priv fn automate(mut bank: Bank, t: Time) {
+    for change in mut bank.moves { bank.values[change.slot] = dial(mut change.path, t) }
+}
+
+priv struct Fader {
+    level: Curve = Curve {}
+    pan: Curve = Curve {}
+    fixed: bool = true
+    gain: f32 = 1.0
+    balance: Pair = Pair { l: 1.0, r: 1.0 }
+    muted: bool = false
+    windows: bool = false
+    cut_db: Curve = Curve {}
+    cut_linear: Curve = Curve { initial: 1.0 }
+}
+
+priv fn fader(m: score.Score, opts: Options, r: Route) -> Fader needs { dsp.Math } {
+    let level = curve(m, opts, r.gain, "${r.id}.gain_db", r.db)
+    let pan = curve(m, opts, r.balance, "${r.id}.pan", r.pan)
+    let fixed = constant(level) && constant(pan)
+    let f = Fader { level, pan, fixed, gain: db_gain(r.db), balance: stereo(0.0, r.pan),
+        muted: muted_channel(m.routing, opts, r), windows: r.windows }
+    if r.windows {
+        let db = "${r.id}.mute.gain_db"
+        let linear = "${r.id}.mute.gain_linear"
+        f.cut_db = curve(m, opts, lanes(m.routing, db), db, 0.0)
+        f.cut_linear = curve(m, opts, lanes(m.routing, linear), linear, 1.0)
+    }
+    f
+}
+
+priv fn fade(mut f: Fader, t: Time, x: Pair, priming: bool) -> Pair needs { dsp.Math } {
+    if f.muted { return Pair {} }
+    if !priming && !f.fixed {
+        f.gain = db_gain(dial(mut f.level, t))
+        f.balance = stereo(0.0, dial(mut f.pan, t))
+    }
+    let y = x
+    if !priming && f.windows {
+        let cut = db_gain(dial(mut f.cut_db, t)) * dial(mut f.cut_linear, t).to_f32()
+        y.l *= cut
+        y.r *= cut
+    }
+    Pair { l: y.l * f.gain * f.balance.l, r: y.r * f.gain * f.balance.r }
+}

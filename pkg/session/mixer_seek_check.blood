@@ -1,0 +1,269 @@
+namespace session
+
+@derive(std.Json)
+priv struct SeekStats {
+    start: u64, cue: u64, end: u64
+    pages: u64 = 0, lead_frames: u64 = 0, stress_frames: u64 = 0, pumps: u64 = 0
+    // startup includes loading/projection; all first-* times are measured
+    // from Play. A genuinely silent passage has no first_signal_ns.
+    startup_ns: u64 = 0, setup_ns: u64 = 0, repeat_setup_ns: u64 = 0
+    first_page_ns: u64 = 0, prepared_ns: u64 = 0, first_consumed_ns: u64 = 0
+    first_signal_ns: u64 = 0, first_signal_frame: u64 = 0
+    required_pages: u64 = 0, ready_pages: u64 = 0, prepared_frames: u64 = 0
+    rendered_frames: u64 = 0, chase_frames: u64 = 0, latency_frames: u64 = 0, starved_frames: u64 = 0
+    intro_blocks: u64 = 0, loop_blocks: u64 = 0, streamed_blocks: u64 = 0
+    cancelled: bool = false, stopped: bool = false
+}
+
+// Empty vectors allocate nothing in the normal UI. Only the probe stores
+// the per-quantum observations and the PCM accepted by the real worker.
+priv struct SeekProbe {
+    active: bool = false, began: u64 = 0, cue: u64 = 0
+    setup_ns: u64 = 0, repeat_setup_ns: u64 = 0, first_page_ns: u64 = 0, prepared_ns: u64 = 0
+    ready_pages: u64 = 0, required_pages: u64 = 0, prepared_frames: u64 = 0
+    intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, latency: u64 = 0
+    node_ns: u64 = 0, overruns: u64 = 0, node_overruns: u64 = 0, total_ns: u64 = 0
+    times: Vec<EngineBlock> = [], samples: Vec<f32> = []
+}
+
+// Time the real 256-frame producer step, including PCM and meter extraction.
+// Do not charge engine construction, transport submission, telemetry scans,
+// paced waits or the independent comparison render to the producer.
+priv fn seek_step(mut probe: SeekProbe, e: sound.Engine, before: u64, emitted: u64, elapsed: u64) {
+    let frames = e.at - before
+    let ns = 0u64
+    if e.done { probe.latency += e.latency }
+    for node in e.profiles { ns += node.ns }
+    let node_ns = ns - probe.node_ns
+    probe.node_ns = ns
+    let budget = frames * 1_000_000_000 / RATE
+    if elapsed > budget { probe.overruns += 1 }
+    if node_ns > budget { probe.node_overruns += 1 }
+    probe.times.push(EngineBlock { start: before, ns: elapsed, node_ns })
+    probe.total_ns += elapsed
+    probe.work += frames
+    probe.emitted += emitted
+    if e.first == probe.cue { probe.intro_blocks += 1 }
+    if probe.prepared_ns != 0 { probe.streamed_blocks += 1 }
+}
+
+priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport) fails { Error } {
+    if probe.emitted != r.frames { fail engine_problem("producer did not render the complete seek") }
+    q.setup_ns = probe.setup_ns
+    q.repeat_setup_ns = probe.repeat_setup_ns
+    q.first_page_ns = probe.first_page_ns
+    q.prepared_ns = probe.prepared_ns
+    q.ready_pages = probe.ready_pages
+    q.required_pages = probe.required_pages
+    q.prepared_frames = probe.prepared_frames
+    q.rendered_frames = probe.work
+    q.latency_frames = probe.latency
+    q.chase_frames = probe.work - probe.emitted - probe.latency
+    q.intro_blocks = if q.start == q.cue { 0u64 } else { probe.intro_blocks }
+    q.loop_blocks = probe.times.len() - q.intro_blocks
+    q.streamed_blocks = probe.streamed_blocks
+    r.overruns = probe.overruns
+    r.blocks_with_node_sum_over_budget = probe.node_overruns
+    r.mean_ns = probe.total_ns
+    engine_stats(mut r, std.mem.take(mut probe.times))
+}
+
+// A bounded probe of the supplied score, not a fixed test instrument. Prefer
+// the busiest three seconds by onset count; allow an explicit absolute cue
+// for costly passages (long held voices need not have many new onsets).
+priv fn seek_window(s: Desk) -> SeekStats needs { std.sys.Env } fails { Error } {
+    let form = s.sections[s.sections.len() - 1].end
+    let length = std.num.min(form, 3 * RATE)
+    if length < 2 { fail engine_problem("select a passage with at least two frames") }
+    let start = 0u64
+    if std.sys.Env.var_non_empty("BMZ_SEEK_AT") is .Some(value) {
+        start = std.num.parse_u64(value) ?? std.u64.MAX
+        if start > form - length { fail Error { code: 2, message: "BMZ_SEEK_AT expects a loop start frame in 0..${form - length}" } }
+    } else {
+        let onsets: Vec<u64> = []
+        for track in s.tracks { for event in track.events { if event.start < form { onsets.push(event.start) } } }
+        onsets.sort()
+        let left = 0u64
+        let best = 0u64
+        for right in 0..onsets.len() {
+            while onsets[right] - onsets[left] >= length { left += 1 }
+            if right - left + 1 > best {
+                best = right - left + 1
+                start = std.num.min(form - length, onsets[left])
+            }
+        }
+    }
+    let end = start + length
+    let intro = std.num.min(length - 1, length * 7 / 12 + 1)
+    let head = std.sys.Env.var("BMZ_SEEK_HEAD") ?? ""
+    if !head.is_empty() && head != "1" { fail Error { code: 2, message: "BMZ_SEEK_HEAD expects 1" } }
+    SeekStats { start, cue: if head == "1" { start } else { end - intro }, end }
+}
+
+// The worker reports the peaks of the 480-frame producer block containing
+// the most recently consumed sample, even for a 512-frame device callback.
+priv fn seek_presented(st: output.Status, span: EngineLoop, pcm: [f32]) fails { Error } {
+    engine_cursor(st, span)?
+    let intro = if span.offset == 0 { 0u64 } else { span.frames - span.offset }
+    let source = if st.consumed < intro { st.consumed } else { intro + st.frame }
+    if st.meter_frame != source { fail engine_problem("wrong meter window at seek or wrap") }
+    let first = (st.consumed - 1) / ENGINE_PACKET * ENGINE_PACKET
+    let left = 0f32
+    let right = 0f32
+    for frame in first..first + ENGINE_PACKET {
+        let at = if frame < intro { frame } else { intro + (frame - intro) % span.frames }
+        if at >= pcm.len() / 2 { fail engine_problem("consumed an undelivered seek page") }
+        left = left.max(pcm[2 * at].abs())
+        right = right.max(pcm[2 * at + 1].abs())
+    }
+    if left != st.left || right != st.right { fail engine_problem("seek block at sink differs from submitted PCM") }
+}
+
+// Independent, unpaged renders of the partial traversal and the loop. Hash
+// the concatenated little-endian stereo float samples, without packet padding.
+priv fn seek_reference(s: Desk, cue: u64, pcm: [f32], mut r: EngineReport) needs { patch.Jit, host.Worker } fails { Error } {
+    let .Some(p) = s.saved else { fail engine_problem("no score at seek verification") }
+    let intro: Option<Audio> = if cue == s.loop_start { .None } else {
+        let opts = listen_options(s)
+        opts.first = cue
+        .Some(collect(p, move opts, s.cuts)?)
+    }
+    let full = audition(s)?
+    let hash = std.hash.Blake3.new()
+    let bytes = std.bytes.Bytes.with_capacity(pcm.len() * 4)
+    r.master_peak = full.peak
+    if intro is .Some(audio) {
+        take_pack(mut bytes, audio.pcm)
+        hash.update(bytes)
+        r.master_peak = r.master_peak.max(audio.peak)
+    }
+    take_pack(mut bytes, full.pcm)
+    hash.update(bytes)
+    r.reference_blake3 = std.enc.hex_32(hash.finish())
+    take_pack(mut bytes, pcm)
+    r.pcm_blake3 = digest(bytes)
+    if pcm.len() != r.frames * 2 || r.pcm_blake3 != r.reference_blake3 {
+        fail engine_problem("seek pages differ from the two independent chase renders")
+    }
+}
+
+priv fn seek_pause(mut s: Desk, span: EngineLoop, mut r: EngineReport) needs { output.Linux } fails { Error } {
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let paused = loop {
+        let st = engine_wait(mut s.player, r, until)?
+        if st.pending || st.playing { continue }
+        engine_cursor(st, span)?
+        break st
+    }
+    loop {
+        let st = engine_wait(mut s.player, r, until)?
+        if !st.paused || st.playing || st.consumed != paused.consumed || st.frame != paused.frame ||
+            st.left != 0.0 || st.right != 0.0 || st.missing != 0 || st.underruns != 0 {
+            fail engine_problem("pause moved the seek, sounded or lost frames")
+        }
+        if st.periods >= paused.periods + 3 {
+            r.paused_periods = st.periods - paused.periods
+            r.paced_frames = st.consumed
+            break
+        }
+    }
+    refresh(mut s)
+    if s.pending_pause || s.playing || s.frame != s.origin + paused.frame { fail engine_problem("Desk did not freeze on the consumed frame") }
+}
+
+priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    projection(mut s, p)?
+    if !s.playable { fail engine_problem(s.status) }
+    s.saved = .Some(move p)
+    s.sink = "null"
+    defer stop(mut s)
+    let q = seek_window(s)?
+    let span = EngineLoop { start: 0, offset: q.cue - q.start, frames: q.end - q.start }
+    r.frames = span.frames + (if span.offset == 0 { 0u64 } else { q.end - q.cue })
+    decide(mut s, .Range { start: q.start, end: q.end })?
+    decide(mut s, .Seek(q.cue))?
+    q.startup_ns = std.perf.now_ns() - launched
+
+    let probe = SeekProbe { active: true, cue: q.cue, samples: Vec.with_capacity<f32>(2 * r.frames),
+        times: Vec.with_capacity<EngineBlock>((r.frames + 8 * RATE) / ENGINE_BLOCK + 2) }
+    probe.began = std.perf.now_ns()
+    decide(mut s, .Play)?
+    let percent = 0u64
+    let progress = 0u64
+    let until = 0u64
+    // Withhold further producer work for more than a whole page of *real
+    // consumption*. Keep servicing receipts as Desk would during UI activity.
+    let stress = RATE * 2 / 3
+    loop {
+        if mix_ready(s) && (!s.requested || progress >= stress) {
+            drive_mix(mut s, mut probe)?
+            q.pumps += 1
+            if updating(s) {
+                let next = mix_percent(s)
+                if next < percent { fail engine_problem("seek progress moved backwards") }
+                percent = next
+            }
+            if !s.requested { continue }
+            if q.lead_frames == 0 {
+                q.lead_frames = probe.samples.len() / 2
+                r.warm_ns = std.perf.now_ns() - probe.began
+                until = std.perf.now_ns() + ENGINE_TIMEOUT
+            }
+        } else {
+            if !s.requested { fail engine_problem("seek stopped without submitting audio") }
+            let _ = engine_wait(mut s.player, r, until)?
+        }
+        refresh(mut s)
+        let st = s.telemetry
+        engine_status(st, r)?
+        // missing includes the worker's starved frames as well as sink losses.
+        if st.underruns != 0 { fail engine_problem("paced callback underrun during seek (${st.underruns})") }
+        q.starved_frames = st.missing
+        if q.starved_frames != 0 { fail engine_problem("paged producer starved (${q.starved_frames} frames)") }
+        if st.pending || st.consumed == progress { continue }
+        if !s.playing || s.frame != q.start + st.frame { fail engine_problem("Desk seek did not follow worker consumption") }
+        let observed = std.perf.now_ns() - probe.began
+        if q.first_consumed_ns == 0 { q.first_consumed_ns = observed }
+        // Receipts can coalesce. Only credit a nonzero sample once its
+        // position has actually been consumed, not on page submission.
+        if q.first_signal_ns == 0 {
+            for i in progress..std.num.min(st.consumed, probe.samples.len() / 2) {
+                if probe.samples[2 * i] != 0.0 || probe.samples[2 * i + 1] != 0.0 {
+                    q.first_signal_ns = observed
+                    q.first_signal_frame = i
+                    break
+                }
+            }
+        }
+        seek_presented(st, span, probe.samples)?
+        r.sink_peak = r.sink_peak.max(st.left.max(st.right).to_f64())
+        progress = st.consumed
+        if q.stress_frames == 0 && progress >= stress { q.stress_frames = progress }
+        until = std.perf.now_ns() + ENGINE_TIMEOUT
+        if progress >= r.frames + 2 * ENGINE_PACKET && progress >= stress { break }
+    }
+    if updating(s) || s.reconciling || s.heard != .Neither { fail engine_problem("incomplete seek or false audition credit") }
+    r.seeks = 1
+    r.loop_wraps = (progress + span.offset) / span.frames
+    decide(mut s, .Play)?
+    seek_pause(mut s, span, mut r)?
+    engine_tally(mut s.player, mut r)?
+    decide(mut s, .Stop)?
+    q.stopped = !s.active && !s.requested && !updating(s) && !output.poll(mut s.player).active
+    if !q.stopped { fail engine_problem("seek worker remained active after stop") }
+    q.pages = (probe.samples.len() / 2 + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
+    seek_profile(mut probe, mut q, mut r)?
+    seek_reference(s, q.cue, probe.samples, mut r)?
+
+    // Exercise cancellation after the measured cold start. In particular,
+    // never warm a patch compiler with a discarded seek before timing Play.
+    decide(mut s, .Seek(q.cue))?
+    decide(mut s, .Play)?
+    if r.frames > output.PAGE_FRAMES { mix_pump(mut s)? }
+    if !updating(s) || s.requested { fail engine_problem("no cancellable preparation before seek") }
+    decide(mut s, .Play)?
+    q.cancelled = !updating(s) && !s.active && !s.requested && s.frame == q.cue
+    if !q.cancelled { fail engine_problem("cancelling preparation started the sink or lost the cue") }
+    r.seek = .Some(move q)
+}

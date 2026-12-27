@@ -1,0 +1,116 @@
+namespace session
+
+priv fn ranges(m: score.Score) -> Vec<Section> needs { dsp.Math } {
+    let result: Vec<Section> = []
+    for o in m.env.clock.sections {
+        result.push(Section { name: o.id.clone(), start: conductor.frame(m.env.clock, o.start, RATE), end: conductor.frame(m.env.clock, o.end, RATE) })
+    }
+    result
+}
+
+priv fn scope_name(p: Project, req: Request) -> str fails { Error } {
+    if req.section.is_empty() { return "" }
+    p.music.env.clock.sections[section(p.music, req.section)?].id.clone()
+}
+
+priv fn options(p: Project, req: Request) -> sound.Options needs { dsp.Math } fails { Error } {
+    let c = p.music.env.clock
+    let opts = sound.Options { rate: req.rate, block: req.block, tail: req.tail, preview: req.preview,
+        interpreted: req.interpreted, profile: req.profile, trust: req.trust }
+    if req.preview && req.section.is_empty() && req.span_end == 0 {
+        fail Error { code: 2, message: "--preview requires --section or --frames" }
+    }
+    if !req.section.is_empty() {
+        let occurrence = c.sections[section(p.music, req.section)?]
+        opts.first = conductor.frame(c, occurrence.start, req.rate)
+        if occurrence.end != c.end { opts.end = conductor.frame(c, occurrence.end, req.rate) }
+    } else if req.span_end != 0 {
+        let end = conductor.frame(c, c.end, req.rate) + ((req.tail ?? c.tail) * req.rate.to_f64()).round().to_u64()
+        if req.span_end > end || req.span_start >= req.span_end { fail conflict("Choose a nonempty frame range inside 0..$end") }
+        opts.first = req.span_start; opts.end = req.span_end
+    }
+    opts
+}
+
+// Only an explicit audio operation may launch a configured singer or authorize
+// a processor. Re-bind the realized inputs even for an already-loaded draft.
+priv fn prepare_delivery(mut p: Project, req: Request, opts: sound.Options)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Stdio, waves.Codec, singer.Worker } fails { Error } {
+    let notice = prepare_singing(mut p, req, opts)?
+    if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
+    try { sound.authorize(mut p.music, mut p.rig, p.root, p.revision, opts)? }
+    catch { e => fail error_at(p.music.env.sources, e) }
+}
+
+priv fn inspect(mut p: Project, req: Request, base: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, waves.Codec, host.Worker, singer.Worker } fails { Error } {
+    if req.job is .Eval {
+        if req.action == "events" {
+            playable(mut p)?
+            let opts = sound.Options { first: req.span_start, end: req.span_end, rate: req.rate, block: req.block }
+            return Reply { text: "", json: sound.event_report(p.music, p.rig, opts) }
+        }
+        if !req.expr.is_empty() { return resolve_probe(mut p, req.expr)? }
+        return describe(p, req.change)?
+    }
+    if req.job is .Trace { return trace(p, req.node, req.section, req.event)? }
+    if req.job is .Check {
+        if req.inventory { return inventory(p, req)? }
+        if !req.resources.is_empty() {
+            let report = inventory(p, req)?
+            save_baseline(req.resources, report.json)?
+        }
+        if req.audio || !req.section.is_empty() || !req.references.is_empty() || !req.baseline.is_empty() || !req.save_baseline.is_empty() {
+            playable(mut p)?
+            let opts = options(p, req)?
+            prepare_delivery(mut p, req, opts)?
+        } else {
+            if p.rig.digest.is_empty() { sound.preflight(mut p.music, mut p.rig, p.root, p.revision) }
+            for d in p.rig.devices {
+                if d.unavailable is .Some(e) { gate.device_issue(mut p.checks, p.music.env.sources, d.site, d.path, d.id, e) }
+            }
+        }
+        return acoustics(p, req, base)?
+    }
+    playable(mut p)?
+    let opts = export_options(p, req)?
+    prepare_delivery(mut p, req, opts)?
+    deliver(p, req, base)?
+}
+
+pub fn execute(req: Request) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, patch.Jit, waves.Codec, host.Worker, singer.Worker } fails { Error } {
+    // A legacy tree is evidence, not a BMZ session. Never resume its log.
+    if req.job is .Migrate { return migrate(req)? }
+    if replay_before_load(req)? is .Some(prior) { return prior }
+    let p = try { read_project(req.path, .None)? } catch { e => {
+        if req.inventory { fail Error { message: "Resource inventory: project could not be read or compiled", code: e.code } }
+        fail move e
+    } }
+    if begin_request(mut p, req)? is .Some(prior) { return prior }
+    match req.job {
+        .Stage => stage_reply(stage(p, req)?)
+        .Changes => changes(p, req)?
+        .Vocals => vocals(mut p, req)?
+        .Apply => {
+            authorize_review(mut p, req.trust)
+            let proof = verified_receipt(req.reviewed)?
+            // A retry compares the installed project, not just its source.
+            if p.revision == proof.revision {
+                cached_singing(mut p)
+                prepare_audio(mut p, sound.Options { trust: req.trust })?
+            }
+            apply(p, req.change, proof)?
+        }
+        .Request | .Note | .Requests | .Answer | .Migrate => fail Error { message: "wrong command dispatcher", code: 2 }
+        .Trace | .Render | .Stems | .Eval | .Check => {
+            if req.change.is_empty() {
+                let base = p.revision.clone()
+                return inspect(mut p, req, base)?
+            }
+            let staged = resolve(p, req.change)?
+            consistent(p.root, p.generation)?
+            inspect(mut staged, req, p.revision)?
+        }
+    }
+}

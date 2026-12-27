@@ -1,0 +1,40 @@
+namespace patch
+
+// Match the signal instruction sequence, not the algebraically equivalent
+// score-time functions. In particular, phase offsets wrap before sin, and
+// exponentials clamp *after* scaling their input to base two.
+priv fn op_math(i: Instruction, r: [f32]) -> f32 needs { Jit } {
+    if i.op == .Detune { return dsp.Math.pow(2.0, i.constants[0].to_f32() / 1200.0) }
+    let x = r[i.args[0]]
+    match i.op {
+        .Add => x + r[i.args[1]], .Sub => x - r[i.args[1]],
+        .Mul => x * r[i.args[1]], .Div => x / r[i.args[1]], .Neg => 0.0 - x,
+        .Sin | .Cos => {
+            let phase = x * (1.0 / std.f32.TAU)
+            let shifted = if i.op == .Cos { phase + 0.25 } else { phase }
+            dsp.Math.sin(std.f32.TAU * phase_mod(0.0 + op_finite(shifted)))
+        },
+        .Tanh => dsp.Math.tanh(x),
+        .Min => x.clamp(std.f32.MIN, op_finite(r[i.args[1]])),
+        .Max => x.clamp(op_finite(r[i.args[1]]), std.f32.MAX),
+        .Clamp => {
+            let a = op_finite(r[i.args[1]])
+            let b = op_finite(r[i.args[2]])
+            x.clamp(if b < a { b } else { a }, if b > a { b } else { a })
+        },
+        .Clip => x.clamp(i.constants[0].to_f32(), i.constants[1].to_f32()),
+        .Abs => x.abs(),
+        .Recip => if x.abs() < 1.0e-20 { 0.0 } else { 1.0 / x },
+        .Pow => op_finite(dsp.Math.pow(x, r[i.args[1]])),
+        .Exp => dsp.Math.exp2((x * 1.4426950408889634f32).clamp(-100.0, 100.0)),
+        .Exp2 => dsp.Math.exp2(x.clamp(-100.0, 100.0)),
+        .Log => dsp.Math.log2(x.max(1.0e-20)) * 0.6931471805599453f32,
+        .Log2 => dsp.Math.log2(x.max(1.0e-20)),
+        .Sqrt => if x > 0.0 { x.sqrt() } else { 0.0 },
+        .DbToLin => dsp.Math.exp2((x * (3.321928094887362f32 / 20.0)).clamp(-100.0, 100.0)),
+        .LinToDb => dsp.Math.log2(x.max(1.0e-20)) * (20.0 / 3.321928094887362f32),
+        .MidiToHz => 440.0 * dsp.Math.exp2(((x - 69.0) * (1.0f32 / 12.0)).clamp(-100.0, 100.0)),
+        .HzToMidi => dsp.Math.log2((x * (1.0f32 / 440.0)).max(1.0e-20)) * 12.0 + 69.0,
+        _ => { assert false; std.f32.NAN },
+    }
+}

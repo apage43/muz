@@ -1,0 +1,111 @@
+namespace muse
+
+priv fn pat_modifier_name(name: str) -> bool {
+    match name {
+        "gate" | "strum" | "humanize" | "swing" | "groove" | "displace" | "pocket" | "rubato" | "flam" | "roll" | "dynamics" | "pedal" | "releases" | "vibrato" | "slur" | "accent_bar_start" | "smooth_velocity" | "exempt" | "only" => true,
+        _ => false,
+    }
+}
+
+priv fn pat_classes(v: Value, site: roll.Site) -> str fails { roll.Error } {
+    if v.kind == "null" { return "" }
+    if v.kind == "str" { return v.text.clone() }
+    if v.kind != "list" { fail problem(site, "E0327", "expected a note class name or list of names") }
+    let names = ""
+    for item in v.items {
+        if item.kind != "str" { fail problem(site, "E0327", "expected a list of note class names") }
+        if !names.is_empty() { names.push(",") }
+        names.push(item.text)
+    }
+    names
+}
+
+priv fn pat_modifier_arg(key: str, value: Value, site: roll.Site) -> roll.Arg fails { roll.Error } {
+    let arg = roll.Arg { name: key.clone() }
+    if key == "only" || key == "except" { arg.text = pat_classes(value, site)? }
+    else if value.kind == "str" { arg.text = value.text.clone() }
+    else if value.kind == "list" {
+        for item in value.items {
+            if item.kind != "num" { fail problem(site, "E0327", "groove expects a list of numbers") }
+            if !item.dim.is_empty() {
+                if !arg.unit.is_empty() && item.dim != arg.unit { fail problem(site, "E0346", "mixed units in groove list") }
+                arg.unit = item.dim.clone()
+            }
+            arg.list.push(item.n)
+        }
+    } else if value.kind == "num" { arg.unit = value.dim.clone(); arg.value = value.n }
+    else { fail problem(site, "E0327", "unexpected ${value.kind} in modifier") }
+    arg
+}
+
+priv fn pat_modifier(v: Value) -> roll.Modifier fails { roll.Error } {
+    let m = roll.Modifier { name: v.text.clone(), site: v.site }
+    for i in 0..v.items.len() {
+        let x = v.items[i]
+        if x.kind == "null" { continue }
+        let key = v.keys[i]
+        if x.kind == "range" && m.name == "dynamics" {
+            m.args.push(pat_modifier_arg("start", x.items[0], v.site)?)
+            m.args.push(pat_modifier_arg("end", x.items[1], v.site)?)
+        } else {
+            let arg = pat_modifier_arg(key, x, v.site)?
+            if (key == "only" || key == "except") && arg.text.is_empty() { continue }
+            if m.name == "strum" && key.is_empty() {
+                if x.kind == "str" { arg.name = "direction" }
+                else if x.kind == "num" { arg.name = "step" }
+                else { fail problem(v.site, "E0327", "strum expects up, down or a time") }
+            }
+            m.args.push(move arg)
+        }
+    }
+    m
+}
+
+priv fn pat_collect_modifiers(env: Env, v: Value, site: roll.Site, mut out: Vec<roll.Modifier>) fails { roll.Error } {
+    if v.kind == "list" {
+        for item in v.items { pat_collect_modifiers(env, item, site, mut out)? }
+    } else if v.kind == "fn" {
+        out.push(user_modifier(env, v, site)?)
+    } else if v.kind != "modifier" { fail problem(site, "E0353", "expected a modifier or modifier list, got ${v.kind}") }
+    else if v.text == "exempt" || v.text == "only" {
+        let before = out.len()
+        pat_collect_modifiers(env, v.items[0], site, mut out)?
+        let filter = pat_classes(v.items[1], site)?
+        if !filter.is_empty() {
+            let key = if v.text == "only" { "only" } else { "except" }
+            for i in before..out.len() {
+                out[i].args.push(roll.Arg { name: key.clone(), text: filter.clone() })
+            }
+        }
+    } else { out.push(pat_modifier(v)?) }
+}
+
+pub fn modifiers(env: Env, v: Value, site: roll.Site) -> Vec<roll.Modifier> fails { roll.Error } {
+    let out = Vec.new<roll.Modifier>()
+    pat_collect_modifiers(env, v, site, mut out)?
+    for m in out { perform.validate_modifier(m)? }
+    out
+}
+
+priv fn pat_make_modifier(env: Env, name: str, a: PatternArgs, signature: Signature) -> Value fails { roll.Error } {
+    let v = Value { kind: "modifier", text: name.clone(), site: a.site }
+    if name == "exempt" || name == "only" {
+        v.keys = ["modifier", "classes"]
+        v.items = [a.get(0).to_owned(), a.get(1).to_owned()]
+    } else {
+        let params = std.text.split_whitespace(signature.params)
+        for i in 0..a.args.len() {
+            let key = a.slots[i].name.clone()
+            if key.is_empty() && name != "strum" {
+                let raw = params[a.slots[i].index]
+                let end = raw.find("|") ?? (raw.find(":") ?? raw.len())
+                key = raw[..end].clone()
+            }
+            v.keys.push(move key)
+            v.items.push(a.args[i].value.clone())
+        }
+    }
+    // Modifier values are checked at construction even if no part consumes them.
+    let _ = modifiers(env, v, a.site)?
+    v
+}

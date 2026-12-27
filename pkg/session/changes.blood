@@ -1,0 +1,243 @@
+namespace session
+
+@derive(std.Json)
+priv struct Movement {
+    node: str
+    owner: str
+    schema: str
+    param: str
+    index: u64
+    unit: str
+    from_value: f64
+    to_value: f64
+    expression: str
+    inputs: Vec<str>
+    routes: Vec<str>
+    part: str
+    instrument: str
+    output: str
+}
+
+// G1 records have no source-expression or ownership evidence. They can be
+// replayed on their original base, never silently upgraded on another one.
+@derive(std.Json)
+priv struct GainChange {
+    version: u64, base: str, target: str, node: str, param: str
+    from_db: f64, to_db: f64, linked: bool, impact: Vec<str>, summary: str
+}
+
+@derive(std.Json)
+priv struct Change {
+    version: u64 = 2
+    base: str
+    target: str
+    generation: u64 = 0
+    primary_file: str = ""
+    target_file: str = ""
+    node: str
+    owner: str = ""
+    param: str
+    index: u64 = 0
+    from_db: f64
+    to_db: f64
+    linked: bool
+    impact: Vec<str> = []
+    summary: str
+    controls: Vec<Movement> = []
+    buses: Vec<str> = []
+    binding: str = ""
+    review: str = ""
+    diff: str = ""
+    rewrite: Option<Rewrite> = .None
+}
+
+@derive(std.Json)
+priv struct StageReport {
+    change: str = ""
+    diff: str
+    impact: Vec<str>
+    draft: Change
+    withdrawn: bool = false
+    preview: bool = false
+    review: str = ""
+}
+
+priv fn conflict(message: str) -> Error { Error { message: message.clone(), code: 4 } }
+
+priv fn verify_id(id: str) fails { Error } {
+    if id.len() != 64 { fail conflict("invalid change ID") }
+    for c in id.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { fail conflict("invalid change ID") }
+    }
+}
+
+priv fn change_path(id: str) -> str { ".bmz/change-$id.json" }
+priv fn applied_path(id: str) -> str { ".bmz/applied-$id.json" }
+
+priv fn change_bytes(root: str, id: str) -> str needs { std.sys.Fs } fails { Error } {
+    verify_id(id)?
+    let data = text(std.path.join(root, change_path(id)))?
+    if digest(data) != id { fail conflict("change $id no longer matches its contents") }
+    data
+}
+
+priv fn load_change(root: str, id: str) -> Change needs { std.sys.Fs } fails { Error } {
+    let data = change_bytes(root, id)?
+    let c = try {
+        if std.json.Cursor.new(data).field("version")?.as_u64()? == 1 {
+            let old = std.json.decode<GainChange>(data)?
+            if old.param != "gain_db" { fail conflict("unknown legacy control") }
+            return Change { version: 1, base: move old.base, target: move old.target,
+                owner: old.node.clone(), node: move old.node, param: move old.param, from_db: old.from_db,
+                to_db: old.to_db, linked: old.linked, impact: move old.impact, summary: move old.summary }
+        }
+        std.json.decode<Change>(data)?
+    } catch {
+        std.json.Bad { at, .. } => fail conflict("invalid change at byte $at")
+        _ => ?
+    }
+    if c.version == 3 { validate_rewrite(c)?; return c }
+    if c.version != 2 || c.review.is_empty() || c.controls.is_empty() { fail conflict("unknown or unreviewed change format") }
+    c
+}
+
+priv fn impacts(p: Project, node: str, linked: bool) -> Vec<str> fails { Error } {
+    if !linked { return [node.clone()] }
+    try { score.impact(p.music, node)? } catch { e => fail invalid(e) }
+}
+
+priv fn difference(p: Project, next: Project) -> str {
+    let result = ""
+    for i in 0..p.music.env.sources.len() {
+        let src = p.music.env.sources[i]
+        let after = next.music.env.sources[i].text
+        if src.text == after { continue }
+        let a = std.text.split_views(src.text, "\n")
+        let b = std.text.split_views(after, "\n")
+        let path = relative(p.root, src.path)
+        for row in 0..std.num.max(a.len(), b.len()) {
+            if row < a.len() && row < b.len() && a[row] == b[row] { continue }
+            if !result.is_empty() { result.push("\n") }
+            result.push("$path:${row + 1}")
+            if row < a.len() { result.push("\n- ${a[row]}") }
+            if row < b.len() { result.push("\n+ ${b[row]}") }
+        }
+    }
+    result
+}
+
+priv fn control_bank(p: Project) -> Vec<score.Knob> fails { Error } {
+    try { score.controls(p.music)? } catch { e => fail invalid(e) }
+}
+
+priv fn same_value(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= 1.0e-10 * std.num.max(1.0, std.num.max(a.abs(), b.abs()))
+}
+
+priv fn movement(p: Project, k: score.Knob, value: f64) -> Movement {
+    let part = ""
+    let instrument = ""
+    let output = ""
+    for t in p.music.routing.tracks {
+        if t.id != k.owner { continue }
+        part = t.part.clone(); instrument = t.instrument.text.clone(); output = t.output.clone()
+        break
+    }
+    for b in p.music.routing.buses { if b.id == k.owner { output = b.output.clone(); break } }
+    let (inputs, routes) = score.bus_scope(p.music, k.owner)
+    Movement { node: k.node.clone(), owner: k.owner.clone(), schema: k.schema.clone(), param: k.param.clone(),
+        index: k.index, unit: k.unit.clone(), from_value: k.value, to_value: value,
+        expression: score.origin(p.music, k), inputs, routes, part, instrument, output }
+}
+
+priv fn review_key(c: Change) -> str {
+    let body = std.json.encode(c.controls)
+    digest("${c.base}:${c.primary_file}:${c.node}:${c.param}:${c.linked}:${c.binding}:${c.target_file}:$body")[..16].clone()
+}
+
+// Compile once and compare native slots, rather than counting references or
+// propagating an assumed delta down the audio graph. A derived reader may move
+// in the opposite direction, or not at all. Both endpoints belong to review.
+priv fn project_change(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if !c.primary_file.is_empty() && c.primary_file != p.file {
+        fail conflict("change belongs to ${c.primary_file}, not ${p.file}")
+    }
+    c.primary_file = p.file.clone()
+    let rows = control_bank(p)?
+    let i = try { score.knob(rows, c.node, c.param, c.index)? } catch { e => fail conflict(e.message) }
+    let k = rows[i]
+    if !c.from_db.is_finite() || !same_value(k.value, c.from_db) {
+        fail conflict("${k.node}.${k.param} is ${k.value}${k.unit}, not ${c.from_db}${k.unit}")
+    }
+    let edit = try { score.splice(p.music, k, c.to_db, c.linked)? } catch {
+        e => fail conflict(error_at(p.music.env.sources, e).message)
+    }
+    let file = writable(p, edit.file)?
+    if !c.target_file.is_empty() && c.target_file != "." && c.target_file != file && c.target_file != "./$file" {
+        fail conflict("edit resolves to $file, not ${c.target_file}")
+    }
+    c.base = p.revision.clone(); c.generation = p.generation
+    c.target_file = file; c.binding = move edit.binding
+    c.index = k.index; c.owner = k.owner.clone(); c.param = k.param.clone()
+    c.from_db = k.value
+    c.impact.clear(); c.controls.clear(); c.buses.clear()
+    let next = revise(p, edit.file, edit.source)?
+    let updated = control_bank(next)?
+    if rows.len() != updated.len() { fail conflict("device membership changed during edit") }
+    for j in 0..rows.len() {
+        let old = rows[j]
+        let after = updated[j]
+        if old.node != after.node || old.schema != after.schema || old.param != after.param || old.unit != after.unit {
+            fail conflict("control identity changed at ${old.node}.${old.param}")
+        }
+        if i == j && !same_value(c.to_db, after.value) { fail conflict("edit did not project to ${c.to_db}${old.unit} at ${old.node}.${old.param}") }
+        if old.value == after.value { continue }
+        if !c.linked && j != i { fail conflict("local edit would also move ${old.node}.${old.param}; review linked controls instead") }
+        let m = movement(p, old, after.value)
+        if m.inputs.len() > 1 && !c.buses.contains(m.owner) { c.buses.push(m.owner.clone()) }
+        c.impact.push(if old.fader && old.param == "gain_db" { old.node.clone() } else { "${old.node}.${old.param}" })
+        c.controls.push(move m)
+    }
+    if c.controls.is_empty() && k.value != c.to_db { fail conflict("edit cannot project the requested precision") }
+    c.controls.sort_by { a, b => if a.node == b.node { a.index.cmp(b.index) } else { std.text.cmp(a.node, b.node) } }
+    c.buses.sort()
+    c.target = next.revision.clone()
+    c.diff = difference(p, next)
+    c.review = review_key(c)
+    next
+}
+
+priv fn check_scope(old: Change, now: Change) fails { Error } {
+    if old.version == 1 {
+        if old.impact != now.impact || old.target != now.target { fail conflict("legacy gain scope changed; review again") }
+        return
+    }
+    if review_key(old) != old.review || old.controls.is_empty() { fail conflict("missing or invalid scope review") }
+    if old.owner != now.owner || old.binding != now.binding || old.target_file != now.target_file || old.buses != now.buses ||
+            std.json.encode(old.controls) != std.json.encode(now.controls) {
+        fail conflict("control meaning, linked impact or shared-bus inputs changed; review again")
+    }
+}
+
+priv fn direct_levels(p: Project, c: Change) -> bool {
+    if c.param != "gain_db" || c.binding.is_empty() { return false }
+    let .Ok(group) = try score.impact(p.music, c.node) else { return false }
+    if group != c.impact { return false }
+    for m in c.controls { if m.from_value != c.from_db || m.to_value != c.to_db { return false } }
+    true
+}
+
+priv fn scope_text(c: Change) -> str {
+    let out = c.diff.clone()
+    for m in c.controls {
+        out.push("\n${m.node}.${m.param}: ${m.from_value}${m.unit} -> ${m.to_value}${m.unit}")
+        if !m.inputs.is_empty() { out.push(" (inputs: ${std.text.join(m.inputs, ", ")})") }
+    }
+    out
+}
+
+priv fn stage_reply(result: StageReport) -> Reply {
+    let body = if result.preview { "${scope_text(result.draft)}\nUse --local to detach or --linked --review-id ${result.review} for this scope" }
+        else if result.withdrawn { result.diff.clone() } else { "${result.change}\n${result.diff}" }
+    Reply { text: body, json: std.json.encode(result) }
+}

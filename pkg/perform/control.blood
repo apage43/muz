@@ -1,0 +1,320 @@
+namespace perform
+
+priv struct Vibratos {
+    clauses: u64 = 0
+    last: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+priv struct Overlap { previous: u64, section: u64, count: u64 = 0 }
+
+// Track tone identity through filtered clauses. A single outer vibrato
+// can overlap several inherited modifiers in several different sections.
+priv fn record_vibrato(mut out: Plan, mut history: Vibratos, clock: conductor.Clock, modifiers: [roll.Modifier], op: u64) {
+    if history.clauses < 2 || modifiers[op].name != "vibrato" { return }
+    let groups = Map.new<u64, u64>()
+    let overlaps = Vec.new<Overlap>()
+    let writer = if modifiers[op].scope == 0 { 0u64 } else { op + 1 }
+    for t in out.tones {
+        if history.last.lookup(t.id) is .Some(previous) {
+            let section = if t.at < clock.end { conductor.bar(clock, "", t.at).section } else { clock.sections.len() }
+            let key = previous * (clock.sections.len() + 1) + section
+            let index = groups.lookup(key) ?? overlaps.len()
+            if index == overlaps.len() {
+                groups.insert(key, index)
+                overlaps.push(Overlap { previous, section })
+            }
+            overlaps[index].count += 1
+        }
+        history.last.insert(t.id, writer)
+    }
+    for group in overlaps {
+        let context = roll.PerformanceContext { part: out.part.clone(), affected_notes: .Some(group.count) }
+        if group.section < clock.sections.len() { context.section = .Some(clock.sections[group.section].id.clone()) }
+        if group.previous != 0 { context.previous_modifier = .Some(modifiers[group.previous - 1].site) }
+        let noun = if group.count == 1 { "note" } else { "notes" }
+        out.warnings.push(roll.Error { code: "W0370", site: modifiers[op].site, performance: .Some(move context),
+            message: "multiple `vibrato` modifiers target the same ${group.count} $noun, producing interleaved pitch-bend streams" })
+    }
+}
+
+priv fn gestures(mut out: Plan, indices: Vec<u64>, m: roll.Modifier, p: Params, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    if m.name == "pedal" {
+        let last: f64 = -1.0
+        let end: f64 = 0.0
+        let cc = p.c.to_i32()
+        for i in indices {
+            let t = out.tones[i]
+            end = end.max(t.release)
+            if t.onset - last <= 0.01 { continue }
+            if last >= 0.0 {
+                out.controls.push(Control { kind: "cc", number: cc, at: (t.onset - p.a).max(0.0), value: 0.0, site: m.site })
+            }
+            out.controls.push(Control { kind: "cc", number: cc, at: t.onset, value: p.b, site: m.site })
+            last = t.onset
+        }
+        out.controls.push(Control { kind: "cc", number: cc, at: end, value: 0.0, site: m.site })
+        return
+    }
+    for i in indices {
+        if out.instrument == "synth.string_instrument" && m.scope != 0 && out.tones[i].derived_from != 0 { continue }
+        out.tones[i].vibrato_rate = p.a
+        out.tones[i].vibrato_depth = p.b
+        out.tones[i].vibrato_delay = p.c
+        if out.instrument == "synth.string_instrument" { continue }
+        let t = out.tones[i]
+        let start = t.onset + p.c
+        if t.release - t.onset <= p.c + 0.02 { continue }
+        let step = (1.0 / (p.a * 8.0)).clamp(0.005, 0.025)
+        let depth = (p.b / 100.0).to_f32()
+        let at = start
+        while at < t.release {
+            charge(mut budget, 16, m.site)?
+            let elapsed = at - start
+            let phase = std.f64.TAU * p.a * elapsed
+            if !phase.is_finite() { fail issue(m.site, "E0358", "vibrato phase overflow") }
+            let value = depth * (elapsed / 0.12).min(1.0).to_f32() * dsp.Math.sin64(phase).to_f32()
+            out.controls.push(Control { kind: "bend", at, value: value.to_f64(), tone: t.id, site: m.site })
+            at += step
+        }
+        out.controls.push(Control { kind: "bend", at: t.release, value: 0.0, tone: t.id, site: m.site })
+    }
+}
+
+priv fn expression_name(name: str) -> str {
+    match name {
+        "volume" | "pan" | "level" | "vibrato" => name.clone(),
+        "expression" | "expr" => "expression",
+        "tuning" | "pitch" => "tuning",
+        "brightness" | "timbre" => "brightness",
+        "pressure" | "aftertouch" => "pressure",
+        _ => "",
+    }
+}
+
+priv fn ramp_lane(instrument: str, lane: str) -> bool {
+    match instrument {
+        "synth.string_instrument" | "synth.woodwind" | "plugin" | "clap" | "vst3" => true,
+        "sampler.zones" => lane is "volume" | "expression" | "level",
+        _ => false,
+    }
+}
+
+priv fn control_priority(c: Control, strings: bool) -> u64 {
+    match c.kind {
+        "ks" => 0,
+        "cc" | "bend" => 1,
+        "lane" => 2,
+        "string" if c.lane != "bow_turn" => 4,
+        "expression" if strings => 4,
+        _ => 6,
+    }
+}
+
+priv fn point(t: Tone, lane: str, at: f64, value: f64, duration: f64) -> Control fails { roll.Error } {
+    if !value.is_finite() { fail issue(t.written, "E0347", "expression must be finite") }
+    Control { kind: "expression", lane: lane.clone(), tone: t.id, voice: t.voice, at, value, duration,
+        shape: if duration == 0.0 { "step" } else { "linear" }, site: t.written }
+}
+
+// A non-ramping device receives 2..64 intervals, including both endpoints.
+// Sample the first source interval that reaches each phase. A later run
+// can restart at an earlier phase; sorting it here changes the curve.
+priv fn stepped(mut controls: Vec<Control>, t: Tone, lane: str, arg: roll.Arg,
+                limit: f64, span: f64, mut budget: u64) fails { roll.Error } {
+    let count = arg.list.len() / 2
+    let steps = (span / 0.015).ceil().clamp(2.0, 64.0).to_u64()
+    charge(mut budget, steps + 1, t.written)?
+    let k = 0u64
+    for i in 0..=steps {
+        let phase = i.to_f32() / steps.to_f32()
+        let at = t.onset + span * phase.to_f64()
+        if at >= limit { break }
+        while k < count && arg.list[2 * k].to_f32() < phase { k += 1 }
+        let j = std.num.min(k, count - 1)
+        let value = arg.list[2 * j + 1].to_f32()
+        if k > 0 && k < count {
+            let start = arg.list[2 * k - 2].to_f32()
+            let from = arg.list[2 * k - 1].to_f32()
+            let dt = (arg.list[2 * k].to_f32() - start).max(0.000001)
+            value = from + (value - from) * ((phase - start) / dt).clamp(0.0, 1.0)
+        }
+        controls.push(point(t, lane, at, value.to_f64(), 0.0)?)
+    }
+}
+
+/// A takeover truncates the ramp at its interpolated value, not at the later
+/// target. No breakpoint from that voice can leak into a fresh attack.
+priv fn lane_controls(mut controls: Vec<Control>, t: Tone, lane: str, arg: roll.Arg, limit: f64,
+                      bias: f64, ramps: bool, mut budget: u64) fails { roll.Error } {
+    if arg.list.len() % 2 != 0 { fail issue(t.written, "E0347", "`${arg.name}` needs phase/value pairs") }
+    let count = arg.list.len() / 2
+    let sorted = true
+    let previous = 0.0
+    for k in 0..count {
+        let phase = arg.list[k * 2]
+        if !phase.is_finite() || phase < 0.0 || phase > 1.0 || !arg.list[k * 2 + 1].is_finite() {
+            fail issue(t.written, "E0347", "expression points must be finite with phases within 0..1")
+        }
+        if phase < previous { sorted = false }
+        previous = phase
+    }
+    if count == 0 && !arg.value.is_finite() { fail issue(t.written, "E0347", "expression must be finite") }
+    if t.onset >= limit { return }
+    let span = (t.release - t.onset).max(0.0)
+    if count != 0 && !ramps { return stepped(mut controls, t, lane, arg, limit, span, mut budget)? }
+    // Equal phases retain source order: successive distinct values are steps.
+    let indices = Vec.new<u64>()
+    if !sorted {
+        indices = Vec.with_capacity<u64>(count)
+        for k in 0..count { indices.push(k) }
+        indices.sort_by { a, b => order(arg.list[a * 2], arg.list[b * 2]) }
+    }
+    // Ramping receivers get a sample at phase zero from the source curve,
+    // followed by the ordered breakpoints, including steps at frame zero.
+    let value = if count == 0 { arg.value } else { arg.list[1] }
+    let offset = bias.to_f32()
+    controls.push(point(t, lane, t.onset, (value.to_f32() + offset).to_f64(), 0.0)?)
+    if count == 0 || span == 0.0 { return }
+    let prev = t.onset
+    for k in 0..count {
+        if prev >= limit { break }
+        let j = if sorted { k } else { indices[k] }
+        let next = arg.list[j * 2 + 1]
+        let at = t.onset + arg.list[j * 2].to_f32().to_f64() * span
+        if at > prev || next != value {
+            let stop = at.min(limit)
+            let from = value.to_f32()
+            let to = next.to_f32()
+            let v = if at > limit { from + (to - from) * ((limit - prev) / (at - prev)).to_f32() } else { to }
+            let c = point(t, lane, prev, (v + offset).to_f64(), stop - prev)?
+            c.previous = from.to_f64()
+            c.target = to.to_f64()
+            c.bias = offset.to_f64()
+            c.endpoint = at
+            controls.push(move c)
+        }
+        prev = at
+        value = next
+    }
+}
+
+priv fn placed(c: roll.Control, at: f64) -> Control fails { roll.Error } {
+    // CC values can be normalized levels or raw MIDI7 magnitudes. The
+    // receiving protocol, not the performer, decides how to interpret them.
+    if !c.value.is_finite() || c.value.abs() > 3.4028234663852886e38 || ((c.kind == "cc" || c.kind == "ks") && (c.number < 0 || c.number > 127)) {
+        fail issue(c.site, "E0347", "invalid ${c.kind} control")
+    }
+    check_time(at, c.site)?
+    Control { kind: c.kind.clone(), at, number: c.number, value: c.value.to_f32().to_f64(), site: c.site }
+}
+
+// Channel controls belong to the performance program, before independent
+// unisons are reconciled. A slot takeover clips expression, never the wheel.
+priv fn channel_controls(mut out: Plan, pattern: roll.Pattern, clock: conductor.Clock, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    for c in pattern.controls { out.controls.push(placed(c, conductor.seconds(clock, c.at))?) }
+    for l in pattern.lanes {
+        charge(mut budget, l.points.len(), l.site)?
+        let prev = 0.0
+        for i in 0..l.points.len() {
+            let p = l.points[i]
+            let end = conductor.seconds(clock, p.at)
+            check_time(end, l.site)?
+            if end < prev || !p.value.is_finite() { fail issue(l.site, "E0347", "`${l.name}` lane needs ordered, finite points") }
+            let at = if i == 0 || l.shape == "step" { end } else { prev }
+            out.controls.push(Control { kind: "lane", lane: l.name.clone(), shape: l.shape.clone(), at, duration: end - at, value: p.value, site: l.site })
+            prev = end
+        }
+    }
+    for t in out.tones {
+        if !t.extra.is_empty() { continue }
+        let n = pattern.notes[t.index]
+        if n.ks >= 0 {
+            if n.ks > 127 { fail issue(t.written, "E0347", "keyswitch must be within 0..127") }
+            out.controls.push(Control { kind: "ks", number: n.ks, at: t.onset, value: 1.0, tone: t.id, voice: t.voice, site: t.written })
+        }
+        for cc in n.cc {
+            let c = placed(cc, t.onset)?
+            c.tone = t.id
+            c.voice = t.voice
+            out.controls.push(move c)
+        }
+        if n.has_bend || n.bend != 0.0 {
+            if !n.bend.to_f32().is_finite() { fail issue(t.written, "E0347", "pitch bend must be finite") }
+            if out.instrument != "synth.string_instrument" {
+                out.controls.push(Control { kind: "bend", at: t.onset, value: n.bend.to_f32().to_f64(), tone: t.id, site: t.written })
+                out.controls.push(Control { kind: "bend", at: t.release, value: 0.0, tone: t.id, site: t.written })
+            }
+        }
+    }
+}
+
+priv fn expression(mut out: Plan, pattern: roll.Pattern, mut budget: u64) fails { roll.Error } {
+    if !out.controls.is_empty() {
+        let rows = Map.new<u64, u64>()
+        for t in out.tones { rows.insert(t.id, t.voice) }
+        for c in mut out.controls {
+            if c.tone != 0 { c.voice = rows.lookup(c.tone) ?? 0 }
+        }
+    }
+    let strings = out.instrument == "synth.string_instrument"
+    if !pattern.notes.any({ n => !n.express.is_empty() || strings && n.bend != 0.0 }) { return }
+    let next = Vec.filled<f64>(out.player.max_voices, std.f64.MAX)
+    let limits = Vec.filled<f64>(out.tones.len(), std.f64.MAX)
+    let k = out.tones.len()
+    while k > 0 {
+        k -= 1
+        let t = out.tones[k]
+        limits[k] = next[t.voice]
+        next[t.voice] = t.onset
+    }
+    for i in 0..out.tones.len() {
+        let t = out.tones[i]
+        if !t.extra.is_empty() { continue }
+        let n = pattern.notes[t.index]
+        let first = out.controls.len()
+        if strings && n.bend != 0.0 && t.onset < limits[i] && !n.express.any({ arg => arg.name is "tuning" | "pitch" }) {
+            out.controls.push(point(t, "tuning", t.onset, n.bend.to_f32().to_f64(), 0.0)?)
+        }
+        let indices = Vec.new<u64>()
+        if n.express.len() > 1 {
+            for j in 0..n.express.len() { indices.push(j) }
+            indices.sort_by { a, b => n.express[a].name.cmp(n.express[b].name) }
+        }
+        for j in 0..n.express.len() {
+            let arg = n.express[if indices.is_empty() { j } else { indices[j] }]
+            let lane = expression_name(arg.name)
+            // Preserve unknown keys in written metadata, but don't turn
+            // them into commands to a same-named plugin parameter.
+            if lane.is_empty() { continue }
+            charge(mut budget, 1 + arg.list.len(), t.written)?
+            let bias = if strings && lane == "tuning" { n.bend } else { 0.0 }
+            lane_controls(mut out.controls, t, lane, arg, limits[i], bias, ramp_lane(out.instrument, lane), mut budget)?
+        }
+        if limits[i] != std.f64.MAX {
+            for j in first..out.controls.len() { out.controls[j].takeover = limits[i] }
+        }
+    }
+}
+
+/// Quantize only at the receiving rate. The last interval of an expression
+/// curve is interpolated between rounded frames, not between score seconds.
+pub fn sampled(c: Control, rate: u64) -> Option<(f64, u64)> {
+    let hz = rate.to_f64()
+    if c.kind != "expression" {
+        return .Some((c.value, (c.duration * hz).round().to_u64()))
+    }
+    let start = (c.at * hz).round().to_u64()
+    let limit = if c.takeover < 0.0 { std.u64.MAX } else { (c.takeover * hz).round().to_u64() }
+    if start >= limit { return .None }
+    if c.duration == 0.0 { return .Some((c.value, 0u64)) }
+    let end = (c.endpoint * hz).round().to_u64()
+    if end == start && c.previous == c.target { return .None }
+    let stop = std.num.min(end, limit)
+    let value = c.target.to_f32()
+    if end > limit {
+        let from = c.previous.to_f32()
+        let fraction = (limit - start).to_f32() / (end - start).to_f32()
+        value = from + (value - from) * fraction
+    }
+    .Some(((value + c.bias.to_f32()).to_f64(), std.num.min(4294967295u64, stop - start)))
+}

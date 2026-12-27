@@ -1,0 +1,324 @@
+namespace voices
+
+priv const ARM_SLUR_S: f64 = 0.003
+
+priv fn str_player_pull_ticks(v: PlayerInstrument) -> u64 { (0.012 * v.config.sample_rate.to_f64()).to_u64() }
+priv fn str_player_snap_ticks(v: PlayerInstrument) -> u64 { (0.5 * v.config.sample_rate.to_f64()).to_u64() }
+priv fn str_player_bow_is_shared(v: PlayerInstrument) -> bool { v.performer.other_string != std.u64.MAX }
+
+priv fn str_player_aim_angle(mut v: PlayerInstrument) {
+    let primary = v.performer.note_string.to_f64()
+    v.performer.angle_goal = if str_player_bow_is_shared(v) { 0.5 * (primary + v.performer.other_string.to_f64()) }
+        else { primary }
+}
+
+priv fn str_arm_bow_hand(mut h: Hand, pose: ResolvedPose, ringing: bool, ramp: u64, p: Performer) needs { dsp.Math } {
+    let current = str_hand_ratio_now(h)
+    str_hand_reset_tuning(mut h)
+    if !ringing {
+        h.glide_left = 0
+        h.stop_ratio = pose.ratio
+        h.stop_from = pose.ratio
+        h.pressure = if pose.ratio < 1.0 { 1.0 } else { 0.0 }
+        h.pressure_target = h.pressure
+        h.coupling = 1.0
+    } else if pose.ratio >= 1.0 {
+        h.glide_left = 0
+        h.stop_ratio = if h.pressure > 0.0 { current } else { 1.0 }
+        h.pressure_target = 0.0
+    } else if h.pressure > 0.0 && (current - pose.ratio).abs() > 1e-6 {
+        h.stop_from = current
+        h.stop_ratio = pose.ratio
+        h.glide_left = ramp
+        h.glide_len = ramp
+        h.pressure_target = 1.0
+    } else {
+        h.glide_left = 0
+        h.stop_ratio = pose.ratio
+        h.stop_from = pose.ratio
+        h.pressure_target = 1.0
+    }
+    h.vibrato = if pose.ratio < 1.0 { 1u64 } else { 0u64 }
+    h.touch_ratio = 0.0
+    str_hand_take_node(mut h, pose, false)
+    h.pitch_hz = pose.hz
+    h.vibrato_cents = p.vibrato_cents
+    h.vibrato_rate = p.vibrato_rate
+    h.vibrato_age = 0
+}
+
+priv fn str_arm_throw(mut v: PlayerInstrument, speed: f64, beta: f64, force: f64) needs { dsp.Math } {
+    v.performer.stroke = ARM_THROWN
+    v.performer.touched = 0
+    v.performer.bow_point = 0.45
+    v.performer.grip = 0.05
+    if v.performer.wood != 0 {
+        v.performer.speed = v.performer.direction * speed
+        v.performer.force = (0.25 * force).min(0.85 * str_player_max_force(v, beta, speed))
+        v.performer.stick = [-0.003, 0.25 + 0.35 * v.performer.dynamic, 0.0, 0.0]
+        return
+    }
+    // Spring compression at impact supplies most of the peak normal force.
+    let dynamic = v.performer.dynamic
+    let throw_speed = speed * (1.10 + 0.10 * dynamic)
+    let ceiling = str_player_max_force(v, beta, throw_speed)
+    let goal = str_player_force_for(v, str_player_playability(v), throw_speed, beta, str_player_force_depth(v))
+    let peak = ((0.68 + 0.14 * dynamic) * ceiling).min(1.15 * goal)
+    let arm = (0.18 * peak).min(0.25 * ceiling)
+    let (stiffness, mass) = str_stick_series_and_mass(v.stick_params, 0.45)
+    let drop = ((peak - arm).max(0.0) / (stiffness * mass).sqrt()).max(0.03)
+    let height = (0.004 * drop).clamp(0.0004, 0.0025)
+    v.performer.speed = v.performer.direction * throw_speed
+    v.performer.force = arm
+    v.performer.stick = [-height, drop, 0.0, 0.0]
+}
+
+priv fn str_arm_brake(mut p: Performer) {
+    p.turning = ARM_STOPPING
+    p.turn_accel = p.speed.abs().max(0.02) / str_arm_turn_time(p.note_hz, p.dynamic)
+}
+
+priv fn str_player_bow_pose(mut v: PlayerInstrument, pose: ResolvedPose) needs { dsp.Math } {
+    v.performer.manual = 0
+    v.performer.other_string = std.u64.MAX
+    v.performer.primary_share = 1.0
+    let s = pose.string
+    let ringing = str_wave_stored_energy(v.strings[s]) > 1e-12
+    let ramp = (ARM_SLUR_S * v.config.sample_rate.to_f64()).to_u64()
+    str_arm_bow_hand(mut v.hands[s], pose, ringing, ramp, v.performer)
+    if !ringing { str_bridge_set_coupling(mut v.bridge, s, 1.0) }
+    str_player_aim(mut v, pose)
+    str_player_new_stroke_factors(mut v)
+    let (speed, beta) = str_player_bow_goal(v)
+    let force = str_player_force_for(v, str_player_playability(v), speed, beta, str_player_force_depth(v))
+    let share = str_player_effective_start_share(v)
+    str_player_set_attack(mut v, speed, beta, force, share)
+    let thrown = v.performer.technique >= ARM_SPICCATO
+    let on_string = v.performer.normal > 0.0 && (v.performer.stroke == ARM_STROKE || v.performer.stroke == ARM_LIFTING)
+    v.performer.age = 0
+    v.performer.arrived = 0
+    v.performer.angle_goal = s.to_f64()
+    v.performer.wood = if v.performer.technique == ARM_COL_LEGNO { 1u64 } else { 0u64 }
+    if !thrown && on_string {
+        // Contact survives a reattack, even during the first part of a lift.
+        str_arm_brake(mut v.performer)
+        v.performer.stroke = ARM_STROKE
+        v.performer.grip = 1.0
+        return
+    }
+    v.performer.direction = -v.performer.direction
+    v.performer.turning = 0
+    v.performer.string_angle = s.to_f64()
+    v.performer.beta = beta * pose.ratio * pose.mode_share
+    if thrown {
+        str_arm_throw(mut v, speed, beta, force)
+        return
+    }
+    v.performer.stroke = ARM_STROKE
+    v.performer.speed = v.performer.direction * v.performer.catch_speed
+    v.performer.grip = 1.0
+    if v.performer.humanize > 0.0 && v.config.player_seed != 0 {
+        let r = str_player_random(mut v)
+        v.performer.bow_point = if v.performer.direction > 0.0 { 0.20 + 0.08 * r } else { 0.80 + 0.08 * r }
+    } else {
+        v.performer.bow_point = if v.performer.direction > 0.0 { 0.15 } else { 0.85 }
+    }
+    if str_player_stored_energy(v) > 1e-10 {
+        // Land gradually: instantaneous compression would kick the other strings.
+        v.performer.force = 0.0
+        v.performer.stick = [0.0; 4]
+    } else {
+        let (floor, cap) = if v.performer.technique == ARM_MARCATO { (0.22f64, 0.78f64) } else { (0.50f64, 0.90f64) }
+        let effective = v.performer.catch_speed.abs().max(floor * speed)
+        let start = (share * force).min(cap * str_player_max_force(v, beta, effective))
+        v.performer.force = start
+        str_player_place_stick(mut v, start)
+    }
+}
+
+priv fn str_arm_slide_hand(mut h: Hand, pose: ResolvedPose, same: bool, frames: u64, rate: f64, dynamic: f64) needs { dsp.Math } {
+    if pose.ratio >= 1.0 {
+        h.pressure_target = 0.0
+        h.glide_left = 0
+        h.vibrato = 0
+    } else {
+        if same && (h.pressure > 0.0 || frames > 0) {
+            h.stop_from = if h.pressure > 0.0 { str_hand_ratio_now(h) } else { 1.0 }
+            h.glide_left = if frames > 0 { frames } else { (ARM_SLUR_S * rate).to_u64() }
+            h.glide_len = h.glide_left
+        } else {
+            h.stop_from = pose.ratio
+            h.glide_left = 0
+        }
+        h.stop_ratio = pose.ratio
+        h.pressure_target = 1.0
+        h.vibrato = 1
+        if frames == 0 {
+            h.tap_left = (0.0015 * rate).to_u64()
+            h.tap_len = h.tap_left
+            h.tap_peak = 0.02 + 0.08 * dynamic
+        }
+    }
+    str_hand_reset_tuning(mut h)
+    if pose.ratio >= 1.0 { h.stop_ratio = 1.0 }
+    h.touch_ratio = 0.0
+    str_hand_take_node(mut h, pose, same)
+    h.pitch_hz = pose.hz
+}
+
+priv fn str_player_slide_pose(mut v: PlayerInstrument, from: u64, pose: ResolvedPose, glide_frames: u64) needs { dsp.Math } {
+    if v.performer.stroke != ARM_STROKE { str_player_bow_pose(mut v, pose); return }
+    let s = pose.string
+    if s != from {
+        v.hands[from].node_share = 0.0
+        v.hands[from].vibrato = 0
+    }
+    str_arm_slide_hand(mut v.hands[s], pose, s == from, glide_frames, v.config.sample_rate.to_f64(), v.performer.dynamic)
+    if v.performer.note_string == from {
+        str_player_aim(mut v, pose)
+    } else {
+        v.hands[s].round_trip_loss = str_player_pose_loss(v, pose)
+        v.performer.other_string = s
+    }
+    str_player_aim_angle(mut v)
+}
+
+priv fn str_player_join_pose(mut v: PlayerInstrument, pose: ResolvedPose) needs { dsp.Math } {
+    let s = pose.string
+    let loss = str_player_pose_loss(v, pose)
+    v.hands[s].stop_ratio = pose.ratio
+    v.hands[s].stop_from = pose.ratio
+    v.hands[s].glide_left = 0
+    str_hand_reset_tuning(mut v.hands[s])
+    v.hands[s].pressure_target = if pose.ratio < 1.0 { 1.0 } else { 0.0 }
+    v.hands[s].touch_ratio = 0.0
+    str_hand_take_node(mut v.hands[s], pose, false)
+    v.hands[s].pitch_hz = pose.hz
+    v.hands[s].round_trip_loss = loss
+    v.hands[s].vibrato = if pose.ratio < 1.0 { 1u64 } else { 0u64 }
+    v.hands[s].vibrato_age = 0
+    v.performer.other_string = s
+    str_player_aim_angle(mut v)
+    v.performer.string_angle = v.performer.angle_goal
+}
+
+// A pluck or wood stroke stops the string immediately, without a finger glide.
+priv fn str_arm_stop_hand(mut h: Hand, pose: ResolvedPose, vibrato: bool) {
+    h.glide_left = 0
+    str_hand_reset_tuning(mut h)
+    h.stop_ratio = pose.ratio
+    h.stop_from = pose.ratio
+    h.pressure = if pose.ratio < 1.0 { 1.0 } else { 0.0 }
+    h.pressure_target = h.pressure
+    h.vibrato = if vibrato && pose.ratio < 1.0 { 1u64 } else { 0u64 }
+    h.touch_ratio = 0.0
+    str_hand_take_node(mut h, pose, false)
+    h.pitch_hz = pose.hz
+}
+
+priv fn str_player_stop_wood_pose(mut v: PlayerInstrument, pose: ResolvedPose) needs { dsp.Math } {
+    str_arm_stop_hand(mut v.hands[pose.string], pose, false)
+    str_player_aim(mut v, pose)
+}
+
+priv fn str_player_clear_touch(mut v: PlayerInstrument, string: u64) { v.hands[string].node_share = 0.0 }
+
+priv fn str_player_leave_pose(mut v: PlayerInstrument, string: u64) needs { dsp.Math } {
+    v.hands[string].vibrato = 0
+    str_player_clear_touch(mut v, string)
+    if !str_player_bow_is_shared(v) { str_player_lift_bow(mut v); return }
+    if string == v.performer.note_string {
+        let next = v.performer.other_string
+        v.performer.beta *= v.calibration.strings[string].length_m / v.calibration.strings[next].length_m
+        let pose = ResolvedPose { string: next, hz: v.hands[next].pitch_hz, ratio: str_hand_target_ratio(v.hands[next]),
+            touch: v.hands[next].node_goal, node_share: v.hands[next].node_share,
+            node_mute_grams: v.hands[next].node_mute_grams, mode_share: v.hands[next].mode_share }
+        str_player_aim(mut v, pose)
+    }
+    v.performer.other_string = std.u64.MAX
+    v.performer.primary_share = 1.0
+    str_player_aim_angle(mut v)
+    v.performer.string_angle = v.performer.angle_goal
+}
+
+// Tuning expression is independent of the note glide. A moving tuning lane
+// starts at its current pitch, not the previous lane's destination.
+priv fn str_arm_retune_hand(mut h: Hand, pose: ResolvedPose, frames: u64) needs { dsp.Math } {
+    if pose.ratio < 1.0 && h.pressure_target > 0.0 {
+        h.tune_from = str_hand_tuning_now(h)
+        h.tune_ratio = pose.ratio / h.stop_ratio
+        h.tune_left = frames
+        h.tune_len = frames
+    } else {
+        h.stop_ratio = pose.ratio
+        h.glide_left = 0
+        str_hand_reset_tuning(mut h)
+    }
+    h.pressure_target = if pose.ratio < 1.0 { 1.0 } else { 0.0 }
+    h.vibrato = if pose.ratio < 1.0 { 1u64 } else { 0u64 }
+    h.touch_ratio = 0.0
+    let carry = frames > 0 || h.glide_left > 0
+    str_hand_take_node(mut h, pose, carry)
+    h.pitch_hz = pose.hz
+}
+
+priv fn str_player_retune_pose(mut v: PlayerInstrument, pose: ResolvedPose, frames: u64) needs { dsp.Math } {
+    str_arm_retune_hand(mut v.hands[pose.string], pose, frames)
+    if v.performer.note_string == pose.string { str_player_aim(mut v, pose) }
+    else { v.hands[pose.string].round_trip_loss = str_player_pose_loss(v, pose) }
+}
+
+priv fn str_player_set_next_bow(mut v: PlayerInstrument, down: bool) {
+    // A stroke from rest turns from the last direction.
+    if v.performer.stroke != ARM_STROKE { v.performer.direction = if down { -1.0 } else { 1.0 } }
+}
+
+priv fn str_player_turn_bow_to(mut v: PlayerInstrument, down: bool) {
+    if v.performer.stroke != ARM_STROKE { str_player_set_next_bow(mut v, down); return }
+    if v.performer.turning == ARM_STOPPING {
+        // A second turn before zero cancels the first, without a new attack.
+        if (v.performer.direction > 0.0) == down { v.performer.turning = ARM_LEAVING }
+    } else if (v.performer.direction > 0.0) != down { str_player_rebow(mut v) }
+}
+
+priv fn str_player_rebow(mut v: PlayerInstrument) {
+    if v.performer.stroke == ARM_STROKE {
+        str_arm_brake(mut v.performer)
+        str_player_new_stroke_factors(mut v)
+    }
+}
+
+priv fn str_player_lift_bow(mut v: PlayerInstrument) {
+    if v.performer.stroke == ARM_STROKE || v.performer.stroke == ARM_THROWN {
+        v.performer.stroke = ARM_LIFTING
+        v.performer.age = 0
+        v.performer.grip = 1.0
+    }
+}
+
+priv fn str_player_pluck_pose(mut v: PlayerInstrument, pose: ResolvedPose, snap: bool, dynamic: f64) needs { dsp.Math } {
+    let s = pose.string
+    let (soft, loud) = v.bowing.pull_m
+    let r = str_player_random(mut v)
+    let jitter = 1.0 + 0.08 * v.performer.humanize * r
+    let pull = (soft + (loud - soft) * dynamic.clamp(0.0, 1.0)) * jitter * (if snap { 2.2f64 } else { 1.0f64 })
+    let position = 0.2f64.min(0.45 * pose.ratio)
+    let length = v.calibration.strings[s].length_m
+    let x = position * length
+    let sounding = pose.ratio * length
+    let peak = pull * v.calibration.strings[s].tension_n * sounding / (x * (sounding - x))
+    let angle = (if snap { 80.0f64 } else { 20.0f64 }) * (std.f64.PI / 180.0)
+    str_arm_stop_hand(mut v.hands[s], pose, true)
+    v.hands[s].vibrato_age = 0
+    v.hands[s].pluck_phase = 1
+    v.hands[s].pluck_at = 0
+    v.hands[s].pluck_ratio = position
+    v.hands[s].pluck_peak = [peak * dsp.Math.cos64(angle), peak * dsp.Math.sin64(angle)]
+    v.hands[s].snap_left = if snap { str_player_snap_ticks(v) + str_player_pull_ticks(v) } else { 0u64 }
+    v.hands[s].vibrato_cents = v.performer.vibrato_cents
+    v.hands[s].vibrato_rate = v.performer.vibrato_rate
+}
+
+priv fn str_player_damp_string(mut v: PlayerInstrument, string: u64, damp: bool) {
+    if string < 5 { v.hands[string].touch_ratio = if damp { 0.62 } else { 0.0 } }
+}

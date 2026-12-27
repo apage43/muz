@@ -1,0 +1,160 @@
+namespace patch
+
+// Signal and constant operands are packed separately, preserving declaration
+// order within each group. Unnamed ports specialize the general oscillator.
+@derive(Copy, Eq)
+priv enum PortKind { Signal, Fixed, Bool, Wave, Warp, Interp, Quality, Table, Delay, Zones }
+
+priv struct Port {
+    name: str
+    alias: str = ""
+    kind: PortKind = .Signal
+    unit: str = ""
+    required: bool = false
+    value: f64 = 0.0
+    note_freq: bool = false
+}
+
+priv struct Schema {
+    op: Op
+    args: Vec<Port>
+    state: bool = false
+    variadic: bool = false
+}
+
+priv fn op_req(name: str, unit: str) -> Port { Port { name: name.clone(), unit: unit.clone(), required: true } }
+priv fn op_opt(name: str, unit: str, value: f64) -> Port { Port { name: name.clone(), unit: unit.clone(), value } }
+priv fn op_fixed(name: str, unit: str, value: f64) -> Port { Port { name: name.clone(), unit: unit.clone(), value, kind: .Fixed } }
+priv fn op_unary(op: Op, unit: str) -> Schema { Schema { op, args: [op_req("x", unit)] } }
+
+priv fn schema(name: str) -> Option<Schema> {
+    let s = match name {
+        "osc" | "osc.sine" | "osc.saw" | "osc.square" | "osc.triangle" | "osc.tri" => {
+            let general = name == "osc"
+            let wave = match name { "osc.saw" => 1.0, "osc.square" => 2.0, "osc.triangle" | "osc.tri" => 3.0, _ => 0.0 }
+            Schema { op: .Osc, state: true, args: [
+                Port { name: if general { "waveform" } else { "" }, alias: if general { "wave" } else { "" }, kind: .Wave, value: wave, required: general },
+                op_req("freq", "Hz"), op_opt(if general || wave == 2.0 { "duty" } else { "" }, "", 0.5),
+                op_opt(if general { "fm" } else { "" }, "Hz", 0.0), op_opt(if general { "phase" } else { "" }, "", 0.0),
+            ] }
+        },
+        "noise.white" => Schema { op: .Noise, state: true, args: [] },
+        "wavetable" => Schema { op: .Wavetable, state: true, args: [
+            Port { name: "frames", kind: .Table, required: true }, Port { name: "freq", unit: "Hz", note_freq: true },
+            op_opt("position", "", 0.0), Port { name: "warp_mode", kind: .Warp }, op_opt("warp", "", 0.0),
+        ] },
+        "shape" => Schema { op: .Shape, state: true, args: [
+            op_req("src", ""), Port { name: "points", kind: .Table, required: true },
+            Port { name: "adaa", kind: .Bool, value: 1.0 }, Port { name: "quality", kind: .Quality, value: 1.0 },
+        ] },
+        "bow_junction" => Schema { op: .Bow, state: true, args: [
+            op_req("v_h", ""), op_opt("v_bow", "", 0.2), op_opt("force", "", 0.5), op_opt("v_hr", "", 0.0),
+            op_opt("z_eff", "", 1.0), op_fixed("mu_s", "", 0.8), op_fixed("mu_d", "", 0.35),
+            op_fixed("v0", "", 0.02), op_fixed("noise", "", 0.02),
+        ] },
+        "resonator" => Schema { op: .Resonator, state: true, args: [op_req("input", ""), op_req("freq", "Hz"), op_opt("decay", "s", 0.5)] },
+        "waveguide.string" => Schema { op: .String, state: true, args: [
+            op_req("excite", ""), op_req("freq", "Hz"), op_opt("feedback", "", 0.992), op_opt("damping", "", 0.3),
+        ] },
+        "delay.read" => Schema { op: .DelayRead, state: true, args: [
+            Port { name: "delay_s", alias: "delay", unit: "s", required: true }, op_fixed("max_s", "s", 0.1), Port { name: "interp", kind: .Interp },
+        ] },
+        "delay.write" => Schema { op: .DelayWrite, state: true, args: [
+            Port { name: "delay", alias: "dl", kind: .Delay, required: true }, op_req("input", ""),
+            op_opt("feedback", "", 1.0), op_opt("damping", "", 0.0),
+        ] },
+        "filter.svf_lp" | "filter.svf_hp" | "filter.svf_bp" | "filter.notch" => {
+            let op: Op = match name { "filter.svf_lp" => .SvfLp, "filter.svf_hp" => .SvfHp, "filter.svf_bp" => .SvfBp, _ => .Notch }
+            Schema { op, state: true, args: [op_req("input", ""), op_opt("cutoff", "Hz", 1000.0), op_opt("q", "", 0.707)] }
+        },
+        "filter.one_pole_lp" | "filter.one_pole_hp" | "filter.allpass1" => {
+            let op: Op = match name { "filter.one_pole_lp" => .OnePoleLp, "filter.one_pole_hp" => .OnePoleHp, _ => .Allpass }
+            let freq = if op == .Allpass { "freq" } else { "cutoff" }
+            Schema { op, state: true, args: [op_req("input", ""), op_opt(freq, "Hz", if op == .OnePoleHp { 30.0 } else { 1000.0 })] }
+        },
+        "env.adsr" => Schema { op: .Adsr, state: true, args: [
+            op_fixed("attack", "s", 0.01), op_fixed("decay", "s", 0.15), op_fixed("sustain", "", 0.7),
+            op_fixed("release", "s", 0.2), Port { name: "one_shot", kind: .Bool },
+        ] },
+        "env.mseg" => Schema { op: .Mseg, state: true, args: [
+            Port { name: "attack", kind: .Table, required: true }, Port { name: "release", kind: .Table },
+            op_fixed("sustain", "", 0.7), Port { name: "one_shot", kind: .Bool },
+        ] },
+        "slew" => Schema { op: .Slew, state: true, args: [op_req("input", ""), op_opt("rise", "s", 0.01), op_opt("fall", "s", 0.01)] },
+        "hold" => Schema { op: .Hold, state: true, args: [op_req("input", ""), Port { name: "rate_hz", alias: "rate", unit: "Hz", value: 10.0 }] },
+        "zone_reader" => Schema { op: .ZoneReader, state: true, args: [
+            Port { name: "zones", kind: .Zones, required: true }, op_fixed("channel", "", 0.0), op_opt("speed", "", 1.0),
+        ] },
+        "lfo.sync" => Schema { op: .Lfo, args: [
+            op_opt("period", "ticks", roll.PPQ.to_f64()), Port { name: "wave", alias: "waveform", kind: .Wave }, op_opt("phase", "", 0.0),
+        ] },
+        "detune" => Schema { op: .Detune, args: [Port { name: "cents", kind: .Fixed, unit: "cents", required: true }] },
+        "keys_held" => Schema { op: .KeysHeld, args: [op_fixed("gap", "s", 0.05)] },
+        "note.expr" => Schema { op: .Expr, args: [Port { name: "slot", kind: .Fixed, required: true }] },
+        "sin" => op_unary(.Sin, ""), "cos" => op_unary(.Cos, ""), "tanh" => op_unary(.Tanh, ""),
+        "abs" => op_unary(.Abs, "any"), "recip" => op_unary(.Recip, "recip"), "sqrt" => op_unary(.Sqrt, ""),
+        "exp" => op_unary(.Exp, ""), "exp2" => op_unary(.Exp2, ""),
+        "ln" | "log" => op_unary(.Log, "any"), "log2" => op_unary(.Log2, "any"),
+        "db_to_lin" | "gain_of" => Schema { op: .DbToLin, args: [op_req("db", "dB")] },
+        "lin_to_db" | "db_of" => op_unary(.LinToDb, ""),
+        "midi_to_hz" => Schema { op: .MidiToHz, args: [op_req("midi", "midi")] },
+        "hz_to_midi" => Schema { op: .HzToMidi, args: [op_req("hz", "Hz")] },
+        "min" | "max" => Schema { op: if name == "min" { .Min } else { .Max }, args: [op_req("a", "any"), op_req("b", "any")], variadic: true },
+        "pow" => Schema { op: .Pow, args: [op_req("base", ""), op_req("exp", "")] },
+        "clamp" => Schema { op: .Clamp, args: [op_req("src", "any"), op_req("min", "any"), op_req("max", "any")] },
+        "clip" => Schema { op: .Clip, args: [op_req("src", ""), op_fixed("min", "", -1.0), op_fixed("max", "", 1.0)] },
+        _ => return .None,
+    }
+    .Some(s)
+}
+
+priv fn choice(kind: PortKind, name: str) -> Option<f64> {
+    match kind {
+        .Wave => match name {
+            "sine" | "sin" => .Some(0.0), "saw" | "sawtooth" => .Some(1.0),
+            "square" | "sq" | "pulse" => .Some(2.0), "triangle" | "tri" => .Some(3.0),
+            "noise" | "white" => .Some(4.0), _ => .None,
+        },
+        .Warp => match name {
+            "none" => .Some(0.0), "bend" => .Some(1.0), "asym" | "asymmetric" => .Some(2.0),
+            "sync" => .Some(3.0), "mirror" => .Some(4.0), _ => .None,
+        },
+        .Interp => match name { "linear" => .Some(0.0), "cubic" => .Some(1.0), "allpass" | "thiran" => .Some(2.0), _ => .None },
+        .Quality => match name { "raw" => .Some(0.0), "adaa" => .Some(1.0), _ => .None },
+        .Bool => match name { "true" => .Some(1.0), "false" => .Some(0.0), _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn valid_arg(op: Op, port: Port, x: f64) -> bool {
+    if !x.is_finite() { return false }
+    match port.kind {
+        .Wave => return x == x.trunc() && x >= 0.0 && x <= (if op == .Lfo { 3.0 } else { 4.0 }),
+        .Warp => return x == x.trunc() && x >= 0.0 && x <= 4.0,
+        .Interp => return x == x.trunc() && x >= 0.0 && x <= 2.0,
+        .Bool | .Quality => return x == 0.0 || x == 1.0,
+        _ => {},
+    }
+    match port.name {
+        "max_s" => x > 0.0 && x <= 10.0,
+        "gap" | "freq" | "cutoff" | "rate_hz" | "delay_s" => x >= 0.0,
+        "period" => x >= 1.0,
+        "attack" | "release" if op == .Adsr => x >= 0.0 && x <= 30.0,
+        "decay" => x >= 0.0 && (op != .Adsr || x <= 60.0),
+        "rise" | "fall" => x >= 0.0 && x <= 60.0,
+        "damping" | "duty" | "position" | "sustain" => x >= 0.0 && x <= 1.0,
+        "feedback" => x >= -1.0 && x <= 1.0,
+        "q" => x >= 0.1 && x <= 30.0,
+        "z_eff" => x >= 0.0 && x <= 10000.0,
+        "mu_s" => x >= 0.0 && x <= 20.0,
+        "mu_d" => x >= 0.0 && x <= 10.0,
+        "v0" => x >= 0.0 && x <= 100.0,
+        "noise" => x >= 0.0 && x <= 0.5,
+        "speed" => x >= 0.0 && x <= 64.0,
+        "channel" => x == x.trunc() && x >= 0.0 && x <= 2.0,
+        "slot" => x == x.trunc() && x >= 0.0 && x <= 255.0,
+        _ => true,
+    }
+}
+
+priv fn valid_call(i: Instruction) -> bool { i.op != .Clip || i.constants[0] <= i.constants[1] }

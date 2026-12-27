@@ -1,0 +1,356 @@
+namespace fx
+
+priv fn time_test(id: str, rate: u64, p: [f64]) -> TimeFx needs { dsp.Math } fails { roll.Error } {
+    time_new(id, rate, p, muse.Value {}, waves.Clip {})?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn time_render(mut s: TimeFx, p: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    time_tick(mut s, p, x)
+}
+
+test "delay reads each tempo-map lookback, independent of current BPM; fixed lag and fractional ping-pong" {
+    provide { dsp.Math } {
+        let p: [f64; 5] = [0.04, 0.0, 1.0, 0.0, 0.0]
+        let a = time_test("fx.delay", 1000, p)?
+        let b = time_test("fx.delay", 1000, p)?
+        for i in 0..200 {
+            let x = Frame { left: i.to_f32(), right: 0.0, synced: true, interval: (40.0 + i.to_f64() * 0.25) / 1000.0 }
+            let (moving, _) = time_render(mut a, p, x)
+            x.synced = false
+            let (fixed, _) = time_render(mut b, p, x)
+            if i >= 60 {
+                assert (moving - (0.75 * i.to_f32() - 40.0)).abs() < 0.00001
+                assert fixed == i.to_f32() - 40.0
+            }
+        }
+        p = [0.004, 0.5, 1.0, 0.75, 0.5]
+        let d = time_test("fx.delay", 1000, p)?
+        assert time_latency(d) == 0 && time_tail(d) >= 8
+        for i in 0..10 {
+            let (l, r) = time_render(mut d, p, Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 })
+            if i == 4 { assert l == 1.0 && r == 0.0 }
+            if i == 8 { assert l == 0.0625 && r == 0.1875 }
+            if i == 9 { assert l == 0.03125 && r == 0.09375 }
+        }
+    }
+}
+
+test "a fractional final delay tap is included in the musical tail" {
+    provide { dsp.Math } {
+        let p = [0.001f64, 0.0, 1.0, 0.0, 0.0]
+        let s = time_test("fx.delay", 48000, p)?
+        let lag = 0.001f32 * 48000.0
+        assert time_tail(s) == lag.ceil().to_u64() && time_latency(s) == 0
+        for i in 0..=time_tail(s) {
+            let (l, r) = time_render(mut s, p, Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 })
+            if i == 48 { assert l == 1.0 - lag.fract() && r == 0.0 }
+            if i == 49 { assert l == lag.fract() && l > 0.0 }
+        }
+    }
+}
+
+test "beat stutter keeps its captured history through tempo, slice automation and live ring wrap; release re-arms" {
+    provide { dsp.Math } {
+        let p: [f64; 7] = [0.0, 1.0, 0.5, 0.0, 0.25, 0.0, 1.0]
+        let s = time_test("fx.stutter", 1024, p)?
+        let frame = Frame { left: 0.0, right: 0.0, synced: true, interval: 32.0 / 1024.0 }
+        for i in 0..100 {
+            frame.left = i.to_f32()
+            let (l, _) = time_render(mut s, p, frame)
+            assert l == frame.left
+        }
+        p[0] = 1.0
+        p[2] = 1.0
+        p[4] = 0.0
+        for i in 0..16640 {
+            frame.left = -1.0
+            if i == 1 { frame.interval = 80.0 / 1024.0; p[1] = 2.0 }
+            let (l, _) = time_render(mut s, p, frame)
+            if i % 32 == 13 { assert l == 81.0 }
+        }
+        p[0] = 0.0
+        for i in 0..100 {
+            frame.left = i.to_f32() + 200.0
+            let _ = time_render(mut s, p, frame)
+        }
+        p[0] = 1.0
+        for i in 0..10 {
+            let (l, _) = time_render(mut s, p, frame)
+            if i == 9 { assert l == 229.0 }
+        }
+        p[4] = 1.0
+        let (stopped, _) = time_render(mut s, p, frame)
+        assert stopped == 0.0
+    }
+}
+
+test "a held fractional beat slice preserves its subsample offset over repeated wraps" {
+    provide { dsp.Math } {
+        let p = [0.0f64, 0.094, 1.0, 0.0, 0.0, 0.0, 1.0]
+        let s = time_test("fx.stutter", 48000, p)?
+        let frame = Frame { left: 0.0, right: 0.0, synced: true, interval: 0.047 }
+        for i in 0..3000 {
+            frame.left = i.to_f32()
+            let _ = time_render(mut s, p, frame)
+        }
+        p[0] = 1.0
+        frame.left = 0.0
+        for i in 0..=5024 {
+            if i == 1 { frame.interval = 0.07 }
+            let (l, r) = time_render(mut s, p, frame)
+            if i == 5024 {
+                // Cubic interpolation exactly reproduces a ramp. This is the
+                // third visit to the captured segment, away from either fade.
+                let duration = 0.047f32.to_f64() * 48000.0
+                assert l == (3000.0 + 5024.0 - 3.0 * duration).to_f32() && r == 0.0
+            }
+        }
+    }
+}
+
+test "fixed-time stutter reverses, resizes while held and feeds only the loop" {
+    provide { dsp.Math } {
+        let p: [f64; 7] = [0.0, 40.0 / 1024.0, 1.0, 1.0, 0.0, 0.5, 1.0]
+        let s = time_test("fx.stutter", 1024, p)?
+        for i in 0..80 {
+            let _ = time_render(mut s, p, Frame { left: i.to_f32() / 8.0, right: 0.0 })
+        }
+        p[0] = 1.0
+        for i in 0..51 {
+            if i == 20 { p[1] = 20.0 / 1024.0 }
+            let (l, _) = time_render(mut s, p, Frame { left: -2.0, right: 0.0 })
+            if i == 10 { assert l == 69.0 / 8.0 }
+            if i == 30 { assert l == 49.0 / 8.0 }
+            if i == 50 { assert l == 1.5 * 49.0 / 8.0 }
+        }
+    }
+}
+
+test "chorus reads a fractional first tap and spreads the right LFO without a block reset" {
+    provide { dsp.Math } {
+        let p: [f64; 7] = [1.0, 0.5, 0.5, 0.0, 1.0, 0.5, 1.0]
+        let s = time_test("fx.chorus", 1000, p)?
+        let (l, r) = time_render(mut s, p, Frame { left: 1.0, right: 1.0 })
+        assert l == 0.5 && r == 0.0
+        p[1] = 0.0
+        p[2] = 1.0
+        let (next_l, next_r) = time_render(mut s, p, Frame { left: 0.0, right: 0.0 })
+        assert next_l == 1.0 && next_r == 1.0
+    }
+}
+
+test "chorus impulse follows a moving single precision lag on both sides" {
+    provide { dsp.Math } {
+        let p = [1.31f64, 2.17, 4.57, 0.0, 1.0, 0.5, 1.0]
+        for rate in [44100u64, 48000] {
+            let s = time_test("fx.chorus", rate, p)?
+            for i in 0..340 {
+                let x = if i == 0 { 1.0f32 } else { 0.0f32 }
+                let (l, r) = time_render(mut s, p, Frame { left: x, right: -x })
+                // A single isolated impulse has a triangular interpolation
+                // footprint, sampled at a different lag on each output frame.
+                let phase = (i.to_f64() * 1.31f32.to_f64() / rate.to_f64()).to_f32()
+                for ch in 0..2 {
+                    let angle = std.f32.TAU * (phase + 0.25 * ch.to_f32())
+                    let sine = dsp.Math.sin(angle)
+                    let lag = (4.57f32 + 2.17f32 * sine) * 0.001 * rate.to_f32()
+                    let tap = (1.0 - (lag - i.to_f32()).abs()).max(0.0)
+                    assert (if ch == 0 { l } else { -r }) == tap
+                }
+            }
+        }
+    }
+}
+
+test "allpass has unit energy and a two-stage quarter-rate cascade is a two-frame delay" {
+    provide { dsp.Math } {
+        let p: [f64; 5] = [2000.0, 2.0, 0.0, 1.0, 0.0]
+        let s = time_test("fx.allpass", 8000, p)?
+        for i in 0..8 {
+            let (l, r) = time_render(mut s, p, Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 })
+            if i == 2 { assert (l - 1.0).abs() < 0.000001 } else { assert l.abs() < 0.000001 }
+            assert r == 0.0
+        }
+        p = [780.0, 8.0, 0.0, 1.0, 1.5]
+        let dispersed = time_test("fx.allpass", 8000, p)?
+        let energy = 0.0f64
+        for i in 0..1000 {
+            let (l, _) = time_render(mut dispersed, p, Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 })
+            energy += l.to_f64() * l.to_f64()
+        }
+        assert (energy - 1.0).abs() < 0.00001
+    }
+}
+
+priv fn time_energy(samples: [f32], hz: f64, rate: f64) -> f64 {
+    let a = 0.0f64
+    let b = 0.0f64
+    for i in 0..samples.len() {
+        let phase = std.f64.TAU * i.to_f64() * hz / rate
+        a += samples[i].to_f64() * phase.cos()
+        b += samples[i].to_f64() * phase.sin()
+    }
+    a * a + b * b
+}
+
+test "frequency shift rejects the opposite sideband in each channel; pitch shift multiplies instead" {
+    provide { dsp.Math } {
+        let f: [f64; 4] = [70.0, 30.0, 0.0, 1.0]
+        let p: [f64; 4] = [11.0, 100.0, 40.0, 1.0]
+        let fs = time_test("fx.freq_shift", 16000, f)?
+        let ps = time_test("fx.pitch_shift", 16000, p)?
+        let left = Vec.filled<f32>(3200, 0.0)
+        let right = Vec.filled<f32>(3200, 0.0)
+        let octave = Vec.filled<f32>(3200, 0.0)
+        for i in 0..6400 {
+            let sample = (std.f64.TAU * i.to_f64() / 16.0).sin().to_f32()
+            let x = Frame { left: sample, right: sample }
+            let (l, r) = time_render(mut fs, f, x)
+            let (y, _) = time_render(mut ps, p, x)
+            if i >= 3200 { left[i - 3200] = l; right[i - 3200] = r; octave[i - 3200] = y }
+        }
+        assert time_energy(left, 1100.0, 16000.0) > 1000.0 * time_energy(left, 900.0, 16000.0)
+        assert time_energy(right, 1040.0, 16000.0) > 1000.0 * time_energy(right, 960.0, 16000.0)
+        assert time_energy(octave, 2000.0, 16000.0) > 1000000.0
+        assert time_energy(octave, 1000.0, 16000.0) < 0.01
+        p[0] = -1.0
+        let (dry, _) = time_render(mut ps, p, Frame { left: -0.25, right: 0.0 })
+        assert dry == -0.25
+    }
+}
+
+test "octave shifter retains the fractional window residual on the first head crossing" {
+    provide { dsp.Math } {
+        let p = [12.0f64, 0.0, 40.0, 1.0]
+        for rate in [44100u64, 48000] {
+            let s = time_test("fx.pitch_shift", rate, p)?
+            let at = rate / 50 + 1
+            for i in 0..=at {
+                let (l, r) = time_render(mut s, p, Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 })
+                if i == at {
+                    // The head has just crossed the impulse. The f32 lag is
+                    // 1/8192 frame above an integer; the Hann weight is near 1.
+                    assert (l - 1.0 / 8192.0).abs() < 1e-9 && r == 0.0
+                }
+            }
+        }
+    }
+}
+
+test "sympathetic modes ring at string frequencies, reject anti-phase input and respect decay" {
+    provide { dsp.Math } {
+        let p: [f64; 4] = [0.8, 0.0, 1.0, 0.0]
+        let s = time_test("fx.sympathetic", 8000, p)?
+        let (l, r) = time_render(mut s, p, Frame { left: 1.0, right: -1.0 })
+        assert l == 0.0 && r == 0.0
+        let tail = Vec.filled<f32>(3200, 0.0)
+        for i in 0..9600 {
+            let x = if i < 6400 { (std.f64.TAU * i.to_f64() * 110.0 / 8000.0).sin().to_f32() } else { 0.0f32 }
+            let (a, b) = time_render(mut s, p, Frame { left: x, right: x })
+            if i >= 6400 { tail[i - 6400] = a + b }
+        }
+        assert time_energy(tail, 110.0, 8000.0) > 5.0 * time_energy(tail, 125.0, 8000.0)
+        assert time_energy(tail[..800], 110.0, 8000.0) > 25.0 * time_energy(tail[2400..], 110.0, 8000.0)
+    }
+}
+
+test "granular freeze holds source samples, not the evolving grain clock or dry mix" {
+    provide { dsp.Math } {
+        let p: [f64; 6] = [50.0, 40.0, 0.0, 0.0, 0.0, 1.0]
+        let s = time_test("fx.granular", 8000, p)?
+        for i in 0..1600 { let _ = time_render(mut s, p, Frame { left: 1.0, right: -1.0 }) }
+        p[4] = 1.0
+        let minimum = 1.0f32
+        let maximum = 0.0f32
+        for i in 0..2400 {
+            let (l, r) = time_render(mut s, p, Frame { left: -1.0, right: 1.0 })
+            assert l > 0.39 && r < -0.39
+            minimum = minimum.min(l)
+            maximum = maximum.max(l)
+        }
+        assert maximum - minimum > 0.1
+        p[4] = 0.0
+        for i in 0..1600 {
+            let (l, r) = time_render(mut s, p, Frame { left: 0.0, right: 0.0 })
+            if i >= 1200 { assert l == 0.0 && r == 0.0 }
+        }
+    }
+}
+
+priv fn time_tile(mut s: TimeFx, p: [f64], at: u64, mut output: [TimePair]) needs { dsp.Math } {
+    for i in 0..output.len() {
+        let frame = at + i
+        let sample = (0.132 * frame.to_f64()).sin().to_f32()
+        let x = Frame { left: sample, right: -0.25 * sample, at: frame }
+        let (l, r) = time_render(mut s, p, x)
+        output[i] = TimePair { l, r }
+    }
+}
+
+test "time processors restore independent stereo histories across parameter moves and irregular tiles" {
+    provide { dsp.Math } {
+        for id in ["fx.delay", "fx.stutter", "fx.chorus", "fx.allpass", "fx.pitch_shift", "fx.freq_shift", "fx.sympathetic", "fx.granular"] {
+            let index = device.index(id) ?? std.u64.MAX
+            assert index != std.u64.MAX
+            let p = Vec.new<f64>()
+            for knob in device.CATALOGUE[index].params { p.push(knob.default_value) }
+            match id {
+                "fx.delay" => p[0] = 0.018,
+                "fx.stutter" => p[1] = 0.025,
+                "fx.pitch_shift" => p[0] = 7.0,
+                "fx.freq_shift" => p[0] = 37.0,
+                "fx.granular" => { p[0] = 50.0; p[1] = 40.0; p[3] = 0.01 },
+                _ => {},
+            }
+            let a = time_test(id, 8000, p)?
+            let preroll = Vec.filled<TimePair>(1200, TimePair {})
+            time_tile(mut a, p, 0, mut preroll)
+            if id == "fx.stutter" { p[0] = 1.0 }
+            time_tile(mut a, p, 1200, mut preroll[..113])
+            let b = a.clone()
+            if id == "fx.stutter" { p[2] = 1.25 } else { p[0] *= 0.8 }
+            let expected = Vec.filled<TimePair>(551, TimePair {})
+            let actual = Vec.filled<TimePair>(551, TimePair {})
+            time_tile(mut a, p, 1313, mut expected)
+            let start = 0u64
+            for end in [1u64, 4, 11, 75, 76, 332, 551] {
+                time_tile(mut b, p, 1313 + start, mut actual[start..end])
+                start = end
+            }
+            let energy = 0.0f32
+            for i in 0..actual.len() {
+                assert expected[i].l.to_bits() == actual[i].l.to_bits()
+                assert expected[i].r.to_bits() == actual[i].r.to_bits()
+                energy += actual[i].l.abs() + actual[i].r.abs()
+            }
+            assert energy > 0.01
+        }
+    }
+}
+
+test "a tempo step moves a one-beat attack to its mapped frame, not a crossfade of two fixed lags" {
+    provide { dsp.Math } {
+        for rate in [44100u64, 48000] {
+            let p: [f64; 5] = [1.0, 0.0, 1.0, 0.0, 0.0]
+            let dev = muse.Value { text: "fx.delay", keys: ["time"], items: [muse.qty(1.0, "beats")] }
+            let s = time_new("fx.delay", rate, p, dev, waves.Clip {})?
+            assert time_tail(s) >= 2 * rate
+            // At t=0.5 the first beat ends and the tempo drops from 120 to
+            // 60. Beat 0.2 arrives at t=0.1; beat 1.2 arrives at t=0.7.
+            let at = 7 * rate / 10
+            for i in 0..(at + 3) {
+                let seconds = i.to_f64() / rate.to_f64()
+                let lag = if seconds < 0.5 { 0.5 } else { 0.5 + 0.5 * (seconds - 0.5) }
+                let x = Frame { left: if i == rate / 10 { 1.0 } else { 0.0 }, right: 0.0, synced: true, interval: lag }
+                let (l, _) = time_render(mut s, p, x)
+                // Beat lookback is integrated in f64, then stored in a float
+                // duration slot before conversion to frames. Around the peak
+                // this can move a tap by 1/512 frame at either sample rate.
+                let distance = (i.to_f32() - (rate / 10).to_f32() - lag.to_f32() * rate.to_f32()).abs()
+                assert l == (1.0 - distance).max(0.0)
+                if i == at { assert l > 0.99 }
+            }
+        }
+    }
+}

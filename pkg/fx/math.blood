@@ -1,0 +1,13 @@
+namespace fx
+
+// A single ULP of LFO error can move a delay read across a sample boundary.
+// Use the host's scalar libm directly, including its single-precision entry
+// points, rather than rounding the result of a double-precision call.
+priv fn fx_pole(hz: f32, rate: f32) -> f32 needs { dsp.Math } {
+    -dsp.Math.expm1(-std.f32.TAU * (hz / rate).clamp(0.0, 0.49))
+}
+
+priv fn fx_low(mut state: f32, x: f32, alpha: f32) -> f32 {
+    state += alpha * (x - state)
+    state
+}

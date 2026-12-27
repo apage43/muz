@@ -1,0 +1,95 @@
+namespace session
+
+// Byte guards describe the graph we actually compiled. A later directory
+// walk cannot distinguish a newly added part from one we opened initially.
+priv fn guards(p: Project) -> journal.Guards {
+    let inputs = Vec.with_capacity<journal.Input>(p.music.env.sources.len() + p.siblings.len())
+    for source in p.music.env.sources {
+        if source.path.starts_with("embedded:") { continue }
+        let key = relative(p.root, source.path)
+        let path = if key.starts_with("../") { source.path.clone() } else { move key }
+        inputs.push(journal.input(path, source.text))
+    }
+    for extra in p.siblings {
+        inputs.push(journal.Input { path: extra.path.clone(), digest: extra.digest.clone() })
+    }
+    journal.Guards { inputs, members: p.members.clone() }
+}
+
+priv fn stored_reply(data: str) -> Reply fails { Error } {
+    try { std.json.decode<Reply>(data)? } catch { _ => fail conflict("Invalid command receipt · no changes made") }
+}
+
+priv fn operation(req: Request) -> journal.Operation {
+    if req.operation.is_empty() { return journal.Operation {} }
+    let command = req.clone()
+    // Reconnecting via a different transport is not a new decision. Keep the
+    // expected base, selection, precautions and every command argument bound.
+    command.daemon = "auto"
+    command.path = std.path.normalize(req.path)
+    journal.Operation { id: command.operation.clone(), payload: std.json.encode(command) }
+}
+
+priv fn replayed(root: str, user: journal.Operation) -> Option<Reply> needs { journal.Os } fails { Error } {
+    if user.id.is_empty() { return .None }
+    let prior = try { journal.replay(root, user.id, user.payload)? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+    if prior is .Some(saved) { return .Some(stored_reply(saved.result)?) }
+    .None
+}
+
+// A lost reply must still be readable when the next edit doesn't compile.
+priv fn replay_before_load(req: Request) -> Option<Reply> needs { std.sys.Fs, journal.Os } fails { Error } {
+    if req.operation.is_empty() { return .None }
+    replayed(project_root(req.path)?, operation(req))?
+}
+
+priv fn begin_request(mut p: Project, req: Request) -> Option<Reply> needs { journal.Os } fails { Error } {
+    if req.job is .Check | .Eval | .Trace | .Render | .Stems | .Vocals | .Requests ||
+        (req.job is .Changes && (req.action is "list" | "preview")) || (req.job is .Note && req.action != "add") { return .None }
+    p.operation = operation(req)
+    if replayed(p.root, p.operation)? is .Some(reply) { return .Some(move reply) }
+    if !req.expected.is_empty() && req.expected != p.revision && req.expected != "${p.generation}" {
+        fail conflict("Expected revision ${req.expected}; found ${p.generation} (${p.revision}) · reopen before editing")
+    }
+    try { journal.check_base(p.root, p.generation, guards(p))? } catch { e => {
+        if replayed(p.root, p.operation)? is .Some(reply) { return .Some(move reply) }
+        fail conflict("${e.path}: ${e.reason}")
+    } }
+    .None
+}
+
+priv fn commit_edit(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate: Option<view Project>, result: str)
+        -> journal.Outcome needs { journal.Os } fails { Error } {
+    if candidate is .Some(next) {
+        if next.root != p.root || next.music.env.sources.len() != p.music.env.sources.len() { fail conflict("Proposal changed the project membership") }
+        for i in 0..p.music.env.sources.len() {
+            let before = p.music.env.sources[i]
+            let after = next.music.env.sources[i]
+            if before.path != after.path { fail conflict("Proposal changed a source path") }
+            if before.text == after.text { continue }
+            edits.push(journal.replace(writable(p, i)?, before.text, after.text))
+        }
+    }
+    let user = p.operation.clone()
+    let name = op.clone()
+    if !user.id.is_empty() {
+        user.result = result.clone()
+        if !op.starts_with("apply:") { name = "command:${digest(user.id)}:${digest(op)}" }
+    }
+    try { journal.publish_guarded(p.root, name, p.generation, edits, guards(p), user)? }
+    catch { e => fail conflict("${e.path}: ${e.reason} · source and proposal retained for review") }
+}
+
+priv fn publish_reply(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate: Option<view Project>, move reply: Reply)
+        -> Reply needs { journal.Os } fails { Error } {
+    let value = if p.operation.id.is_empty() { "" } else { std.json.encode(reply) }
+    let done = commit_edit(p, op, mut edits, candidate, value)?
+    if done.replayed && !p.operation.id.is_empty() { return stored_reply(done.result)? }
+    reply
+}
+
+priv fn publish(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate: Option<view Project>) -> u64
+        needs { journal.Os } fails { Error } {
+    let done = commit_edit(p, op, mut edits, candidate, "")?
+    done.revision
+}

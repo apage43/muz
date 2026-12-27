@@ -1,0 +1,73 @@
+namespace sampling
+
+priv fn root_test_env() -> muse.Env fails { roll.Error } {
+    muse.initialize([roll.Source { path: "roots.mz", text: "", decls: [] }], conductor.Clock {})?
+}
+
+test "sample zones retain calculated tuning roots on both sides of MIDI key bounds" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-roots")?
+        defer dir.close_quiet()
+        let project = dir.join("project")?
+        std.sys.Fs.make_dir_all(project)?
+        let pcm: [f32; 4] = [0.25, 0.5, -0.25, 0.125]
+        player_wave(dir.join("root.wav")?, 48000, pcm)?
+        let env = root_test_env()?
+        let roots = [
+            r#"sampler.zones([{path: "root.wav", root_midi: 12 + 25 / 100.0 - 12.5, lokey: 12, hikey: 12}])"#,
+            r#"sampler.zones([{path: "root.wav", root: 116 + 25 / 100.0 + 12, lokey: 116, hikey: 116}])"#,
+        ]
+        let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+        for i in 0..roots.len() {
+            let dev = muse.probe(mut env, 0, roots[i])?
+            let bank = load(project, dev, roll.Site {})?
+            let p = start(bank, if i == 0 { 96000 } else { 48000 })
+            let pitch = if i == 0 { 11.75 } else { 116.25 }
+            attack(mut p, bank, player_note(pitch + 1.0, 1))
+            let (miss, _) = tick(mut p, bank, params)
+            assert miss == 0.0
+            attack(mut p, bank, player_note(pitch, 2))
+            for expected in pcm {
+                let (l, r) = tick(mut p, bank, params)
+                assert l == expected && r == expected
+                if i == 1 { let _ = tick(mut p, bank, params) }
+            }
+        }
+    }
+}
+
+test "sample root tuning does not relax selection bounds or accept invalid values" {
+    provide { dsp.Math } {
+        let env = root_test_env()?
+        for option in ["key: -1", "lokey: -0.25", "hikey: 128", "lovel: -1", "hivel: 128", "keys: [0, 128]", "vel: [0, 128]"] {
+            let bad = try muse.probe(mut env, 0, "sampler.zones([{path: \"root.wav\", root_midi: -0.25, $option}])")
+            assert bad is .Err(e) && e.code == "E0347"
+        }
+        let bad = try muse.probe(mut env, 0, r#"sampler.zones([{path: "root.wav", root_midi: 50Hz}])"#)
+        assert bad is .Err(e) && e.code == "E0327"
+    }
+}
+
+test "even extreme finite zone roots advance playback without non-finite samples" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-fast-root")?
+        defer dir.close_quiet()
+        player_wave(dir.join("root.wav")?, 48000, [0.25, 0.25, 0.25, 0.25])?
+        let z = player_zone("root.wav")
+        let site = roll.Site { start: 41 }
+        for root in [std.f64.NAN, std.f64.INFINITY] {
+            muse.put(mut z, "root_midi", muse.num(root))
+            let bad = try load(dir.path(), muse.list([z.clone()]), site)
+            assert bad is .Err(e) && e.code == "E0347" && e.site == site
+        }
+        muse.put(mut z, "root_midi", muse.num(-std.f64.MAX))
+        let bank = load(dir.path(), muse.list([move z]), site)?
+        let p = start(bank, 48000)
+        let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+        attack(mut p, bank, player_note(60.0, 1))
+        let (l, r) = tick(mut p, bank, params)
+        assert l == 0.25 && r == 0.25
+        let (end_l, end_r) = tick(mut p, bank, params)
+        assert end_l == 0.0 && end_r == 0.0
+    }
+}

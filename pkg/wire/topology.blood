@@ -1,0 +1,215 @@
+namespace wire
+
+@derive(std.Json)
+pub struct PatchSlot { key: str, dim: str }
+@derive(std.Json)
+pub struct Port {
+    owner: str
+    kind: str
+    id: str
+    path: str
+    schema: str
+    nested: bool = false
+    synced: bool = false
+    patch: Vec<PatchSlot> = []
+    address: str = ""
+}
+
+priv struct Catalog {
+    ports: Vec<Port> = []
+    edges: Vec<Edge> = []
+    routes: Vec<str> = []
+    buses: Vec<str> = []
+    addresses: Map<str, roll.Site> = Map.new<str, roll.Site>()
+}
+
+priv fn add_port(mut c: Catalog, move p: Port, site: roll.Site) fails { roll.Error } {
+    if c.addresses.lookup(p.address) is .Some(previous) {
+        let error = issue(site, "E0305", "Address `${p.address}` is already used by another device, pad or send.")
+        error.related.push(previous)
+        fail error
+    }
+    c.addresses.insert(p.address.clone(), site)
+    c.ports.push(move p)
+}
+
+priv fn add_device(env: muse.Env, mut c: Catalog, move p: Port, d: muse.Value, site: roll.Site) fails { roll.Error } {
+    if muse.patch_site(env, d).is_some() {
+        for i in 0..d.keys.len() {
+            if d.items[i].kind == "num" { p.patch.push(PatchSlot { key: d.keys[i].clone(), dim: d.items[i].dim.clone() }) }
+        }
+        p.schema = "patch"
+    } else if d.text == "fx.delay" || d.text == "fx.stutter" {
+        for i in 0..d.keys.len() {
+            if d.items[i].dim != "beats" { continue }
+            if device.param(d.text, d.keys[i]) is .Some(slot) { if slot.synced { p.synced = true } }
+        }
+    }
+    let sc = muse.field(d, "sidechain")
+    if sc.kind != "null" && p.schema != "patch" {
+        if sc.text.is_empty() { fail issue(site, "E0307", "A sidechain needs a track, bus or kit pad.") }
+        c.edges.push(Edge { from: move sc.text, to: p.owner.clone(), kind: "sidechain", stage: p.address.clone(),
+            db: if sc.kind == "send" { sc.n } else { 0.0 }, site })
+    }
+    add_port(mut c, move p, site)?
+}
+
+priv fn add_source(env: muse.Env, mut c: Catalog, owner: str, move path: str, d: muse.Value, site: roll.Site) fails { roll.Error } {
+    let id = short_id(d)
+    add_device(env, mut c, Port { owner: owner.clone(), kind: "instrument", id, path: path.clone(), address: path, schema: d.text.clone() }, d, site)?
+}
+
+priv fn add_inserts(env: muse.Env, mut c: Catalog, owner: str, parent: str, inserts: [Stage]) fails { roll.Error } {
+    for fx in inserts {
+        let path = "$parent.${fx.id}"
+        let port = Port { owner: owner.clone(), kind: "fx", id: fx.id.clone(), path: path.clone(), address: fx.path.clone(),
+            schema: fx.device.text.clone(), nested: parent != owner }
+        add_device(env, mut c, move port, fx.device, fx.site)?
+        for branch in fx.branches { add_inserts(env, mut c, owner, path, branch.effects)? }
+    }
+}
+
+priv fn channel(env: muse.Env, mut c: Catalog, owner: str, inserts: [Stage], dest: str, at: roll.Site, aux: [Send], kind: str) fails { roll.Error } {
+    c.routes.push(owner.clone())
+    if kind == "bus" { c.buses.push(owner.clone()) }
+    add_inserts(env, mut c, owner, owner, inserts)?
+    // The user-facing address is the strip; the executable track/pad
+    // fader is a distinct .out node, unlike a bus's named output.
+    let fader = if kind == "bus" { owner.clone() } else { "$owner.out" }
+    add_port(mut c, Port { owner: owner.clone(), kind: "fader", id: owner.clone(), path: move fader, address: owner.clone(), schema: "bus.stereo" }, at)?
+    if !dest.is_empty() {
+        c.edges.push(Edge { from: owner.clone(), to: dest.clone(), kind: if kind == "pad" { "pad" } else { "output" }, site: at })
+    }
+    for send in aux {
+        let path = "$owner.send.${send.bus}"
+        add_port(mut c, Port { owner: owner.clone(), kind: "send", id: send.bus.clone(), path: path.clone(), address: path.clone(), schema: "fx.gain" }, send.site)?
+        // A processed bus has a unity input before its insert chain. A bare
+        // bus is one summing fader, so its input node is its output node.
+        let tap = if !send.pre { "output" } else if kind != "bus" { "insert" } else if inserts.is_empty() { "output" } else { "input" }
+        c.edges.push(Edge { from: owner.clone(), to: send.bus.clone(), kind: "send", stage: path, db: send.db, pre: send.pre, tap, site: send.site })
+    }
+}
+
+priv struct Vertex { degree: u64 = 0, next: Vec<u64> = [] }
+
+// Validate every edge after collecting every output. Sidechain taps depend
+// on the post-fader source just as the audible sum does.
+priv fn schedule(c: Catalog) -> Vec<str> fails { roll.Error } {
+    let vertices = Vec.with_capacity<Vertex>(c.routes.len())
+    let index = Map.new<str, u64>()
+    for i in 0..c.routes.len() {
+        index.insert(c.routes[i].clone(), i)
+        vertices.push(Vertex {})
+    }
+    for e in c.edges {
+        let .Some(a) = index.lookup(e.from) else { fail issue(e.site, "E0307", "Unknown sidechain source `${e.from}`. Available: ${std.text.join(c.routes, ", ")}.") }
+        let .Some(b) = index.lookup(e.to) else { fail issue(e.site, "E0320", "Unknown destination `${e.to}`.") }
+        vertices[a].next.push(b)
+        vertices[b].degree += 1
+    }
+    let queue = Vec.with_capacity<u64>(vertices.len())
+    for i in 0..vertices.len() { if vertices[i].degree == 0 { queue.push(i) } }
+    let order = Vec.with_capacity<str>(vertices.len())
+    let head = 0u64
+    while head < queue.len() {
+        let a = queue[head]
+        head += 1
+        order.push(c.routes[a].clone())
+        for j in 0..vertices[a].next.len() {
+            let b = vertices[a].next[j]
+            vertices[b].degree -= 1
+            if vertices[b].degree == 0 { queue.push(b) }
+        }
+    }
+    if order.len() < vertices.len() {
+        for e in c.edges {
+            if vertices[index.lookup(e.from).unwrap_or(0)].degree != 0 && vertices[index.lookup(e.to).unwrap_or(0)].degree != 0 {
+                fail issue(e.site, "E0372", "Routing feedback: `${e.from}` -> `${e.to}` cannot be scheduled. Check outputs, sends and sidechains.")
+            }
+        }
+    }
+    order
+}
+
+priv fn topology(env: muse.Env, mut r: Routing) -> Catalog fails { roll.Error } {
+    let c = Catalog {}
+    for t in r.tracks {
+        add_source(env, mut c, t.id, instrument_path(t), t.instrument, t.device_site)?
+        channel(env, mut c, t.id, t.effects, t.output, t.output_site, t.sends, "track")?
+        for pad in t.pads {
+            add_source(env, mut c, pad.id, "${pad.id}.instrument", pad.source, pad.site)?
+            channel(env, mut c, pad.id, pad.effects, t.id, pad.site, pad.sends, "pad")?
+        }
+    }
+    for b in r.buses { channel(env, mut c, b.id, b.effects, b.output, b.output_site, b.sends, "bus")? }
+    let implicit = Vec.new<str>()
+    for e in c.edges {
+        if (e.kind == "output" || e.kind == "send") && !c.buses.contains(e.to) {
+            if !assumed(env, e.to, "bus") { fail issue(e.site, "E0320", "Unknown output bus `${e.to}`. Available buses: ${std.text.join(c.buses, ", ")}.") }
+            if !implicit.contains(e.to) { implicit.push(e.to.clone()) }
+        }
+    }
+    for id in implicit {
+        r.buses.push(Bus { id: id.clone(), output: "master", assumed: true })
+        channel(env, mut c, id, [], "master", roll.Site {}, [], "bus")?
+    }
+    let routes: view Vec<str> = c.routes
+    c.edges.retain { e => e.kind != "sidechain" || routes.contains(e.from) || !assumed_route(env, e.from) }
+    r.order = schedule(c)?
+    r.edges = std.mem.take(mut c.edges)
+    c
+}
+
+// Bare part names and output names are not evaluator expressions. Include
+// these reads in the same origin table as calls and level expressions.
+priv fn route_links(mut env: muse.Env, r: Routing) {
+    for t in r.tracks {
+        if t.part.is_empty() || t.assumed { continue }
+        if env.parts.get_view(t.part) is .Some(v) {
+            let declaration = v.site
+            if declaration.end > declaration.start && declaration != t.source_site {
+                env.dependencies.push(muse.Dependency { use_site: t.source_site, declaration })
+            }
+        }
+    }
+    for e in r.edges {
+        if !(e.kind is "output" | "send") || e.site.end == e.site.start { continue }
+        if env.buses.lookup(e.to) is .Some(declaration) {
+            if declaration.end > declaration.start { env.dependencies.push(muse.Dependency { use_site: e.site, declaration }) }
+        }
+    }
+}
+
+priv fn unrouted(env: muse.Env, mut r: Routing) {
+    if r.tracks.is_empty() { return }
+    let used = Set.new<str>()
+    for t in r.tracks { used.insert(t.part.clone()) }
+    // All music and globals have already been linked. Only checks are
+    // deferred; scan their source until the gate pass evaluates them.
+    for dep in env.dependencies {
+        if declaration(env, dep.declaration) is .Some(d) {
+            if d.kind == "part" { used.insert(d.name.clone()) }
+        }
+    }
+    for file in 0..env.sources.len() {
+        let s = env.sources[file]
+        if !s.active { continue }
+        if !s.assumed_tracks.is_empty() || !s.assumed_buses.is_empty() || !s.assumed_parts.is_empty() { return }
+        for d in s.decls {
+            if d.kind != "check" { continue }
+            let w = words(env, decl_site(file, d))
+            for j in 1..w.marks.len() {
+                let key = token(w, j)
+                if env.parts.contains(key) { used.insert(key.to_owned()) }
+            }
+        }
+    }
+    for file in 0..env.sources.len() {
+        if !env.sources[file].active { continue }
+        for d in env.sources[file].decls {
+            if d.kind == "part" && !d.name.starts_with("_") && used.insert(d.name.clone()) {
+                r.warnings.push(issue(decl_site(file, d), "W0312", "Part `${d.name}` is not played by any track or read by another declaration."))
+            }
+        }
+    }
+}

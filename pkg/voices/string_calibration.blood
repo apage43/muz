@@ -1,0 +1,344 @@
+namespace voices
+
+// Monitor, Standard, HQ. The tier is fixed for the life of an instrument.
+priv fn str_oversampling(tier: u64) -> u64 { 2u64 << tier }
+priv fn str_control_interval(tier: u64) -> u64 { if tier == 0 { 8 } else { 1 } }
+priv fn str_bow_sites(tier: u64) -> u64 { tier + 1 }
+priv fn str_dispersion_sections(tier: u64) -> u64 { 2u64 << tier }
+priv fn str_stencil_points(tier: u64) -> u64 { if tier == 0 { 4 } else { 6 } }
+priv fn str_coarse_nut(tier: u64) -> bool { tier == 0 }
+priv fn str_in_loop_modes(tier: u64) -> u64 { 6 + 2 * tier }
+priv fn str_radiation_modes(tier: u64) -> u64 { match tier { 0 => 32, 1 => 64, _ => 80 } }
+
+priv const STR_RADIATION_SPLIT_HZ: f64 = 2200.0
+priv const STR_MONO_END: f64 = 2.8
+priv const STR_MODE_FREQ_SPREAD: f64 = 0.028
+priv const STR_MODE_Q_SPREAD: f64 = 0.10
+priv const STR_MODE_LEVEL_SPREAD: f64 = 0.12
+
+@derive(Copy)
+priv struct StringSpec {
+    open_midi: f64, f0_hz: f64, length_m: f64, tension_n: f64, linear_density_kg_m: f64
+    z0: f64, stiffness_b0: f64, torsion_z_ratio: f64, torsion_speed_ratio: f64, torsion_q: f64
+    loss_s0: f64, loss_s1: f64, flesh_loss: f64, axial_stiffness_n: f64
+}
+
+@derive(Copy)
+priv struct BridgeModeSpec {
+    freq_hz: f64, q: f64, residue_h: f64, residue_v: f64, cross_hv: f64
+    rad_gain_l: f64, rad_gain_r: f64, rad_phase_l: f64, rad_phase_r: f64
+}
+
+@derive(Copy)
+priv struct RadiationModeSpec {
+    freq_hz: f64, q: f64, drive_angle: f64
+    gain_l: f64, gain_r: f64, phase_l: f64, phase_r: f64
+}
+
+priv struct InstrumentCalibration {
+    family: u64, tier: u64, instrument_seed: u64, body_name: str
+    strings: Vec<StringSpec>
+    notch_angles: Vec<f64>
+    in_loop: Vec<BridgeModeSpec>
+    radiation: Vec<RadiationModeSpec>
+    residual: Vec<RadiationModeSpec>
+    output_gain: f64, notch_coupling: f64, mu_static: f64, mu_dynamic: f64
+}
+
+priv fn str_midi_hz(midi: f64) -> f64 needs { dsp.Math } {
+    440.0 * dsp.Math.pow64(2.0, (midi - 69.0) / 12.0)
+}
+
+priv fn str_family_strings(family: u64, low_extension: bool) -> Vec<StringSpec> needs { dsp.Math } {
+    let fam = STR_FAMILIES[family]
+    let first = if family == 3 && !low_extension { 13u64 } else { family * 4 }
+    let count = if family == 3 && low_extension { 5u64 } else { 4u64 }
+    let strings = Vec.with_capacity<StringSpec>(count)
+    for i in 0..count {
+        let r = STR_STRING_ROWS[first + i]
+        let z0 = (r.tension_n * r.mu).sqrt()
+        let rank = i.to_f64() / (count - 1).to_f64()
+        strings.push(StringSpec { open_midi: r.midi, f0_hz: str_midi_hz(r.midi), length_m: fam.length_m,
+            tension_n: r.tension_n, linear_density_kg_m: r.mu, z0, stiffness_b0: r.b0,
+            torsion_z_ratio: r.z_torsion / z0, torsion_speed_ratio: fam.torsion_speed_ratio,
+            torsion_q: fam.torsion_q + fam.torsion_q_slope * rank, loss_s0: fam.loss_s0,
+            loss_s1: fam.loss_s1 * (1.35 - 0.6 * rank), flesh_loss: fam.flesh_loss,
+            axial_stiffness_n: fam.axial_stiffness_n })
+    }
+    strings
+}
+
+priv fn str_envelope(family: u64, hz: f64) -> f64 needs { dsp.Math } {
+    let knee = 1.3 * STR_FAMILIES[family].hill_hz
+    let base = if hz <= knee { 1.0 } else { dsp.Math.pow64(hz / knee, -0.85) }
+    if hz <= 12000.0 { return base }
+    let excess = (hz - 12000.0) / 4000.0
+    base / dsp.Math.pow64(1.0 + excess * excess, 0.75)
+}
+
+priv fn str_directional_at(family: u64, hz: f64) -> DirectionalBand needs { dsp.Math } {
+    let lo = STR_BAND_START[family]
+    let hi = STR_BAND_START[family + 1] - 1
+    if hz <= STR_BANDS[lo].fc_hz { return STR_BANDS[lo] }
+    if hz >= STR_BANDS[hi].fc_hz { return STR_BANDS[hi] }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if hz < STR_BANDS[mid].fc_hz { hi = mid } else { lo = mid }
+    }
+    let a = STR_BANDS[lo]
+    let b = STR_BANDS[hi]
+    let t = dsp.Math.log64(hz / a.fc_hz) / dsp.Math.log64(b.fc_hz / a.fc_hz)
+    str_band(hz, a.left_db + t * (b.left_db - a.left_db), a.right_db + t * (b.right_db - a.right_db),
+             a.monopole_frac + t * (b.monopole_frac - a.monopole_frac))
+}
+
+priv fn str_in_phase_share(monopole: f64) -> f64 {
+    let m = monopole.clamp(0.0, 1.0)
+    if m >= 0.5 { 1.0 } else { 0.5 * (1.0 + (m / (1.0 - m)).sqrt()) }
+}
+
+// Scale the side component in the complex plane: forcing the phase signs
+// to agree would turn cancellation into reinforcement in the mono sum.
+priv fn str_narrow_mode(gain_l: f64, gain_r: f64, phase_l: f64, phase_r: f64, width: f64) -> (f64, f64, f64, f64) needs { dsp.Math } {
+    if width >= 1.0 { return (gain_l, gain_r, phase_l, phase_r) }
+    let l = sc_polar(1.0, phase_l)
+    let r = sc_polar(1.0, phase_r)
+    let same = 0.5 * (1.0 + width)
+    let cross = 1.0 - same
+    let a = sc_add(sc_scale(l, same * gain_l), sc_scale(r, cross * gain_r))
+    let b = sc_add(sc_scale(l, cross * gain_l), sc_scale(r, same * gain_r))
+    (sc_abs(a), sc_abs(b), sc_arg(a), sc_arg(b))
+}
+
+priv fn str_channel_response(family: u64, hz: f64, level: f64, band: DirectionalBand, mut rng: u64) -> (f64, f64, f64, f64) needs { dsp.Math } {
+    let gain_l = level * dsp.Math.pow64(10.0, band.left_db / 20.0)
+    let gain_r = level * dsp.Math.pow64(10.0, band.right_db / 20.0)
+    let polarity = if string_unit(mut rng) < 0.5 { 0.0 } else { std.f64.PI }
+    let phase_l = polarity + 0.5 * string_draw(mut rng)
+    let coherent = string_unit(mut rng) < str_in_phase_share(band.monopole_frac)
+    let spread = 0.5 * string_draw(mut rng)
+    let phase_r = if coherent { phase_l + 0.3 * spread } else { phase_l + std.f64.PI + spread }
+    let a0 = STR_MODE_ROWS[STR_MODE_START[family]].freq_hz
+    let width = ((hz / a0 - STR_MONO_END) / (5.5 - STR_MONO_END)).clamp(0.0, 1.0)
+    str_narrow_mode(gain_l, gain_r, phase_l, phase_r, width)
+}
+
+// The layout and polarity of the nominal body use separate streams from
+// the small offsets that distinguish instruments made on the same bench.
+@derive(Copy)
+priv struct BodyShape {
+    varied: bool, variation: f64, size: f64, a0: f64, draw: u64
+    hill_band_flip: f64, phase_offset: f64, phase_delay_s: f64
+}
+
+priv fn str_body_offset(mut rng: u64, varied: bool, amount: f64) -> f64 {
+    if varied { amount * string_draw(mut rng) } else { 0.0 }
+}
+
+priv fn str_body_jitter(mut rng: u64, body: BodyShape, amount: f64) -> f64 {
+    1.0 + str_body_offset(mut rng, body.varied, amount * body.variation)
+}
+
+priv fn str_hill_jitter(mut rng: u64, body: BodyShape, amount: f64) -> f64 needs { dsp.Math } {
+    if !body.varied { return 1.0 }
+    dsp.Math.pow64(1.0 + amount * body.variation, string_draw(mut rng))
+}
+
+priv fn str_hill_flip(seed: u64) -> bool {
+    if seed == 0 { return false }
+    let rng = string_stream(seed, 7)
+    string_unit(mut rng) < 0.5
+}
+
+priv fn str_body_shape(family: u64, seed: u64, mut vary: u64) -> BodyShape {
+    let varied = seed != 0
+    let variation = if family == 1 { 0.25f64 } else { 0.5f64 }
+    let size_spread = if family == 0 { 0.012 } else { 0.012 * variation }
+    let size = 1.0 + str_body_offset(mut vary, varied, size_spread)
+    let phase_rng = string_stream(seed, 6)
+    let phase_offset = if varied { STRING_TAU * string_unit(mut phase_rng) } else { 0.0 }
+    let phase_delay_s = if varied { 0.00025 * string_unit(mut phase_rng) } else { 0.0 }
+    BodyShape { varied, variation, size, a0: STR_MODE_ROWS[STR_MODE_START[family]].freq_hz,
+        draw: 16 * (family + 1) + 64 * STR_FAMILIES[family].nominal_draw,
+        hill_band_flip: if str_hill_flip(seed) { std.f64.PI } else { 0.0 }, phase_offset, phase_delay_s }
+}
+
+priv fn str_phase_shift(body: BodyShape, family: u64, hz: f64) -> f64 needs { dsp.Math } {
+    // Keep the viola on one polarity across the recursive/FIR crossover.
+    if family == 1 { return if hz > STR_MONO_END * body.a0 { body.hill_band_flip } else { 0.0 } }
+    let start = 1.6 * body.a0
+    if !body.varied || hz <= start { return 0.0 }
+    let angle = body.phase_offset + STRING_TAU * body.phase_delay_s * (hz - start)
+    if dsp.Math.cos64(angle) < 0.0 { std.f64.PI } else { 0.0 }
+}
+
+priv fn str_fitted_modes(mut cal: InstrumentCalibration, body: BodyShape, mut vary: u64) needs { dsp.Math } {
+    let family = cal.family
+    let shape = string_stream(0, 1 + body.draw)
+    let kept = str_in_loop_modes(cal.tier)
+    for i in STR_MODE_START[family]..STR_MODE_START[family + 1] {
+        let r = STR_MODE_ROWS[i]
+        // Priorities are a permutation of 0..count. Select by priority and
+        // visit in table order, even when the tier moves a mode out of loop.
+        let in_loop = r.priority < kept
+        let hill = r.radiator == .Hill && r.freq_hz >= 1.6 * body.a0
+        let freq_spread = if hill && family == 0 { 0.036 }
+            else if hill { 0.036 * body.variation }
+            else if in_loop { 0.006 * body.variation }
+            else { STR_MODE_FREQ_SPREAD * body.variation }
+        let freq_hz = r.freq_hz * body.size * (1.0 + str_body_offset(mut vary, body.varied, freq_spread))
+        let q_scale = if hill { str_hill_jitter(mut vary, body, 0.16) } else { str_body_jitter(mut vary, body, STR_MODE_Q_SPREAD) }
+        let q = r.q * q_scale
+        let residue = r.residue * str_body_jitter(mut vary, body, 0.08)
+        let degrees = r.theta_deg + str_body_offset(mut vary, body.varied, 3.0 * body.variation)
+        let theta = degrees.clamp(2.0, 88.0) * (std.f64.PI / 180.0)
+        let class_level = match r.radiator { .Weak => 0.3f64, .Hill => 1.35, _ => 1.0 }
+        let level_scale = if hill { str_hill_jitter(mut vary, body, 0.20) } else { str_body_jitter(mut vary, body, STR_MODE_LEVEL_SPREAD) }
+        let level = str_envelope(family, freq_hz) * class_level * level_scale
+        // Directivity stays at the fitted frequency even as this pole moves.
+        let band = str_directional_at(family, r.freq_hz)
+        let (gain_l, gain_r, phase_l, phase_r) = str_channel_response(family, r.freq_hz, level, band, mut shape)
+        if r.radiator == .Air {
+            phase_l = 0.0
+            phase_r = 0.0
+        } else if hill && in_loop {
+            phase_l += body.hill_band_flip
+            phase_r += body.hill_band_flip
+        } else if !in_loop {
+            let shift = str_phase_shift(body, family, freq_hz)
+            phase_l += shift
+            phase_r += shift
+        }
+        if in_loop {
+            let c = dsp.Math.cos64(theta)
+            let s = dsp.Math.sin64(theta)
+            let residue_h = residue * c * c
+            let residue_v = residue * s * s
+            let peak = (residue_h + residue_v) * q / (STRING_TAU * freq_hz)
+            cal.in_loop.push(BridgeModeSpec { freq_hz, q, residue_h, residue_v, cross_hv: residue * c * s,
+                rad_gain_l: gain_l / peak, rad_gain_r: gain_r / peak, rad_phase_l: phase_l, rad_phase_r: phase_r })
+        } else {
+            let mode = RadiationModeSpec { freq_hz, q, drive_angle: theta, gain_l, gain_r, phase_l, phase_r }
+            if freq_hz < STR_RADIATION_SPLIT_HZ { cal.radiation.push(mode) } else { cal.residual.push(mode) }
+        }
+    }
+    // A shifted fitted mode may not land on a mode still in the string loop.
+    for i in 0..cal.radiation.len() {
+        let b = cal.radiation[i]
+        for m in cal.in_loop {
+            let guard = 1.05 * (b.freq_hz / b.q).min(m.freq_hz / m.q)
+            if (b.freq_hz - m.freq_hz).abs() < guard {
+                b.freq_hz = if b.freq_hz >= m.freq_hz { m.freq_hz + guard } else { m.freq_hz - guard }
+            }
+        }
+        cal.radiation[i] = b
+    }
+}
+
+priv fn str_clear_pole(modes: [BridgeModeSpec], low: f64, hz: f64, q: f64) -> bool {
+    if hz <= 0.5 * low || hz >= STR_RADIATION_SPLIT_HZ - 1.0 { return false }
+    for m in modes {
+        if (hz - m.freq_hz).abs() < 1.25 * (hz / q).min(m.freq_hz / m.q) { return false }
+    }
+    true
+}
+
+priv fn str_place_pole(modes: [BridgeModeSpec], low: f64, hz: f64, q: f64) -> f64 {
+    if str_clear_pole(modes, low, hz, q) { return hz }
+    let step = 0.25 * hz / q
+    for k in 1..400 {
+        let delta = k.to_f64() * step
+        if str_clear_pole(modes, low, hz + delta, q) { return hz + delta }
+        if str_clear_pole(modes, low, hz - delta, q) { return hz - delta }
+    }
+    hz
+}
+
+priv fn str_generated_bank(mut cal: InstrumentCalibration, body: BodyShape) needs { dsp.Math } {
+    let family = cal.family
+    let count = str_radiation_modes(cal.tier)
+    let generated = count - cal.radiation.len()
+    let density_scale = if cal.tier == 2 { (64.0 / count.to_f64()).sqrt() } else { 1.0 }
+    let low = 1.08 * body.a0
+    let slot = (STR_RADIATION_SPLIT_HZ - low) / generated.to_f64()
+    let layout = string_stream(0, 2 + body.draw)
+    let vary = string_stream(cal.instrument_seed, 2)
+    for j in 0..generated {
+        let pos = low + (j.to_f64() + 0.5 + 0.38 * string_draw(mut layout)) * slot
+        let hz = pos * body.size * str_body_jitter(mut vary, body, STR_MODE_FREQ_SPREAD)
+        let taper = 1.0 - 0.14 * ((hz - low) / (STR_RADIATION_SPLIT_HZ - low)).clamp(0.0, 1.0)
+        let q = ((22.0 + 5.0 * string_unit(mut layout)) * taper * str_body_jitter(mut vary, body, STR_MODE_Q_SPREAD)).clamp(15.0, 27.0)
+        let freq_hz = str_place_pole(cal.in_loop, low, hz, q)
+        let strength = (0.16 + 1.04 * dsp.Math.pow64(string_unit(mut layout), 1.6)) * density_scale
+        let level = str_envelope(family, freq_hz) * strength * str_body_jitter(mut vary, body, STR_MODE_LEVEL_SPREAD)
+        let band = str_directional_at(family, freq_hz)
+        let (gain_l, gain_r, phase_l, phase_r) = str_channel_response(family, freq_hz, level, band, mut layout)
+        let shift = str_phase_shift(body, family, freq_hz)
+        let drive_angle = (50.0 * string_unit(mut layout)) * (std.f64.PI / 180.0)
+        cal.radiation.push(RadiationModeSpec { freq_hz, q, drive_angle, gain_l, gain_r,
+            phase_l: phase_l + shift, phase_r: phase_r + shift })
+    }
+    cal.radiation.sort_by(|a, b| if a.freq_hz < b.freq_hz { .Less } else if a.freq_hz > b.freq_hz { .Greater } else { .Equal })
+}
+
+priv fn str_residual_modes(mut cal: InstrumentCalibration, body: BodyShape) needs { dsp.Math } {
+    let family = cal.family
+    let rng = string_stream(0, 3 + 16 * (family + 1))
+    let vary = string_stream(cal.instrument_seed, 3)
+    let phase_rng = string_stream(cal.instrument_seed, 6)
+    let hz = STR_RADIATION_SPLIT_HZ + 20.0
+    while hz < 16000.0 {
+        let q = 6.8 + 3.2 * string_unit(mut rng)
+        let mean_spacing = 26.0 + 0.0065 * hz
+        let overlap = (hz / q) / mean_spacing
+        let density_norm = (2.88 / overlap.max(0.5)).sqrt()
+        let strength = (0.46 + 0.32 * string_unit(mut rng)) * density_norm
+        let level = str_envelope(family, hz) * strength
+        let band = str_directional_at(family, hz)
+        // Keep the nominal channel draws even though these short modes use
+        // full-circle phases instead of the recursive bank's velocity tilt.
+        let (gain_l, gain_r, _, _) = str_channel_response(family, hz, level, band, mut rng)
+        let phase_l = STRING_TAU * string_unit(mut rng)
+        let phase_r = if string_unit(mut rng) < str_in_phase_share(band.monopole_frac) { phase_l } else { STRING_TAU * string_unit(mut rng) }
+        if body.varied {
+            let diversity = if family == 1 { ((hz - STR_RADIATION_SPLIT_HZ - 1000.0) / 1000.0).clamp(0.0, 1.0) } else { 1.0 }
+            let offset = STRING_TAU * string_unit(mut phase_rng) * diversity
+            phase_l += offset
+            phase_r += offset
+        }
+        let moved = body.size * (1.0 + str_body_offset(mut vary, body.varied, STR_MODE_FREQ_SPREAD))
+        let level_jitter = 1.0 + str_body_offset(mut vary, body.varied, STR_MODE_LEVEL_SPREAD)
+        let q_jitter = 1.0 + str_body_offset(mut vary, body.varied, STR_MODE_Q_SPREAD)
+        cal.residual.push(RadiationModeSpec { freq_hz: hz * moved, q: q * q_jitter, drive_angle: 0.0,
+            gain_l: gain_l * level_jitter, gain_r: gain_r * level_jitter, phase_l, phase_r })
+        hz += mean_spacing * (0.72 + 0.56 * string_unit(mut rng))
+    }
+}
+
+priv fn str_calibration(family: u64, tier: u64, instrument_seed: u64, low_extension: bool) -> InstrumentCalibration needs { dsp.Math } {
+    let fam = STR_FAMILIES[family]
+    let strings = str_family_strings(family, low_extension)
+    let count = strings.len()
+    let spread = fam.spread_deg * (std.f64.PI / 180.0)
+    let notch_angles = Vec.with_capacity<f64>(count)
+    for i in 0..count { notch_angles.push(spread * (2.0 * i.to_f64() / (count - 1).to_f64() - 1.0)) }
+    let body_name = match family {
+        0 => "violin_standard_a", 1 => "viola_standard_a", 2 => "cello_standard_a", _ => "bass_standard_a"
+    }
+    if instrument_seed != 0 { body_name.push("_v$instrument_seed") }
+    let vary = string_stream(instrument_seed, 1)
+    let body = str_body_shape(family, instrument_seed, mut vary)
+    let rosin = string_stream(instrument_seed, 4)
+    let mu_static = 0.8 * str_body_jitter(mut rosin, body, 0.03)
+    let mu_dynamic = 0.3 * str_body_jitter(mut rosin, body, 0.03)
+    let cal = InstrumentCalibration { family, tier, instrument_seed, body_name: move body_name,
+        strings: move strings, notch_angles: move notch_angles,
+        in_loop: Vec.with_capacity<BridgeModeSpec>(str_in_loop_modes(tier)),
+        radiation: Vec.with_capacity<RadiationModeSpec>(str_radiation_modes(tier)),
+        residual: Vec.with_capacity<RadiationModeSpec>(192),
+        output_gain: fam.output_gain, notch_coupling: fam.notch_coupling, mu_static, mu_dynamic }
+    str_fitted_modes(mut cal, body, mut vary)
+    str_generated_bank(mut cal, body)
+    str_residual_modes(mut cal, body)
+    cal
+}

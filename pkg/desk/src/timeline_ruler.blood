@@ -1,0 +1,325 @@
+namespace desk
+
+priv const TL_SCALE: f32 = 50.0
+priv const TL_RULER: f32 = MAP_HEIGHT + TL_SCALE
+
+@derive(Copy, Eq)
+priv enum GridWeight { Section, Bar, Beat }
+
+@derive(Copy)
+priv struct TimelineLine { x: f32, index: u64, weight: GridWeight }
+
+// Keep a musical subdivision at every scale. Never stride past the start of
+// a section, even if its pickup or meter change is shorter than the stride.
+priv fn tl_grid(clock: conductor.Clock, c: Camera, w: f32) -> Vec<TimelineLine> needs { dsp.Math } {
+    let marks: Vec<TimelineLine> = []
+    let i = tl_bar(clock, c.left)
+    let last = tl_bar(clock, c.left + c.span - 1)
+    let stride = 1u64
+    while stride.to_f32() * w < (last - i + 1).to_f32() * 26.0 { stride *= 2 }
+    while i <= last {
+        let b = clock.bars[i]
+        let section = clock.sections[b.section]
+        let offset = i - section.first
+        let frame = tl_frame(clock, b.start)
+        if frame >= c.left && offset % stride == 0 {
+            let weight = if offset == 0 { GridWeight.Section } else { GridWeight.Bar }
+            marks.push(TimelineLine { x: frame_x(c, w, frame), index: i, weight })
+        }
+        if stride == 1 {
+            let beat = conductor.meter_length(1, b.den)
+            let beats = (b.end - b.start + beat - 1) / beat
+            let pixels = (tl_frame(clock, b.end) - frame).to_f32() * w / c.span.to_f32()
+            if pixels >= beats.to_f32() * 22.0 {
+                let at = b.start + beat
+                while at < b.end {
+                    let f = tl_frame(clock, at)
+                    if f >= c.left + c.span { break }
+                    if f >= c.left { marks.push(TimelineLine { x: frame_x(c, w, f), index: i, weight: .Beat }) }
+                    at += beat
+                }
+            }
+        }
+        i = std.num.min(i + stride - offset % stride, section.first + section.bars)
+    }
+    marks
+}
+
+priv fn tl_lines(mut g: ui.canvas.Ctx, marks: [TimelineLine], h: f32) {
+    for m in marks {
+        let ink = if m.weight == .Section { EDGE } else { HAIRLINE }
+        let width = match m.weight { .Section => 1.25f32, .Bar => 1.0f32, .Beat => 0.55f32 }
+        line(mut g, m.x, 0.0, m.x, h, width, ink)
+    }
+}
+
+priv fn tl_head(mut g: ui.canvas.Ctx, s: Studio, c: Camera, w: f32, h: f32) {
+    if s.live.frame >= c.left && s.live.frame < c.left + c.span {
+        let x = frame_x(c, w, s.live.frame)
+        line(mut g, x, 0.0, x, h, 1.6, PLAYHEAD)
+    }
+}
+
+// A real text node on the same logical frame coordinate as the canvas. Its
+// own clip is important for long Unicode lyrics and narrow section labels.
+priv fn tl_at<M>(mut v: ui.View<M>, kind: str, id: u64, text: str, x: f32, y: f32, w: f32, color: u32) {
+    if w < 12.0 || text.is_empty() { return }
+    let style = v.style(ui.Style {
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true },
+        color: .Some(rgb(color)), skip_text_measure: true, clip_children: true
+    })
+    v.row_at(kind, id, ui.Box { w: .Fixed(x + w), h: .Fixed(y + 18.0), pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.text_box("text", text, .Fixed(w), .Fixed(18.0), style)
+    }
+}
+
+priv fn tl_bar_labels<M>(mut v: ui.View<M>, clock: conductor.Clock, marks: [TimelineLine], w: f32) {
+    let next = 0.0f32
+    let through = 0.0f32
+    for m in marks {
+        if m.weight == .Beat || m.x < through { continue }
+        let i = m.index
+        let b = clock.bars[i]
+        let changed = i > 0 && (clock.bars[i - 1].num != b.num || clock.bars[i - 1].den != b.den)
+        if !changed && m.weight == .Bar && m.x < next { continue }
+        let text = if changed { "${b.number}   ${b.num}/${b.den}" } else { "${b.number}" }
+        let width = std.f32.max(12.0, v.measure_text(text, ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true }) + 3.0)
+        if m.x + width + 4.0 <= w {
+            tl_at(mut v, "bar", i, text, m.x + 4.0, 21.0, width, if changed { BLUE } else { DIM })
+            through = m.x + width + 4.0
+            next = m.x + 56.0
+        }
+    }
+}
+
+priv fn tl_time_labels<M>(mut v: ui.View<M>, c: Camera, w: f32) {
+    // Keep marks on exact multiples of milliseconds at every zoom level.
+    let step = 48u64
+    let required = c.span.to_f64() * 84.0 / w.to_f64()
+    while (step * 5).to_f64() < required { step *= 10 }
+    if (step * 2).to_f64() < required { step *= 5 }
+    else if step.to_f64() < required { step *= 2 }
+    let at = (c.left + step - 1) / step * step
+    while at < c.left + c.span {
+        let seconds = at / 48000
+        let ms = at / 48 % 1000
+        let text = "${seconds / 60}:${two(seconds % 60)}"
+        if step < 48000 { text.push(".${ms / 100}${two(ms % 100)}") }
+        let x = frame_x(c, w, at) + 3.0
+        if x + text.len().to_f32() * 7.5 <= w {
+            tl_at(mut v, "time", at, text, x, 21.0, std.f32.min(w - x, 82.0), DIM)
+        }
+        at += step
+    }
+}
+
+// Only an effective chord boundary can end a cell. A part change can mask
+// a global chord (including with NC), then restore it at the local end.
+priv fn tl_chord_end(clock: conductor.Clock, part: str, at: u64, chord: Option<view conductor.Chord>) -> u64 {
+    let end = if chord is .Some(change) { change.end } else { std.num.min(clock.end, tl_change_after(clock.harmony, at)) }
+    if !part.is_empty() {
+        for scope in clock.locals {
+            if scope.part == part { end = std.num.min(end, tl_change_after(scope.harmony, at)) }
+        }
+    }
+    end
+}
+
+priv fn tl_next_chord(clock: conductor.Clock, part: str, at: u64) -> u64 {
+    let current = conductor.chord_at(clock, part, at)
+    let name: view str = if current is .Some(now) { now.symbol } else { "" }
+    let contiguous = true
+    let next = tl_chord_end(clock, part, at, current)
+    while next < clock.end {
+        let chord = conductor.chord_at(clock, part, next)
+        if chord is .Some(change) {
+            if !contiguous || change.symbol != name { return next }
+        } else { contiguous = false }
+        next = tl_chord_end(clock, part, next, chord)
+    }
+    clock.end
+}
+
+@derive(Copy)
+priv struct HarmonyCell { at: u64, end: u64, left: f32, right: f32 }
+
+// Stop as soon as full cells would collide. Partial cells at viewport edges
+// must not flip the entire strip between modes while panning.
+priv fn tl_chord_cells(clock: conductor.Clock, part: str, c: Camera, w: f32) -> Option<Vec<HarmonyCell>> needs { dsp.Math } {
+    let cells: Vec<HarmonyCell> = []
+    let at = conductor.frame_tick(clock, c.left, 48000)
+    if at > 0 && tl_frame(clock, at) > c.left { at -= 1 }
+    let left = 0.0f32
+    while at < clock.end && left < w {
+        let chord = conductor.chord_at(clock, part, at)
+        let end = tl_chord_end(clock, part, at, chord)
+        let finish = tl_frame(clock, end)
+        let right = frame_x(c, w, finish)
+        if chord is .Some(change) {
+            let minimum = std.f32.max(54.0, change.symbol.len().to_f32() * 7.5 + 10.0)
+            if right - left < minimum && finish <= c.left + c.span && (left > 0.0 || tl_frame(clock, change.start) >= c.left) { return .None }
+            cells.push(HarmonyCell { at, end, left, right })
+        }
+        left = right
+        at = end
+    }
+    .Some(move cells)
+}
+
+priv fn tl_readout<M>(mut v: ui.View<M>, clock: conductor.Clock, part: str, at: u64, w: f32) {
+    let next = tl_next_chord(clock, part, at)
+    v.row("readout", ui.Box { w: .Fixed(w), h: .Fixed(21.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        label(mut v, "now", "Now", 11.5, DIM, ui.FACE_MEDIUM)
+        if conductor.chord_at(clock, part, at) is .Some(chord) {
+            label(mut v, "symbol", chord.symbol, 13.0, INK, ui.FACE_SEMIBOLD)
+        } else { label(mut v, "rest", "No chord", 12.0, DIM, ui.FACE_MEDIUM) }
+        if conductor.chord_at(clock, part, next) is .Some(change) {
+            label(mut v, "next", "·   Next", 11.5, DIM, ui.FACE_MEDIUM)
+            label(mut v, "change", change.symbol, 12.5, BLUE, ui.FACE_SEMIBOLD)
+            let bar = conductor.bar(clock, "", next)
+            label(mut v, "at", "bar ${bar.number}", 11.5, DIM, ui.FACE_MEDIUM)
+        }
+        v.space()
+        label(mut v, "zoom", "Zoom in for chord grid", 11.5, DIM, ui.FACE_MEDIUM)
+    }
+}
+
+priv fn tl_harmony<M>(mut v: ui.View<M>, clock: conductor.Clock, part: str, c: Camera, w: f32, at: u64) needs { dsp.Math } {
+    let .Some(cells) = tl_chord_cells(clock, part, c, w) else {
+        tl_readout(mut v, clock, part, at, w)
+        return
+    }
+    if cells.is_empty() { tl_at(mut v, "rest", 0, "No chord", 7.0, 1.5, w - 7.0, DIM); return }
+    v.canvas_static("changes", ui.Size { w, h: 21.0 }) { mut g =>
+        for cell in cells {
+            line(mut g, cell.left, 3.0, cell.left, 18.0, 1.0, EDGE)
+            if at >= cell.at && at < cell.end { line(mut g, cell.left, 20.0, cell.right, 20.0, 1.5, ACCENT) }
+        }
+    }
+    for cell in cells {
+        if conductor.chord_at(clock, part, cell.at) is .Some(change) {
+            let ink = if at >= cell.at && at < cell.end { INK } else { DIM }
+            tl_at(mut v, "chord", cell.at, change.symbol, cell.left + 5.0, 1.5, cell.right - cell.left - 8.0, ink)
+        }
+    }
+}
+
+priv fn tl_change_after(chords: [conductor.Chord], at: u64) -> u64 {
+    let lo = 0u64
+    let hi = chords.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if chords[mid].start <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == chords.len() { std.u64.MAX } else { chords[lo].start }
+}
+
+priv fn tl_gesture(t: Timeline, clock: conductor.Clock, c: Camera, span: TimelineRange, e: ui.InputEvent) -> Option<TimelineAction> needs { dsp.Math } {
+    let w = e.rect.w
+    let raw = tl_pixel(c, w, e.x)
+    let snap = t.snap && !e.mods.shift
+    match e.kind {
+        .Down { button: .Left, clicks } => {
+            if clicks == 2 { return .Some(.Mark(tl_cell(clock, raw, t.unit))) }
+            .Some(.Drag(tl_begin(c, w, e.x, e.y >= 37.0, span, raw)))
+        }
+        .Move | .Up { button: .Left } => {
+            let .Some(d) = t.drag else { return .None }
+            let update = tl_move(d, e.x, raw)
+            if update.handle {
+                update.focus = tl_nearest(clock, raw, t.unit, snap)
+            } else if update.moved {
+                // A marquee covers the touched cells. Recompute both ends
+                // from the press so Shift can be pressed or released mid-drag.
+                let origin = tl_pixel(d.camera, w, d.x)
+                let bounds = tl_range(origin, raw)
+                update.anchor = bounds.start
+                update.focus = bounds.end
+                if snap && bounds.end > bounds.start {
+                    update.anchor = tl_cell(clock, bounds.start, t.unit).start
+                    update.focus = tl_cell(clock, bounds.end - 1, t.unit).end
+                }
+            }
+            if e.kind is .Move { return .Some(.Drag(update)) }
+            if update.moved { return .Some(.Mark(tl_range(update.anchor, update.focus))) }
+            if update.handle { return .Some(.Cancel) }
+            .Some(.Seek(if snap { tl_cell(clock, raw, t.unit).start } else { raw }))
+        }
+        .Cancel => .Some(.Cancel)
+        .Wheel { dx, dy, .. } => {
+            if e.mods.shift || std.f32.abs(dx) > std.f32.abs(dy) {
+                .Some(.Pan(if std.f32.abs(dx) > std.f32.abs(dy) { dx > 0.0 } else { dy > 0.0 }))
+            } else { .Some(.Zoom { inward: dy < 0.0, pivot: raw }) }
+        }
+        _ => .None
+    }
+}
+
+priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [TimelineLine]) needs { dsp.Math } {
+    let clock = s.live.clock
+    let at = std.num.min(clock.end - 1, studio_tick(s))
+    let part: view str = if s.live.tracks.is_empty() { "" } else { s.live.tracks[c.track].part }
+    let b = conductor.bar(clock, part, at)
+    let key = clock.sections[conductor.bar(clock, "", at).section].key
+    let bpm = std.text.fmt_f64_fixed(conductor.bpm(clock, at), 1)
+    v.row("form", ui.Box { h: .Fixed(MAP_HEIGHT), style: surface(mut v, PANEL) }) { mut v =>
+        v.col("summary", ui.Box { w: .Fixed(LABEL), h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.row("song", ui.Box { h: .Fixed(17.0), align: .Center }) { mut v =>
+                label(mut v, "title", "Song map", 12.0, INK, ui.FACE_SEMIBOLD)
+                v.space()
+                let first = s.timeline.first_note
+                if first >= 48000 && first < tl_total(s) && s.live.frame < first {
+                    tl_button(mut v, "first", "First note  ›", 78.0, 19.0, false, .Timeline(.Seek(first)))
+                    v.describe(0, "Skip to the first performed note")
+                } else {
+                    let count = clock.sections.len()
+                    label(mut v, "count", if count == 1 { "1 section" } else { "$count sections" }, 11.5, DIM, ui.FACE_MEDIUM)
+                }
+            }
+            label(mut v, "hint", "Seek · double-click to loop", 11.0, DIM, ui.FACE_MEDIUM)
+        }
+        song_map(mut v, s, c, w)
+    }
+    v.row("ruler", ui.Box { h: .Fixed(TL_SCALE), style: surface(mut v, PANEL) }) { mut v =>
+        v.col("conductor", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(RAISED)) }) }) { mut v =>
+            v.on_click(.Read(.Meter))
+            v.row("harmony", ui.Box { h: .Fixed(21.0), align: .Center }) { mut v =>
+                label(mut v, "title", "Harmony", 12.0, DIM, ui.FACE_SEMIBOLD)
+                if key.root >= 0 {
+                    let roots = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+                    v.space()
+                    label(mut v, "key", "${roots[key.root.to_u64()]} ${key.mode}", 11.5, DIM, ui.FACE_MEDIUM)
+                }
+            }
+            label(mut v, "clock", "${b.num}/${b.den}  ·  $bpm BPM", 12.0, BLUE, ui.FACE_MEDIUM)
+        }
+        v.stack("tape", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true }) }) { mut v =>
+            tl_harmony(mut v, clock, part, c, w, at)
+            v.canvas_static("grid", ui.Size { w, h: TL_SCALE }) { mut g =>
+                line(mut g, 0.0, 21.0, w, 21.0, 1.0, HAIRLINE)
+                for mark in marks {
+                    let y = match mark.weight { .Section => 21.0f32, .Bar => 30.0f32, .Beat => 35.0f32 }
+                    line(mut g, mark.x, y, mark.x, 39.0, 1.0, EDGE)
+                }
+                let span = tl_loop(s)
+                let color = if tl_looped(s) || s.timeline.drag is .Some(_) { MINT } else { EDGE }
+                let a = frame_x(c, w, span.start)
+                let b = frame_x(c, w, span.end)
+                if b > a {
+                    line(mut g, a, 44.0, b, 44.0, 2.0, color)
+                    if span.start >= c.left { line(mut g, a + 2.0, 39.0, a + 2.0, 49.0, 4.0, color) }
+                    if span.end <= c.left + c.span { line(mut g, b - 2.0, 39.0, b - 2.0, 49.0, 4.0, color) }
+                }
+                if s.live.frame >= c.left && s.live.frame < c.left + c.span {
+                    let x = frame_x(c, w, s.live.frame)
+                    line(mut g, x, 21.0, x, TL_SCALE, 1.6, PLAYHEAD)
+                }
+            }
+            if s.timeline.unit == .Time { tl_time_labels(mut v, c, w) }
+            else { tl_bar_labels(mut v, clock, marks, w) }
+        }
+        v.on_input() { move e =>
+            if tl_gesture(s.timeline, clock, c, tl_loop(s), e) is .Some(action) { .Send(.Timeline(action)) } else { .Pass }
+        }
+    }
+}

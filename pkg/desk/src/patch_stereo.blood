@@ -1,0 +1,48 @@
+namespace desk
+
+priv fn inspect_stereo(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let x = s.inspector
+    let g = s.live.devices[s.device].graph
+    let room = width - 66.0
+    let columns = std.num.max(1u64, (room / (139.0 + 13.0 * x.zoom.to_f32())).to_u64())
+    v.col("stereo", ui.Box { h: .Fixed(128.0), pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("legend", ui.Box { h: .Fixed(18.0), align: .Center, gap: 10.0 }) { mut v =>
+            caption(mut v, "title", "AUDIO TRACE")
+            inspect_line(mut v, "hint", "One branch per output   ·   Select a node to inspect its ports", 11.5, DIM, ui.FACE_MEDIUM)
+        }
+        for row in 0..x.index.rails.len() {
+            let rail = x.index.rails[row]
+            let focus = for k in 0..rail.len() { if rail[k] == s.node { break k } } else { rail.len() - 1 }
+            let first = inspect_first(focus, rail.len(), columns)
+            let end = std.num.min(first + columns, rail.len())
+            let pt = 12.5 + x.zoom.to_f32() * 0.5
+            let cells = (((room + 23.0) / (end - first).to_f32() - 39.0) / (pt * 0.66)).to_u64()
+            v.row_ix(row, ui.Box { h: .Fixed(50.0), align: .Center }) { mut v =>
+                let ch = if g.nodes[x.index.outputs[row]].name == "out_l" { "L" } else { "R" }
+                inspect_button(mut v, "out", ch, s.node == x.index.outputs[row], .Inspect(.Select(x.index.outputs[row])))
+                v.spacer("space", .Fixed(7.0), .Fixed(1.0))
+                for k in first..end {
+                    let index = rail[k]
+                    let n = g.nodes[index]
+                    let active = index == s.node
+                    let linked = consumes(n, s.node) || consumes(g.nodes[s.node], index)
+                    let ink = if active { INK } else if linked { LIME } else { BLUE }
+                    if k > first {
+                        v.canvas_static("wire-$k", ui.Size { w: 23.0, h: 18.0 }) { mut pen =>
+                            inspect_cable(mut pen, 9.0, 9.0, .Audio, 23.0, active || rail[k - 1] == s.node)
+                        }
+                    }
+                    let style = inspect_card_style(mut v, active, if active { ACCENT } else if linked { MINT } else { EDGE })
+                    v.col_ix(index, ui.Box { h: .Fill, pad: ui.Insets.xy(7.0, 0.0), justify: .Center, style }) { mut v =>
+                        v.on_click(.Inspect(.Select(index)))
+                        v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(index)))
+                        inspect_fit(mut v, "name", n.name, cells, pt, ink, ui.FACE_MONO)
+                        let tone = if active { BLUE } else { DIM }
+                        if n.slot >= 0 { inspect_line(mut v, "role", "State ${n.slot}", 11.5, tone, ui.FACE_MEDIUM) }
+                        else { inspect_fit(mut v, "role", n.op, cells, 11.5, tone, ui.FACE_MEDIUM) }
+                    }
+                }
+            }
+        }
+    }
+}

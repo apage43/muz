@@ -1,0 +1,92 @@
+namespace session
+
+test "a deep Desk seek starts four seconds behind the cursor, not behind its containing loop" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-seek")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("deep.mz")?, "piece deep\ntempo 120bpm\nform verse:64\ntrack notes = note(C4) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        let cue = 73 * RATE + 137
+        act(mut s, .Seek(cue))
+        act(mut s, .Play)
+        mix_pump(mut s)?
+        let .Some(job) = s.remix else { assert false; return }
+        let .Some(q) = job.seek else { assert false; return }
+        let .Some(e) = q.engine else { assert false; return }
+        assert e.first == cue && e.at > cue - 4 * RATE && e.at <= cue - 4 * RATE + 128 * 256
+        assert s.frame == cue && s.loop_start == 0 && s.loop_end == 128 * RATE
+        assert !s.active && s.cached_loop.is_none()
+        act(mut s, .Play)
+        seek_mode(mut s)
+        act(mut s, .Play)
+        mix_pump(mut s)?
+        let .Some(exact) = s.remix else { assert false; return }
+        let .Some(work) = exact.pass else { assert false; return }
+        assert work.engine.first == 0 && work.engine.at <= 128 * 256 && s.frame == cue
+    }
+}
+
+test "a seek one frame before wrap primes both sides and repeats from the loop head" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-seam")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("seam.mz")?, "piece seam\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        s.loop_start = 317; s.loop_end = 2413; s.frame = 2412
+        let q = begin_seek(mut s)?
+        defer close_seek(mut q)
+        let .Some(p) = s.saved else { assert false; return }
+        let probe = SeekProbe {}
+        while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        let looped = audition(s)?
+        assert looped.peak > 0.0 && q.total == 2097 && q.pcm.len() == q.total * 2
+        for i in 0..2 { assert q.pcm[i] == looped.pcm[4190 + i] }
+        for i in 0..4192 { assert q.pcm[i + 2] == looped.pcm[i] }
+        assert q.engine.is_none() && s.cached_loop.is_none()
+    }
+}
+
+test "startup covers UI gaps, another chase and sustained slower-than-real-time rendering" {
+    let page = output.PAGE_FRAMES
+    let total = 40 * page
+    // A fast graph can stream; it need not wait for the full traversal.
+    let b = SeekBudget { buffered: 3 * page, total, work: 3 * page, elapsed_ns: 150_000_000 }
+    assert seek_required(b, []) == 3
+    // A quiet lead does not establish throughput under a sustained chord.
+    let load = Vec.filled<u64>(40, 12)
+    for i in 0..3 { load[i] = 1 }
+    assert seek_required(b, load) > 3
+    // At the seam another chase is due; further into the loop there is
+    // still time to do the same work without delaying playback.
+    b.replay = 4 * RATE; b.setup_ns = 150_000_000
+    assert seek_required(b, []) == 4
+    b.intro = 12 * page
+    assert seek_required(b, []) == 3
+    let slow = SeekBudget { buffered: 6 * page, total, work: 6 * page, elapsed_ns: 6_000_000_000 }
+    assert seek_required(slow, []) > 6
+    slow.buffered = 26 * page; slow.work = slow.buffered; slow.elapsed_ns = 26_000_000_000
+    assert seek_required(slow, []) <= 26
+}
+
+test "the displayed knob and its source follow the latest waypoint after a seek" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-seek-automation")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("mix.mz")?, r#"piece controls
+tempo 120bpm
+form a:1
+track t = note(C4) -> synth.studio() -> master
+automate t.instrument.gain_db = curve([[0, -9dB], [3, -6dB], [4, -5dB]])
+automate t.inst.gain = curve([[1, -12dB], [2, -10dB]])
+"#)?
+        let .Some(d) = s.devices.find_index({ device => device.path == "t.instrument" }) else { assert false; return }
+        let .Some(k) = s.devices[d].controls.find_index({ knob => knob.id == "gain_db" }) else { assert false; return }
+        s.frame = RATE
+        assert scheduled(s, d, k) == .Some(-10.0)
+        let .Some(later) = automation_site(s, d, k) else { assert false; return }
+        s.frame = 3 * RATE / 2
+        assert scheduled(s, d, k) == .Some(-6.0)
+        let .Some(earlier) = automation_site(s, d, k) else { assert false; return }
+        assert earlier.start < later.start
+    }
+}

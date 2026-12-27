@@ -1,0 +1,109 @@
+namespace desk
+
+priv const MAP_HEIGHT: f32 = 38.0
+
+priv fn section_title(clock: conductor.Clock, i: u64) -> str {
+    let section = clock.sections[i]
+    let title = ""
+    let first = true
+    for c in section.name.chars() {
+        if c == 95 || c == 45 || c == 32 { first = true; continue }
+        if first && !title.is_empty() { title.push(" ") }
+        std.text.push_scalar(mut title, if first && c >= 97 && c <= 122 { c - 32 } else { c })
+        first = false
+    }
+    if title.is_empty() { title = section.name.clone() }
+    if section.occurrence > 1 { title.push(" ${section.occurrence}") }
+    title
+}
+
+// Session ranges already use conductor.frame, including tempo curves and the
+// final frame's rounding. Use the same endpoints for drawing and hit areas.
+priv fn map_bounds(c: Camera, w: f32, section: session.Section) -> (f32, f32) {
+    (frame_x(c, w, section.start), frame_x(c, w, section.end))
+}
+
+priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.Math } {
+    let clock = s.live.clock
+    let overview = Camera { span: tl_total(s) }
+    v.stack("map", ui.Box { w: .Fixed(w), h: .Fixed(MAP_HEIGHT), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true }) }) { mut v =>
+        let reveal: Option<u64> = .None
+        let row = v.open_row("sections", ui.Box { w: .Fixed(w), h: .Fixed(MAP_HEIGHT), pad: ui.Insets.xy(0.0, 3.0) })
+        for i in 0..s.live.sections.len() {
+            let (left, right) = map_bounds(overview, w, s.live.sections[i])
+            let width = right - left
+            if width <= 0.0 { continue }
+            let section = s.live.sections[i]
+            let active = s.live.frame >= section.start && s.live.frame < section.end
+            let font = ui.Font { size_pt: if width < 62.0 { 11.5 } else { 12.5 }, face: ui.FACE_SEMIBOLD, explicit_face: true }
+            let inset = if width < 18.0 { 0.0f32 } else if width < 62.0 { 2.0f32 } else { 8.0f32 }
+            let title = section_title(clock, i)
+            let available = width - 2.0 * inset - 2.0
+            let clipped = width < 18.0 || v.measure_text(title, font) > available
+            if clipped && v.is_hovered(v.id_at("section", i)) { reveal = .Some(i) }
+            let short = if clipped && width >= 18.0 { fit_label(mut v, title, font, available) } else { "" }
+            let style = v.style(ui.Style {
+                bg: .Some(rgb(if active { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(if active { ACTIVE } else { RAISED })),
+                border_w: if width >= 4.0 { 1.0 } else { 0.0 }, border: .Some(rgb(if active { ACCENT } else { EDGE })),
+                hover_border: .Some(rgb(if active { INK } else { BLUE })), pressed_bg: .Some(rgb(ACTIVE)),
+                pressed_border: .Some(rgb(ACCENT)), radius: 4.0, clip_children: true
+            })
+            v.row_at("section", i, ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: ui.Insets.xy(inset, 0.0), style }) { mut v =>
+                if width >= 18.0 {
+                    v.text_box("title", if clipped { short } else { title }, .Fill, .Fixed(18.0), v.style(ui.Style {
+                        font, color: .Some(rgb(if active { INK } else { DIM })), hover_color: .Some(rgb(INK)), inherit_hover: true, clip_children: true
+                    }))
+                }
+            }
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, title)
+            let start = s.live.sections[i].start
+            v.on_input() { move e =>
+                if e.kind is .Down { button: .Left, clicks } {
+                    if clicks == 2 || e.mods.shift { .Send(.Act(.Loop(i))) }
+                    else { .Send(.Timeline(.Seek(start))) }
+                } else { .Pass }
+            }
+            v.on_key(.Enter, ui.Mods {}, .Timeline(.Seek(start)))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Act(.Loop(i)))
+        }
+        v.end(move row)
+        v.canvas_static("position", ui.Size { w, h: MAP_HEIGHT }) { mut g =>
+            if tl_looped(s) || s.timeline.drag is .Some(_) {
+                let span = tl_loop(s)
+                let a = frame_x(overview, w, span.start)
+                let b = frame_x(overview, w, span.end)
+                if b > a { line(mut g, a, 36.0, b, 36.0, 2.0, MINT) }
+            }
+            if c.span < overview.span {
+                let a = frame_x(overview, w, c.left)
+                let b = frame_x(overview, w, c.left + c.span)
+                line(mut g, a, 1.5, b, 1.5, 2.0, ACCENT)
+                line(mut g, a, 1.5, a, 9.0, 2.0, ACCENT)
+                line(mut g, b, 1.5, b, 9.0, 2.0, ACCENT)
+            }
+            tl_head(mut g, s, overview, w, MAP_HEIGHT)
+        }
+        // A narrow pickup keeps its real hit area; only its non-interactive
+        // label expands on hover. Brackets still step through tiny sections.
+        if reveal is .Some(i) {
+            let title = section_title(clock, i)
+            let font = ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+            let width = std.f32.min(w, v.measure_text(title, font) + 22.0)
+            let (left, right) = map_bounds(overview, w, s.live.sections[i])
+            let x = std.f32.clamp((left + right - width) * 0.5, 0.0, w - width)
+            v.row("reveal", ui.Box { h: .Fill, pad: ui.Insets { left: x }, align: .Center }) { mut v =>
+                v.row("name", ui.Box { w: .Fixed(width), h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+                        style: v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(BLUE)), radius: 4.0, clip_children: true }) }) { mut v =>
+                    v.text_box("title", title, .Fill, .Fixed(18.0), v.style(ui.Style { font, color: .Some(rgb(INK)) }))
+                }
+            }
+        }
+    }
+    if s.page == .Arrange {
+        v.on_input() { move e =>
+            if e.kind is .Wheel { .. } && tl_gesture(s.timeline, clock, overview, tl_loop(s), e) is .Some(action) {
+                .Send(.Timeline(action))
+            } else { .Pass }
+        }
+    }
+}

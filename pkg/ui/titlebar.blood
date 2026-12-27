@@ -1,0 +1,7 @@
+namespace ui
+
+/// Publish the noninteractive drag region and its viewport in logical points
+/// on the window thread. An empty region clears it; a stale viewport cannot move.
+pub extern service Titlebar {
+    fn set_region(host: u64, x: f32, y: f32, w: f32, h: f32, view_w: f32, view_h: f32) = "blood_linux_set_titlebar"
+}

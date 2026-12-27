@@ -1,0 +1,287 @@
+namespace session
+
+priv fn interval_json(mut w: std.json.Writer, c: conductor.Clock, a: u64, b: u64) needs { dsp.Math } {
+    w.field_u64("start_tick", a)
+    w.field_u64("end_tick", b)
+    w.field_f64("start_s", conductor.seconds(c, a))
+    w.field_f64("end_s", conductor.seconds(c, b))
+}
+
+priv fn meter_json(mut w: std.json.Writer, b: conductor.Bar) {
+    w.begin_object()
+    w.field_u64("beats", b.num)
+    w.field_u64("unit", b.den)
+    w.end_object()
+}
+
+priv fn bars_json(mut w: std.json.Writer, c: conductor.Clock, bars: [conductor.Bar], number: u64) needs { dsp.Math } {
+    for i in 0..bars.len() {
+        let b = bars[i]
+        w.begin_object()
+        w.field_str("section", c.sections[b.section].id)
+        w.field_u64("bar", number + i)
+        w.field_u64("section_bar", i + 1)
+        w.key("meter")
+        meter_json(mut w, b)
+        interval_json(mut w, c, b.start, b.end)
+        w.key("beats")
+        w.begin_array()
+        let start = b.start
+        let stride = roll.PPQ * 4 / b.den
+        while start < b.end {
+            let end = std.num.min(start + stride, b.end)
+            w.begin_object()
+            interval_json(mut w, c, start, end)
+            w.end_object()
+            start = end
+        }
+        w.end_array()
+        w.end_object()
+    }
+}
+
+// A local meter changes the numbering of every subsequent bar, including
+// sections without an override. Never recycle the conductor's bar numbers.
+priv fn bar_map_json(mut w: std.json.Writer, c: conductor.Clock, overrides: Map<u64, u64>) needs { dsp.Math } {
+    let number = if c.pickup == 0 { 1u64 } else { 0u64 }
+    w.begin_array()
+    for i in 0..c.sections.len() {
+        if overrides.lookup(i) is .Some(j) {
+            bars_json(mut w, c, c.locals[j].bars, number)
+            number += c.locals[j].bars.len()
+        } else {
+            let s = c.sections[i]
+            bars_json(mut w, c, c.bars[s.first..s.first + s.bars], number)
+            number += s.bars
+        }
+    }
+    w.end_array()
+}
+
+priv fn class_name(pc: i64) -> str {
+    match pc {
+        0 => "C", 1 => "Cs", 2 => "D", 3 => "Eb", 4 => "E", 5 => "F",
+        6 => "Fs", 7 => "G", 8 => "Ab", 9 => "A", 10 => "Bb", 11 => "B", _ => "NC",
+    }
+}
+
+priv fn key_json(mut w: std.json.Writer, k: conductor.Key) {
+    w.key("key")
+    if k.root < 0 { w.null(); return }
+    w.begin_object()
+    w.field_str("root", class_name(k.root))
+    w.field_str("mode", k.mode)
+    w.end_object()
+}
+
+priv fn tick_span_json(mut w: std.json.Writer, start: u64, end: u64) {
+    w.key("span")
+    w.begin_object()
+    w.field_u64("start", start)
+    w.field_u64("end", end)
+    w.end_object()
+}
+
+priv fn spine_chord(mut w: std.json.Writer, h: conductor.Chord) {
+    w.begin_array()
+    w.u64(h.start)
+    if h.root < 0 { w.null() } else {
+        w.begin_object()
+        w.field_str("symbol", h.symbol)
+        w.field_str("root", class_name(h.root))
+        if h.bass < 0 { w.field_null("bass") } else { w.field_str("bass", class_name(h.bass)) }
+        w.field("intervals_semitones", h.intervals)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn chord_json(mut w: std.json.Writer, c: conductor.Clock, h: conductor.Chord) needs { dsp.Math } {
+    w.begin_object()
+    w.field_u64("at_tick", h.start)
+    w.field_f64("at_s", conductor.seconds(c, h.start))
+    w.field_u64("end_tick", h.end)
+    if h.root < 0 {
+        w.field_null("symbol")
+        w.field_null("root")
+        w.field_null("bass")
+        w.field_null("intervals_semitones")
+    } else {
+        w.field_str("symbol", h.symbol)
+        w.field_str("root", class_name(h.root))
+        if h.bass < 0 { w.field_null("bass") } else { w.field_str("bass", class_name(h.bass)) }
+        w.field("intervals_semitones", h.intervals)
+    }
+    w.end_object()
+}
+
+priv fn tempo_json(mut w: std.json.Writer, segments: [conductor.Tempo]) {
+    w.key("tempo")
+    w.begin_object()
+    let last = segments[segments.len() - 1]
+    if segments.len() == 1 && last.bpm == last.last && last.step_at_end.is_none() {
+        w.field_f64("ConstantBpm", last.bpm)
+    } else {
+        w.key("PiecewisePoints")
+        w.begin_array()
+        for t in segments {
+            w.begin_array()
+            w.u64(t.start)
+            w.f64(t.bpm)
+            w.bool(t.bpm != t.last)
+            w.end_array()
+        }
+        w.begin_array()
+        w.u64(last.end)
+        w.f64(last.step_at_end ?? last.last)
+        w.bool(false)
+        w.end_array()
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn sections_json(mut w: std.json.Writer, c: conductor.Clock, spine: bool) needs { dsp.Math } {
+    w.key("sections")
+    w.begin_array()
+    let tempo = 0u64
+    let chord = 0u64
+    for i in 0..c.sections.len() {
+        let s = c.sections[i]
+        w.begin_object()
+        w.field_str("id", s.id)
+        if spine { tick_span_json(mut w, s.start, s.end) }
+        else { interval_json(mut w, c, s.start, s.end) }
+        key_json(mut w, s.key)
+        w.key("meter")
+        meter_json(mut w, c.bars[s.first])
+        w.key("meter_changes")
+        w.begin_array()
+        for j in s.first + 1..s.first + s.bars {
+            let b = c.bars[j]
+            let prev = c.bars[j - 1]
+            if b.num == prev.num && b.den == prev.den { continue }
+            w.begin_array()
+            w.u64(b.start)
+            meter_json(mut w, b)
+            w.end_array()
+        }
+        w.end_array()
+        let first = tempo
+        while tempo < c.tempo.len() && c.tempo[tempo].start < s.end { tempo += 1 }
+        tempo_json(mut w, c.tempo[first..tempo])
+        w.key("harmony")
+        w.begin_array()
+        while chord < c.harmony.len() && c.harmony[chord].section == i {
+            if spine { spine_chord(mut w, c.harmony[chord]) }
+            else { chord_json(mut w, c, c.harmony[chord]) }
+            chord += 1
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn tail_json(mut w: std.json.Writer, c: conductor.Clock, total: f64) {
+    w.key("export_tail")
+    if c.bars.is_empty() { w.null(); return }
+    w.begin_object()
+    w.field_u64("start_tick", c.end)
+    w.field_u64("end_tick", c.tail_end)
+    w.field_f64("start_s", total)
+    w.field_f64("end_s", total + c.tail)
+    w.field_f64("bpm", conductor.bpm(c, c.end))
+    w.key("meter")
+    meter_json(mut w, c.bars[c.bars.len() - 1])
+    w.field_bool("until_silent", !c.tail_explicit)
+    w.end_object()
+}
+
+// Hash the actual transport projection, without source offsets, diagnostics
+// or mixer automation. Moving a comment must not move a recording's clock.
+priv fn timeline_json(mut w: std.json.Writer, m: score.Score, nodes: Map<str, u64>) -> str needs { dsp.Math } {
+    let c = m.env.clock
+    let total = conductor.seconds(c, c.end)
+    w.key("timeline")
+    w.begin_object()
+    let start = w.len()
+    w.field_f64("total_s", total)
+    if c.tail_explicit { w.field_f64("tail_s", c.tail) } else { w.field_null("tail_s") }
+    w.field_u64("ppq", roll.PPQ)
+    key_json(mut w, c.key)
+    w.key("bars")
+    bar_map_json(mut w, c, Map.new<u64, u64>())
+    let local = Map.new<str, Vec<u64>>()
+    for i in 0..c.locals.len() {
+        if !c.locals[i].bars.is_empty() { local.push_entry(c.locals[i].part.clone(), i) }
+    }
+    w.key("local_bars")
+    w.begin_object()
+    for i in 0..local.len() {
+        w.key(local.keys_view()[i])
+        let table = Map.new<u64, u64>()
+        for j in local.values_view()[i] { table.insert(c.locals[j].section, j) }
+        bar_map_json(mut w, c, table)
+    }
+    w.end_object()
+    w.key("local_harmony")
+    w.begin_array()
+    for scope in c.locals {
+        if scope.harmony.is_empty() { continue }
+        w.begin_object()
+        w.field_str("part", scope.part)
+        w.field_str("section", c.sections[scope.section].id)
+        w.key("harmony")
+        w.begin_array()
+        for h in scope.harmony { chord_json(mut w, c, h) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    tail_json(mut w, c, total)
+    sections_json(mut w, c, false)
+    let identity = std.enc.hex_32(std.crypto.sha256(w.view_of()[start..]))
+    automation_json(mut w, m, nodes, false)
+    w.end_object()
+    identity
+}
+
+priv fn spine_json(mut w: std.json.Writer, c: conductor.Clock) needs { dsp.Math } {
+    w.key("spine")
+    w.begin_object()
+    key_json(mut w, c.key)
+    w.field_u64("pickup_ticks", c.pickup)
+    if c.tail_explicit { w.field_f64("tail_s", c.tail) } else { w.field_null("tail_s") }
+    w.key("section_keys")
+    w.begin_object()
+    for s in c.sections {
+        if s.key.root < 0 || s.key.site == c.key.site { continue }
+        w.key(s.id)
+        w.begin_object()
+        w.field_str("root", class_name(s.key.root))
+        w.field_str("mode", s.key.mode)
+        w.end_object()
+    }
+    w.end_object()
+    sections_json(mut w, c, true)
+    w.key("part_overrides")
+    w.begin_array()
+    for local in c.locals {
+        w.begin_object()
+        w.field_str("section", c.sections[local.section].id)
+        w.field_str("part", local.part)
+        w.key("scope")
+        w.begin_object()
+        w.key("local_meter")
+        if local.bars.is_empty() { w.null() } else { meter_json(mut w, local.bars[0]) }
+        w.key("local_harmony")
+        w.begin_array()
+        for h in local.harmony { spine_chord(mut w, h) }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

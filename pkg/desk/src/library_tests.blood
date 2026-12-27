@@ -1,0 +1,47 @@
+namespace desk
+
+test "Library picker searches folded archives and keeps current result visible after resize" {
+    let index = catalog.Index {}
+    index.nodes.push(catalog.Node { path: "/archive", label: "archive", search: "archive", folder: true, archived: true })
+    for i in 0..9u64 {
+        let path = "/archive/set-$i/duet.mz"
+        index.nodes.push(catalog.Node { path: path.clone(), search: path, label: "duet.mz", parent: 0, depth: 1, archived: true, kind: "playable" })
+    }
+    let lib = catalog.browse(move index)
+    let picker = browse_find(lib.index, "ARCHIVE/duet")
+    browse_seek(mut picker, .End, 5)
+    assert lib.index.nodes[picker.hits[picker.cursor]].path == "/archive/set-8/duet.mz"
+    assert picker.first == 4 && browse_first(picker.first, picker.cursor, picker.hits.len(), 2) == 7
+    browse_seek(mut picker, .PageUp, 2)
+    assert lib.index.nodes[picker.hits[picker.cursor]].path == "/archive/set-6/duet.mz"
+    assert picker.first == 6 && !lib.index.nodes[0].expanded
+    let empty = browse_find(lib.index, "Duet/Archive")
+    browse_seek(mut empty, .End, 1)
+    assert empty.hits.is_empty()
+}
+
+test "Library rejects reserved filenames, malformed tempo and unsupported meter before opening" {
+    let blank = BrowseBlank { path: "Etudes/night sky.mz", part: "oboe", top: "6", bottom: "8", bpm: " 108 " }
+    let cfg = browse_settings(blank)?
+    assert cfg.top == 6 && cfg.bottom == 8 && cfg.bpm == 108
+    blank.path = "Etudes/spine.mz"
+    assert (try browse_settings(blank)) is .Err(_)
+    blank.path = "Etudes/sky.mz"
+    blank.bpm = "108bpm"
+    assert (try browse_settings(blank)) is .Err(_)
+    blank.bpm = "108"
+    blank.bottom = "7"
+    assert (try browse_settings(blank)) is .Err(_)
+}
+
+test "Library split preview separates the named part from spine, not imported code or isolated parts" {
+    let files = Vec<roll.Source>.new()
+    files.push(roll.Source { path: "duet.mz", text: catalog.new_piece(2, 3, 4, 92, "harp")? })
+    files.push(roll.Source { path: "helper.mz", role: "import", text: "let amount = 4" })
+    files.reverse()
+    let preview = browse_preview(files, 1, "duet.mz", "edition1")?
+    assert preview.paths.len() == 2 && preview.paths[0] == "spine.mz" && preview.paths[1] == "harp.mz"
+    files[1].spine = 0
+    files[0].role = "spine"
+    assert (try browse_preview(files, 1, "duet.mz", "edition2")) is .Err(_)
+}

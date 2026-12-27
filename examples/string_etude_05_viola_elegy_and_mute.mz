@@ -1,0 +1,63 @@
+// Benchmark Étude 5: Solo Viola — Elegy & Physical Bridge Mute
+// Exercises alto corpus resonance, bow weight extremes, and physical mute mass:
+//   1. *Sul C* alto warmth ascending the viola's C3 string (`@sul_c`)
+//   2. Continuous *flautando* -> *pesante* dynamic and bow-weight sweep
+//   3. *Con sordino* (`3.2 g` viola bridge mute) darkening the Bridge Hill coherently
+//   4. *Senza sordino* open fifth codetta
+
+piece etude_05_viola_elegy_and_mute
+
+use "std/strings.mz" as strings
+
+tail 3.0s
+meter 3/4
+tempo 58bpm
+key C minor
+form sul_c_elegy:4 flautando_to_pesante:4 con_sordino_shadow:4 senza_sordino_codetta:4
+
+part vla in sul_c_elegy : Poly {
+  score {
+    | (c3:h@down@sul_c@mp g3:q@sul_c) |
+    | (ab3:q@up@sul_c@mf g3:q@sul_c f3:q@sul_c) |
+    | eb3~>c4:h@glide(120ms)@down@sul_c@f bb3:q@sul_c@mf |
+    | (g3:h@up@sul_c@mp c3:q@sul_c@p) |
+  }
+}
+
+let contrast_pat = score {
+  | g4~:h.@down@flautando@pp@< |
+  | g4:h@up@ord@mf eb4:q@mf |
+  | c4:q@down@marcato@ff g3:q@up@marcato@ff eb3:q@down@marcato@ff |
+  | c3:h.@up@marcato@f |
+}
+  .lane("color", curve([[0beats, 0.14], [5beats, 0.55], [7beats, 0.92], [12beats, 0.80]], "smooth"))
+  .lane("dynamic", curve([[0beats, 0.16], [6beats, 0.72], [8beats, 0.96], [12beats, 0.78]], "smooth"))
+
+part vla in flautando_to_pesante : Poly = contrast_pat
+
+part vla in con_sordino_shadow : Poly {
+  score {
+    | (c3:h@down@sordino@sul_c@p g3:q@sul_c) |
+    | (ab3:q@up@sul_c@mp g3:q@sul_c eb3:q@sul_c) |
+    | (d3:h@down@sul_c@p g3:q@sul_g@pp) |
+    | c3:h.@up@open@pp |
+  }
+}
+
+part vla in senza_sordino_codetta : Poly {
+  score {
+    | c3:h.@down@senza_sordino@open@mp |
+    | (g3:q@up@open@mp eb4:q@sul_d d4:q@sul_d) |
+    | (c4:h@down@p g3:q@pp) |
+    | [c3 g3]:h.@up@open@pp |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 2.0, room_size = 0.96)] -> master @ -14dB
+
+track vla_trk = vla -> strings.solo_viola(profile = strings.profiles.solo_lyric, tier = "standard")
+  -> [strings.scoring_stage("solo_viola", spot_mix = 0.65, tree_mix = 0.35, early_mix = 0.28)]
+  -> master @ -2.0dB, sends = { hall: -10dB }
+
+check vla_trk: range(C3..G4)
+check master: true_peak(< -1.0dBTP)

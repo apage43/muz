@@ -1,0 +1,165 @@
+namespace singer
+
+priv fn sung(at: f64, release: f64, lyric: str) -> Segment {
+    Segment { onset_s: at, release_s: release, pitch_midi: 60.0, velocity: 0.75, lyric: lyric.clone(), slur: lyric == "", phones: ["AH1"] }
+}
+
+test "a soft limit never separates a marked word or its coda, even across rests" {
+    let notes = [sung(0.0, 1.0, "low"), sung(1.3, 10.0, "un1-"), sung(11.0, 21.0, ""),
+        sung(23.0, 25.0, "der"), sung(25.1, 25.5, "new"), sung(26.0, 26.6, "time")]
+    let linked = joins(notes)
+    assert next_cut(notes, linked, 0, 0.5) == 1
+    assert next_cut(notes, linked, 1, 0.5) == 4
+    assert next_cut(notes, linked, 4, 0.5) == 5
+    let selected = selections(notes, linked)
+    assert selected[1] == "override" && selected[2] == "override" && selected[3] == "override"
+    assert selected[0] == "g2p" && selected[4] == "g2p"
+}
+
+test "v3 permits a single reply without alignment but rejects partial or misowned model timings" {
+    let single = std.json.decode<Response>(r#"{"protocol":3,"ok":true,"audio_path":"phrase.wav"}"#)?
+    assert single.rendered.is_none() && single.alignments.is_none()
+    let notes: Vec<Segment> = [sung(0.3, 0.6, "hold"), sung(0.6, 0.9, "")]
+    let p = Phrase { group: 0, start: -14400, frames: 60000, ids: [1, 2], notes, selections: ["g2p", "slur"] }
+    let a = std.json.decode<Alignment>(r#"{"control":"score","notes":[{"note":0,"start_us":300000,"end_us":600000,"phones":["HH","OW1"],"syllables":[0,0],"selection":"g2p","default_vowel":false},{"note":1,"start_us":600000,"end_us":900000,"phones":["OW1","L","D"],"syllables":[0,0,0],"selection":"slur","default_vowel":false}]}"#)?
+    assert valid_alignment(a, p)
+    let batch = std.json.decode<Response>("{\"protocol\":3,\"ok\":true,\"rendered\":[\"one\"],\"alignments\":{\"one\":${std.json.encode(a)}}}")?
+    let .Some(by_id) = batch.alignments else { assert false; return }
+    assert by_id.contains("one")
+    a.notes[1].syllables[0] = 1
+    assert !valid_alignment(a, p)
+    a.notes[1].syllables[0] = 0
+    a.notes[1].start_us = 590000
+    assert !valid_alignment(a, p)
+    a.notes[1].start_us = 600000
+    a.notes[1].phones[0] = "private"
+    assert !valid_alignment(a, p)
+}
+
+test "negative leading pad and overlapping endings mix in song time" {
+    let out = Audio { pcm: Vec.filled<f32>(8, 0.0) }
+    let p = Phrase { group: 0, start: -1, frames: 3, notes: [], ids: [], selections: [] }
+    let take = Take { pcm: [0.75, 0.75, 0.25, 0.25, 0.5, -0.5] }
+    mix(mut out, p, take)
+    p.start = 1
+    mix(mut out, p, take)
+    assert out.pcm[0] == 0.25 && out.pcm[2] == 1.25 && out.pcm[3] == 0.25 && out.pcm[7] == -0.5
+}
+
+test "repeated vocal passages share a take, not a tone id; model, stress and controls survive lowering" {
+    provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test } {
+        let src = r#"piece singing
+meter 4/4
+tempo 120bpm
+form verse:3
+tail 0s
+part lead in verse : Vocal(voice = "alto", mode = Melody) {
+  score { | c4:q d4:q r:h | c4:q d4:q r:h | e4:q g4:q r:h | }
+  lyrics "hold1 ~ | hold1 ~ | see now"
+}
+track voice = lead -> vocal.synth(take = 2, seed = 41, vibrato_depth = 35c, depends = ["dictionary"]) -> master
+"#
+        let unit = roll.Source { path: "/song.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+        let m = score.compile([move unit], 0, false, [], .None)?
+        let d = m.routing.tracks[0].instrument
+        std.sys.write_text("/vocals.json", r#"{"default_backend":"offline","backends":{"offline":{"command":["/absent"]}},"voices":{"alto":{"prompt_wav":"voice.wav","vel_contour_db":3}}}"#)?
+        std.sys.write_text("/voice.wav", "first")?
+        std.sys.write_text("/dictionary", "abc")?
+        let work = session(m, "/", m.tracks[0], d, "")?
+        assert !work.info.executable_available && work.info.pinned
+        assert work.song.groups.len() == 1 && work.song.groups[0].profile.voice_id == "alto"
+        let notes = work.song.phrases[0].notes
+        assert notes[0].vibrato_depth_cents == 35.0 && notes[0].take == .Some(2)
+        assert work.song.phrases.len() == 3 && notes[1].slur && notes[1].phones[2] == "D"
+        assert work.song.phrases[0].ids[0] != work.song.phrases[1].ids[0]
+        assert work.song.phrases[0].digest == work.song.phrases[1].digest
+        assert work.song.phrases[0].digest != work.song.phrases[2].digest
+        let pending = Map.new<str, Vec<u64>>()
+        let request = prepare(work, false, false, false, mut pending)
+        assert request.hits == 0 && pending.len() == 2 && pending.values_view()[0] == [0u64, 1u64]
+        let profile = work.song.groups[0].profile
+        let text = single(profile, work.song.phrases[0], "offline")
+        batch_item(mut text, profile, work.song.phrases[0], 0, "/out.wav")
+        text.push("]}")
+        let obj = std.json.decode<std.json.Value>(text)?
+        assert string(obj, "voice_id") == "alto" && unsigned(obj, "seed")? == .Some(41)
+        assert string(obj, "request_digest") == work.song.phrases[0].digest
+        let audio = cached(m, "/", m.tracks[0], d)?
+        assert audio.realization == "preview" && audio.pcm.find_index({ x => x.abs() > 0.0001 }).is_some()
+        assert audio.loaded.phrases[1].status == "substituted" && audio.disclosure.contains("uncached")
+        std.sys.write_text("/voice.wav", "other")?
+        let changed = inventory(m, "/", 0, d)
+        assert changed.input_key != work.info.input_key && changed.phrases[0].status == "unavailable"
+        assert !std.json.encode(changed).contains("hold")
+    }
+}
+
+test "without configuration no project command is inferred; environment command outranks project and XDG" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/xdg/mz")?
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert resolve(candidates("/project")?, "")?.origin == "unconfigured"
+        std.sys.write_text("/xdg/mz/vocals.json", r#"{"backends":{"x":{"command":["./singer"]}}}"#)?
+        assert resolve(candidates("/project")?, "")?.command == ["/xdg/mz/singer"]
+        std.sys.write_text("/project/vocals.json", r#"{"backends":{"p":{"command":["./singer"]}}}"#)?
+        let files = candidates("/project")?
+        assert resolve(files, "")?.command == ["/project/singer"]
+        std.sys.Env.Test.set("MZ_VOCAL_BACKEND", "/legacy")
+        std.sys.Env.Test.set("BMZ_VOCAL_BACKEND", "/new-program --option")
+        assert resolve(files, "")?.command == ["/new-program", "--option"]
+        assert resolve(files, "p")?.command == ["/project/singer"]
+        assert resolve(files, "builtin")?.command.is_empty()
+    }
+}
+
+test "Built-in formants anticipate fricatives, carry vowels on slurs and stop after the release fall" {
+    let n = sung(0.125, 0.375, "see")
+    n.phones = ["S", "IY1"]
+    let p = Phrase { group: 0, start: 0, frames: 21600, notes: [move n], ids: [1], selections: [] }
+    let profile = Profile { voice_id: "alto", seed: .Some(41) }
+    p.request_digest = formant_digest(profile, p)
+    let original = formant(p, profile)
+    let repeat = formant(p, profile)
+    p.notes[0].slur = true
+    let tie = formant(p, profile)
+    p.notes[0].phones = ["UW1"]
+    let other = formant(p, profile)
+    let consonant = 0.0f64
+    let difference = 0.0f64
+    let vowel = 0.0f64
+    let release = 0.0f64
+    for i in 0..p.frames {
+        let x = original.pcm[2 * i]
+        assert x == original.pcm[2 * i + 1] && x == repeat.pcm[2 * i]
+        assert x.abs() <= 0.97
+        if i < 6000 {
+            assert tie.pcm[i * 2] == 0.0
+            consonant += x.abs().to_f64()
+        } else if i < 18000 {
+            vowel += tie.pcm[2 * i].abs().to_f64()
+            difference += (tie.pcm[2 * i] - other.pcm[2 * i]).abs().to_f64()
+        } else if i < 20400 { release += x.abs().to_f64() }
+        else { assert x == 0.0 }
+    }
+    assert consonant > 1.0 && vowel > 1.0 && difference > 0.2 * vowel && release > 0.1
+}
+
+test "Built-in request seed uses absolute note times, rounded wire controls and no build or tone IDs" {
+    let n = sung(0.125, 0.375, "ah")
+    let p = Phrase { group: 0, start: 0, frames: 24000, notes: [move n], ids: [17], selections: [] }
+    let profile = Profile { voice_id: "alto" }
+    let h = std.crypto.Sha256.new()
+    let sizes = std.bytes.Bytes.new()
+    sizes.push_u32_le(48000); sizes.push_u64_le(24000)
+    h.update("alto"); h.update(sizes.view_of())
+    h.update("nullnullnullnullnullnullnull")
+    h.update(r#"[{"onset_s":0.125,"release_s":0.375,"pitch_midi":60.0,"glide_from_midi":null,"glide_s":0.0,"phones":["AH1"],"vibrato_rate_hz":5.4,"vibrato_depth_cents":28.0,"vibrato_delay_s":0.2,"velocity":0.75,"lyric":"ah","slur":false,"scoop_cents":0.0,"fall_cents":0.0}]"#)
+    let digest = std.enc.hex_32(h.finish())
+    assert formant_digest(profile, p) == digest
+    p.ids[0] = 90
+    p.notes[0].vibrato_rate_hz = 5.4f32.to_f64()
+    assert formant_digest(profile, p) == digest
+    p.notes[0].onset_s += 0.00001
+    assert formant_digest(profile, p) != digest
+}

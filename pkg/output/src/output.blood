@@ -1,0 +1,379 @@
+namespace output
+
+/// Next stereo frame in the loop, not an elapsed wall clock or a write cursor.
+@derive(Copy)
+pub struct Status {
+    active: bool = false
+    // Paused is the requested state; playing follows consumption. While a
+    // pause is pending the sink can still be draining previous music.
+    paused: bool = false
+    playing: bool = false
+    failed: bool = false
+    frame: u64 = 0
+    // Position in the backing PCM. A chased first traversal has its own
+    // meter windows, distinct from later visits to the same score frame.
+    meter_frame: u64 = 0
+    // Song frames only: paused Keys periods don't advance this counter.
+    consumed: u64 = 0
+    missing: u64 = 0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    pending: bool = false
+    code: u64 = 0
+    // Device requests need not have the producer's 480-frame quantum.
+    rate: u64 = 0
+    period: u64 = 0
+    periods: u64 = 0
+    underruns: u64 = 0
+    cpu_ns: u64 = 0
+    peak_ns: u64 = 0
+    fallback: bool = false
+    stale: bool = false
+    heard: bool = false
+    blending: bool = false
+    midi_connected: bool = false
+    midi_lost: bool = false
+    unsupported: u64 = 0
+}
+
+// A fresh socket pair is the session identity. SO_COOKIE also prevents a stale
+// handle from killing a later worker after Linux recycles its descriptor.
+@repr(C)
+pub struct Channel {
+    priv socket: i32 = -1
+    priv process: i32 = -1
+    priv cookie: u64 = 0
+}
+
+pub struct Player {
+    priv channel: Channel = Channel {}
+    priv silent: bool = false
+    priv sink_frames: u64 = 0
+    priv requested: u64 = 0
+    priv installed: u64 = 0
+    priv ack_ns: u64 = 0
+    priv frames: u64 = 0
+    priv state: Status = Status {}
+    priv device: Device = Device {}
+    priv inbox: MidiQueue = MidiQueue {}
+}
+
+pub fn idle() -> Player { Player {} }
+
+pub extern service Linux {
+    fn spawn(mut channel: Channel) -> i32 = "bmz_output_spawn"
+    fn terminate(channel: Channel) = "bmz_output_terminate"
+    fn submit(channel: Channel, samples: [f32], command: [u64]) -> i32 = "bmz_output_submit"
+    fn receive(channel: Channel, mut receipt: [u64]) -> i32 = "bmz_output_receive"
+    fn wait(channel: Channel, ms: u64) = "bmz_output_wait"
+}
+
+// Private ABI. Bump on any change to the wire layout or audio contract.
+priv const WIRE: u64 = 0x424d5a0000000007
+priv const AUDIBLE: u64 = 0
+priv const SILENT: u64 = 1
+priv const SWAP: u64 = 2
+priv const KEYS_AUDIBLE: u64 = 3
+priv const KEYS_SILENT: u64 = 4
+priv const PLAY: u64 = 5
+priv const PAUSE: u64 = 6
+priv const KEY: u64 = 7
+priv const PANIC: u64 = 8
+priv const KEY_PCM: u64 = 9
+priv const SEEK: u64 = 12
+priv const MORE: u64 = 13
+pub const PAGE_FRAMES: u64 = 24000
+// The clocked full-song driver queues consecutive 10 ms packets, not
+// competing live edits. Bound that lead separately from interactive changes.
+pub const PACED_PACKETS: u64 = 8
+priv const MAX_PAGES: u64 = 1200
+priv const BAD_LOOP: u64 = 1
+priv const SPAWN: u64 = 2
+priv const SUBMIT: u64 = 3
+priv const LOST: u64 = 4
+priv const PROTOCOL: u64 = 5
+priv const OPEN: u64 = 6
+priv const WRITE: u64 = 7
+priv const STALLED: u64 = 8
+priv const PACER: u64 = 9
+priv const BAD_NOTE: u64 = 10
+priv const SINK_CHANGED: u64 = 11
+priv const BAD_VOICE: u64 = 12
+
+priv const MIDI_OVERFLOW: u64 = 13
+priv const CONFIG: u64 = 14
+priv const STARVED: u64 = 15
+pub fn describe(code: u64) -> str {
+    if code == 0 { return "" }
+    if code == BAD_LOOP { return "Expected a nonempty stereo loop of the same length" }
+    if code == SPAWN { return "Cannot launch bmz-output beside the application" }
+    if code == SUBMIT { return "Could not send audio or controls to bmz-output" }
+    if code == LOST { return "Playback worker exited" }
+    if code == PROTOCOL { return "Playback worker protocol mismatch" }
+    if code == OPEN { return "Cannot open selected audio output at 48 kHz" }
+    if code == WRITE { return "Audio output disconnected or stream failed" }
+    if code == STALLED { return "Playback worker stopped responding" }
+    if code == PACER { return "Silent playback clock failed" }
+    if code == BAD_NOTE { return "Expected a MIDI pitch and velocity in 0..127" }
+    if code == SINK_CHANGED { return "Stop playback before changing the output device" }
+    if code == BAD_VOICE { return "Invalid stereo key monitor packet" }
+    if code == MIDI_OVERFLOW { return "MIDI input overflow · stopped to release held notes" }
+    if code == CONFIG { return "Invalid audio output or MIDI input unavailable in silent mode" }
+    if code == STARVED { return "Live seek ran out of rendered audio" }
+    "Playback failed"
+}
+
+pub fn stop(mut p: Player) needs { Linux } {
+    if p.channel.socket >= 0 { Linux.terminate(p.channel) }
+    let device = p.device
+    p = idle()
+    p.device = device
+}
+
+priv fn disconnect(mut p: Player, code: u64) -> bool needs { Linux } {
+    if p.channel.socket >= 0 { Linux.terminate(p.channel) }
+    p.channel = Channel {}
+    p.state.active = false
+    p.state.paused = false
+    p.state.left = 0.0
+    p.state.right = 0.0
+    p.state.playing = false
+    p.state.pending = false
+    p.state.failed = true
+    p.state.code = code
+    p.state.heard = false
+    p.state.blending = false
+    p.state.stale = true
+    if p.state.midi_connected { p.state.midi_lost = true }
+    p.state.midi_connected = false
+    release_inbox(mut p.inbox)
+    false
+}
+
+priv fn enqueue(mut p: Player, samples: [f32], mode: u64, offset: u64) -> bool needs { Linux } {
+    // Bound the number of outstanding sealed PCM files, even if the worker
+    // stops reading mid-edit. Never play stale audio after a failed switch.
+    let limit = if p.device.quantum != 0 { PACED_PACKETS } else { 4u64 }
+    if pending_count(p) >= limit { return disconnect(mut p, STALLED) }
+    let next = p.requested + 1
+    let command = packet(next, offset, mode)
+    if next == 1 && !select_device(p.device, mut command, p.silent) { return disconnect(mut p, CONFIG) }
+    if mode == SEEK { command[4] = p.frames }
+    if Linux.submit(p.channel, samples, command) != 0 { return disconnect(mut p, SUBMIT) }
+    p.requested = next
+    p.state.pending = true
+    p.state.heard = false
+    true
+}
+
+priv fn launch(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool needs { Linux } {
+    p.silent = silent
+    p.frames = samples.len() / 2
+    p.state.frame = offset
+    p.state.meter_frame = offset
+    if Linux.spawn(mut p.channel) != 0 { return disconnect(mut p, SPAWN) }
+    p.ack_ns = std.perf.now_ns()
+    p.state.active = true
+    p.state.paused = p.frames == 0
+    let mode = if p.state.paused {
+        if silent { KEYS_SILENT } else { KEYS_AUDIBLE }
+    } else if silent { SILENT } else { AUDIBLE }
+    enqueue(mut p, samples, mode, offset)
+}
+
+/// Explicitly restart, discarding any previous session and held notes.
+pub fn start(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool needs { Linux } {
+    stop(mut p)
+    play(mut p, samples, offset, silent)
+}
+
+/// Start or seek a loop without cutting off Keys. Success means sent; only
+/// poll() acknowledges consumption. Never reconnect a failed worker here.
+pub fn play(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if samples.len() == 0 || samples.len() % 2 != 0 { return disconnect(mut p, BAD_LOOP) }
+    let frames = samples.len() / 2
+    let origin = offset % frames
+    if !p.state.active { return launch(mut p, samples, origin, silent) }
+    if silent != p.silent { return disconnect(mut p, SINK_CHANGED) }
+    p.frames = frames
+    p.state.paused = false
+    enqueue(mut p, samples, PLAY, origin)
+}
+
+// The launch packet reserves all spare words for device selection. Open
+// paused, then install one transport generation for the entire page stream.
+pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: bool) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if offset >= frames || frames > PAGE_FRAMES * MAX_PAGES / 2 || samples.len() != 2 * std.num.min(PAGE_FRAMES, span(offset, frames)) {
+        return disconnect(mut p, BAD_LOOP)
+    }
+    if !p.state.active && !launch(mut p, [], 0, silent) { return false }
+    if silent != p.silent { return disconnect(mut p, SINK_CHANGED) }
+    p.frames = frames
+    p.state.paused = false
+    enqueue(mut p, samples, SEEK, offset)
+}
+
+// Later pages are not new auditions or seeks. Like key messages, they
+// carry the current ticket and cannot advance installation or heard credit.
+pub fn feed(mut p: Player, samples: [f32], at: u64) -> bool needs { Linux } {
+    if poll(mut p).failed || !p.state.active || p.state.paused { return false }
+    let words = packet(p.requested, at, MORE)
+    if Linux.submit(p.channel, samples, words) != 0 { return disconnect(mut p, SUBMIT) }
+    true
+}
+
+/// Leave the worker and live voices running; freeze only the song clock.
+pub fn pause(mut p: Player) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if !p.state.active || p.state.paused { return true }
+    p.state.paused = true
+    enqueue(mut p, [], PAUSE, 0)
+}
+
+/// Replace the PCM at a block boundary without restarting the sink or timeline.
+pub fn replace(mut p: Player, samples: [f32], glide: bool) -> bool needs { Linux } {
+    let _ = poll(mut p)
+    if p.channel.socket < 0 { return false }
+    if p.frames == 0 || samples.len() != p.frames * 2 { return disconnect(mut p, BAD_LOOP) }
+    enqueue(mut p, samples, SWAP, if glide { 1 } else { 0 })
+}
+
+// Controls preserve PCM generation and consumption credits. SOCK_SEQPACKET
+// orders them with transport changes; a lost control cannot strand a voice.
+priv fn control(mut p: Player, words: [u64]) -> bool needs { Linux } {
+    if Linux.submit(p.channel, [], words) != 0 {
+        return disconnect(mut p, SUBMIT)
+    }
+    true
+}
+
+priv fn ready_key(mut p: Player, key: u64, velocity: u64, silent: bool) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if key > 127 || velocity > 127 { return disconnect(mut p, BAD_NOTE) }
+    if !p.state.active {
+        if !launch(mut p, [], 0, silent) { return false }
+    }
+    if silent != p.silent { return disconnect(mut p, SINK_CHANGED) }
+    true
+}
+
+/// Key-up is independent of the instrument now selected. Live and preview
+/// notes with the same pitch have separate owners, including across seeks.
+pub fn lift(mut p: Player, key: u64, preview: bool) -> bool needs { Linux } {
+    lift_owner(mut p, key, if preview { 128 } else { 0 })
+}
+
+priv fn lift_owner(mut p: Player, key: u64, base: u64) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if key > 127 { return disconnect(mut p, BAD_NOTE) }
+    if !p.state.active { return true }
+    let slot = base + key
+    control(mut p, packet(p.requested, slot * 128, KEY))
+}
+
+pub fn note(mut p: Player, key: u64, velocity: u64, preview: bool, silent: bool, mix: Monitor) -> bool needs { Linux } {
+    if velocity == 0 { return lift(mut p, key, preview) }
+    if !ready_key(mut p, key, velocity, silent) { return false }
+    control(mut p, key_packet(p.requested, key, velocity, preview, mix))
+}
+
+/// One isolated native attack, held audio, and its real gate-off response.
+/// The sealed data belongs to a key, never a new transport generation.
+pub fn prepared(mut p: Player, key: u64, velocity: u64, preview: bool, silent: bool,
+                samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
+    if velocity == 0 { return lift(mut p, key, preview) }
+    send_take(mut p, key, velocity, if preview { 128 } else { 0 }, silent, samples, hold, sustain)
+}
+
+priv fn send_take(mut p: Player, key: u64, velocity: u64, base: u64, silent: bool,
+                  samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
+    if samples.len() % 2 != 0 || !valid_take(samples.len() / 2, hold) { return disconnect(mut p, BAD_VOICE) }
+    if !ready_key(mut p, key, velocity, silent) { return false }
+    let slot = base + key
+    let words = packet(p.requested, slot * 128 + velocity, KEY_PCM)
+    words[4] = hold
+    if sustain { words[5] = sustain_point(samples, hold) }
+    if Linux.submit(p.channel, samples, words) != 0 { return disconnect(mut p, SUBMIT) }
+    true
+}
+
+/// Silence all live banks immediately at the next block, not the loop.
+pub fn panic(mut p: Player) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    if !p.state.active { return true }
+    release_inbox(mut p.inbox)
+    control(mut p, packet(p.requested, 0, PANIC))
+}
+
+priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
+    let installed = receipt[1]
+    let consumed = receipt[2]
+    let first = receipt[3]
+    if receipt[0] != WIRE { return PROTOCOL }
+    if receipt[5] != 0 { return receipt[5] }
+    if receipt[22] != 0 { return queue_midi(mut p.inbox, receipt) }
+    if installed < p.installed || installed > p.requested || installed == 0 ||
+        consumed < p.sink_frames || receipt[4] < p.state.missing ||
+        receipt[6] < p.state.consumed || receipt[6] > consumed || receipt[8] > 1 ||
+        receipt[9] > 0x7f7fffff || receipt[10] > 0x7f7fffff ||
+        receipt[11] == 0 || receipt[12] == 0 || receipt[13] < p.state.periods ||
+        receipt[14] < p.state.underruns || receipt[15] > receipt[16] ||
+        receipt[17] > 1 || receipt[18] > 1 || receipt[19] > 1 ||
+        receipt[20] < p.state.unsupported || receipt[21] > 2 { return PROTOCOL }
+    p.installed = installed
+    p.state.pending = installed < p.requested || consumed <= first
+    p.state.playing = receipt[8] == 1
+    p.state.missing = receipt[4]
+    if consumed > 0 { p.state.frame = receipt[7]; p.state.meter_frame = receipt[23] }
+    p.state.left = std.f32.from_bits(receipt[9].to_u32())
+    p.state.right = std.f32.from_bits(receipt[10].to_u32())
+    if consumed > p.sink_frames { p.ack_ns = std.perf.now_ns() }
+    p.sink_frames = consumed
+    p.state.consumed = receipt[6]
+    p.state.rate = receipt[11]
+    p.state.period = receipt[12]
+    p.state.periods = receipt[13]
+    p.state.underruns = receipt[14]
+    p.state.cpu_ns = receipt[15]
+    p.state.peak_ns = receipt[16]
+    p.state.fallback = receipt[17] == 1
+    p.state.midi_connected = receipt[18] == 1
+    p.state.midi_lost = receipt[19] == 1
+    p.state.unsupported = receipt[20]
+    p.state.heard = !p.state.pending && p.state.playing && receipt[21] == 1 && !p.silent && p.device.backend != ALSA_NULL
+    p.state.blending = receipt[21] == 2
+    0
+}
+
+/// Drain only immediately available receipts. On failure retain the last
+/// confirmed position until the operator explicitly stops or restarts.
+pub fn poll(mut p: Player) -> Status needs { Linux } {
+    if p.channel.socket < 0 { return p.state }
+    let receipt = [0u64; 24]
+    while true {
+        let got = Linux.receive(p.channel, mut receipt)
+        if got == 0 { break }
+        let code = if got == -2 { PROTOCOL } else if got < 0 { LOST } else { acknowledge(mut p, receipt) }
+        if code != 0 {
+            let _ = disconnect(mut p, code)
+            return p.state
+        }
+    }
+    let age = std.perf.now_ns() - p.ack_ns
+    p.state.stale = age > 250_000_000
+    if age > 5_000_000_000 {
+        let _ = disconnect(mut p, STALLED)
+    }
+    p.state
+}
+
+/// Bounded producer credit for the headless profiling path. A generation
+/// has left the queue at installation, not necessarily at presentation.
+pub fn pending_count(p: Player) -> u64 { p.requested - p.installed }
+
+pub fn wait_receipt(mut p: Player, ms: u64) -> Status needs { Linux } {
+    if p.channel.socket >= 0 && ms > 0 { Linux.wait(p.channel, std.num.min(ms, 5000)) }
+    poll(mut p)
+}

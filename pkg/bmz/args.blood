@@ -1,0 +1,427 @@
+namespace bmz
+
+@derive(cli.Command)
+priv enum ChangeArgs {
+    /// List pending edits and stale bases. Include closed decisions with --all.
+    List {
+        @cli.Command(positional: true) path: Option<str>
+        all: bool
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Preview the ordered batch against the current saved source.
+    Preview {
+        @cli.Command(positional: true) path: Option<str>
+        @cli.Command(long: "change", alias: "changes", delimiter: ",") changes: Vec<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Re-stage compatible proposals, keeping conflicts open for review.
+    Rebase {
+        @cli.Command(positional: true) path: Option<str>
+        @cli.Command(long: "change", alias: "changes", delimiter: ",") changes: Vec<str>
+        op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Withdraw one staged proposal without modifying the score.
+    Discard {
+        @cli.Command(positional: true) id: str
+        @cli.Command(default: ".") path: str
+        op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+}
+
+/// BMZ · Write, inspect, audition and publish .mz scores.
+@derive(cli.Command)
+@cli.Command(name: "bmz", version: "bmz 0.1.0", after_help: "PATH is a .mz file or project directory. Without --change, commands read saved source.\nUse 'bmz daemon [status|stop|restart] --help' for project sessions.\nUse 'bmz COMMAND --help' for options. Use --json for a machine-readable reply.")
+priv enum Args {
+    /// Read a UTF-8 buffer on stdin and print lossless tokens with byte ranges.
+    Tokens
+    /// Canonically format .mz files or directories. No paths means the current directory.
+    Fmt {
+        @cli.Command(positional: true, value_name: "PATH") paths: Vec<str>
+        @cli.Command(help: "Report noncanonical files without rewriting") check: bool
+    }
+    /// Stage a typed control edit. Omit scope to inspect ambiguous owners first.
+    Stage {
+        @cli.Command(positional: true) path: str
+        @cli.Command(value_name: "TRACK|BUS|DEVICE") node: str
+        @cli.Command(value_name: "CONTROL") param: str
+        @cli.Command(long: "param-idx", alias: "index", help: "Zero-based control slot") index: Option<u64>
+        @cli.Command(long: "from", value_name: "VALUE", help: "Expected current value") before: f64
+        @cli.Command(long: "to", value_name: "VALUE", help: "Proposed value") after: f64
+        @cli.Command(conflicts: "linked", help: "Detach a literal here only") local: bool
+        @cli.Command(help: "Move the reviewed set of linked controls") linked: bool
+        @cli.Command(positional: true, value_name: "REVIEW-ID") token: Option<str>
+        @cli.Command(alias: "review", help: "Bind --linked to a previewed impact") review_id: Option<str>
+        @cli.Command(long: "acknowledge-bus", value_name: "BUS") ack_buses: Vec<str>
+        @cli.Command(help: "Acknowledge this target bus") ack_bus: bool
+        @cli.Command(value_name: "FILE") target: Option<str>
+        @cli.Command(help: "Retry this exact command using a durable identifier") op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        summary: str
+        json: bool
+    }
+    /// Render an exact WAV mix, or audition a section or frame range with --preview.
+    Render {
+        @cli.Command(positional: true) path: str
+        @cli.Command(value_name: "NAME#N") section: Option<str>
+        @cli.Command(alias: "changes", value_name: "ID[,ID...]") change: Option<str>
+        @cli.Command(help: "Write a review receipt beside the WAV") receipt: bool
+        @cli.Command(long: "out", alias: "output", short: "o", value_name: "WAV", help: "Destination (default: PIECE.wav); also --output") output: Option<str>
+        @cli.Command(value_name: "IDS", delimiter: ",", help: "Mix just these tracks through their routes (comma-separated or repeated)") only: Vec<str>
+        @cli.Command(value_name: "START:END", conflicts: "section", help: "Frame range, end exclusive; instead of --section") frames: Option<str>
+        @cli.Command(help: "Audition --section or --frames with a cold pre-roll of about one second; earlier tails are missing") preview: bool
+        @cli.Command(value_name: "SECONDS", help: "Override the export tail") tail: Option<f64>
+        @cli.Command(long: "sample-rate", default: "48000", value_name: "8000..384000") rate: u64
+        @cli.Command(long: "bit-depth", default: "32", value_name: "16|24|32", help: "WAV precision; 32 is float") depth: u64
+        @cli.Command(long: "block-size", default: "256", value_name: "1..8192") block: u64
+        @cli.Command(alias: "fresh-stems", help: "Bypass cached stem reads") fresh: bool
+        fresh_vocals: bool
+        @cli.Command(help: "Permit a disclosed formant substitute when a configured singer fails") allow_vocal_fallback: bool
+        @cli.Command(help: "Authorize configured plugin and singer workers for this invocation") trust_external: bool
+        daemon: bool
+        no_daemon: bool
+        @cli.Command(help: "Include render timings") profile: bool
+        @cli.Command(help: "Run patches with the reference interpreter") interpreted: bool
+        json: bool
+    }
+    /// Export individual tracks or buses without changing the mix.
+    Stems {
+        @cli.Command(positional: true) path: str
+        @cli.Command(value_name: "NAME#N") section: Option<str>
+        @cli.Command(alias: "changes", value_name: "ID[,ID...]") change: Option<str>
+        @cli.Command(long: "out-dir", short: "o", value_name: "DIR", help: "Destination (default: project's stems directory)") output: Option<str>
+        @cli.Command(conflicts: "only", help: "Include all buses alongside tracks; conflicts with --only") buses: bool
+        @cli.Command(value_name: "IDS", delimiter: ",", help: "Capture just these track or bus outputs (comma-separated or repeated)") only: Vec<str>
+        @cli.Command(default: "both", value_name: "wav|wavpack|both", help: "WavPack preserves 32-bit float audio") format: str
+        @cli.Command(value_name: "START:END", conflicts: "section", help: "Frame range, end exclusive; instead of --section") frames: Option<str>
+        @cli.Command(help: "Audition --section or --frames with a cold pre-roll of about one second; earlier tails are missing") preview: bool
+        @cli.Command(value_name: "SECONDS", help: "Override the export tail") tail: Option<f64>
+        @cli.Command(long: "sample-rate", default: "48000", value_name: "8000..384000") rate: u64
+        @cli.Command(long: "bit-depth", default: "32", value_name: "16|24|32", help: "WAV precision; 32 is float") depth: u64
+        @cli.Command(long: "block-size", default: "256", value_name: "1..8192") block: u64
+        @cli.Command(alias: "fresh-stems", help: "Bypass cached stem reads") fresh: bool
+        fresh_vocals: bool
+        allow_vocal_fallback: bool
+        trust_external: bool
+        daemon: bool
+        no_daemon: bool
+        @cli.Command(help: "Include render timings") profile: bool
+        @cli.Command(help: "Run patches with the reference interpreter") interpreted: bool
+        json: bool
+    }
+    /// Check the score, optionally rendering audio as well.
+    Check {
+        @cli.Command(positional: true) path: str
+        @cli.Command(alias: "changes", value_name: "ID[,ID...]") change: Option<str>
+        @cli.Command(value_name: "FILE", help: "Write a separate redacted resource inventory") resources: Option<str>
+        @cli.Command(help: "Only inventory resources; never launch external processors") inventory: bool
+        fresh_vocals: bool
+        allow_vocal_fallback: bool
+        trust_external: bool
+        daemon: bool
+        no_daemon: bool
+        @cli.Command(help: "Run acoustic rules on an exact render") audio: bool
+        @cli.Command(value_name: "NAME#N", help: "Check one section occurrence (implies --audio)") section: Option<str>
+        @cli.Command(long: "reference", value_name: "TARGET=WAV", help: "Reference for a stem_null rule; repeat per target (implies --audio)") references: Vec<str>
+        @cli.Command(value_name: "FILE", help: "Compare measurements with a JSON baseline (implies --audio)") baseline: Option<str>
+        @cli.Command(value_name: "FILE", help: "Save measurements as a JSON baseline (implies --audio)") save_baseline: Option<str>
+        json: bool
+    }
+    /// Inspect built-ins, probe an external class or capture state.
+    Devices(DeviceArgs)
+    /// Synthesize selected vocal parts or warm the phrase cache.
+    Vocals {
+        @cli.Command(positional: true) path: str
+        @cli.Command(long: "out-dir", short: "o", value_name: "DIR") output: Option<str>
+        @cli.Command(help: "Populate the cache without writing a take") warm: bool
+        track: Option<str>
+        backend: Option<str>
+        fresh: bool
+        trust_external: bool
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Publish exactly the ordered changes named by a review receipt.
+    Apply {
+        @cli.Command(positional: true, value_name: "ID[,ID...]") change: str
+        @cli.Command(default: ".") path: str
+        @cli.Command(value_name: "RECEIPT") as_reviewed: str
+        trust_external: bool
+        op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// List, preview, rebase or discard pending changes.
+    Changes(ChangeArgs)
+    /// List notes or append one to this revision.
+    Note {
+        @cli.Command(positional: true) path: Option<str>
+        @cli.Command(value_name: "TEXT") add: Option<str>
+        section: Option<str>
+        part: Option<str>
+        target: Option<str>
+        @cli.Command(value_name: "START:END", help: "Half-open frame interval") span: Option<str>
+        @cli.Command(long: "attach", delimiter: ",", value_name: "ID") attached: Vec<str>
+        op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// List, create or answer listening requests.
+    Request {
+        @cli.Command(positional: true) path: Option<str>
+        @cli.Command(help: "Conceal candidate identities") blind: bool
+        @cli.Command(help: "Allow foreign blind audio without matching receipts; never treat it as aligned") unverified: bool
+        trust_external: bool
+        prompt: Option<str>
+        @cli.Command(long: "candidate", value_name: "ID:LABEL[:WAV][:recommended|false]", help: "Repeat for each candidate") candidates: Vec<str>
+        recommend: Option<str>
+        @cli.Command(value_name: "ID") answer: Option<str>
+        @cli.Command(help: "Candidate ID or one-based file number for a blind request") pick: Option<str>
+        comment: Option<str>
+        op_id: Option<str>
+        expected_revision: Option<str>
+        daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Inspect a legacy project, or migrate a copy into a new directory.
+    Migrate {
+        @cli.Command(positional: true) path: str
+        @cli.Command(conflicts: "into") plan: bool
+        @cli.Command(value_name: "NEW-DIR") into: Option<str>
+        json: bool
+    }
+    /// Inspect a saved or staged piece, or evaluate an expression in its scope.
+    Eval {
+        @cli.Command(positional: true) path: str
+        @cli.Command(positional: true, value_name: "EXPR") expr: Option<str>
+        @cli.Command(alias: "changes", value_name: "ID[,ID...]") change: Option<str>
+        @cli.Command(require: "json", help: "Inspect the scheduled pre-plugin gestures without starting audio") events: bool
+        @cli.Command(require: "events", long: "sample-rate", value_name: "8000..384000") rate: Option<u64>
+        @cli.Command(require: "events", long: "block-size", value_name: "1..8192") block: Option<u64>
+        @cli.Command(require: "events", value_name: "START:END", help: "Chase at START and stop before END (absolute frames)") frames: Option<str>
+        json: bool
+    }
+    /// Follow a sounding event back to its written source.
+    Trace {
+        @cli.Command(positional: true) path: str
+        @cli.Command(value_name: "TRACK") node: str
+        @cli.Command(value_name: "NAME#N") section: str
+        @cli.Command(default: "0", help: "Zero-based event index") event: u64
+        json: bool
+    }
+    /// Open the native Desk; forward all remaining arguments to bmz-desk.
+    Desk
+}
+
+// Select the diagnostic format even if matching fails before reaching --json.
+priv fn wants_json(words: [std.bytes.Bytes]) -> bool {
+    for word in words {
+        if std.bytes.eq(word, "--") { break }
+        if std.bytes.eq(word, "--json") { return true }
+    }
+    false
+}
+
+priv enum Command {
+    Tokens
+    Fmt { paths: Vec<str>, check: bool }
+    Project(session.Request)
+    Devices(DeviceArgs)
+    Desk
+}
+
+priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
+    if words.len() > 0 && std.bytes.eq(words[0], "desk") { return .Desk }
+    let spec = cli.describe<Args>("bmz")
+    if words.len() == 0 {
+        fail cli.Usage { message: cli.help(spec, cli.ROOT_CMD, .Long), usage: "", code: 0, kind: .Help { level: .Long } }
+    }
+    let m = cli.matches_bytes(move spec, words)?
+    let cmd = cli.chosen(m, cli.chosen(m, cli.ROOT_CMD))
+    for i in 0..m.hits.len() {
+        let hit = m.hits[i]
+        let field = m.spec.field(hit.arg)
+        if hit.text is .Some(value) {
+            let word = words[hit.arg_no - 1]
+            // cli treats the '=' in a short assignment as part of the value.
+            let short_assignment = field == "output" && std.bytes.starts_with(word, "-o=")
+            let start: u64 = if short_assignment { 1 } else { 0 }
+            if std.bytes.trim_ascii(value[start..value.len()]).len() == 0 {
+                fail cli.refuse("argument ${hit.arg_no}: $field cannot be empty")
+            }
+            // cli accepts any following word, even another option. A literal
+            // hyphen-leading value can still be written as --option=-value.
+            if !hit.after_double_dash && value.starts_with("-") && value.len() > 1 &&
+                field != "before" && field != "after" && field != "expr" && std.bytes.eq(word, value) {
+                fail cli.refuse("argument ${hit.arg_no}: expected a value for $field, found '$value'")
+            }
+            if short_assignment { m.hits[i].text = .Some(value[start..value.len()].clone()) }
+        } else if cli.count_hits(m, cmd, field) > 1 {
+            fail cli.refuse("argument ${hit.arg_no}: repeated --$field")
+        }
+    }
+    let args = cli.Command.decode<Args>(m, cli.ROOT_CMD)?
+    let req = match move args {
+        .Tokens => return .Tokens,
+        .Fmt { paths, check } => return .Fmt { paths, check },
+        .Desk => return .Desk,
+        .Devices(action) => return .Devices(move action),
+        .Stage { path, node, param, index, local, linked, token, review_id, ack_buses, ack_bus, target, before, after, summary, .. } => {
+            if !before.is_finite() || !after.is_finite() { fail cli.refuse("stage: --from and --to must be finite") }
+            if token.is_some() && review_id.is_some() { fail cli.refuse("stage: supply a single linked review id") }
+            if !linked && (token.is_some() || review_id.is_some()) { fail cli.refuse("stage: a review id requires --linked") }
+            if index is .Some(i) && i >= 65535 { fail cli.refuse("stage: --param-idx must be 0..65534") }
+            session.Request { job: .Stage, path, node, param, index: index ?? 65535, before, after, linked, summary,
+                automatic: !local && !linked, review_id: review_id ?? (token ?? ""), target: target ?? "", ack_bus, ack_buses }
+        },
+        .Changes(action) => change_request(move action)?,
+        .Note { path, add, section, part, target, span, attached, .. } => {
+            if add.is_none() && (section.is_some() || part.is_some() || target.is_some() || span.is_some() || !attached.is_empty()) {
+                fail cli.refuse("note: anchors and attachments require --add")
+            }
+            let request = session.Request { job: .Note, path: path ?? ".", section: section ?? "", part: part ?? "",
+                target: target ?? "", action: if add.is_some() { "add" } else { "list" }, body: add ?? "", attached }
+            if span is .Some(bounds) { frame_range(mut request, bounds, "--span")? }
+            request
+        },
+        .Request { path, blind, unverified, prompt, candidates, recommend, answer, pick, comment, .. } => {
+            let create = blind || unverified || prompt.is_some() || !candidates.is_empty() || recommend.is_some()
+            if answer.is_some() || pick.is_some() || comment.is_some() {
+                if create || answer.is_none() || (pick.is_none() && comment.is_none()) {
+                    fail cli.refuse("request: use --answer ID with --pick, --comment or both; don't mix with creation")
+                }
+                session.Request { job: .Answer, path: path ?? ".", id: answer ?? "", pick: pick ?? "", body: comment ?? "" }
+            } else if create {
+                if prompt.is_none() || candidates.len() == 1 || (candidates.is_empty() && (blind || recommend.is_some())) {
+                    fail cli.refuse("request: supply --prompt; for a choice provide at least two --candidate options")
+                }
+                if unverified && !blind { fail cli.refuse("request: --unverified requires --blind") }
+                session.Request { job: .Request, path: path ?? ".", blind, unverified, prompt: prompt ?? "", candidates, recommend: recommend ?? "" }
+            } else { session.Request { job: .Requests, path: path ?? "." } }
+        },
+        .Migrate { path, plan, into, .. } => {
+            if !plan && into.is_none() { fail cli.refuse("migrate: choose --plan or --into NEW-DIR") }
+            session.Request { job: .Migrate, path, plan, into: into ?? "" }
+        },
+        .Vocals { path, output, warm, track, fresh, backend, .. } => {
+            if warm && output.is_some() { fail cli.refuse("vocals: --warm does not write an output directory") }
+            session.Request { job: .Vocals, path, output: output ?? "", warm, track: track ?? "", fresh, fresh_vocals: fresh, backend: backend ?? "" }
+        },
+        .Render { path, section, change, receipt, output, rate, depth, block, frames, only, tail, preview, fresh, profile, interpreted, .. } =>
+            export_request(session.Request { job: .Render, path, section: section ?? "", change: change ?? "", receipt, output: output ?? "",
+                rate, depth, block, only, tail, preview, fresh, profile, interpreted }, frames)?,
+        .Stems { path, section, change, output, rate, depth, block, frames, only, tail, preview, fresh, profile, interpreted, buses, format, .. } =>
+            export_request(session.Request { job: .Stems, path, section: section ?? "", change: change ?? "", output: output ?? "",
+                rate, depth, block, only, tail, preview, fresh, profile, interpreted, buses, format }, frames)?,
+        .Check { path, change, audio, section, baseline, save_baseline, references, inventory, resources, .. } => {
+            let acoustic = audio || section.is_some() || baseline.is_some() || save_baseline.is_some() || !references.is_empty()
+            if inventory && (acoustic || resources.is_some()) { fail cli.refuse("check: --inventory is a separate, non-executing report") }
+            check_references(mut references)?
+            session.Request { job: .Check, path, change: change ?? "", audio: acoustic, section: section ?? "",
+                baseline: baseline ?? "", save_baseline: save_baseline ?? "", references, inventory, resources: resources ?? "" }
+        },
+        .Apply { path, change, as_reviewed, .. } =>
+            session.Request { job: .Apply, path, change, reviewed: as_reviewed },
+        .Eval { path, expr, change, events, rate, block, frames, .. } => {
+            if events && expr.is_some() { fail cli.refuse("eval: choose an expression or --events") }
+            let r = session.Request { job: .Eval, path, expr: expr ?? "", change: change ?? "" }
+            if events {
+                r.action = "events"
+                r.rate = rate ?? 48000
+                r.block = block ?? 256
+                export_request(move r, frames)?
+            } else { move r }
+        },
+        .Trace { path, node, section, event, .. } =>
+            session.Request { job: .Trace, path, node, section, event },
+    }
+    // Resolve common policy only after all required values have been decoded.
+    for hit in m.hits {
+        match m.spec.field(hit.arg) {
+            "op_id" => req.operation = hit.text.clone() ?? "",
+            "expected_revision" => req.expected = hit.text.clone() ?? "",
+            "trust_external" => req.trust = true,
+            "allow_vocal_fallback" => req.fallback = true,
+            "fresh_vocals" => req.fresh_vocals = true,
+            "daemon" | "no_daemon" => {
+                if req.daemon != "auto" { fail cli.refuse("choose --daemon or --no-daemon, not both") }
+                req.daemon = if m.spec.field(hit.arg) == "daemon" { "required" } else { "forbidden" }
+            },
+            _ => {}
+        }
+    }
+    if (!req.operation.is_empty() || !req.expected.is_empty()) && (req.job is .Requests || (req.job is .Note && req.action == "list")) {
+        fail cli.refuse("operation identity and expected revision require a mutation")
+    }
+    if req.inventory && (req.fresh_vocals || req.fallback) { fail cli.refuse("inventory never launches a worker; remove audio policy options") }
+    if req.inventory { req.trust = false }
+    .Project(move req)
+}
+
+priv fn change_request(move action: ChangeArgs) -> session.Request fails { cli.Usage } {
+    match move action {
+        .List { path, all, .. } => session.Request { job: .Changes, path: path ?? ".", action: "list", history: all },
+        .Discard { path, id, .. } => session.Request { job: .Changes, path, action: "discard", id },
+        .Preview { path, changes, .. } => {
+            if changes.is_empty() { fail cli.refuse("changes preview: supply --change ID[,ID...]") }
+            session.Request { job: .Changes, path: path ?? ".", action: "preview", change: std.text.join(changes, ","), changes }
+        },
+        .Rebase { path, changes, .. } => session.Request {
+            job: .Changes, path: path ?? ".", action: "rebase", change: std.text.join(changes, ","), changes
+        }
+    }
+}
+
+priv fn frame_range(mut req: session.Request, span: str, flag: str) fails { cli.Usage } {
+    try {
+        let range = span.split_once(":")?
+        req.span_start = std.num.parse_u64(range.before)?
+        req.span_end = std.num.parse_u64(range.after)?
+    } catch { _ => fail cli.refuse("$flag expects START:END in unsigned frames") }
+    if req.span_end <= req.span_start { fail cli.refuse("$flag END must be greater than START") }
+}
+
+priv fn export_request(move req: session.Request, frames: Option<str>) -> session.Request fails { cli.Usage } {
+    if req.rate < 8000 || req.rate > 384000 { fail cli.refuse("--sample-rate must be 8000..384000 Hz") }
+    if !(req.depth is 16 | 24 | 32) { fail cli.refuse("--bit-depth must be 16, 24 or 32") }
+    if req.block == 0 || req.block > 8192 { fail cli.refuse("--block-size must be 1..8192 frames") }
+    if req.tail is .Some(s) && (!s.is_finite() || s < 0.0) { fail cli.refuse("--tail must be finite, nonnegative seconds") }
+    if !(req.format is "wav" | "wavpack" | "both") { fail cli.refuse("--format must be wav, wavpack or both") }
+    if frames is .Some(span) { frame_range(mut req, span, "--frames")? }
+    if req.preview && req.section.is_empty() && req.span_end == 0 { fail cli.refuse("--preview requires --section or --frames") }
+    for i in 0..req.only.len() {
+        req.only[i] = req.only[i].trim()
+        if req.only[i].is_empty() { fail cli.refuse("--only requires nonempty IDs") }
+    }
+    req
+}
+
+priv fn check_references(mut refs: Vec<str>) fails { cli.Usage } {
+    let seen = Set.new<str>()
+    for i in 0..refs.len() {
+        let pair = try { refs[i].split_once("=")? } catch { _ => fail cli.refuse("--reference expects TARGET=WAV") }
+        let target = pair.before.trim()
+        if target.is_empty() || pair.after.trim().is_empty() { fail cli.refuse("--reference expects TARGET=WAV") }
+        if !seen.insert(target.clone()) { fail cli.refuse("repeated --reference for '$target'") }
+        if target != pair.before { refs[i] = "$target=${pair.after}" }
+    }
+}

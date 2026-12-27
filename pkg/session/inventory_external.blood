@@ -1,0 +1,185 @@
+namespace session
+
+// File verification is intentionally not a claim about whether a third-party
+// module will load, identify the expected class or make sound.
+priv fn inventory_hash(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let os = std.path.OsPath.from_str(path)
+        let info = std.sys.Fs.stat_follow_os(os)?
+        if info.kind != .File { return .None }
+        if info.len == 0 { return .Some(std.enc.hex_32(std.crypto.sha256(""))) }
+        let file = std.sys.Fs.mmap_ro_os(os)?
+        defer file.close()?
+        .Some(std.enc.hex_32(std.crypto.sha256(file.view_of())))
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn inventory_plugin(mut w: std.json.Writer, mut text: std.text.Builder, p: Project, d: sound.Device, node: u64)
+        needs { std.sys.Fs, std.sys.Env } {
+    let reference = muse.field(d.call, "bundle").text
+    let state = muse.field(d.call, "state").text
+    let inline = muse.field(d.call, "state_nih_json").text
+    let format = match d.id { "clap" => "Clap", "vst3" => "Vst3", _ => "" }
+    let binary: Option<str> = .None
+    let configuration = "unresolved"
+    let availability = "missing"
+    if !state.is_empty() { state = book.recording(p.root, state) }
+    try {
+        let r = plugs.resolve(p.root, reference)?
+        configuration = "resolved"
+        format = r.format.clone()
+        if state.is_empty() { state = r.default_state_path.clone() }
+        binary = inventory_hash(plugs.binary(r)?)
+        availability = if binary.is_some() { "readable" } else { "unreadable" }
+    } catch { plugs.Error { .. } => {} }
+    w.begin_object()
+    inventory_owner(mut w, p, d, node)
+    w.field_bool("hosted", false)
+    w.field_str("configuration", configuration)
+    if format.is_empty() { w.field_null("format") } else { w.field_str("format", format) }
+    w.field("binary_sha256", binary)
+    w.field_str("binary", availability)
+    w.field_str("playback", "unverified")
+    let available = binary.is_some()
+    let required_class: Option<str> = .None
+    let state_status = "none"
+    if state.is_empty() && inline.is_empty() { w.field_null("state") }
+    else {
+        let sha: Option<str> = try {
+            // A configured selector may be a display name. Only the trusted
+            // host can compare the selected class ID with a preset's ID.
+            let (data, required) = if !inline.is_empty() { (plugs.nih(inline)?, "") }
+                else { plugs.instrument_state(state, format)? }
+            if !required.is_empty() { required_class = .Some(std.enc.hex_32(std.crypto.sha256(required))) }
+            .Some(std.enc.hex_32(std.crypto.sha256(data)))
+        } catch { plugs.Error { .. } => .None }
+        state_status = if sha.is_none() { "unavailable" } else if required_class.is_some() { "readable" } else { "verified" }
+        if sha.is_none() { available = false }
+        w.key("state")
+        w.begin_object()
+        w.field_str("kind", if !inline.is_empty() { "inline" } else { "file" })
+        w.field_str("status", state_status)
+        w.field("sha256", sha)
+        if required_class.is_some() {
+            w.field("required_class_sha256", required_class)
+            w.field_str("class_match", "unverified")
+        }
+        if sha.is_none() {
+            let missing = inline.is_empty() && !(std.sys.Fs.exists(state) ?? false)
+            w.field_str("reason", if missing { "missing" } else { "invalid" })
+        }
+        w.end_object()
+    }
+    let status = if !available { "unavailable" } else if required_class.is_some() { "readable" } else { "verified" }
+    w.field_str("status", status)
+    w.end_object()
+    text.push_line("plugin $node: files $status · state $state_status · not hosted")
+}
+
+// Explicit score phonetics are written by users. A string containing one
+// vowel does not make its other (possibly private) tokens phonemes.
+priv fn inventory_phones(mut w: std.json.Writer, phones: [str]) {
+    w.key("score_phones")
+    w.begin_array()
+    for phone in phones {
+        if phone.len() > 3 { continue }
+        let sound = phone.trim_matches("012")
+        if sound is "AA" | "AE" | "AH" | "AO" | "AW" | "AY" | "EH" | "ER" | "EY" | "IH" | "IY" | "OW" | "OY" | "UH" | "UW" |
+                "B" | "CH" | "D" | "DH" | "F" | "G" | "HH" | "JH" | "K" | "L" | "M" | "N" | "NG" | "P" | "R" |
+                "S" | "SH" | "T" | "TH" | "V" | "W" | "Y" | "Z" | "ZH" { w.str(phone) }
+    }
+    w.end_array()
+}
+
+priv fn inventory_phrase(mut w: std.json.Writer, mut text: std.text.Builder, phrase: singer.PhraseInfo, backend: str) {
+    let status = if backend == "unconfigured" && phrase.status == "builtin" { "substituted" } else { phrase.status.clone() }
+    let source = if phrase.aligned { "cached_aligned" } else if phrase.cached { "cached_audio_only" }
+        else if backend == "external" { "uncached" } else { "builtin" }
+    let rate = phrase.sample_rate.to_f64()
+    w.begin_object()
+    w.field_f64("start_s", phrase.start_s)
+    w.field_f64("end_s", phrase.end_s)
+    w.field("start_frame", (phrase.start_s * rate).round().to_i64())
+    w.field_u64("frames", ((phrase.end_s - phrase.start_s) * rate).round().to_u64())
+    w.field_str("digest", phrase.digest)
+    w.field_str("status", status)
+    w.field_str("source", source)
+    w.key("notes")
+    w.begin_array()
+    for i in 0..phrase.score.len() {
+        let n = phrase.score[i]
+        w.begin_object()
+        w.field_u64("note", i)
+        w.field_u64("tone_id", n.tone_id)
+        w.field_f64("onset_s", n.onset_s)
+        w.field_f64("release_s", n.release_s)
+        w.field_bool("slur", n.slur)
+        inventory_phones(mut w, n.phones)
+        w.end_object()
+    }
+    w.end_array()
+    if phrase.aligned {
+        w.key("worker")
+        w.begin_object()
+        w.field("notes", phrase.alignment)
+        w.field("model_sha256", phrase.model_sha256)
+        w.field("prompt_sha256", phrase.prompt_sha256)
+        w.field("control", phrase.control)
+        w.field("fallback", phrase.fallback)
+        w.end_object()
+    } else { w.field_null("worker") }
+    w.end_object()
+    text.push_line("  group ${phrase.group} · ${phrase.start_s}..${phrase.end_s}s · ${phrase.score.len()} notes · $source · $status")
+}
+
+priv fn inventory_singer(mut w: std.json.Writer, mut text: std.text.Builder, p: Project, d: sound.Device)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env } {
+    let index = p.rig.routes[d.strip].track
+    let tr = p.music.routing.tracks[index]
+    let plan = p.music.tracks[index]
+    let voice = singer.inventory(p.music, p.root, index, d.call)
+    let backend = match voice.origin {
+        "unconfigured" => "unconfigured", "invalid" => "invalid_configuration", _ => voice.backend.clone()
+    }
+    let pin = if backend != "external" { "not_applicable" } else if voice.pinned { "declared_inputs" } else { "unpinned" }
+    w.begin_object()
+    w.field_str("track", tr.id)
+    w.field_str("part", tr.part)
+    w.field_str("performance", perform.realization_name(plan))
+    w.field_str("backend", backend)
+    w.field_str("origin", voice.origin)
+    w.field_u64("fingerprint_inputs", voice.fingerprint_inputs)
+    w.field_str("status", voice.status)
+    w.field_str("model_pin", pin)
+    w.field("dependencies", voice.dependencies)
+    w.field_bool("executable_available", voice.executable_available)
+    w.field("prompt_available", voice.prompt_available)
+    let by_group = Map.new<u64, Vec<u64>>()
+    for i in 0..voice.phrases.len() { by_group.push_entry(voice.phrases[i].group, i) }
+    text.push_line("singer ${tr.id}: $backend · ${voice.status} · $pin · ${voice.dependencies.len()} dependencies")
+    w.key("groups")
+    w.begin_array()
+    for ids in by_group.values_view() {
+        let first = voice.phrases[ids[0]]
+        let start = first.start_s
+        let end = first.end_s
+        for i in ids { start = start.min(voice.phrases[i].start_s); end = end.max(voice.phrases[i].end_s) }
+        w.begin_object()
+        w.field_u64("group", first.group)
+        w.field("prompt_available", first.prompt_available)
+        w.field_str("backend_sha256", first.backend_sha256)
+        w.field_f64("start_s", start)
+        w.field_f64("end_s", end)
+        w.field_u64("sample_rate", first.sample_rate)
+        w.key("phrases")
+        w.begin_array()
+        for i in ids { inventory_phrase(mut w, mut text, voice.phrases[i], backend) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

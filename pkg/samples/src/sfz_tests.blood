@@ -1,0 +1,114 @@
+namespace samples
+
+test "SFZ disk includes inherit scopes and use program options before local defines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-sfz")?
+        defer dir.close_quiet()
+        let path = dir.join("Program.sfz")?
+        std.sys.Fs.make_dir_all(dir.join("Subdir")?)?
+        std.sys.write_text(path, r#"#define $NOTE D3
+<control> default_path=Subdir/
+<global> sw_lokey=c-1 sw_hikey=G0
+<master> lovel=45
+#include "SUBDIR\layer.sfz"
+<group> hivel=87
+<region> key=E4 sample="other // file.wav" // comment
+"#)?
+        std.sys.write_text(dir.join("Subdir/Layer.sfz")?, r#"/* unquoted sample name,
+ inherited by region */
+<group> hivel=77 sw_last=Db0 sample=Missing Piano.wav
+<region> lokey=$NOTE hikey=D#4
+#include "last.inc"
+"#)?
+        let defs = Map.new<str, str>()
+        defs.insert("NOTE", "C4")
+        let sources = Map.new<str, str>()
+        sources.insert("Subdir/last.inc", "<region> key=89 on_locc1=1\n<region> key=-1 sw_last=44")
+        let prof = sfz(path, defs, sources)?
+        assert !answers(prof, 59, 70)
+        assert answers(prof, 60, 45)
+        assert answers(prof, 63, 77)
+        assert !answers(prof, 63, 78)
+        assert !answers(prof, 64, 44)
+        assert answers(prof, 64, 87)
+        assert !answers(prof, 64, 88)
+        assert !answers(prof, 89, 50)
+        assert !answers(prof, 44, 50)
+        assert answers(prof, 13, 0) && answers(prof, 13, 127)
+        assert prof.keyswitches == [13i32]
+    }
+}
+
+test "SFZ include recursion is located and a new revision reads the replaced source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/parts")?
+        std.sys.write_text("/p/test.sfz", "#include \"parts/one.sfz\"")?
+        std.sys.write_text("/p/parts/one.sfz", "// comment\n#include \"../test.sfz\"")?
+        let empty = Map.new<str, str>()
+        let err = try sfz("/p/test.sfz", empty, empty)
+        let .Err(error) = err else { assert false; return }
+        assert error.message.contains("/p/parts/one.sfz:2: recursive include")
+        std.sys.write_text("/p/parts/one.sfz", "<region> sample=*silence key=65")?
+        let updated = sfz("/p/test.sfz", empty, empty)?
+        assert answers(updated, 65, 127) && !answers(updated, 66, 127)
+    }
+}
+
+test "invalid SFZ sources must not widen coverage" {
+    provide { std.sys.MemFs } {
+        let defs = Map.new<str, str>()
+        let overlays = Map.new<str, str>()
+        for bad in ["<region> sample=x lokey=Db77", "<region> sample=x key=128", "<region> sample=x lovel=-1",
+                    "<region> sample=x lokey=53 hikey=52", "<region> key=c4", "#include \"missing.inc\"",
+                    "<region> sample=x key=$$oops", "<region> sample=x /*", "<curve> curve_index=3 v128=1\n<region> sample=x",
+                    "<control> set_cc1=bad\n<region> sample=x", "<group> key=4", "<region> sample=\"oops"] {
+            overlays.insert("program.sfz", bad.clone())
+            assert (try sfz("/program.sfz", defs, overlays)).is_err()
+        }
+    }
+}
+
+test "asset paths prefer the project then the pack root" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/packs")
+        std.sys.Fs.make_dir_all("/project")?
+        assert resolve("/project", "kit.wav") == "/packs/mz/packs/kit.wav"
+        std.sys.write_text("/project/kit.wav", "x")?
+        assert resolve("/project", "kit.wav") == "/project/kit.wav"
+        assert resolve("/project", "/elsewhere/kit.wav") == "/elsewhere/kit.wav"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert resolve("/project", "keys.sfz") == "/home/test/.local/share/mz/packs/keys.sfz"
+    }
+}
+
+test "overlay-only SFZ resolves includes via default_path; new globals discard inherited switches" {
+    provide { std.sys.MemFs } {
+        let overrides = Map.new<str, str>()
+        overrides.insert("/suite/root.sfz", r#"<control> default_path=Bank
+#define $ROOT C
+#define $KEY $ROOT#4
+<group> sw_last=25
+#include "alt.inc"
+<global> sample=second.wav
+<region> key=62 sw_last=27
+"#)
+        overrides.insert("Bank/alt.inc", "<region> key=$$KEY sample=first.wav")
+        let program = sfz("/suite/root.sfz", Map.new(), overrides)?
+        assert program.keyswitches == [25i32, 27]
+        assert answers(program, 61, 1) && answers(program, 62, 127)
+        assert !answers(program, 60, 1)
+    }
+}
+
+test "sample directory needs a supported file with a named MIDI root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/C4.txt", "")?
+        std.sys.write_text("/root/sound.wav", "")?
+        assert (try sfz("/root", Map.new(), Map.new())).is_err()
+        std.sys.write_text("/root/piano-Ab2.FLAC", "")?
+        let profile = sfz("/root", Map.new(), Map.new())?
+        assert answers(profile, 0, 0) && answers(profile, 127, 127)
+    }
+}

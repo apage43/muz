@@ -1,0 +1,232 @@
+namespace singer
+
+priv fn environment(new: str, old: str) -> str needs { std.sys.Env } {
+    let value = (std.sys.Env.var(new) ?? "").trim()
+    if !value.is_empty() { return value }
+    (std.sys.Env.var(old) ?? "").trim()
+}
+
+priv fn expand(base: str, raw: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let value = raw.trim()
+    if value == "~" { return home }
+    if value.starts_with("~/") && home.starts_with("/") { return std.path.normalize(std.path.join(home, value[2..].clone())) }
+    if value.starts_with("/") { return std.path.normalize(value) }
+    std.path.normalize(std.path.join(base, value))
+}
+
+priv fn location(variable: str, suffix: str) -> str needs { std.sys.Env } {
+    let configured = std.sys.Env.var(variable) ?? ""
+    if configured.starts_with("/") { return configured }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return std.path.join(home, suffix) }
+    ""
+}
+
+priv fn file(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { return st.kind == .File || (st.kind == .Symlink && (std.sys.Fs.resolve(path) ?? "") != "") }
+    false
+}
+
+priv fn candidate(mut out: Vec<Candidate>, path: str, origin: str, profiles_only: bool) needs { std.sys.Fs } fails { Error } {
+    if out.find_index({ c => c.path == path }).is_some() { return }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => fail problem("unreadable vocal configuration")
+    }
+    let doc = try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(resolved, 4194304)?
+        std.json.decode<std.json.Value>(data.to_str()?)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => fail fail_config()
+    }
+    if !(doc is .Object { .. }) { fail fail_config() }
+    out.push(Candidate { path: path.clone(), origin: origin.clone(), profiles_only, doc: move doc })
+}
+
+priv fn candidates(root: str) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let files: Vec<Candidate> = []
+    let explicit = environment("BMZ_VOCAL_CONFIG", "MZ_VOCAL_CONFIG")
+    if explicit != "" { candidate(mut files, expand(std.sys.Fs.resolve(".") ?? ".", explicit), "environment", false)? }
+    candidate(mut files, std.path.join(root, "vocals.json"), "project", false)?
+    candidate(mut files, std.path.join(root, "voices.json"), "project", true)?
+    let xdg = location("XDG_CONFIG_HOME", ".config")
+    if xdg != "" {
+        for ns in ["bmz", "mz"] {
+            candidate(mut files, "$xdg/$ns/vocals.json", "xdg", false)?
+            candidate(mut files, "$xdg/$ns/voices.json", "xdg", true)?
+        }
+    }
+    files
+}
+
+priv fn string(object: std.json.Value, key: str) -> str {
+    if object.get_view(key) is .Some(v) && v.as_str_view() is .Some(s) { return s.trim() }
+    ""
+}
+
+priv fn unsigned(object: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    if object.get_view(key) is .Some(v) && !(v is .Null) {
+        if v.as_u64().is_none() { fail fail_config() }
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn number(object: std.json.Value, key: str) -> Option<f64> fails { Error } {
+    if object.get_view(key) is .Some(v) && !(v is .Null) {
+        if v.as_f64().is_none() { fail fail_config() }
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn paths(obj: std.json.Value, key: str, base: str) -> Vec<str> needs { std.sys.Env } fails { Error } {
+    let result: Vec<str> = []
+    if obj.get_view(key) is .Some(v) && !(v is .Null) {
+        let list = try { std.json.decode<Vec<str>>(std.json.encode(v))? } catch { _ => fail fail_config() }
+        for path in list {
+            if path.trim() == "" { fail fail_config() }
+            result.push(expand(base, path))
+        }
+    }
+    result
+}
+
+priv fn executable(cmd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    // Preserve venv python symlinks: execve's argv[0] selects the environment.
+    if cmd.contains("/") { return cmd.clone() }
+    let dirs = (std.sys.Env.var("PATH") ?? "/usr/bin:/bin").split(":")
+    for base in dirs {
+        if !base.starts_with("/") { continue }
+        let candidate = std.path.join(base, cmd)
+        if file(candidate) { return candidate }
+    }
+    ""
+}
+
+priv fn words(text: str, base: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if file(expand(base, text)) { return [text.clone()] }
+    let result: Vec<str> = []
+    for token in std.text.split_whitespace(text) { result.push(token.clone()) }
+    result
+}
+
+priv fn command(move args: Vec<str>, base: str, origin: str, name: str) -> Backend needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    args.retain { arg => !arg.trim().is_empty() }
+    if args.is_empty() { fail fail_config() }
+    if args.len() == 1 && std.text.eq_ignore_ascii_case(args[0], "soulx") {
+        let own = std.sys.Fs.resolve("/proc/self/exe") ?? ""
+        let dir = std.path.parent(own) ?? ""
+        if !dir.starts_with("/") || dir == "/proc/self" { fail problem("cannot locate the installed SoulX adapter") }
+        let b = command([std.path.join(dir, "soulx_singer.py")], "", origin, "soulx")?
+        let root = environment("BMZ_SOULX_DIR", "MZ_SOULX_DIR")
+        if root.is_empty() { b.available = false; return b }
+        let model = expand(".", root)
+        b.pins = [std.path.join(model, "soulxsinger/config/soulxsinger.yaml"),
+            std.path.join(model, "soulxsinger/utils/phoneme/phone_set.json"),
+            std.path.join(model, "pretrained_models/SoulX-Singer/model.pt")]
+        return b
+    }
+    if std.text.eq_ignore_ascii_case(args[0], "builtin") { return Backend { origin: origin.clone() } }
+    let working = if base == "" { std.sys.Fs.resolve(".") ?? "." } else { base.clone() }
+    for arg in mut args {
+        if arg.contains("\0") { fail fail_config() }
+        let path = expand(working, arg)
+        if arg == "~" || arg.contains("/") || (!arg.starts_with("-") && base != "" && file(path)) { arg = move path }
+    }
+    let id = if name == "" { std.path.file_name(args[0]) ?? args[0].clone() } else { name.clone() }
+    let program = executable(args[0])
+    let available = false
+    if program != "" && (try std.sys.Fs.stat(std.sys.Fs.resolve(program) ?? program.clone())) is .Ok(st) {
+        available = st.kind == .File && (st.mode & 0o111) != 0
+        args[0] = move program
+    }
+    let timeout = std.num.parse_u64(std.sys.Env.var("BMZ_VOCAL_TIMEOUT_MS") ?? "") ?? 900000u64
+    Backend { name: move id, origin: origin.clone(), command: move args, available, timeout_ms: std.num.clamp(timeout, 1u64, 3600000u64) }
+}
+
+priv fn resolve(files: [Candidate], override: str) -> Backend needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let env = environment("BMZ_VOCAL_BACKEND", "MZ_VOCAL_BACKEND")
+    if override == "" && env != "" { return command(words(env, ""), "", "environment", "")? }
+    if std.text.eq_ignore_ascii_case(override, "builtin") { return Backend { origin: "operator" } }
+    for config in files {
+        if config.profiles_only { continue }
+        let name = if override != "" { override.clone() } else { string(config.doc, "default_backend") }
+        if std.text.eq_ignore_ascii_case(name, "builtin") { return Backend { origin: config.origin.clone() } }
+        let .Some(all) = config.doc.get_view("backends") else {
+            if name != "" && override == "" { fail fail_config() }
+            continue
+        }
+        let .Object { keys, .. } = all else { fail fail_config() }
+        if name == "" {
+            if keys.len() == 0 { continue }
+            if keys.len() != 1 { fail problem("multiple vocal backends: select a default_backend or --backend") }
+            name = keys[0].clone()
+        }
+        let .Some(entry) = all.get_view(name) else {
+            if override != "" { continue }
+            fail fail_config()
+        }
+        let base = std.path.parent(config.path) ?? "."
+        let .Some(raw) = entry.get_view("command") else { fail fail_config() }
+        let args = if raw.as_str_view() is .Some(s) { words(s.to_owned(), base) } else {
+            try { std.json.decode<Vec<str>>(std.json.encode(raw))? } catch { _ => fail fail_config() }
+        }
+        let b = command(move args, base, config.origin, name)?
+        if !b.command.is_empty() {
+            b.identity = hash(std.json.encode(entry))
+            for path in paths(entry, "fingerprint_paths", base)? { b.pins.push(path.clone()) }
+            if unsigned(entry, "timeout_ms")? is .Some(n) { b.timeout_ms = std.num.clamp(n, 1u64, 3600000u64) }
+        }
+        return b
+    }
+    if override != "" { return command(words(override, ""), "", "operator", "")? }
+    Backend {}
+}
+
+priv fn voice_entry(doc: std.json.Value, voice: str) -> Option<view std.json.Value> from { doc } {
+    if doc.get_view("voices") is .Some(all) && all.get_view(voice) is .Some(row) { return .Some(row) }
+    if voice is "backends" | "default_backend" | "default_prompt_dir" | "voices" { return .None }
+    doc.get_view(voice)
+}
+
+priv fn profile(files: [Candidate], voice: str) -> Profile needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let p = Profile { voice_id: voice.clone() }
+    for config in files {
+        let .Some(row) = voice_entry(config.doc, voice) else { continue }
+        let base = std.path.parent(config.path) ?? "."
+        let raw = if row.as_str_view() is .Some(s) { s.trim() } else { string(row, "prompt_wav") }
+        if raw == "" { raw = string(row, "prompt") }
+        if raw == "" { fail problem("vocal profile requires prompt_wav") }
+        let path = expand(base, raw)
+        let dir = string(config.doc, "default_prompt_dir")
+        if dir != "" {
+            let preferred = expand(expand(base, dir), raw)
+            if file(preferred) || !file(path) { path = move preferred }
+        }
+        p.prompt_wav = .Some(move path)
+        p.prompt_text = optional(string(row, "prompt_text"))
+        if p.prompt_text.is_none() { p.prompt_text = optional(string(row, "text")) }
+        p.control_mode = optional(string(row, "control"))
+        if p.control_mode.is_none() { p.control_mode = optional(string(row, "control_mode")) }
+        p.cfg = number(row, "cfg")?
+        p.steps = unsigned(row, "steps")?
+        p.seed = unsigned(row, "seed")?
+        p.phrase_gap_s = number(row, "phrase_gap_s")?
+        if (p.phrase_gap_s ?? 0.5) < 0.0 || (p.steps ?? 1u64) == 0 { fail fail_config() }
+        p.depends = paths(row, "depends", base)?
+        if string(row, "prompt_meta") != "" { p.prompt_meta = .Some(expand(base, string(row, "prompt_meta"))) }
+        if row is .Object { keys, values } {
+            let options = Map.new<str, std.json.Value>()
+            for i in 0..keys.len() {
+                if keys[i] is "prompt" | "prompt_wav" | "prompt_meta" | "prompt_text" | "text" | "depends" | "control" | "control_mode" | "cfg" | "steps" | "seed" | "phrase_gap_s" { continue }
+                options.insert(keys[i].clone(), values[i].clone())
+            }
+            p.options = try { std.json.decode<std.json.Value>(std.json.encode(options))? } catch { _ => fail fail_config() }
+        }
+        break
+    }
+    p
+}

@@ -1,0 +1,312 @@
+namespace voices
+
+priv const STR_HF_FIR_TAPS: u64 = 512
+priv const STR_RIPPLE_EPS: f64 = 1e-12
+priv const STR_DB_TO_NP: f64 = 0.11512925464970229
+
+priv fn str_residual_taps_at(tier: u64, rate: f64) -> u64 {
+    let nominal = if tier == 0 { 256u64 } else { STR_HF_FIR_TAPS }
+    let taps = (nominal.to_f64() * rate / 48000.0).round().max(8.0).to_u64()
+    (taps + 7) / 8 * 8
+}
+
+@derive(Copy)
+priv struct StrFirPoint { time: f64, onset: f64, fade: f64 }
+
+// The same fractional propagation delay shifts the carrier, the exponential
+// decay and the causal onset. Reuse these windows across all modes and passes.
+priv fn str_fir_window(seed: u64, taps: u64, rate: f64) -> Vec<StrFirPoint> needs { dsp.Math } {
+    let onset = (6.0 * rate / 48000.0).round().max(4.0)
+    let fade = 96 * taps / STR_HF_FIR_TAPS
+    let delay = 0.0f64
+    if seed != 0 {
+        let rng = string_stream(seed, 8)
+        delay = ((0.00015 + 0.00065 * string_unit(mut rng)) * rate).min((taps / 4).to_f64())
+    }
+    let window = Vec.with_capacity<StrFirPoint>(taps)
+    for n in 0..taps {
+        let time = n.to_f64() - delay
+        let from_end = taps - 1 - n
+        let w_on = if time <= 0.0 { 0.0 } else if time < onset { 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * time / onset) } else { 1.0 }
+        let w_fade = if from_end < fade { 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * from_end.to_f64() / fade.to_f64()) } else { 1.0 }
+        window.push(StrFirPoint { time, onset: w_on, fade: w_fade })
+    }
+    window
+}
+
+priv fn str_fir_modes(modes: [RadiationModeSpec], rate: f64, window: [StrFirPoint], mut left: [f64], mut right: [f64]) needs { dsp.Math } {
+    let env = Vec.filled<f64>(window.len(), 0.0)
+    for m in modes {
+        if m.freq_hz >= 0.47 * rate { continue }
+        let tau = m.q / (std.f64.PI * m.freq_hz) * rate
+        let w = STRING_TAU * m.freq_hz / rate
+        let sum = 0.0f64
+        for n in 0..window.len() {
+            let p = window[n]
+            if p.time <= 0.0 { continue }
+            let e = p.onset * p.fade * dsp.Math.exp64(-p.time / tau)
+            env[n] = e
+            sum += e
+        }
+        if sum <= STR_RIPPLE_EPS { continue }
+        // Normalize at resonance after windowing, not before.
+        let scale = 2.0 / sum
+        for n in 0..window.len() {
+            if env[n] == 0.0 { continue }
+            let phase = w * window[n].time
+            let a = scale * env[n]
+            left[n] += a * m.gain_l * dsp.Math.sin64(phase + m.phase_l)
+            right[n] += a * m.gain_r * dsp.Math.sin64(phase + m.phase_r)
+        }
+    }
+}
+
+// Natural-order, unnormalized complex transforms. All lengths here are
+// powers of two; the same roots serve both channels and both directions.
+priv fn str_fir_fft(mut x: [Complex64], roots: [Complex64], inverse: bool) {
+    let n = x.len()
+    let j = 0u64
+    for i in 1..n {
+        let bit = n / 2
+        while (j & bit) != 0 { j ^= bit; bit >>= 1 }
+        j |= bit
+        if i < j {
+            let tmp = x[i]
+            x[i] = x[j]
+            x[j] = tmp
+        }
+    }
+    let half = 1u64
+    while half < n {
+        let stride = n / (2 * half)
+        let first = 0u64
+        while first < n {
+            for k in 0..half {
+                let a = x[first + k]
+                let w = roots[k * stride]
+                if inverse { w.im = -w.im }
+                let b = sc_mul(w, x[first + k + half])
+                x[first + k] = sc_add(a, b)
+                x[first + k + half] = sc_sub(a, b)
+            }
+            first += 2 * half
+        }
+        half *= 2
+    }
+}
+
+@derive(Copy)
+priv struct StrRippleBand {
+    lo: u64, hi: u64, blend: f64, env_blend: f64, knee: f64, left: f64, right: f64
+}
+
+priv struct StrRipplePlan {
+    roots: Vec<Complex64>
+    bands: Vec<StrRippleBand>
+    lo_anchor: u64, hi_anchor: u64, lo_guard: u64, hi_pass: u64
+    inv_n: f64
+}
+
+priv struct StrRippleWork {
+    spec: Vec<Complex64>
+    corr: Vec<Complex64>
+    power: Vec<f64>
+}
+
+priv fn str_ripple_plan(family: u64, rate: f64, n: u64, f_hi: f64) -> StrRipplePlan needs { dsp.Math } {
+    let roots = Vec.with_capacity<Complex64>(n / 2)
+    for k in 0..(n / 2) { roots.push(sc_polar(1.0, -STRING_TAU * k.to_f64() / n.to_f64())) }
+    let bins = n / 2 + 1
+    let df = rate / n.to_f64()
+    let f_lo = STR_RADIATION_SPLIT_HZ
+    let half_third = dsp.Math.pow64(2.0, 1.0 / 6.0)
+    let edge = 220.0f64
+    let env_start_hz = 2.4 * STR_FAMILIES[family].hill_hz
+    let bands = Vec.with_capacity<StrRippleBand>(bins)
+    for k in 0..bins {
+        let hz = k.to_f64() * df
+        let blend = if hz < f_lo - edge || hz > f_hi + edge { 0.0 }
+            else if hz < f_lo { 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * (hz - (f_lo - edge)) / edge) }
+            else if hz > f_hi { 0.5 + 0.5 * dsp.Math.cos64(std.f64.PI * (hz - f_hi) / edge) }
+            else { 1.0 }
+        let lo = std.num.max((hz / half_third / df).floor().to_u64(), 1u64)
+        let hi = std.num.min((hz * half_third / df).ceil().to_u64(), bins - 1)
+        let env_blend = ((hz - env_start_hz) / 1200.0).clamp(0.0, 1.0)
+        let hf = ((hz - 3400.0) / 800.0).clamp(0.0, 1.0)
+        let knee = (2.3 - 0.6 * hf) * STR_DB_TO_NP
+        let target_hz = hz.max(f_lo)
+        let dir = str_directional_at(family, target_hz)
+        let level = str_envelope(family, target_hz)
+        let left = dsp.Math.log64((level * dsp.Math.pow64(10.0, dir.left_db / 20.0)).max(STR_RIPPLE_EPS))
+        let right = dsp.Math.log64((level * dsp.Math.pow64(10.0, dir.right_db / 20.0)).max(STR_RIPPLE_EPS))
+        bands.push(StrRippleBand { lo, hi, blend, env_blend, knee, left, right })
+    }
+    let lo_pass = std.num.max((f_lo / df).ceil().to_u64(), 1u64)
+    let hi_pass = std.num.min((f_hi / df).floor().to_u64(), bins - 1)
+    StrRipplePlan { roots: move roots, bands: move bands, inv_n: 1.0 / n.to_f64(), hi_pass,
+        lo_anchor: std.num.max((2300.0 / df).ceil().to_u64(), lo_pass),
+        hi_anchor: std.num.min((3500.0f64.min(f_hi) / df).floor().to_u64(), hi_pass),
+        lo_guard: std.num.max((2500.0 / df).floor().to_u64(), lo_pass) }
+}
+
+priv fn str_fir_power(z: Complex64) -> f64 { z.re * z.re + z.im * z.im }
+
+priv fn str_fir_spectrum(ir: [f64], plan: StrRipplePlan, mut spec: [Complex64]) {
+    for i in 0..ir.len() { spec[i] = Complex64 { re: ir[i] } }
+    for i in ir.len()..spec.len() { spec[i] = Complex64 {} }
+    str_fir_fft(mut spec, plan.roots, false)
+}
+
+priv fn str_fir_analyze(ir: [f64], plan: StrRipplePlan, mut work: StrRippleWork) {
+    str_fir_spectrum(ir, plan, mut work.spec)
+    work.power[0] = 0.0
+    for k in 0..plan.bands.len() { work.power[k + 1] = work.power[k] + str_fir_power(work.spec[k]) }
+}
+
+priv fn str_band_log(b: StrRippleBand, power: [f64]) -> f64 needs { dsp.Math } {
+    let mean = (power[b.hi + 1] - power[b.lo]) / (b.hi - b.lo + 1).to_f64()
+    0.5 * dsp.Math.log64(mean.max(STR_RIPPLE_EPS * STR_RIPPLE_EPS))
+}
+
+priv fn str_soft_ripple(x: f64, knee: f64) -> f64 needs { dsp.Math } {
+    let a = x.abs()
+    if a <= knee { return x }
+    let head = 2.6 * STR_DB_TO_NP - knee
+    let y = knee + head * dsp.Math.tanh64((a - knee) / head)
+    if x < 0.0 { -y } else { y }
+}
+
+// Two minimum-phase passes: limit narrow notches and peaks about the local
+// third-octave RMS, following the family envelope only above the bridge hill.
+priv fn str_fir_equalize(plan: StrRipplePlan, mut work: StrRippleWork, right: bool, mean_offset: f64) needs { dsp.Math } {
+    let n = work.spec.len()
+    let max_dev = 1.5 * STR_DB_TO_NP
+    let limit = 16.0 * STR_DB_TO_NP
+    work.corr[0] = Complex64 {}
+    for k in 1..plan.bands.len() {
+        let b = plan.bands[k]
+        let correction = 0.0f64
+        if b.blend > 0.0 {
+            let smooth = str_band_log(b, work.power)
+            let mag = dsp.Math.log64(sc_abs(work.spec[k]).max(STR_RIPPLE_EPS))
+            let target = (if right { b.right } else { b.left }) + mean_offset
+            let clamped = target + max_dev * dsp.Math.tanh64((smooth - target) / max_dev)
+            let desired_smooth = smooth + b.env_blend * (clamped - smooth)
+            let desired = desired_smooth + str_soft_ripple(mag - smooth, b.knee)
+            correction = (desired - mag).clamp(-limit, limit) * b.blend
+        }
+        work.corr[k] = Complex64 { re: correction }
+        if k < n / 2 { work.corr[n - k] = Complex64 { re: correction } }
+    }
+    // Fold negative quefrencies onto positive ones, retaining DC and the
+    // midpoint once. Exponentiating the transformed cepstrum yields the EQ.
+    str_fir_fft(mut work.corr, plan.roots, true)
+    work.corr[0] = sc_scale(work.corr[0], plan.inv_n)
+    for i in 1..(n / 2) { work.corr[i] = sc_scale(work.corr[i], 2.0 * plan.inv_n) }
+    work.corr[n / 2] = sc_scale(work.corr[n / 2], plan.inv_n)
+    for i in (n / 2 + 1)..n { work.corr[i] = Complex64 {} }
+    str_fir_fft(mut work.corr, plan.roots, false)
+    for k in 0..n {
+        let z = work.corr[k]
+        work.spec[k] = sc_mul(work.spec[k], sc_polar(dsp.Math.exp64(z.re), z.im))
+    }
+    str_fir_fft(mut work.spec, plan.roots, true)
+}
+
+// Alternating projections guard isolated non-minimum-phase zeros. The
+// time-domain projection bounds the onset instead of reapplying a window.
+priv fn str_fir_guard(plan: StrRipplePlan, mut work: StrRippleWork, window: [StrFirPoint], mut ir: [f64]) needs { dsp.Math } {
+    let peak = STR_RIPPLE_EPS
+    for x in ir { peak = peak.max(x.abs()) }
+    let n = work.spec.len()
+    for _ in 0..8 {
+        str_fir_analyze(ir, plan, mut work)
+        let touched = false
+        for k in plan.lo_guard..(plan.hi_pass + 1) {
+            let smooth = str_band_log(plan.bands[k], work.power)
+            let mag = sc_abs(work.spec[k])
+            let floor_mag = dsp.Math.exp64(smooth - 3.1 * STR_DB_TO_NP)
+            let ceil_mag = dsp.Math.exp64(smooth + 3.4 * STR_DB_TO_NP)
+            let clamped = mag.clamp(floor_mag, ceil_mag)
+            if (clamped - mag).abs() > STR_RIPPLE_EPS && mag > STR_RIPPLE_EPS {
+                let scale = clamped / mag
+                work.spec[k] = sc_scale(work.spec[k], scale)
+                if k < n / 2 { work.spec[n - k] = sc_scale(work.spec[n - k], scale) }
+                touched = true
+            }
+        }
+        if !touched { break }
+        str_fir_fft(mut work.spec, plan.roots, true)
+        for i in 0..ir.len() {
+            let p = window[i]
+            if p.time <= 0.0 { ir[i] = 0.0; continue }
+            let val = work.spec[i].re * plan.inv_n
+            if p.onset < 1.0 {
+                let bound = p.onset * peak
+                ir[i] = val.clamp(-bound, bound)
+            } else { ir[i] = val }
+        }
+    }
+}
+
+priv fn str_smooth_residual(plan: StrRipplePlan, mut work: StrRippleWork, window: [StrFirPoint], mut ir: [f64], right: bool) needs { dsp.Math } {
+    let count = (plan.hi_anchor.saturating_sub(plan.lo_anchor) + 1).to_f64()
+    let original = 0.0f64
+    let mean_offset = 0.0f64
+    for pass in 0..2 {
+        str_fir_analyze(ir, plan, mut work)
+        if pass == 0 {
+            original = (work.power[plan.hi_anchor + 1] - work.power[plan.lo_anchor]) / count
+            let target = 0.0f64
+            for k in plan.lo_anchor..(plan.hi_anchor + 1) {
+                target += if right { plan.bands[k].right } else { plan.bands[k].left }
+            }
+            mean_offset = 0.5 * dsp.Math.log64(original.max(STR_RIPPLE_EPS * STR_RIPPLE_EPS)) - target / count
+        }
+        str_fir_equalize(plan, mut work, right, mean_offset)
+        for i in 0..ir.len() {
+            let p = window[i]
+            if p.time <= 0.0 { ir[i] = 0.0; continue }
+            let w_on = if pass == 1 { p.onset } else { 1.0 }
+            ir[i] = work.spec[i].re * plan.inv_n * w_on * p.fade
+        }
+    }
+    str_fir_guard(plan, mut work, window, mut ir)
+    // Meet the recursive radiation bank at the original 2.3–3.5 kHz RMS.
+    if original > STR_RIPPLE_EPS * STR_RIPPLE_EPS {
+        str_fir_spectrum(ir, plan, mut work.spec)
+        let power = 0.0f64
+        for k in plan.lo_anchor..(plan.hi_anchor + 1) { power += str_fir_power(work.spec[k]) }
+        let final_power = power / count
+        if final_power > STR_RIPPLE_EPS * STR_RIPPLE_EPS {
+            let gain = (original / final_power).sqrt()
+            for x in mut ir { x *= gain }
+        }
+    }
+}
+
+priv fn str_residual_fir(cal: InstrumentCalibration, rate: f64) -> (Vec<f32>, Vec<f32>) needs { dsp.Math } {
+    let taps = str_residual_taps_at(cal.tier, rate)
+    let left = Vec.filled<f64>(taps, 0.0)
+    let right = Vec.filled<f64>(taps, 0.0)
+    let window = str_fir_window(cal.instrument_seed, taps, rate)
+    str_fir_modes(cal.residual, rate, window, mut left, mut right)
+    let f_hi = (0.46 * rate).min(16000.0)
+    if cal.residual.len() > 1 && f_hi > STR_RADIATION_SPLIT_HZ {
+        let n = 1u64
+        while n < 4 * taps { n *= 2 }
+        let plan = str_ripple_plan(cal.family, rate, n, f_hi)
+        let work = StrRippleWork { spec: Vec.filled<Complex64>(n, Complex64 {}),
+            corr: Vec.filled<Complex64>(n, Complex64 {}), power: Vec.filled<f64>(n / 2 + 2, 0.0) }
+        str_smooth_residual(plan, mut work, window, mut left, false)
+        str_smooth_residual(plan, mut work, window, mut right, true)
+    }
+    let flip = cal.residual.len() > 1 && str_hill_flip(cal.instrument_seed)
+    let l = Vec.with_capacity<f32>(taps)
+    let r = Vec.with_capacity<f32>(taps)
+    for i in 0..taps {
+        l.push((if flip { -left[i] } else { left[i] }).to_f32())
+        r.push((if flip { -right[i] } else { right[i] }).to_f32())
+    }
+    (move l, move r)
+}

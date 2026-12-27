@@ -1,0 +1,75 @@
+// Standard Library: MPE Expression & Gesture Curve Generators (`std/gestures.mz`)
+// Piecewise per-note expression curves (`[[t_norm, val], ...]`) for `.express({...})`
+// and continuous automation/CC ramp helpers.
+
+let _tau = 6.283185307179586
+
+// Approach `to` from `from` over normalized or time arrival `over`.
+fn bend(from, over = 0.15, to = 0.0) = [[0.0, from], [clamp(over, 0.01, 1.0), to]]
+
+// Expressive entrance scoop rising from `-semitones` to pitch center over `over`.
+fn scoop(semitones = -1.5, over = 0.14) = [[0.0, semitones], [clamp(over, 0.02, 0.8), 0.0], [1.0, 0.0]]
+
+// Expressive release fall-off holding pitch center until `start`, then plunging to `semitones`.
+fn fall(semitones = -5.0, start = 0.65) = [[0.0, 0.0], [clamp(start, 0.1, 0.95), 0.0], [1.0, semitones]]
+
+// Dynamic swell envelope (e.g. `niente -> peak -> taper`) for `expression` / `pressure`.
+fn swell(start = 0.12, peak = 1.0, peak_at = 0.62, end = 0.25) = [
+  [0.0, clamp(start, 0.0, 1.0)],
+  [clamp(peak_at, 0.05, 0.95), clamp(peak, 0.0, 1.0)],
+  [1.0, clamp(end, 0.0, 1.0)]
+]
+
+// Sampled piecewise vibrato curve over normalized note phase `0..1`.
+// `cycles` sets oscillation cycles across the note; `delay` and `fade` delay/ramp depth.
+fn vibrato(cycles = 4.0, depth = 0.3, delay = 0.18, center = 0.0, fade = 0.22, points = 24) {
+  let n = max(4, min(32, round(points)))
+  let start_t = clamp(delay, 0.0, 0.85)
+  let active = max(0.05, 1.0 - start_t)
+  let samples = map(range(n), fn(k) => {
+    let u = k / max(1, n - 1)
+    let t = start_t + u * active
+    let env = if fade > 0.001 { clamp((t - start_t) / fade, 0.0, 1.0) } else { 1.0 }
+    let taper = clamp((1.0 - t) / 0.08, 0.0, 1.0)
+    [t, center + depth * env * taper * sin(_tau * cycles * u)]
+  })
+  if start_t > 0.0 {
+    concat([[0.0, center]], samples)
+  } else {
+    samples
+  }
+}
+
+// Control-rate sine vibrato curve generator (`rate` Hz over nominal `note_s` duration).
+fn vibrato_lfo(rate = 5.5, depth = 0.3, delay = 0.2, fade = 0.25, note_s = 1.2) {
+  let dur = max(0.15, note_s)
+  let cycles = max(1.0, rate * max(0.05, dur - delay))
+  vibrato(cycles, depth, clamp(delay / dur, 0.0, 0.8), 0.0, clamp(fade / dur, 0.0, 0.8), 28)
+}
+
+// Continuous CC ramp curve from `from` to `to` over `[start_at, end_at]` (`"linear"` | `"smooth"` | `"step"`).
+fn cc_ramp(from, to, start_at = 0beats, end_at = 4beats, interp = "smooth") = curve(
+  [[start_at, clamp(from, 0.0, 1.0)], [end_at, clamp(to, 0.0, 1.0)]],
+  interp
+)
+
+// Join two piecewise curves seamlessly, dropping a duplicate boundary point when `next[0][0] == first[-1][0]`.
+fn follow(first, next) {
+  if len(first) == 0 {
+    next
+  } else {
+    if len(next) == 0 {
+      first
+    } else {
+      let last_t = first[len(first) - 1][0]
+      if next[0][0] == last_t {
+        concat(first, next[1..len(next)])
+      } else {
+        concat(first, next)
+      }
+    }
+  }
+}
+
+// Shift every timestamp of a piecewise gesture curve forward by `offset` (capped to `1.0` if normalized).
+fn at(offset, points) = map(points, fn(p) => [p[0] + offset, p[1]])

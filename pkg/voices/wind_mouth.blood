@@ -1,0 +1,160 @@
+namespace voices
+
+@derive(Copy)
+priv struct WindBlade { x: f64 = 0.0, velocity: f64 = 0.0 }
+
+priv struct WindReed {
+    top: WindBlade = WindBlade {}
+    bottom: WindBlade = WindBlade {}
+    staple_flow: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct WindStep { h: f64 = 0.0, inv: f64 = 0.0 }
+
+// These coefficients depend on the player's supply and lip, but not on
+// modal pressure. The source phase correction precedes bore propagation;
+// actual flow/pressure must wait until the loaded modes have been read.
+priv struct WindMouth {
+    tuning: f64
+    delay: f64 = 0.0
+    top: WindStep = WindStep {}
+    bottom: WindStep = WindStep {}
+    closing: f64 = 0.0
+    upstream: f64 = 0.0
+    resistance: f64 = 0.0
+    inertance: f64 = 0.0
+}
+
+// Convection at 0.4 jet speed takes about a quarter-cycle at reference
+// breath. The path shortens as the player ascends into the high register.
+priv fn wind_jet(rate: f64, hz: f64, pressure: f64, lip: f64, loss: f64) -> WindMouth {
+    let distance = (0.011 * (300.0 / hz).sqrt()).clamp(0.003, 0.014)
+    let supply = pressure * (0.84 + 0.33 * pressure) / (pressure + 0.015)
+    let speed = 4.0 * hz * distance / 0.4 * supply.sqrt()
+    let path = distance * (1.05 - 0.10 * lip)
+    let delay = (rate * path / (0.4 * speed).max(1.0)).clamp(1.4, 816.0)
+    let phase = 0.25 * std.f64.TAU - std.f64.TAU * hz * delay / rate
+    WindMouth { delay, tuning: 1.0 - 0.85 * loss * phase.clamp(-0.6, 0.6).tan() }
+}
+
+priv fn wind_intercept(v: WindVoice, delay: f64) -> f64 {
+    let n = delay.to_u64()
+    if v.written < n { return 0.0 }
+    let i = (v.head + 1024 - n) & 1023
+    let a = v.line[i].to_f64()
+    let b = if v.written == n { 0.0f64 } else { v.line[(i + 1023) & 1023].to_f64() }
+    let d = a + (delay - n.to_f64()) * (b - a)
+    d / (1.0 + d * d).sqrt()
+}
+
+priv fn wind_jet_pressure(mut v: WindVoice, delay: f64, velocity: f64, supply: f64, lip: f64, turbulence: f64) -> f64 {
+    let width = 0.008 + (0.165 - 0.055 * lip) * supply
+    v.line[v.head] = (velocity / width + (0.27 + 0.45 * lip) + turbulence).to_f32()
+    // The two edges of the labium sample the displaced jet at different
+    // launch times. Their difference is a dipole source, not bore feedback.
+    let near = wind_intercept(v, 0.76 * delay)
+    let far = wind_intercept(v, 1.24 * delay)
+    v.head = (v.head + 1) & 1023
+    v.written += 1
+    0.155 * supply * (near - far)
+}
+
+priv fn wind_step(h: f64, damping: f64) -> WindStep {
+    WindStep { h, inv: 1.0 / (1.0 + h * (damping + h)) }
+}
+
+priv fn wind_lag(x: f64, damping: f64) -> f64 {
+    let real = 1.0 - x * x
+    let imag = damping * x
+    imag / (real * real + imag * imag)
+}
+
+priv fn wind_valve(p: WindProfile, rate: f64, hz: f64, pressure: f64, lip: f64, coupling: f64, turbulence: f64) -> WindMouth {
+    let frequency = (p.reed * (0.82 + 0.36 * lip)).min(0.3 * rate)
+    let damping = p.damping + 0.28 * (0.5 - lip)
+    let h = std.f64.PI * frequency / rate
+    let ratio = (std.f64.PI * hz / rate).tan() / h
+    let phase = wind_lag(ratio, damping)
+    let bottom = WindStep {}
+    let resistance = 0.0f64
+    let inertance = 0.0f64
+    if !p.cylinder {
+        bottom = wind_step(0.87 * h, 1.12 * damping)
+        resistance = 0.115
+        inertance = rate * 0.000004
+        phase = 0.5 * (phase + wind_lag(ratio / 0.87, damping * 1.12))
+    }
+    let gamma = (0.515 + 0.18 * pressure + 0.075 * (lip - 0.5)) * pressure / (pressure + 0.012)
+    let root = gamma.sqrt()
+    WindMouth { top: wind_step(h, damping), bottom, resistance, inertance,
+        tuning: 1.0 + 0.5 * coupling * phase * root * (0.96 - 0.21 * pressure),
+        closing: 0.12 + 0.88 * pressure,
+        upstream: gamma * (1.0 + turbulence) + resistance * (1.0 - gamma) * root }
+}
+
+// Implicit midpoint separates a blade's aperture into the free gap and
+// its compliance against the as-yet unknown pressure drop.
+priv fn wind_gap(s: WindStep, b: WindBlade) -> (f64, f64) {
+    let t = s.h * s.inv
+    (1.0 - b.x - t * (b.velocity - s.h * b.x), t * s.h)
+}
+
+priv fn wind_blade(mut b: WindBlade, s: WindStep, drop: f64) {
+    let v = (b.velocity + s.h * (drop - b.x)) * s.inv
+    b.x += 2.0 * s.h * v
+    b.velocity = 2.0 * v - b.velocity
+}
+
+priv fn wind_flow(mut r: WindReed, m: WindMouth, incident: f64, impedance: f64) -> f64 {
+    let (free, compliance) = wind_gap(m.top, r.top)
+    let paired = m.bottom.h != 0.0
+    if paired {
+        let (gap, slope) = wind_gap(m.bottom, r.bottom)
+        free = 0.5 * (free + gap)
+        compliance = 0.5 * (compliance + slope)
+    }
+    // The same-step mouth pressure includes the bore load and, for double
+    // reeds, the staple's R u + L du/dt. Flow can reverse through an open
+    // aperture. Solve for sqrt(abs(drop)) starting at the rigid-gap root.
+    let source = m.upstream + (m.inertance * r.staple_flow - incident) / m.closing
+    let z = impedance + m.resistance + m.inertance
+    let sign = if source < 0.0 { -1.0 } else { 1.0 }
+    let magnitude = source.abs()
+    let bound = magnitude.sqrt()
+    let slope = sign * compliance
+    let load = 0.5 * z * (free - slope * magnitude).clamp(0.0, 2.0)
+    let y = (magnitude + load * load).sqrt() - load
+    for _ in 0..3 {
+        let change = slope * y * y
+        let aperture = free - change
+        let gap = aperture.clamp(0.0, 2.0)
+        let residual = y * (y + z * gap) - magnitude
+        if residual.abs() <= 1e-11 * (1.0 + magnitude) { break }
+        let tangent = if aperture > 0.0 && aperture < 2.0 { gap - 2.0 * change } else { gap }
+        let derivative = (2.0 * y + z * tangent).max(bound)
+        y = (y - residual / derivative).clamp(0.0, bound)
+    }
+    let drop = sign * y * y
+    let flow = m.closing * sign * y * (free - compliance * drop).clamp(0.0, 2.0)
+    wind_blade(mut r.top, m.top, drop)
+    if paired {
+        wind_blade(mut r.bottom, m.bottom, drop)
+        // Inelastic contact projects only the common closing motion, so
+        // the blades retain their differential motion as they separate.
+        let overlap = 0.5 * (r.top.x + r.bottom.x) - 1.0
+        if overlap > 0.0 {
+            r.top.x -= overlap
+            r.bottom.x -= overlap
+            let speed = m.top.h * r.top.velocity + m.bottom.h * r.bottom.velocity
+            let impulse = speed.max(0.0) / (m.top.h * m.top.h + m.bottom.h * m.bottom.h)
+            r.top.velocity -= impulse * m.top.h
+            r.bottom.velocity -= impulse * m.bottom.h
+        }
+        r.staple_flow = flow
+    } else if r.top.x > 1.0 {
+        r.top.x = 1.0
+        r.top.velocity = r.top.velocity.min(0.0)
+    }
+    flow
+}

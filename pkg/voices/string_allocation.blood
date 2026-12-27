@@ -1,0 +1,260 @@
+namespace voices
+
+priv fn str_owner(v: StringVoice, seat: u64) -> u64 {
+    for i in 0..v.end {
+        if (v.lines[i].mask & (1u64 << seat)) != 0 && v.lines[i].note.stroke != .LeftPluck { return i }
+    }
+    32
+}
+
+priv fn str_slot(v: StringVoice, slot: u64) -> u64 {
+    for i in 0..v.end { if v.lines[i].mask != 0 && v.lines[i].note.slot == slot { return i } }
+    32
+}
+
+priv fn str_empty(v: StringVoice) -> u64 {
+    for i in 0..v.end { if v.lines[i].mask == 0 { return i } }
+    v.end
+}
+
+priv fn str_grant(mut v: StringVoice, i: u64, j: u64, pose: ResolvedPose) {
+    v.lines[i].poses[j] = pose
+    v.lines[i].mask = v.lines[i].mask | (1u64 << j)
+    v.lines[i].count += 1
+    v.waiting = true
+}
+
+priv fn str_drop(mut v: StringVoice, i: u64, j: u64) needs { dsp.Math } {
+    let bit = 1u64 << j
+    v.lines[i].mask ^= bit
+    v.lines[i].count -= 1
+    if (v.lines[i].started & bit) == 0 { return }
+    v.lines[i].started ^= bit
+    let promoted = str_off(mut v.seats[j], v.lines[i].poses[j].string, v.lines[i].note.stroke)
+    str_sync(mut v, j, 0)
+    if promoted {
+        let primary = v.seats[j].player.performer.note_string
+        for k in 0..v.end {
+            if (v.lines[k].started & bit) != 0 && !str_plucked(v.lines[k].note.stroke) && v.lines[k].poses[j].string == primary {
+                str_schedule(mut v.seats[j], v.lines[k].note, v.rate, v.players)
+                break
+            }
+        }
+    }
+}
+
+priv fn str_end(mut v: StringVoice, i: u64) needs { dsp.Math } {
+    for j in 0..v.players { if (v.lines[i].mask & (1u64 << j)) != 0 { str_drop(mut v, i, j) } }
+    if v.players > 1 && v.lines[i].note.stroke != .LeftPluck { v.regroup = true }
+}
+
+// A newcomer tries free chairs in order, then the last chair of the
+// largest desk. It cannot steal the only player of a held line.
+priv fn str_admit(mut v: StringVoice, i: u64) needs { dsp.Math } {
+    let n = v.lines[i].note
+    if v.players == 1 || n.stroke == .LeftPluck {
+        for j in 0..v.players {
+            if str_pose_for(v, n, j, 32, 5, 0) is .Some(pose) { str_grant(mut v, i, j, pose) }
+        }
+        return
+    }
+    let seat = 16u64
+    let owner = 32u64
+    let size = 1u64
+    let selected = ResolvedPose {}
+    for j in 0..v.players {
+        let donor = str_owner(v, j)
+        if donor == i || (donor != 32 && v.lines[donor].count == 1) { continue }
+        if donor != 32 && v.lines[donor].count < size { continue }
+        if str_pose_for(v, n, j, donor, 5, 0) is .Some(pose) {
+            seat = j
+            owner = donor
+            selected = pose
+            if donor == 32 { break }
+            size = v.lines[donor].count
+        }
+    }
+    if seat == 16 { return }
+    if owner != 32 { str_drop(mut v, owner, seat) }
+    str_grant(mut v, i, seat, selected)
+    v.regroup = true
+}
+
+priv fn str_rebalance(mut v: StringVoice) needs { dsp.Math } {
+    for pass in 0..16 {
+        let changed = false
+        for k in 0..v.players {
+            let j = v.players - 1 - k
+            let owner = str_owner(v, j)
+            let size = if owner == 32 { 32u64 } else { v.lines[owner].count }
+            let best = 32u64
+            let selected = ResolvedPose {}
+            for i in 0..v.end {
+                let count = v.lines[i].count
+                if i == owner || count == 0 || count + 1 >= size || v.lines[i].note.stroke == .LeftPluck { continue }
+                if best != 32 && (count > v.lines[best].count || (count == v.lines[best].count && v.lines[i].note.slot >= v.lines[best].note.slot)) { continue }
+                if str_pose_for(v, v.lines[i].note, j, owner, 5, 0) is .Some(pose) { best = i; selected = pose }
+            }
+            if best == 32 { continue }
+            if owner != 32 { str_drop(mut v, owner, j) }
+            str_grant(mut v, best, j, selected)
+            changed = true
+        }
+        if !changed { break }
+    }
+    v.regroup = false
+}
+
+// Simultaneous flexible notes may require the first finger to move down
+// a string. Do not change a decision once the bow has actually landed.
+priv fn str_pair(mut v: StringVoice, i: u64, from: u64) -> bool needs { dsp.Math } {
+    let n = v.lines[i].note
+    if v.players != 1 || !str_shares(n.stroke) || str_owner(v, 0) != 32 { return false }
+    for k in from..v.pending.len() {
+        let mate = v.pending[k]
+        if !mate.present || mate.linked || mate.slot == n.slot || str_slot(v, mate.slot) != 32 || !str_compatible(n, mate) { continue }
+        let tried = 0u64
+        for pass in 0..5 {
+            if str_pose_for(v, n, 0, 32, 5, tried) is .Some(pose) {
+                str_grant(mut v, i, 0, pose)
+                let second = str_empty(v)
+                if second < 32 {
+                    if str_pose_for(v, mate, 0, 32, 5, 0) is .Some(other) {
+                        v.end = std.num.max(v.end, second + 1)
+                        v.lines[second].note = mate
+                        str_grant(mut v, second, 0, other)
+                        v.pending[k].present = false
+                        return true
+                    }
+                }
+                v.lines[i].mask = 0
+                v.lines[i].count = 0
+                tried = tried | (1u64 << pose.string)
+            } else { break }
+        }
+    }
+    false
+}
+
+priv fn str_retune_seat(mut v: StringVoice, j: u64, n: StringNote, string: u64) needs { dsp.Math } {
+    let detune = v.detune * v.seats[j].sharp
+    if str_player_resolve(v.seats[j].player, string, n.pitch, n.tuning_goal, detune, n.partial, n.natural) is .Some(pose) {
+        str_player_retune_pose(mut v.seats[j].player, pose, n.tuning_left)
+    }
+}
+
+priv fn str_retune(mut v: StringVoice, i: u64) needs { dsp.Math } {
+    let n = v.lines[i].note
+    for j in 0..v.players {
+        let bit = 1u64 << j
+        if (v.lines[i].mask & bit) == 0 { continue }
+        let string = v.lines[i].poses[j].string
+        if (v.lines[i].started & bit) != 0 { str_retune_seat(mut v, j, n, string); continue }
+        let detune = v.detune * v.seats[j].sharp
+        if str_player_resolve(v.seats[j].player, string, n.pitch, n.tuning, detune, n.partial, n.natural) is .Some(pose) {
+            v.lines[i].poses[j] = pose
+        }
+    }
+}
+
+priv fn str_slide(mut v: StringVoice, i: u64, n: StringNote) needs { dsp.Math } {
+    let old = v.lines[i].note
+    let from = [0u64; 16]
+    for j in 0..v.players {
+        if (v.lines[i].mask & (1u64 << j)) == 0 { continue }
+        from[j] = v.lines[i].poses[j].string
+        if str_pose_for(v, n, j, i, from[j], 0) is .Some(pose) { v.lines[i].poses[j] = pose }
+        else { str_drop(mut v, i, j); if v.players > 1 { v.regroup = true } }
+    }
+    v.lines[i].note = n
+    if v.lines[i].mask == 0 { str_admit(mut v, i); return }
+    let restart = n.direction == 3 || !str_shares(n.stroke)
+    for j in 0..v.players {
+        if (v.lines[i].started & (1u64 << j)) == 0 { continue }
+        let pose = v.lines[i].poses[j]
+        v.seats[j].auto_bow = n.direction == 0
+        if n.direction == 3 {
+            let _ = str_off(mut v.seats[j], from[j], old.stroke)
+            str_player_set_next_bow(mut v.seats[j].player, true)
+        } else if n.direction != 0 { str_turn(mut v.seats[j], n.direction) }
+        else if n.span != 0 && n.span != old.span { str_player_rebow(mut v.seats[j].player) }
+        if from[j] != pose.string {
+            str_clear_vibrato(mut v.seats[j], from[j])
+            str_player_clear_touch(mut v.seats[j].player, from[j])
+        }
+        if restart && v.seats[j].player.performer.other_string == std.u64.MAX { str_begin(mut v, j, n, pose) }
+        else {
+            if v.seats[j].player.performer.note_string == from[j] {
+                str_schedule(mut v.seats[j], n, v.rate, v.players)
+                v.seats[j].bowing = true
+                str_intent(mut v.seats[j], pose.string, v.dynamic, v.color, v.contact, v.depth, v.vib_rate)
+            }
+            str_player_slide_pose(mut v.seats[j].player, from[j], pose, n.glide)
+        }
+        if n.tuning_left != 0 { str_retune_seat(mut v, j, n, pose.string) }
+        let ramp = (0.12 * v.rate).round().to_u64()
+        str_sync(mut v, j, ramp)
+    }
+}
+
+priv fn str_dispatch(mut v: StringVoice) needs { dsp.Math } {
+    for k in 0..v.pending.len() {
+        let n = v.pending[k]
+        if !n.present { continue }
+        let previous = str_slot(v, n.slot)
+        if n.linked && previous != 32 && v.lines[previous].note.id != n.predecessor { continue }
+        if previous != 32 {
+            if n.linked && !str_plucked(n.stroke) && !str_plucked(v.lines[previous].note.stroke) {
+                if v.lines[previous].started != v.lines[previous].mask { str_start(mut v, previous) }
+                str_slide(mut v, previous, n)
+                continue
+            }
+            str_end(mut v, previous)
+        }
+        let i = str_empty(v)
+        if i == 32 { continue }
+        v.end = std.num.max(v.end, i + 1)
+        v.lines[i].note = n
+        if !str_pair(mut v, i, k + 1) { str_admit(mut v, i) }
+    }
+    v.pending.clear()
+}
+
+priv fn str_flush(mut v: StringVoice) needs { dsp.Math } {
+    while v.turn < v.turns.len() && v.turns[v.turn].frame <= v.frame {
+        let event = v.turns[v.turn]
+        v.turn += 1
+        str_event(mut v, event)
+    }
+    for i in 0..v.end {
+        if v.lines[i].mask == 0 || v.lines[i].note.present { continue }
+        let carry = false
+        for n in v.pending {
+            if n.present && n.linked && n.slot == v.lines[i].note.slot && n.predecessor == v.lines[i].note.id { carry = true; break }
+        }
+        if !carry { str_end(mut v, i) }
+    }
+    if !v.pending.is_empty() { str_order(mut v.pending); str_dispatch(mut v) }
+    while v.end > 0 && v.lines[v.end - 1].mask == 0 { v.end -= 1 }
+    if v.regroup { str_rebalance(mut v) }
+    if v.waiting {
+        v.waiting = false
+        for i in 0..v.end { str_start(mut v, i) }
+    }
+    for i in 0..v.end {
+        if v.lines[i].mask == 0 { continue }
+        v.lines[i].note.present = false
+        for k in 0..v.lines[i].note.lanes.len() {
+            let lane = v.lines[i].note.lanes[k]
+            if lane.left == 0 { continue }
+            lane.left -= 1
+            lane.value = lane.goal - lane.step * lane.left.to_f32()
+            v.lines[i].note.lanes[k] = lane
+            v.dirty = v.dirty | v.lines[i].started
+        }
+    }
+    if v.dirty != 0 {
+        for j in 0..v.players { if (v.dirty & (1u64 << j)) != 0 { str_sync(mut v, j, std.u64.MAX) } }
+        v.dirty = 0
+    }
+}

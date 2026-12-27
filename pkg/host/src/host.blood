@@ -1,0 +1,202 @@
+namespace host
+
+@repr(C)
+pub struct Channel {
+    priv fd: i32 = -1
+    priv pid: i32 = -1
+    priv cookie: u64 = 0
+}
+
+@repr(C)
+pub struct Reply {
+    wire: u64 = 0, error: u64 = 0, text: u64 = 0, state: u64 = 0, frames: u64 = 0
+    latency: u64 = 0, tail: u64 = 0, lost: u64 = 0, restarts: u64 = 0, flags: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Transport {
+    frame: u64 = 0
+    beat: f64 = 0.0
+    bpm: f64 = 120.0
+    bar_start: f64 = 0.0
+    numerator: u64 = 4
+    denominator: u64 = 4
+    playing: u64 = 1
+}
+
+/// Sorted by offset within this block. Kinds: 1/2 on/off (velocity 0..1),
+/// 3 native parameter, 4 CC (0..127), 5 wheel (0..16383), 6 tuning (semitones),
+/// 7 volume, 8 pan, 9 vibrato, 10 expression, 11 brightness, 12 pressure.
+/// Tuning with id 1 immediately follows its note-on: VST3 stores that
+/// detune on the attack and interprets later tuning relative to it.
+@derive(Copy)
+@repr(C)
+pub struct Event {
+    kind: u64 = 0
+    offset: u64 = 0
+    key: u64 = 0
+    note: i64 = -1
+    channel: u64 = 0
+    id: u64 = 0
+    value: f64 = 0.0
+}
+
+pub shareable extern service Worker {
+    fn spawn(mut channel: Channel) -> i32 = "bmz_host_spawn"
+    fn terminate(channel: Channel) = "bmz_host_terminate"
+    fn call(channel: Channel, words: [u64], clock: Transport, path: [u8], key: [u8], state: [u8], events: [Event], mut pcm: [f32], side: [f32], mut reply: Reply) -> i32 = "bmz_host_request"
+    fn read(channel: Channel, mut bytes: [u8]) -> i32 = "bmz_host_read"
+}
+
+/// Identity of the actual Linux module selected at score preparation, not
+/// the path of an alias or of a directory containing several binaries.
+pub struct Image { path: str = "", blake3: str = "", size: u64 = 0 }
+
+/// One explicitly opened processor, never a global registry. Capture returns
+/// bytes to this session only; callers decide whether to write a preset.
+pub struct Session {
+    priv channel: Channel = Channel {}
+    info: str = ""
+    error: str = ""
+    state: Vec<u8> = []
+    latency: u64 = 0
+    tail: u64 = 0
+    lost: u64 = 0
+    restarts: u64 = 0
+    visible: bool = false
+    dirty: bool = false
+}
+
+priv fn disconnect(mut s: Session) needs { Worker } {
+    if s.channel.fd >= 0 { Worker.terminate(s.channel) }
+    s.channel = Channel {}
+    s.visible = false
+}
+
+priv fn fault(mut s: Session, code: i32) -> bool needs { Worker } {
+    disconnect(mut s)
+    s.error = if code == -2 { "Plugin worker timed out" }
+        else if code == -3 { "Invalid plugin worker message or size limit exceeded" }
+        else { "Plugin worker exited or crashed" }
+    false
+}
+
+priv fn request(mut s: Session, words: [u64], clock: Transport, path: str, key: str, state: [u8],
+    events: [Event], mut pcm: [f32], side: [f32]) -> bool needs { Worker } {
+    let r = Reply {}
+    let rc = Worker.call(s.channel, words, clock, path, key, state, events, mut pcm, side, mut r)
+    if rc != 0 { return fault(mut s, rc) }
+    s.error = ""
+    s.latency = r.latency
+    s.tail = r.tail
+    s.lost = r.lost
+    s.restarts = r.restarts
+    s.visible = (r.flags & 1) != 0
+    s.dirty = (r.flags & 2) != 0
+    if r.text != 0 {
+        let bytes = Vec.filled<u8>(r.text, 0)
+        let got = Worker.read(s.channel, mut bytes)
+        if got != 0 { return fault(mut s, got) }
+        let text = std.bytes.to_str(bytes) ?? ""
+        if text.is_empty() { return fault(mut s, -3) }
+        if r.error != 0 { s.error = move text; return false }
+        s.info = move text
+    }
+    if words[0] == 5 {
+        s.state = Vec.filled<u8>(r.state, 0)
+        let got = Worker.read(s.channel, mut s.state)
+        if got != 0 { s.state = []; return fault(mut s, got) }
+    }
+    true
+}
+
+priv fn command(mut s: Session, op: u64, key: str, value: f64, state: [u8], parent: u64) -> bool needs { Worker } {
+    let empty = Vec.new<f32>()
+    request(mut s, [op, 0u64, 0u64, parent, value.to_bits()], Transport {}, "", key, state, [], mut empty, [])
+}
+
+pub fn close(mut s: Session) needs { Worker } {
+    if s.channel.fd < 0 { return }
+    let message = move s.error
+    s.error = ""
+    let _ = command(mut s, 12, "", 0.0, [], 0)
+    if !message.is_empty() { s.error = move message }
+    disconnect(mut s)
+}
+
+// Pin does not load code. The worker sends exactly `size` bytes from its
+// sealed descriptor, then waits for approval. No filesystem reopen occurs
+// between this digest check and the loader mapping the same descriptor.
+priv fn verify(mut s: Session, image: Image) -> bool needs { Worker } {
+    let empty = Vec.new<f32>()
+    if !request(mut s, [13u64, 0u64, 0u64, image.size, 0u64], Transport {}, image.path, "", [], [], mut empty, []) {
+        return false
+    }
+    let hash = std.hash.Blake3.new()
+    let buffer = std.bytes.Bytes.zeroed(std.num.min(image.size, 65536u64)).into_vec()
+    let remaining = image.size
+    while remaining > 0 {
+        let n = std.num.min(remaining, buffer.len())
+        let rc = Worker.read(s.channel, mut buffer[..n])
+        if rc != 0 { return fault(mut s, rc) }
+        hash.update(buffer[..n])
+        remaining -= n
+    }
+    if std.enc.hex_32(hash.finish()) != image.blake3 {
+        s.error = "Plugin module changed since preparation; reload the score: ${image.path}"
+        return false
+    }
+    true
+}
+
+priv fn launch(mut s: Session, op: u64, path: str, format: str, class_id: str, state: [u8], rate: u64, offline: bool,
+               image: Image) -> bool needs { Worker } {
+    if s.channel.fd >= 0 { s.error = "Close the previous plugin session first"; return false }
+    s = Session {}
+    let flags = if offline { 1u64 } else { 0u64 }
+    if format == "Clap" || format == "clap" || format == "CLAP" { flags += 2 }
+    else if format == "Vst3" || format == "vst3" || format == "VST3" { flags += 4 }
+    else if !format.is_empty() { s.error = "Unsupported plugin format"; return false }
+    if op == 14 && (image.path.is_empty() || image.size == 0 || image.blake3.len() != 64 || format.is_empty()) {
+        s.error = "Missing prepared plugin module identity"
+        return false
+    }
+    if Worker.spawn(mut s.channel) != 0 {
+        s.error = "Cannot launch bmz-host beside the application"
+        return false
+    }
+    if op == 14 && !verify(mut s, image) { disconnect(mut s); return false }
+    let empty = Vec.new<f32>()
+    let ok = request(mut s, [op, rate, flags, 0u64, 0u64], Transport {}, path, class_id, state, [], mut empty, [])
+    if !ok || op == 1 { disconnect(mut s) }
+    ok
+}
+
+pub fn session() -> Session { Session {} }
+pub fn scan_as(mut s: Session, path: str, format: str) -> bool needs { Worker } {
+    launch(mut s, 1, path, format, "", [], 48000, true, Image {})
+}
+pub fn scan(mut s: Session, path: str) -> bool needs { Worker } { scan_as(mut s, path, "") }
+pub fn open_verified(mut s: Session, image: Image, format: str, class_id: str, rate: u64, offline: bool) -> bool needs { Worker } {
+    launch(mut s, 14, "", format, class_id, [], rate, offline, image)
+}
+pub fn open_as(mut s: Session, path: str, format: str, class_id: str, state: [u8], rate: u64, offline: bool) -> bool needs { Worker } {
+    launch(mut s, 2, path, format, class_id, state, rate, offline, Image {})
+}
+pub fn open(mut s: Session, path: str, class_id: str, state: [u8], rate: u64, offline: bool) -> bool needs { Worker } {
+    open_as(mut s, path, "", class_id, state, rate, offline)
+}
+pub fn set(mut s: Session, key: str, value: f64) -> bool needs { Worker } { command(mut s, 3, key, value, [], 0) }
+pub fn load(mut s: Session, state: [u8]) -> bool needs { Worker } { command(mut s, 4, "", 0.0, state, 0) }
+pub fn capture(mut s: Session) -> bool needs { Worker } { command(mut s, 5, "", 0.0, [], 0) }
+pub fn stop(mut s: Session) -> bool needs { Worker } { command(mut s, 7, "", 0.0, [], 0) }
+pub fn restart(mut s: Session) -> bool needs { Worker } { command(mut s, 8, "", 0.0, [], 0) }
+pub fn editor(mut s: Session, parent: u64) -> bool needs { Worker } { command(mut s, 9, "", 0.0, [], parent) }
+pub fn hide(mut s: Session) -> bool needs { Worker } { command(mut s, 10, "", 0.0, [], 0) }
+pub fn status(mut s: Session) -> bool needs { Worker } { command(mut s, 11, "", 0.0, [], 0) }
+
+/// In-place stereo main bus, optional stereo auxiliary bus, 1..4096 frames.
+pub fn process(mut s: Session, clock: Transport, events: [Event], mut pcm: [f32], sidechain: [f32]) -> bool needs { Worker } {
+    request(mut s, [6u64, 0u64, 0u64, 0u64, 0u64], clock, "", "", [], events, mut pcm, sidechain)
+}

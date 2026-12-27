@@ -1,0 +1,133 @@
+namespace muse
+
+priv fn curve_field(v: Value, key: str) -> Option<Value> {
+    if key == "points" { return .Some(list(v.items.clone())) }
+    .None
+}
+
+priv fn curve_unit(a: str, b: str, site: roll.Site) -> str fails {roll.Error} {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() || a == b { return a.clone() }
+    fail problem(site, "E0342", "Curve mixes incompatible units `$a` and `$b`")
+}
+
+priv fn curve_axis(c: Value) -> str {
+    if c.items.is_empty() { return "" }
+    dimension(c.items[0].items[0])
+}
+
+priv fn make_curve(points: [Value], shape: str, site: roll.Site) -> Value fails {roll.Error} {
+    if !(shape is "linear" | "smooth" | "step" | "smooth_step") {
+        fail problem(site, "E0327", "Unknown curve interpolation `$shape`")
+    }
+    let xd = ""
+    let yd = ""
+    let bare_time = false
+    let last = std.f64.NEG_INFINITY
+    for point in points {
+        if point.kind != "list" || point.items.len() != 2 {
+            fail problem(site, "E0327", "A curve point must be a pair [position, value]")
+        }
+        for v in point.items {
+            if (v.kind != "num" && v.kind != "pitch") || !v.n.is_finite() { fail problem(site, "E0327", "Curve points must be finite numbers") }
+        }
+        if point.items[0].n < last { fail problem(site, "E0354", "Curve positions must not decrease") }
+        last = point.items[0].n
+        xd = curve_unit(xd, dimension(point.items[0]), site)?
+        let y = dimension(point.items[1])
+        if y.is_empty() && point.items[1].n != 0.0 { bare_time = true }
+        yd = curve_unit(yd, y, site)?
+    }
+    if bare_time && (yd == "beats" || yd == "s") { fail problem(site, "E0342", "Supply a unit on every nonzero time value") }
+    let out = Vec.with_capacity<Value>(points.len())
+    for p in points {
+        let x = measured(p.items[0].n, xd)
+        let y = measured(p.items[1].n, yd)
+        x.site = p.items[0].site
+        y.site = p.items[1].site
+        out.push(list([move x, move y]))
+    }
+    Value { kind: "curve", dim: move yd, text: shape.clone(), items: move out, site }
+}
+
+/// Evaluate in the canonical units of each axis. Outside the breakpoints a
+/// curve is constant. Step interpolation holds the left endpoint through the
+/// boundary, matching the expression evaluator (not the automation scheduler).
+pub fn curve_sample(c: Value, x: f64) -> f64 {
+    let count = c.items.len()
+    if count == 0 { return 0.0 }
+    if x <= c.items[0].items[0].n { return c.items[0].items[1].n }
+    let lo = 1u64
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.items[mid].items[0].n < x { lo = mid + 1 } else { hi = mid }
+    }
+    let a: view Value = c.items[lo - 1]
+    if lo == count || c.text == "step" || c.text == "smooth_step" { return a.items[1].n }
+    let b: view Value = c.items[lo]
+    let d = b.items[0].n - a.items[0].n
+    if d.abs() < 1e-12 { return a.items[1].n }
+    let t = ((x - a.items[0].n) / d).clamp(0.0, 1.0)
+    if c.text == "smooth" { t = t * t * (3.0 - 2.0 * t) }
+    a.items[1].n + t * (b.items[1].n - a.items[1].n)
+}
+
+priv fn curve_integral(c: Value, a: f64, b: f64) -> f64 {
+    if a == b || c.items.is_empty() { return 0.0 }
+    let lo = a.min(b)
+    let hi = a.max(b)
+    let dx = (hi - lo) / 256.0
+    let sum = 0.5 * (curve_sample(c, lo) + curve_sample(c, hi))
+    for i in 1u64..256 { sum += curve_sample(c, lo + i.to_f64() * dx) }
+    if a < b { sum * dx } else { -sum * dx }
+}
+
+priv fn curve_method(mut env: Env, c: Value, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    if name == "map" {
+        let points = Vec.with_capacity<Value>(c.items.len())
+        for p in c.items {
+            let y = invoke(mut env, args[0].value, [p.items[1].clone(), p.items[0].clone()], site)?
+            points.push(list([p.items[0].clone(), move y]))
+        }
+        return make_curve(points, c.text, site)?
+    }
+    for arg in args { let _ = curve_unit(curve_axis(c), dimension(arg.value), site)? }
+    let result = if name == "integral" { curve_integral(c, args[0].value.n, args[1].value.n) }
+        else { curve_sample(c, args[0].value.n) }
+    if !result.is_finite() { fail problem(site, "E0335", "Curve evaluation overflowed") }
+    num(result)
+}
+
+// Merge the two already ordered axes once. Interpolating both curves on the
+// union avoids losing a change that only occurs in the right operand.
+priv fn curve_combine(mut env: Env, op: str, c: Value, other: Value, site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    let two = other.kind == "curve"
+    if !two && other.kind != "num" && other.kind != "pitch" { fail problem(site, "E0327", "Expected another curve or a number") }
+    let xd = curve_unit(curve_axis(c), if two { curve_axis(other) } else { "" }, site)?
+    let right_dim = dimension(other)
+    let basis = binary(mut env, op, measured(1.0, c.dim), measured(1.0, right_dim), site)?
+    let yd = dimension(basis)
+    let points = Vec.new<Value>()
+    let i = 0u64
+    let j = 0u64
+    let last = std.f64.NEG_INFINITY
+    while i < c.items.len() || (two && j < other.items.len()) {
+        let x = 0.0
+        if !two || j == other.items.len() || (i < c.items.len() && c.items[i].items[0].n <= other.items[j].items[0].n) {
+            x = c.items[i].items[0].n
+            i += 1
+        } else {
+            x = other.items[j].items[0].n
+            j += 1
+        }
+        if (x - last).abs() < 1e-9 { continue }
+        last = x
+        let a = curve_sample(c, x)
+        let b = if two { curve_sample(other, x) } else { other.n }
+        let y = if op == "+" { a + b } else { a * b }
+        if !y.is_finite() { fail problem(site, "E0335", "Curve arithmetic overflowed") }
+        points.push(list([measured(x, xd), measured(y, yd)]))
+    }
+    Value { kind: "curve", dim: move yd, text: c.text.clone(), items: move points, site }
+}

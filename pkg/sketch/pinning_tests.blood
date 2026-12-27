@@ -1,0 +1,50 @@
+namespace sketch
+
+test "ambiguous layered placement cannot be pinned, but the one winning occurrence can" {
+    let base = "piece p\nform verse:2 verse:2\npart keys in verse : Poly { score { | r:w | * 2 } }\n"
+    let duplicate = "part keys in verse : Poly = note(E4)\n"
+    let specific = "part keys in verse#2 : Poly = note(A4)\n"
+    let s = open(two_bars(), [Note { start: 0, end: 960000, midi: 61 }])
+    assert (try rewrite(s, "$base$duplicate", 0)).is_err()
+    let section = "$base$duplicate$specific"
+    assert rewrite(s, section, 0)?.starts_with(section)
+    let one = roll.Source { path: "a.mz", text: base.clone(), decls: syntax.declarations(base, 0)? }
+    let two = roll.Source { path: "b.mz", text: duplicate.clone(), decls: syntax.declarations(duplicate, 1)? }
+    assert (try pin(s.scope, [one, two], 0)).is_err()
+}
+
+test "hand-written ring policy survives the exact edit and an adjacent range cannot capture it" {
+    let head = "piece p\nform verse:2 verse:2\npart keys in verse : Poly = note(E4)\n"
+    let header = "override verse#2 / keys [bars 1..3, incoming /* stay */ = ring]"
+    let src = "$head$header { score { | g4:w | r:w | } }\n"
+    let s = open(two_bars(), [Note { start: 0, end: 3840000, midi: 62 }])
+    assert rewrite(s, src, 0)? == src.replace("g4:w", "d4:w")
+    assert (try rewrite(s, src.replace("1..3", "2..3"), 0)).is_err()
+    s.boundary = "clip"
+    assert rewrite(s, src, 0)? == src.replace("= ring", "= clip").replace("g4:w", "d4:w")
+}
+
+test "resuming a serialized edit recomputes protected sustains and unsupported source notes" {
+    let scope = Scope { part: "keys", occurrence: "verse#2", start: 3840000, end: 7680000, first: 2, bars: [3840000, 7680000] }
+    let s = open(scope, [Note { start: 3840000, end: 4800000, midi: 61, velocity: 0.64 }])
+    let saved = std.json.decode<Passage>(std.json.encode(passage(s)))?
+    let held = [roll.Note { dur: 3840000, tie: true }, roll.Note { at: 3840000 }]
+    let pad = resume(scope, held, saved)
+    assert pad.dirty && pad.incoming.len() == 1 && (try render_bars(pad, 0)).is_err()
+    pad.boundary = "clip"
+    assert render_bars(pad, 0)?[0] == "c#4:q@vel(64%) r:h."
+    let opaque = [roll.Note { at: 3840000, has_take: true }]
+    assert (try render_bars(resume(scope, opaque, saved), 0)).is_err()
+    let outgoing = [roll.Note { at: 3840000, tie: true }]
+    assert (try render_bars(resume(scope, outgoing, saved), 0)).is_err()
+}
+
+test "overlapping attacks do not hide a tie or an extended gate on the edit boundary" {
+    let scope = Scope { part: "keys", occurrence: "verse#2", start: 3840000, end: 7680000, first: 2, bars: [3840000, 7680000] }
+    let tied = from_score(scope, [
+        roll.Note { dur: 3840000, tie: true }, roll.Note { at: 960000, pitch: 64 }, roll.Note { at: 3840000 }
+    ])
+    assert tied.incoming.len() == 1 && tied.notes.is_empty() && (try render_bars(tied, 0)).is_err()
+    let gate = from_score(scope, [roll.Note { at: 2880000, gate: 1.5 }])
+    assert gate.incoming[0].end == 4320000 && (try render_bars(gate, 0)).is_err()
+}

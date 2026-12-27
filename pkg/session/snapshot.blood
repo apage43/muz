@@ -1,0 +1,82 @@
+namespace session
+
+// A worker recompiles the immutable source closure, not whatever happens to
+// be on disk when it gets scheduled. Only the authenticated private worker
+// entrypoint consumes these messages; they are never read from a project.
+@derive(std.Json)
+priv struct SnapshotJob {
+    engine: str
+    request: Request
+    root: str
+    revision: str
+    entry: u64
+    isolated: bool
+    files: Vec<roll.Source>
+    members: Option<Vec<str>>
+    siblings: Vec<book.Sibling>
+    generation: u64
+    rig: str
+    task: str
+    extra: str
+}
+
+pub fn snapshot_job(s: Desk, move req: Request) -> str {
+    snapshot_message(s, req, "", "")
+}
+
+priv fn snapshot_audio(s: Desk, tag: str, extra: str) -> str {
+    snapshot_message(s, Request { job: .Render, path: s.project.clone(), trust: s.trust }, tag, extra)
+}
+
+priv fn snapshot_message(s: Desk, req: Request, tag: str, extra: str) -> str {
+    let .Some(p) = s.saved else { return "" }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("engine", sound.BUILD)
+    out.field("request", req)
+    out.field_str("root", p.root)
+    out.field_str("revision", p.revision)
+    out.field_u64("entry", p.music.entry)
+    out.field_bool("isolated", p.music.isolated)
+    out.field("files", p.music.env.sources)
+    out.field("members", p.members)
+    out.field("siblings", p.siblings)
+    out.field_u64("generation", p.generation)
+    out.field_str("rig", p.rig.digest)
+    out.field_str("task", tag)
+    out.field_str("extra", extra)
+    out.end_object()
+    out.finish()
+}
+
+pub fn run_snapshot(payload: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os,
+            relay.Os, waves.Codec, patch.Jit, host.Worker, singer.Worker } fails { Error } {
+    let job = try { std.json.decode<SnapshotJob>(payload)? } catch { _ => fail conflict("Incomplete or oversized offline snapshot") }
+    if job.engine != sound.BUILD || job.entry >= job.files.len() { fail conflict("Worker is not compatible with this Desk snapshot") }
+    let req = move job.request
+    if !(req.job is .Check | .Vocals | .Render | .Stems) || !req.change.is_empty() || !req.save_baseline.is_empty() || !req.resources.is_empty() {
+        fail conflict("Unsupported operation in an offline snapshot")
+    }
+    let snap = book.Snapshot { root: move job.root, files: move job.files, entry: job.entry, isolated: job.isolated,
+        members: move job.members, siblings: move job.siblings }
+    if snap.isolated {
+        snap.assumed_parts = snap.files[snap.entry].assumed_parts.clone()
+        snap.assumed_tracks = snap.files[snap.entry].assumed_tracks.clone()
+        snap.assumed_buses = snap.files[snap.entry].assumed_buses.clone()
+    }
+    let p = structural(move snap, job.generation, .None)?
+    if p.revision != job.revision { fail conflict("Snapshot inputs changed · reopen before running this job") }
+    if !job.task.is_empty() {
+        if !(req.job is .Render) { fail conflict("Invalid audio worker request") }
+        cached_singing(mut p)
+        prepare_audio(mut p, sound.Options { trust: req.trust })?
+        authorize_review(mut p, req.trust)
+        if p.rig.digest != job.rig { fail conflict("Sound inputs changed · reopen before rendering this score") }
+        if job.task == "bounce" { return take_worker(move p, job.extra)? }
+        if job.task == "compare" { return comparison_worker(move p, job.extra)? }
+        fail conflict("Unknown audio worker role")
+    }
+    if req.job is .Vocals { return vocals(mut p, req)? }
+    inspect(mut p, req, job.revision)?
+}

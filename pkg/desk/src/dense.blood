@@ -1,0 +1,220 @@
+namespace desk
+
+@derive(Copy)
+priv enum Nav {
+    Pick { track: u64, event: u64, top: u64 }
+    Next { delta: i64 }
+    Lane { delta: i64, page: u64 }
+    Edge { last: bool }
+    Zoom { inward: bool }
+    Pan { forward: bool }
+    Jump { section: u64 }
+    Quit
+}
+
+priv fn offset(index: u64, delta: i64, count: u64) -> u64 {
+    std.num.clamp(index.to_i64() + delta, 0, count.to_i64() - 1).to_u64()
+}
+
+priv fn navigate(mut c: Camera, move msg: Nav, move cmds: ui.Cmds<Nav>) -> ui.Cmds<Nav> {
+    match msg {
+        .Pick { track, event, top } => { c.track = track; c.event = event; c.top = top }
+        .Next(delta) => {
+            c.event = offset(c.event, delta, STEPS)
+            reveal(mut c, DURATION, dense_mark(c.track, c.event))
+        }
+        .Lane { delta, page } => {
+            c.track = offset(c.track, delta, LANES)
+            c.top = first_row(c, LANES, page)
+        }
+        .Edge(last) => {
+            c.event = if last { STEPS - 1 } else { 0 }
+            c.left = if last { DURATION - c.span } else { 0 }
+        }
+        .Zoom(inward) => {
+            if inward || c.span < 128 * TICK { zoom(mut c, DURATION, 8 * TICK, inward) }
+        }
+        .Pan(forward) => pan(mut c, DURATION, forward)
+        .Jump(section) => {
+            c.left = section * DURATION / 8
+            c.event = c.left / TICK
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+priv fn dense_name(track: u64) -> str {
+    let name = match track % 6 { 0 => "Reed", 1 => "Flute", 2 => "Viola", 3 => "Cello", 4 => "Keys", _ => "Shaker" }
+    "$name  ${track / 6 + 1}"
+}
+
+priv fn note_y(mark: Mark, height: f32) -> f32 {
+    height * 0.5 - ((mark.key + 6) % 12 - 6).to_f32() * (height - 16.0) / 13.0
+}
+
+priv fn draw_mark(mut g: ui.canvas.Ctx, c: Camera, width: f32, height: f32, mark: Mark, color: u32, chosen: bool) {
+    let x = frame_x(c, width, mark.start)
+    let end = frame_x(c, width, mark.end)
+    let y = note_y(mark, height)
+    if chosen {
+        line(mut g, x, y, end, y, 10.0, LIME)
+        if end - x > 3.0 { line(mut g, x + 1.0, y, end - 1.0, y, 7.0, BASE) }
+        line(mut g, x, y, end, y, 3.0, LIME)
+    } else {
+        line(mut g, x, y, end, y, 5.0, color)
+    }
+}
+
+priv fn grid(mut g: ui.canvas.Ctx, width: f32, height: f32, divisions: u64) {
+    for i in 0..divisions {
+        let x = i.to_f32() * width / divisions.to_f32()
+        line(mut g, x, 0.0, x, height, 1.0, if i % 4 == 0 { 0x52605e } else { EDGE })
+    }
+    line(mut g, 0.0, height - 0.5, width, height - 0.5, 1.0, EDGE)
+}
+
+// Use the same endpoints as the painter, including a clipped first and
+// final event. A gap is deliberately not a hit, and the right edge is open.
+priv fn hit(c: Camera, width: f32, height: f32, mark: Mark, x: f32, y: f32) -> bool {
+    let center = note_y(mark, height)
+    x >= frame_x(c, width, mark.start) && x < frame_x(c, width, mark.end) && y >= center - 5.0 && y < center + 5.0
+}
+
+priv fn lane_width(width: f32) -> f32 { width - LABEL - (if width >= 1120.0 { 282.0 } else { 0.0 }) }
+
+priv fn dense_row(mut v: ui.View<Nav>, c: Camera, track: u64, first: u64, page: u64, width: f32) {
+    let selected = c.track == track
+    let base = if selected { 0x303d35 } else if track % 2 == 0 { PLANE } else { 0x1d2526 }
+    let color = family(track)
+    v.row_ix(track, ui.Box { h: .Fixed(LANE), align: .Center, style: surface(mut v, base) }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(14.0, 0.0), gap: 13.0, align: .Center }) { mut v =>
+            v.on_click(.Pick { track, event: c.event, top: first })
+            label(mut v, "index", two(track + 1), 12.0, if selected { LIME } else { DIM }, ui.FACE_MONO)
+            v.rect("family", ui.Box { w: .Fixed(3.0), h: .Fixed(17.0), style: surface(mut v, color) })
+            label(mut v, "name", dense_name(track), 14.0, if selected { LIME } else { INK }, ui.FACE_MEDIUM)
+        }
+        let start = c.left / TICK
+        let stop = (c.left + c.span + TICK - 1) / TICK
+        // Each lane is a separate canvas: at most 129 notes, two extra
+        // selection strokes, 32 grid lines and one divider, below 256.
+        v.canvas_static("events", ui.Size { w: width, h: LANE }) { mut g =>
+            grid(mut g, width, LANE, c.span / TICK / 4)
+            for j in start..stop {
+                let mark = dense_mark(track, j)
+                if visible(c, mark) { draw_mark(mut g, c, width, LANE, mark, color, selected && c.event == j) }
+            }
+        }
+        v.on_input() { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => {
+                    let picked = for j in start..stop {
+                        if hit(c, e.rect.w, e.rect.h, dense_mark(track, j), e.x, e.y) { break j }
+                    } else { STEPS }
+                    if picked == STEPS { .Pass } else { .Send(.Pick { track, event: picked, top: first }) }
+                }
+                .Wheel { dy, .. } if dy != 0.0 => .Send(.Lane { delta: if dy > 0.0 { 1 } else { -1 }, page })
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn dense_keys(mut v: ui.View<Nav>, page: u64) {
+    let m = ui.Mods {}
+    v.key(.Left, m, .Next(-1))
+    v.key(.Right, m, .Next(1))
+    v.key(.Up, m, .Lane { delta: -1, page })
+    v.key(.Down, m, .Lane { delta: 1, page })
+    v.key(.PageUp, m, .Lane { delta: -page.to_i64(), page })
+    v.key(.PageDown, m, .Lane { delta: page.to_i64(), page })
+    v.key(.Home, m, .Edge(false))
+    v.key(.End, m, .Edge(true))
+    v.key(.Char('='), m, .Zoom(true))
+    v.key(.Char('+'), ui.Mods { shift: true }, .Zoom(true))
+    v.key(.Char('-'), m, .Zoom(false))
+    v.key(.Char('['), m, .Pan(false))
+    v.key(.Char(']'), m, .Pan(true))
+    v.key(.Escape, m, .Quit)
+}
+
+priv fn dense_draw(c: Camera, mut v: ui.View<Nav>) {
+    let width = v.width()
+    let height = v.height()
+    let page = rows(height)
+    let first = first_row(c, LANES, page)
+    let w = lane_width(width)
+    let mark = dense_mark(c.track, c.event)
+    v.col("desk", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        dense_keys(mut v, page)
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 14.0, pad: ui.Insets.xy(18.0, 0.0), align: .Center }) { mut v =>
+            brand(mut v)
+            label(mut v, "project", "Density study  /  48 tracks", 14.0, DIM, ui.FACE_MEDIUM)
+            v.space()
+            label(mut v, "mode", "ARRANGE", 12.0, LIME, ui.FACE_SEMIBOLD)
+            v.space()
+            label(mut v, "output", "Visual check   ·   No audio", 13.0, MINT, ui.FACE_MEDIUM)
+        }
+        v.row("controls", ui.Box { h: .Fixed(50.0), gap: 8.0, pad: ui.Insets.xy(18.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+            label(mut v, "position", "${two(c.event / 16 + 1)} : ${two(c.event % 16 / 4 + 1)}", 20.0, INK, ui.FACE_MONO)
+            if width >= 1040.0 { label(mut v, "density", "98,304 events   /   128 bars", 13.0, DIM, ui.FACE_REGULAR) }
+            v.space()
+            button(mut v, "home", "First", false, .Edge(false))
+            button(mut v, "back", "[  Pan", false, .Pan(false))
+            button(mut v, "forward", "Pan  ]", false, .Pan(true))
+            button(mut v, "end", "Last", false, .Edge(true))
+            button(mut v, "out", "−", false, .Zoom(false))
+            button(mut v, "in", "+", false, .Zoom(true))
+            button(mut v, "prev", "Up", false, .Lane { delta: -1, page })
+            button(mut v, "next", "Down", false, .Lane { delta: 1, page })
+        }
+        v.row("map", ui.Box { h: .Fixed(44.0), pad: ui.Insets.xy(12.0, 6.0), gap: 3.0 }) { mut v =>
+            for i in 0..8u64 {
+                let chosen = c.left / (DURATION / 8) == i
+                let st = v.style(ui.Style { bg: .Some(rgb(if chosen { LIME } else { RAISED })), radius: 3.0, hover_bg: .Some(rgb(if chosen { 0xe4ffa8 } else { EDGE })) })
+                v.row_ix(i, ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                    v.on_click(.Jump(i))
+                    label(mut v, "bar", "${two(i * 16 + 1)} – ${(i + 1) * 16}", 12.5, if chosen { BASE } else { INK }, ui.FACE_MEDIUM)
+                }
+            }
+        }
+        v.row("ruler", ui.Box { h: .Fixed(24.0), align: .Center, style: surface(mut v, RAISED) }) { mut v =>
+            v.row("channels", ui.Box { w: .Fixed(LABEL), pad: ui.Insets.xy(14.0, 0.0) }) { mut v => caption(mut v, "tracks", "TRACKS   ${two(first + 1)} – ${two(std.num.min(first + page, LANES))}") }
+            v.row("time", ui.Box { w: .Fixed(w) }) { mut v =>
+                for i in 0..4u64 {
+                    let tick = (c.left + i * c.span / 4) / TICK
+                    v.row_ix(i, ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        label(mut v, "bar", "${two(tick / 16 + 1)}.${tick % 16 / 4 + 1}.${tick % 4 + 1}", 11.0, DIM, ui.FACE_MONO)
+                    }
+                }
+            }
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("lanes", ui.Box { w: .Fixed(LABEL + w), h: .Fill }) { mut v =>
+                for track in first..std.num.min(LANES, first + page) { dense_row(mut v, c, track, first, page, w) }
+            }
+            if width >= 1120.0 {
+                v.col("inspect", ui.Box { h: .Fill, style: surface(mut v, PLANE), pad: ui.Insets.all(21.0), gap: 16.0 }) { mut v =>
+                    caption(mut v, "cap", "SELECTION    /    ${two(c.track + 1)} OF 48")
+                    label(mut v, "name", dense_name(c.track), 23.0, LIME, ui.FACE_SEMIBOLD)
+                    label(mut v, "event", "Event ${c.event + 1}   ·   MIDI ${mark.key}", 14.0, INK, ui.FACE_MONO)
+                    caption(mut v, "interval", "FRAMES   /   48 kHz")
+                    label(mut v, "range", "${mark.start} – ${mark.end}", 13.0, INK, ui.FACE_MONO)
+                    caption(mut v, "viewport", "VISIBLE RANGE")
+                    label(mut v, "span", "${c.span / TICK} steps  ·  ${page} lanes", 14.0, DIM, ui.FACE_REGULAR)
+                    if !visible(c, mark) { label(mut v, "offscreen", "Selection outside view", 13.0, AMBER, ui.FACE_MEDIUM) }
+                    v.space()
+                    caption(mut v, "keys", "KEYBOARD")
+                    label(mut v, "key1", "Arrows   /   Move selection", 13.0, INK, ui.FACE_REGULAR)
+                    label(mut v, "key2", "Page Up, Down   /   Tracks", 13.0, INK, ui.FACE_REGULAR)
+                    label(mut v, "key3", "Home, End   /   First, last", 13.0, INK, ui.FACE_REGULAR)
+                }
+            }
+        }
+        v.row("foot", ui.Box { h: .Fixed(FOOT), style: surface(mut v, RAISED), pad: ui.Insets.xy(16.0, 0.0), align: .Center, gap: 12.0 }) { mut v =>
+            label(mut v, "sel", "${dense_name(c.track)}   /   Event ${c.event + 1} of $STEPS   /   MIDI ${mark.key}", 13.0, LIME, ui.FACE_MEDIUM)
+            v.space()
+            label(mut v, "hint", "Arrows  Select     [ ]  Pan     − +  Zoom     Esc  Close", 12.5, DIM, ui.FACE_REGULAR)
+        }
+    }
+}

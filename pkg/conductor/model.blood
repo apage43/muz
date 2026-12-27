@@ -1,0 +1,179 @@
+namespace conductor
+
+/// The caller evaluates only these expressions, in the originating module.
+pub struct Request { site: roll.Site, kind: str }
+
+@derive(Copy)
+pub struct Point { at: u64, bpm: f64 }
+
+/// Curve positions are ticks relative to the declaration's target. A harmony
+/// expression supplies a list even when it produced a single symbol.
+pub struct Binding {
+    site: roll.Site
+    unit: str = ""
+    value: f64 = 0.0
+    points: Vec<Point> = []
+    interp: str = "linear"
+    symbols: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Key { root: i64 = -1, mode: str = "", site: roll.Site = roll.Site {} }
+
+@derive(std.Json)
+pub struct Section {
+    name: str = ""
+    id: str = ""
+    occurrence: u64 = 1
+    start: u64 = 0
+    end: u64 = 0
+    start_bar: u64 = 1
+    bars: u64 = 0
+    first: u64 = 0
+    bpm: f64 = 120.0
+    key: Key = Key {}
+    site: roll.Site = roll.Site {}
+}
+
+/// Global numbers count from 1 (pickup 0); part bars count from their section.
+@derive(Copy, std.Json)
+pub struct Bar {
+    start: u64 = 0
+    end: u64 = 0
+    number: u64 = 1
+    section: u64 = 0
+    num: u64 = 4
+    den: u64 = 4
+    site: roll.Site = roll.Site {}
+}
+
+/// Root and bass are pitch classes. A negative root marks an explicit NC, not
+/// a missing change: it masks even a section chord underneath a local scope.
+@derive(std.Json)
+pub struct Chord {
+    start: u64 = 0
+    end: u64 = 0
+    section: u64 = 0
+    symbol: str = "NC"
+    root: i64 = -1
+    bass: i64 = -1
+    intervals: Vec<i64> = []
+    site: roll.Site = roll.Site {}
+}
+
+// A section may clip a portion of a longer tempo curve. Evaluate its
+// interior directly against the original breakpoints, not rounded slices.
+@derive(Copy, std.Json)
+pub struct TempoLine { start: u64, width: u64, bpm: f64, delta: f64 }
+
+@derive(Copy, std.Json)
+pub struct Tempo {
+    start: u64 = 0
+    end: u64 = 0
+    seconds: f64 = 0.0
+    end_seconds: f64 = 0.0
+    bpm: f64 = 120.0
+    last: f64 = 120.0
+    // A step exactly at the right edge changes the following tempo without
+    // retroactively turning this constant interval into a ramp.
+    step_at_end: Option<f64> = .None
+    line: Option<TempoLine> = .None
+    site: roll.Site = roll.Site {}
+}
+
+@derive(std.Json)
+pub struct Scope {
+    part: str = ""
+    section: u64 = 0
+    bars: Vec<Bar> = []
+    harmony: Vec<Chord> = []
+    site: roll.Site = roll.Site {}
+}
+
+@derive(std.Json)
+pub struct Clock {
+    sections: Vec<Section> = []
+    bars: Vec<Bar> = []
+    end: u64 = 0
+    pickup: u64 = 0
+    num: u64 = 4
+    den: u64 = 4
+    tail: f64 = 4.5
+    tail_explicit: bool = false
+    tail_end: u64 = 0
+    key: Key = Key {}
+    harmony: Vec<Chord> = []
+    tempo: Vec<Tempo> = []
+    locals: Vec<Scope> = []
+    tail_site: roll.Site = roll.Site {}
+    pickup_site: roll.Site = roll.Site {}
+}
+
+priv fn issue(site: roll.Site, code: str, message: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message: message.clone() }
+}
+
+pub fn meter_length(num: u64, den: u64) -> u64 { num * (roll.PPQ * 4) / den }
+
+pub fn known_meter(clock: Clock, length: u64) -> bool {
+    if length == meter_length(clock.num, clock.den) { return true }
+    for b in clock.bars {
+        if length == meter_length(b.num, b.den) { return true }
+    }
+    for scope in clock.locals {
+        if !scope.bars.is_empty() && length == meter_length(scope.bars[0].num, scope.bars[0].den) { return true }
+    }
+    false
+}
+
+priv fn containing(bars: [Bar], at: u64) -> Bar {
+    let lo: u64 = 0
+    let hi = bars.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if bars[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    bars[lo]
+}
+
+pub fn bar(clock: Clock, part: str, at: u64) -> Bar {
+    if clock.bars.is_empty() {
+        let length = meter_length(clock.num, clock.den)
+        let start = at - at % length
+        return Bar { start, end: start + length, number: at / length + 1, num: clock.num, den: clock.den }
+    }
+    let global = containing(clock.bars, at)
+    if !part.is_empty() {
+        for scope in clock.locals {
+            if scope.section == global.section && scope.part == part && !scope.bars.is_empty() {
+                return containing(scope.bars, at)
+            }
+        }
+    }
+    global
+}
+
+priv fn change(chords: [Chord], at: u64) -> Option<view Chord> {
+    let lo: u64 = 0
+    let hi = chords.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if chords[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < chords.len() && chords[lo].start <= at { return .Some(chords[lo]) }
+    .None
+}
+
+/// Includes explicit no-chord entries, so consumers can show their source.
+pub fn chord_at(clock: Clock, part: str, at: u64) -> Option<view Chord> {
+    if at >= clock.end { return .None }
+    if !part.is_empty() && !clock.locals.is_empty() {
+        let section = bar(clock, "", at).section
+        for scope in clock.locals {
+            if scope.section == section && scope.part == part {
+                if change(scope.harmony, at) is .Some(chord) { return .Some(chord) }
+            }
+        }
+    }
+    change(clock.harmony, at)
+}

@@ -1,0 +1,437 @@
+namespace conductor
+
+// Keep the modal front end authoritative. Read only conductor declarations
+// and part bodies with local scopes, never normalize or retokenize expressions.
+priv struct Reader {
+    text: view str
+    decl: roll.Site
+    tokens: Vec<roll.Site> = []
+    pos: u64 = 0
+}
+
+priv fn reader(text: str, decl: roll.Site) -> Reader {
+    let p = Reader { text, decl }
+    for token in syntax.lex(text[decl.start..decl.end]) {
+        match token.kind {
+            "Whitespace" | "Newline" | "LineComment" | "BlockComment" => continue,
+            _ => {},
+        }
+        p.tokens.push(roll.Site { file: decl.file, start: decl.start + token.start, end: decl.start + token.end })
+    }
+    p
+}
+
+priv fn Reader.here(p: Reader) -> roll.Site {
+    if p.pos < p.tokens.len() { p.tokens[p.pos] } else { roll.Site { file: p.decl.file, start: p.decl.end, end: p.decl.end } }
+}
+
+priv fn Reader.peek(p: Reader) -> view str {
+    let site = p.here()
+    p.text[site.start..site.end]
+}
+
+priv fn Reader.take(mut p: Reader, word: str) -> bool {
+    if p.peek() != word { return false }
+    p.pos += 1
+    true
+}
+
+priv fn Reader.require(mut p: Reader, word: str) fails { roll.Error } {
+    if !p.take(word) { fail issue(p.here(), "E0101", "expected `$word` in conductor declaration") }
+}
+
+priv fn Reader.next(mut p: Reader) -> roll.Site fails { roll.Error } {
+    let site = p.here()
+    if p.pos == p.tokens.len() { fail issue(site, "E0101", "incomplete conductor declaration") }
+    p.pos += 1
+    site
+}
+
+priv fn Reader.range(p: Reader, start: roll.Site) -> roll.Site {
+    roll.Site { file: start.file, start: start.start, end: p.tokens[p.pos - 1].end }
+}
+
+priv fn Reader.count(mut p: Reader) -> u64 fails { roll.Error } {
+    let site = p.next()?
+    let raw = p.text[site.start..site.end]
+    let n = count_number(raw) ?? fail issue(site, "E0138", "expected a whole count, found `$raw`")
+    if n == 0 || n > 4294967295 { fail issue(site, "E0138", "count `$raw` is out of range") }
+    n
+}
+
+priv fn count_number(raw: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if !raw.contains("_") { return std.num.parse_u64(raw)? }
+    std.num.parse_u64(raw.replace("_", ""))?
+}
+
+priv fn decimal(raw: str) -> f64 fails { std.Malformed } {
+    if !raw.contains("_") { return std.num.parse_f64(raw)? }
+    std.num.parse_f64(raw.replace("_", ""))?
+}
+
+priv fn Reader.target(mut p: Reader) -> str fails { roll.Error } {
+    let site = p.next()?
+    let name = p.text[site.start..site.end]
+    if p.take("#") { return "$name#${p.count()?}" }
+    name.clone()
+}
+
+priv fn Reader.expression(mut p: Reader, stop: str, other: str) -> roll.Site fails { roll.Error } {
+    let start = p.here()
+    let before = p.pos
+    let depth: u64 = 0
+    while p.pos < p.tokens.len() {
+        let word = p.peek()
+        if depth == 0 && (word == stop || word == other) { break }
+        match word {
+            "(" | "[" | "{" | "#{" => { depth += 1 },
+            ")" | "]" | "}" => {
+                if depth == 0 { fail issue(p.here(), "E0101", "unexpected closing delimiter in clock expression") }
+                depth -= 1
+            },
+            _ => {},
+        }
+        p.pos += 1
+    }
+    if p.pos == before || depth != 0 { fail issue(start, "E0101", "expected complete clock expression") }
+    p.range(start)
+}
+
+priv fn literal(text: str, site: roll.Site) -> Option<Binding> {
+    let raw = text[site.start..site.end]
+    if raw.is_empty() || raw.byte(0) < '0' || raw.byte(0) > '9' { return .None }
+    let units: [str; 6] = ["beats", "ticks", "bpm", "ms", "s", ""]
+    for unit in units {
+        if !raw.ends_with(unit) { continue }
+        let n = decimal(raw[..raw.len() - unit.len()]) ?? return .None
+        return .Some(Binding { site, unit: unit.clone(), value: n })
+    }
+    .None
+}
+
+priv fn value(mut input: Input, bindings: [Binding], text: str, site: roll.Site, kind: str) -> Option<Binding> fails { roll.Error } {
+    if kind != "harmony" {
+        let result = literal(text, site)
+        if result.is_some() { return result }
+    }
+    if input.collecting {
+        input.requests.push(Request { site, kind: kind.clone() })
+        return .None
+    }
+    for binding in bindings {
+        if binding.site == site { return .Some(binding.clone()) }
+    }
+    fail issue(site, "E0381", "missing evaluated $kind expression")
+}
+
+priv fn length(value: Binding, kind: str) -> u64 fails { roll.Error } {
+    let ticks = match value.unit {
+        "ticks" => value.value,
+        "" | "beats" => value.value * roll.PPQ.to_f64(),
+        _ => fail issue(value.site, "E0381", "$kind needs a length in beats"),
+    }
+    if !ticks.is_finite() || ticks < 0.0 || (kind == "pickup" && ticks.round() == 0.0) {
+        fail issue(value.site, if kind == "pickup" { "E0386" } else { "E0385" }, "invalid $kind length")
+    }
+    ticks.round().to_u64()
+}
+
+priv fn unique(mut input: Input, label: str, site: roll.Site) fails { roll.Error } {
+    if input.seen.lookup(label) is .Some(previous) {
+        fail roll.Error { code: "E0384", site, related: [previous], message: "duplicate $label declaration" }
+    }
+    input.seen.insert(label.clone(), site)
+}
+
+priv fn form(mut p: Reader, mut input: Input) fails { roll.Error } {
+    let counts = Map.new<str, u64>()
+    while p.pos < p.tokens.len() {
+        let start = p.next()?
+        let name = p.text[start.start..start.end].clone()
+        p.require(":")?
+        let bars = p.count()?
+        let occurrence = (counts.get(name) ?? 0u64) + 1
+        counts.insert(name.clone(), occurrence)
+        let id = "$name#$occurrence"
+        input.sections.push(Section { name, id, occurrence, bars, site: p.range(start) })
+        let _ = p.take(",")
+    }
+    if input.sections.is_empty() { fail issue(p.decl, "E0101", "form needs a section and bar count") }
+    input.explicit = true
+}
+
+priv fn meter(mut p: Reader) -> MeterRule fails { roll.Error } {
+    let site = p.here()
+    let num = p.count()?
+    if num > 255 { fail issue(site, "E0138", "meter numerator must be between 1 and 255") }
+    p.require("/")?
+    let den_site = p.here()
+    let den = p.count()?
+    if den > 128 || (den & (den - 1)) != 0 { fail issue(den_site, "E0103", "meter denominator must be a positive power of two") }
+    MeterRule { num, den, site: p.range(site) }
+}
+
+priv fn meters(mut p: Reader, mut input: Input, bindings: [Binding]) fails { roll.Error } {
+    input.meters.push(meter(mut p)?)
+    while p.take(",") {
+        let start = p.here()
+        let name = p.target()?
+        let number: u64 = 0
+        let offset: Option<u64> = .None
+        let label = "meter of `$name`"
+        if p.take("[") {
+            let _ = p.take("bar") || p.take("bars")
+            number = p.count()?
+            if p.peek() == ".." { fail issue(p.here(), "E0139", "write a meter change as `[bar N]`, not a range") }
+            p.require("]")?
+            label = "meter at bar $number of `$name`"
+        } else if p.take("@") {
+            let site = p.expression(":", "")?
+            if value(mut input, bindings, p.text, site, "offset")? is .Some(v) {
+                let ticks = length(v, "meter change")?
+                offset = .Some(ticks)
+                label = "meter at $ticks ticks of `$name`"
+            } else { label = "meter at offset ${site.start} of `$name`" }
+        }
+        p.require(":")?
+        let rule = meter(mut p)?
+        rule.site = p.range(start)
+        unique(mut input, label, rule.site)?
+        rule.number = number
+        rule.offset = offset
+        rule.target = move name
+        input.meters.push(move rule)
+    }
+}
+
+priv fn keys(mut p: Reader, mut input: Input) fails { roll.Error } {
+    let target = ""
+    while true {
+        let root = p.next()?
+        let mode = p.next()?
+        let key = signature(p.text[root.start..root.end], p.text[mode.start..mode.end], p.range(root))?
+        if !target.is_empty() { unique(mut input, "key of `$target`", key.site)? }
+        input.keys.push(KeyRule { target: target.clone(), key })
+        if !p.take(",") { break }
+        target = p.target()?
+        p.require(":")?
+    }
+}
+
+priv fn tempo_number(v: Binding) -> f64 fails { roll.Error } {
+    if (v.unit != "" && v.unit != "bpm") || !v.value.is_finite() || v.value <= 0.0 {
+        fail issue(v.site, "E0381", "tempo needs a positive bpm value or tempo curve")
+    }
+    v.value
+}
+
+priv fn ramp_law(mut p: Reader) -> str fails { roll.Error } {
+    if p.take("curve") { p.require("=")? }
+    let start = p.here()
+    let spelling = ""
+    while p.pos < p.tokens.len() && p.peek() != ")" {
+        let part = p.next()?
+        spelling.push(p.text[part.start..part.end])
+    }
+    if spelling.is_empty() { fail issue(start, "E0104", "missing tempo ramp law") }
+    let site = p.range(start)
+    let name = spelling.lower().replace("-", "_").replace("\"", "")
+    match name {
+        "linear" | "lin" => "linear",
+        "exp" | "exponential" => "exp",
+        "ease_in" | "easein" | "in" => "ease_in",
+        "ease_out" | "easeout" | "out" => "ease_out",
+        "ease_in_out" | "easeinout" | "smooth" | "ease" => "ease_in_out",
+        "log" | "logarithmic" => "log",
+        _ => fail issue(site, "E0104", "unknown tempo ramp law `$name`"),
+    }
+}
+
+priv fn tempo_rule(mut p: Reader, mut input: Input, bindings: [Binding]) -> TempoRule fails { roll.Error } {
+    let start = p.here()
+    let rule = TempoRule {}
+    if p.take("ramp") {
+        p.require("(")?
+        let first = p.expression("->", "")?
+        p.require("->")?
+        let last = p.expression(",", ")")?
+        if value(mut input, bindings, p.text, first, "tempo")? is .Some(v) { rule.bpm = tempo_number(v)? }
+        if value(mut input, bindings, p.text, last, "tempo")? is .Some(v) { rule.last = tempo_number(v)? }
+        if p.take(",") { rule.law = ramp_law(mut p)? }
+        p.require(")")?
+    } else {
+        let site = p.expression(",", "")?
+        let result = value(mut input, bindings, p.text, site, "tempo")?
+        if move result is .Some(v) {
+            if v.unit == "curve" {
+                if v.points.is_empty() || (v.interp != "linear" && v.interp != "step" && v.interp != "smooth") {
+                    fail issue(site, "E0381", "tempo needs a nonempty linear, smooth or step curve")
+                }
+                for i in 0..v.points.len() {
+                    let pt = v.points[i]
+                    if !pt.bpm.is_finite() || pt.bpm <= 0.0 || (i > 0 && pt.at <= v.points[i - 1].at) {
+                        fail issue(site, "E0381", "tempo curve needs increasing ticks and positive finite bpm")
+                    }
+                }
+                rule.points = move v.points
+                rule.law = move v.interp
+            } else {
+                rule.bpm = tempo_number(v)?
+                rule.last = rule.bpm
+            }
+        }
+    }
+    rule.site = p.range(start)
+    rule
+}
+
+priv fn tempo_decl(mut p: Reader, mut input: Input, bindings: [Binding]) fails { roll.Error } {
+    let first = tempo_rule(mut p, mut input, bindings)?
+    input.tempo.push(move first)
+    while p.take(",") {
+        let start = p.here()
+        let name = p.target()?
+        p.require(":")?
+        let rule = tempo_rule(mut p, mut input, bindings)?
+        unique(mut input, "tempo of `$name`", p.range(start))?
+        rule.target = move name
+        input.tempo.push(move rule)
+    }
+}
+
+priv fn progression(mut p: Reader, mut input: Input, bindings: [Binding]) -> Progression fails { roll.Error } {
+    let _ = p.take("=")
+    let start = p.here()
+    let braced = p.take("{")
+    p.require("|")?
+    let line = Progression {}
+    let atoms = Vec.new<Chord>()
+    let written = false
+    while p.pos < p.tokens.len() {
+        if p.peek() == "}" || p.peek() == "*" || p.peek() == ";" { break }
+        if !braced && p.pos > 0 && p.peek() != "|" && p.text[p.tokens[p.pos - 1].end..p.here().start].contains("\n") { break }
+        if p.take("|") {
+            if written {
+                line.bars.push(move atoms)
+                atoms = []
+                written = false
+            }
+            continue
+        }
+        written = true
+        if p.take("#{") {
+            let site = p.expression("}", "")?
+            p.require("}")?
+            if value(mut input, bindings, p.text, site, "harmony")? is .Some(v) {
+                if v.unit != "harmony" { fail issue(site, "E0381", "harmony needs a chord symbol or a list of symbols") }
+                for item in v.symbols { atoms.push(symbol(item, site, "E0382")?) }
+            }
+        } else {
+            let site = p.next()?
+            atoms.push(symbol(p.text[site.start..site.end], site, "E0106")?)
+        }
+    }
+    if written { line.bars.push(move atoms) }
+    if p.take("*") { line.repeat = p.count()? }
+    if braced { p.require("}")? }
+    line.site = p.range(start)
+    line
+}
+
+priv fn local(mut p: Reader, mut input: Input, bindings: [Binding]) fails { roll.Error } {
+    let name = p.next()?
+    let item = Local { part: p.text[name.start..name.end].clone(), target: "", site: p.decl }
+    if p.take("in") { item.target = p.target()? }
+    // Only the outer block can declare a local meter or harmony. In
+    // particular, `= score { ... }` does not introduce a part block.
+    let depth: u64 = 0
+    while p.pos < p.tokens.len() {
+        let word = p.peek()
+        if depth == 0 && word == "=" { return }
+        if depth == 0 && word == "{" { break }
+        if word == "(" || word == "[" { depth += 1 }
+        if (word == ")" || word == "]") && depth > 0 { depth -= 1 }
+        p.pos += 1
+    }
+    if !p.take("{") { return }
+    while p.pos < p.tokens.len() {
+        let word = p.peek()
+        if depth == 0 && word == "}" { break }
+        // Contextual names remain valid in e.g. `with helper.meter()`.
+        if depth == 0 && word == "meter" && p.pos + 1 < p.tokens.len() && p.text.byte(p.tokens[p.pos + 1].start) >= '0' && p.text.byte(p.tokens[p.pos + 1].start) <= '9' {
+            p.pos += 1
+            item.meter = .Some(meter(mut p)?)
+            continue
+        }
+        if depth == 0 && word == "harmony" && p.pos + 1 < p.tokens.len() && p.text.byte(p.tokens[p.pos + 1].start) is '|' | '{' | '=' {
+            p.pos += 1
+            item.harmony = progression(mut p, mut input, bindings)?
+            continue
+        }
+        if word == "{" || word == "#{" || word == "(" || word == "[" { depth += 1 }
+        if (word == "}" || word == ")" || word == "]") && depth > 0 { depth -= 1 }
+        p.pos += 1
+    }
+    if item.meter.is_some() || !item.harmony.bars.is_empty() { input.locals.push(move item) }
+}
+
+priv fn parse(files: [roll.Source], bindings: [Binding], collecting: bool) -> Input fails { roll.Error } {
+    let input = Input { collecting }
+    for file in 0..files.len() {
+        let source = files[file]
+        if !source.active { continue }
+        for decl in source.decls {
+            if decl.kind == "part" {
+                let body = source.text[decl.start..decl.end]
+                if !body.contains("meter") && !body.contains("harmony") { continue }
+            } else {
+                if !source.clock { continue }
+                match decl.kind {
+                    "form" | "pickup" | "tail" | "meter" | "key" | "tempo" | "harmony" => {},
+                    _ => continue,
+                }
+            }
+            let range = roll.Site { file, start: decl.start, end: decl.end }
+            let p = reader(source.text, range)
+            p.require(decl.kind)?
+            if decl.kind == "part" {
+                local(mut p, mut input, bindings)?
+                continue
+            }
+            if decl.kind != "harmony" { unique(mut input, "`${decl.kind}`", range)? }
+            match decl.kind {
+                "form" => { form(mut p, mut input)? },
+                "meter" => { meters(mut p, mut input, bindings)? },
+                "tempo" => { tempo_decl(mut p, mut input, bindings)? },
+                "key" => { keys(mut p, mut input)? },
+                "harmony" => {
+                    let target = p.target()?
+                    unique(mut input, "`harmony` of `$target`", range)?
+                    let line = progression(mut p, mut input, bindings)?
+                    line.target = move target
+                    input.harmony.push(move line)
+                },
+                "pickup" => {
+                    let site = p.expression("", "")?
+                    if value(mut input, bindings, source.text, site, "pickup")? is .Some(v) {
+                        input.pickup = length(v, "pickup")?
+                        input.pickup_site = site
+                    }
+                },
+                "tail" => {
+                    let site = p.expression("", "")?
+                    let tail = value(mut input, bindings, source.text, site, "tail")?
+                    input.tail = move tail
+                },
+                _ => {},
+            }
+            if p.pos != p.tokens.len() { fail issue(p.here(), "E0101", "unexpected token after `${decl.kind}`") }
+        }
+    }
+    input
+}
+
+pub fn expressions(files: [roll.Source]) -> Vec<Request> fails { roll.Error } {
+    let input = parse(files, [], true)?
+    move input.requests
+}

@@ -1,0 +1,218 @@
+namespace session
+
+priv const RENDER_SCHEMA: str = "bmz.render/2"
+
+@derive(std.Json)
+priv struct ExportFile {
+    id: str
+    path: str
+    format: str
+    bit_depth: u64
+    clipped: u64 = 0
+    pcm_sha256: str
+    file_sha256: str
+    pcm_blake3: str
+    file_blake3: str
+    peak: f64
+    rms: f64
+}
+
+@derive(std.Json)
+priv enum Exactness {
+    Exact { from_checkpoint: Option<u64> }
+    Preview { origin: u64 }
+}
+
+priv fn exact_or_preview(preview: bool, origin: u64, checkpoint: Option<u64>) -> Exactness {
+    if preview { return .Preview { origin } }
+    .Exact { from_checkpoint: checkpoint }
+}
+
+@derive(std.Json)
+priv struct RenderInput {
+    path: str, digest: str, kind: str, realization: str, coverage: str
+    singing_key: str = "", fallback: bool = false
+}
+
+@derive(std.Json)
+priv struct VocalDecision {
+    path: str, realization: str, key: str, phrases: u64, hits: u64, stored: u64, aligned: u64
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    schema: str
+    engine: str
+    rig: str
+    identity: RecordingIdentity
+    realization_sha256: str
+    input_coverage: str
+    repeatability: str
+    fallback: bool
+    scope: str
+    lost: u64 = 0
+    restarts: u64 = 0
+    external_inputs: Vec<RenderInput> = []
+    base: str
+    revision: str
+    change: str
+    section: str
+    start: u64
+    end: u64
+    frames: u64
+    sample_rate: u64
+    block_size: u64
+    channels: u64 = 2
+    latency: u64
+    tail_frames: u64
+    tail_override: Option<f64>
+    only: Vec<str>
+    interpreted: bool
+    preview: bool
+    pre_roll_origin: u64
+    exactness: Exactness
+    cache: CacheProof
+    reviewable: bool
+    format: str
+    bit_depth: u64
+    clipped: u64 = 0
+    pcm_sha256: str = ""
+    file_sha256: str = ""
+    pcm_blake3: str = ""
+    wav_blake3: str = ""
+    peak: f64 = 0.0
+    rms: f64 = 0.0
+    files: Vec<ExportFile>
+    profiles: Vec<sound.Profile>
+    warnings: Vec<str> = []
+}
+
+priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u64, end: u64, latency: u64,
+        move files: Vec<ExportFile>, move profiles: Vec<sound.Profile>, move cache: CacheProof, shape: CacheShape) -> Receipt needs { dsp.Math } {
+    let origin = if req.preview { sound.preview_origin(start, req.rate) } else { 0u64 }
+    let exactness = exact_or_preview(req.preview, origin, cache.from_checkpoint)
+    let master = req.job is .Render
+    let reviewable = master && !req.preview && !req.profile && !req.interpreted && req.only.is_empty() &&
+        req.span_end == 0 && req.tail.is_none() && req.rate == RATE && req.depth == 32 && req.block == 256 &&
+        end - start <= MAX_FRAMES && shape.covered && !shape.opaque && !shape.fallback
+    let form = conductor.frame(p.music.env.clock, p.music.env.clock.end, req.rate)
+    let format = if !master { req.format.clone() } else if req.depth == 32 { "f32le" }
+        else if req.depth == 24 { "s24le" } else { "s16le" }
+    let identity = recording_identity(p)
+    let scope = if !name.is_empty() { "section" } else if req.span_end != 0 { "frames" } else { "full" }
+    let repeatability = if req.preview { "preview" } else if !shape.opaque { "native" }
+        else if cache.stems.any({ row => row.kind == "plugin_stem" && row.status == "hit" }) &&
+                !cache.stems.any({ row => row.kind == "plugin_stem" && row.status != "hit" && row.status != "pruned" }) {
+            "captured_stem"
+        } else { "opaque_execution" }
+    if req.tail is .Some(seconds) {
+        identity.timeline_sha256 = std.enc.hex_32(std.crypto.sha256("${identity.timeline_sha256}:tail:${seconds.to_bits()}"))
+    }
+    let proof = Receipt {
+        schema: if master { RENDER_SCHEMA } else { "bmz.stems/1" }, engine: p.engine.clone(), rig: p.rig.digest.clone(), identity,
+        realization_sha256: shape.realization.clone(), scope, fallback: shape.fallback, repeatability,
+        input_coverage: if shape.covered { "complete" } else { "unverified" },
+        base: base.clone(), revision: p.revision.clone(), change: req.change.clone(), section: name.clone(),
+        start, end, frames: end - start, sample_rate: req.rate, block_size: req.block, latency,
+        tail_frames: end.saturating_sub(std.num.max(form, start)), tail_override: req.tail, only: req.only.clone(),
+        interpreted: req.interpreted, preview: req.preview, pre_roll_origin: origin, exactness, cache, reviewable,
+        format, bit_depth: if !master && req.format == "wavpack" { 32u64 } else { req.depth }, files, profiles
+    }
+    proof.cache.fresh_stems = req.fresh
+    proof.cache.fresh_vocals = req.fresh_vocals
+    for profile in proof.profiles {
+        proof.lost = proof.lost.saturating_add(profile.lost)
+        proof.restarts = proof.restarts.saturating_add(profile.restarts)
+        if profile.lost != 0 {
+            proof.warnings.push("${profile.path}: lost ${profile.lost} processor events; not eligible for review or reuse")
+            proof.reviewable = false
+            proof.input_coverage = "unverified"
+        }
+        if profile.restarts != 0 { proof.warnings.push("${profile.path}: ${profile.restarts} processor restarts") }
+    }
+    for d in p.rig.devices {
+        if d.definition || !shape.active[d.strip] { continue }
+        if d.id == "vocal.synth" {
+            proof.cache.vocals.push(VocalDecision { path: d.path.clone(), realization: d.realization.clone(),
+                key: d.singing_key.clone(), phrases: d.vocal_phrases, hits: d.vocal_hits,
+                stored: d.vocal_stored, aligned: d.vocal_aligned })
+        }
+        let coverage = if d.unavailable.is_some() || (d.digest.is_empty() && (d.hosted || !d.sung.is_empty())) { "unverified" }
+            else if d.warnings.any({ w => w.contains("unpinned") }) { "unpinned" }
+            else if d.hosted || d.realization == "external" { "declared_inputs" }
+            else { "complete" }
+        if coverage == "unverified" || (coverage == "unpinned" && proof.input_coverage != "unverified") ||
+                (coverage == "declared_inputs" && proof.input_coverage == "complete") {
+            proof.input_coverage = coverage.clone()
+        }
+        if coverage == "unverified" || coverage == "unpinned" || d.realization == "preview" { proof.reviewable = false }
+        if !d.digest.is_empty() || d.hosted || !d.realization.is_empty() {
+            proof.external_inputs.push(RenderInput { path: d.path.clone(), digest: d.digest.clone(),
+                kind: if d.hosted { "plugin_and_state" } else if d.id == "vocal.synth" { "vocal_audio" } else { d.id.clone() },
+                realization: d.realization.clone(), coverage, singing_key: d.singing_key.clone(), fallback: d.fallback })
+        }
+        for warning in d.warnings { proof.warnings.push("${d.path}: $warning") }
+    }
+    for w in p.checks.warnings { proof.warnings.push("${w.code}: ${w.message}") }
+    if proof.repeatability == "opaque_execution" {
+        proof.warnings.push("Opaque processor ran from the start; another performance may differ even with the same declared inputs")
+    } else if proof.repeatability == "captured_stem" {
+        proof.warnings.push("Replayed verified captured stem samples; private processor inputs are not verified")
+    }
+    if req.preview {
+        proof.warnings.push("approximate preview: cold start at frame $origin; held notes re-attack and earlier tails are missing")
+    }
+    for f in proof.files {
+        proof.clipped += f.clipped
+        if f.clipped != 0 { proof.warnings.push("W0354: ${f.path}: clipped ${f.clipped} samples writing ${f.bit_depth}-bit WAV") }
+        if master {
+            proof.pcm_sha256 = f.pcm_sha256.clone()
+            proof.file_sha256 = f.file_sha256.clone()
+            proof.pcm_blake3 = f.pcm_blake3.clone()
+            proof.wav_blake3 = f.file_blake3.clone()
+            proof.peak = f.peak
+            proof.rms = f.rms
+        }
+    }
+    proof
+}
+
+// A sidecar supplies claims, never a verification flag. Validate both the
+// recording and per-file claims before recomputing the candidate independently.
+priv fn review_evidence(r: Receipt) -> bool {
+    if r.schema != RENDER_SCHEMA || !r.reviewable || r.preview || r.lost != 0 || r.files.len() != 1 ||
+            r.frames == 0 || r.frames > MAX_FRAMES || r.end <= r.start || r.end - r.start != r.frames ||
+            r.sample_rate != RATE || r.block_size != 256 || r.channels != 2 || r.bit_depth != 32 ||
+            r.format != "f32le" || r.fallback || r.repeatability != "native" ||
+            !(r.input_coverage is "complete" | "declared_inputs") || !take_hex(r.realization_sha256) ||
+            !take_hex(r.identity.source_sha256) || !take_hex(r.identity.imports_sha256) ||
+            !take_hex(r.identity.timeline_sha256) || r.identity.audio_build != r.engine ||
+            r.engine.is_empty() || r.rig.is_empty() || !take_hex(r.pcm_sha256) || !take_hex(r.file_sha256) ||
+            !take_hex(r.wav_blake3) || !take_hex(r.pcm_blake3) { return false }
+    let .Exact { from_checkpoint } = r.exactness else { return false }
+    if from_checkpoint != r.cache.from_checkpoint { return false }
+    if from_checkpoint is .Some(frame) {
+        if r.cache.status != "hit" || frame != r.start || r.end > r.cache.frames ||
+                !take_hex(r.cache.key) || !take_hex(r.cache.pcm_sha256) { return false }
+    } else if r.cache.status == "hit" { return false }
+    let file = r.files[0]
+    file.id == "master" && file.format == "wav" && file.bit_depth == 32 &&
+        file.file_sha256 == r.file_sha256 && file.pcm_sha256 == r.pcm_sha256 &&
+        file.file_blake3 == r.wav_blake3 && file.pcm_blake3 == r.pcm_blake3
+}
+
+// A sidecar is visible only after the complete synced record exists. Hard
+// linking the sibling temporary file refuses even a racing destination.
+priv fn publish_receipt(path: str, json: str) needs { std.sys.Fs } fails { Error } {
+    let tmp = "$path.partial"
+    try {
+        let fd = std.sys.Fs.open(tmp, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let id = std.sys.Fs.stat_fd(fd)?.file_id()
+        defer discard_export(tmp, id)
+        std.sys.Fs.write_all(fd, json)?
+        std.sys.Fs.sync(fd, .Stable)?
+        if std.sys.Fs.lstat(tmp)?.file_id() != id { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+    } catch { e => fail io_error(e) }
+}

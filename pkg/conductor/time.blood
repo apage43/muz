@@ -1,0 +1,198 @@
+namespace conductor
+
+// Score time integrates through the requested endpoint, not a constant
+// per-tick slope. Partial spans use the same operation order as full spans.
+priv fn elapsed(segment: Tempo, ticks: u64) -> f64 needs { dsp.Math } {
+    let beats = ticks.to_f64() / roll.PPQ.to_f64()
+    if segment.bpm == segment.last { return beats * 60.0 / segment.bpm }
+    let first = segment.bpm.max(0.000001)
+    let at = segment.start + ticks
+    let last = if at == segment.end { segment.last }
+        else if segment.line is .Some(line) { line.bpm + line.delta * ((at - line.start).to_f64() / line.width.to_f64()) }
+        else { segment.bpm + (segment.last - segment.bpm) * (ticks.to_f64() / (segment.end - segment.start).to_f64()) }
+    let end = last.max(0.000001)
+    let delta = end - first
+    if delta.abs() < 1e-9 { return beats * 60.0 / first }
+    beats * 60.0 * dsp.Math.log64(end / first) / delta
+}
+
+priv fn tempo_index(clock: Clock, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = clock.tempo.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if clock.tempo[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn following(seg: Tempo) -> f64 { seg.step_at_end ?? seg.last }
+
+pub fn bpm(clock: Clock, at: u64) -> f64 {
+    let i = tempo_index(clock, at)
+    if i == clock.tempo.len() { return if i == 0 { 120.0 } else { following(clock.tempo[i - 1]) } }
+    let seg = clock.tempo[i]
+    seg.bpm + (seg.last - seg.bpm) * ((at - seg.start).to_f64() / (seg.end - seg.start).to_f64())
+}
+
+pub fn seconds(clock: Clock, at: u64) -> f64 needs { dsp.Math } {
+    let i = tempo_index(clock, at)
+    if i == clock.tempo.len() {
+        if i == 0 { return at.to_f64() / roll.PPQ.to_f64() * 60.0 / 120.0 }
+        let last = clock.tempo[i - 1]
+        return last.end_seconds + (at - last.end).to_f64() / roll.PPQ.to_f64() * 60.0 / following(last).max(0.000001)
+    }
+    let seg = clock.tempo[i]
+    seg.seconds + elapsed(seg, at - seg.start)
+}
+
+/// Preserve continuous beat and tempo for sample-rate consumers. Quantize
+/// only the separate score cursor used for notation and bar lookup.
+pub fn playhead(clock: Clock, time: f64) -> (u64, f64, f64) needs { dsp.Math } {
+    if time <= 0.0 { return (0, 0.0, bpm(clock, 0)) }
+    let lo: u64 = 0
+    let hi = clock.tempo.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if clock.tempo[mid].end_seconds <= time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == clock.tempo.len() {
+        let last = if lo == 0 { Tempo {} } else { clock.tempo[lo - 1] }
+        let tempo = following(last)
+        let beats = (time - last.end_seconds) * tempo / 60.0
+        let extra = (beats * roll.PPQ.to_f64()).round().to_u64()
+        (last.end + std.num.min(extra, std.u64.MAX - last.end), last.end.to_f64() / roll.PPQ.to_f64() + beats, tempo)
+    } else {
+        let seg = clock.tempo[lo]
+        let dt = time - seg.seconds
+        let width = seg.end - seg.start
+        let per_tick = 60.0 / roll.PPQ.to_f64()
+        let delta = seg.last - seg.bpm
+        let slope = delta / width.to_f64()
+        let raw = if delta.abs() < 1e-9 { dt * seg.bpm / per_tick } else { seg.bpm * dsp.Math.expm1_64(dt * slope / per_tick) / slope }
+        let offset = raw.clamp(0.0, width.to_f64())
+        let tick = seg.start + offset.round().to_u64()
+        (tick, (seg.start.to_f64() + offset) / roll.PPQ.to_f64(), seg.bpm + delta * (offset / width.to_f64()))
+    }
+}
+
+pub fn tick(clock: Clock, time: f64) -> u64 needs { dsp.Math } {
+    let (at, _, _) = playhead(clock, time)
+    at
+}
+
+/// A shared internal boundary rounds once. The last range includes any
+/// fractional final frame; the release tail is budgeted separately.
+pub fn frame(clock: Clock, at: u64, rate: u64) -> u64 needs { dsp.Math } {
+    let f = seconds(clock, at) * rate.to_f64()
+    if at == clock.end { f.ceil().to_u64() } else { f.round().to_u64() }
+}
+
+/// Invert a position inside the form. An exact rounded beat or bar frame
+/// belongs to that boundary, not to the last few ticks of the previous beat.
+pub fn frame_tick(clock: Clock, position: u64, rate: u64) -> u64 needs { dsp.Math } {
+    let t = tick(clock, position.to_f64() / rate.to_f64())
+    if t >= clock.end { return clock.end }
+    let b = bar(clock, "", t)
+    let length = meter_length(1, b.den)
+    let edge = b.start + (t - b.start) / length * length
+    let nearest = if t - edge < length / 2 { edge } else { std.num.min(edge + length, b.end) }
+    if frame(clock, nearest, rate) == position { return nearest }
+    if b.end - t < length / 2 && frame(clock, b.end, rate) == position { return b.end }
+    t
+}
+
+priv fn segment(mut out: Vec<Tempo>, start: u64, end: u64, first: f64, last: f64, site: roll.Site) needs { dsp.Math } fails { roll.Error } {
+    if end <= start { return }
+    let base = if out.is_empty() { 0.0 } else { out[out.len() - 1].end_seconds }
+    let seg = Tempo { start, end, seconds: base, bpm: first, last, site }
+    seg.end_seconds = base + elapsed(seg, end - start)
+    if !seg.end_seconds.is_finite() || seg.end_seconds <= base {
+        fail issue(site, "E0381", "tempo does not produce a finite increasing timeline")
+    }
+    out.push(seg)
+}
+
+priv fn ramp_value(first: f64, last: f64, law: str, u: f64) -> f64 needs { dsp.Math } {
+    if law == "exp" { return first * dsp.Math.pow64(last / first, u) }
+    let shaped = match law {
+        "ease_in" => u * u,
+        "ease_out" => 1.0 - (1.0 - u) * (1.0 - u),
+        "ease_in_out" => u * u * (3.0 - 2.0 * u),
+        "log" => dsp.Math.log64(1.0 + 1.718281828459045 * u),
+        _ => u,
+    }
+    first + (last - first) * shaped
+}
+
+priv fn ramp(mut out: Vec<Tempo>, rule: TempoRule, sec: Section, origin: u64, length: u64) needs { dsp.Math } fails { roll.Error } {
+    let width = sec.end - sec.start
+    let steps = if rule.law == "linear" { 1u64 } else {
+        std.num.clamp((width + roll.PPQ / 4 - 1) / (roll.PPQ / 4), 32, 256)
+    }
+    let start = sec.start
+    let first = ramp_value(rule.bpm, rule.last, rule.law, (start - origin).to_f64() / length.to_f64())
+    for i in 1..=steps {
+        let end = sec.start + width * i / steps
+        let last = ramp_value(rule.bpm, rule.last, rule.law, (end - origin).to_f64() / length.to_f64())
+        segment(mut out, start, end, first, last, rule.site)?
+        start = end
+        first = last
+    }
+}
+
+priv fn curve(mut out: Vec<Tempo>, rule: TempoRule, sec: Section, origin: u64) needs { dsp.Math } fails { roll.Error } {
+    let points = rule.points
+    let left = sec.start - origin
+    let right = sec.end - origin
+    let first = points[0]
+    if first.at > left {
+        segment(mut out, sec.start, origin + std.num.min(right, first.at), first.bpm, first.bpm, rule.site)?
+    }
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if a.at >= right { break }
+        if b.at <= left { continue }
+        let x = std.num.max(left, a.at)
+        let y = std.num.min(right, b.at)
+        let delta = if rule.law == "linear" { b.bpm - a.bpm } else { 0.0 }
+        let first_bpm = a.bpm + delta * ((x - a.at).to_f64() / (b.at - a.at).to_f64())
+        let last_bpm = a.bpm + delta * ((y - a.at).to_f64() / (b.at - a.at).to_f64())
+        segment(mut out, origin + x, origin + y, first_bpm, last_bpm, rule.site)?
+        if rule.law == "linear" && (delta == 0.0 || x != a.at || y != b.at) {
+            let index = out.len() - 1
+            out[index].line = .Some(TempoLine { start: origin + a.at, width: b.at - a.at, bpm: a.bpm, delta })
+        }
+        if rule.law != "linear" && y == b.at {
+            let index = out.len() - 1
+            out[index].step_at_end = .Some(b.bpm)
+        }
+    }
+    let p = points[points.len() - 1]
+    if p.at < right { segment(mut out, origin + std.num.max(left, p.at), sec.end, p.bpm, p.bpm, rule.site)? }
+}
+
+priv fn tempos(mut clock: Clock, rules: [TempoRule]) needs { dsp.Math } fails { roll.Error } {
+    for i in 0..clock.sections.len() {
+        let sec = clock.sections[i]
+        let rule = tempo_for(rules, sec)
+        let base = clock.tempo.len()
+        if i == 0 && clock.pickup != 0 && rule.target.is_empty() && clock.sections.len() > 1 && !tempo_for(rules, clock.sections[1]).target.is_empty() {
+            let next = tempo_for(rules, clock.sections[1])
+            let first = if next.points.is_empty() { next.bpm } else { next.points[0].bpm }
+            segment(mut clock.tempo, 0, sec.end, first, first, next.site)?
+        } else {
+            let origin = if rule.target.is_empty() { 0u64 } else { sec.start }
+            if !rule.points.is_empty() {
+                curve(mut clock.tempo, rule, sec, origin)?
+            } else if rule.bpm == rule.last {
+                segment(mut clock.tempo, sec.start, sec.end, rule.bpm, rule.bpm, rule.site)?
+            } else {
+                let length = if rule.target.is_empty() { clock.end } else { sec.end - sec.start }
+                ramp(mut clock.tempo, rule, sec, origin, length)?
+            }
+        }
+        clock.sections[i].bpm = clock.tempo[base].bpm
+    }
+}

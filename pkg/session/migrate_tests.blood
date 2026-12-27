@@ -1,0 +1,72 @@
+namespace session
+
+test "legacy TOML retains multiline feedback, escapes, signed ticks and links" {
+    let tables = mz_tables("ulid = 'old'\nbase_revision = 17\nbody = \"\"\"\nline one # text\n\\u03bb \\t!\"\"\"\nattached_changes = [\n 'first', # a\n 'second',\n]\n[span]\nstart = -500\nend = 42\n")?
+    let m = Migration { report: MigrationReport { source: ".", destination: "", plan: true } }
+    let json = mz_feedback(mut m, "note", "notes", "old", tables)?
+    let note = std.json.decode<ImportedNote>(json)?
+    assert note.body == "line one # text\nλ \t!" && note.attached_changes == ["first", "second"]
+    let span = note.span.get()?
+    assert span.start == -500 && span.end == 42
+    let bad: Option<Vec<MzTable>> = try mz_tables("body = \"unfinished")
+    assert bad.is_none()
+}
+
+test "migration withdraws private staging when another editor changes a later source" {
+    provide { std.sys.Host, journal.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-race")?
+        defer tmp.close_quiet()
+        let root = tmp.join("original")?
+        let destination = tmp.join("copy")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/first.mz", "original")?
+        std.sys.write_text("$root/last.mz", "someone else's edit")?
+        let fd = journal.Os.directory(-100, root)
+        migration_check(fd, root, "open source")?
+        defer journal.Os.close(fd)
+        let m = Migration { report: MigrationReport { source: root.clone(), destination: destination.clone(), plan: false,
+            files: [MigrationFile { path: "first.mz", kind: "source", status: "preserved", write: "first.mz", sha256: migration_hash("original") },
+                    MigrationFile { path: "last.mz", kind: "source", status: "preserved", write: "last.mz", sha256: migration_hash("old version") }] } }
+        let reason = try { migration_publish(mut m, fd, -2)?; "" } catch { e => e.message.clone() }
+        assert reason.contains("last.mz: changed since migration plan") && !reason.contains("rollback stopped")
+        assert !std.sys.Fs.exists(destination)? && std.sys.Fs.list(std.path.parent(root)?)?.len() == 1
+        assert std.sys.Fs.read_text("$root/last.mz")? == "someone else's edit"
+    }
+}
+
+test "copy reopens staged evidence without granting a legacy operation authority" {
+    provide { std.sys.Host, journal.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-store")?
+        defer tmp.close_quiet()
+        let root = tmp.join("original")?
+        let dest = tmp.join("new")?
+        std.sys.Fs.make_dir_all("$root/.muzdesk/requests")?
+        std.sys.Fs.make_dir_all("$root/.muzdesk/audio")?
+        std.sys.write_text("$root/piece.mz", "// original\n")?
+        std.sys.write_text("$root/.muzdesk/audio/A.wav", "take bytes")?
+        let record = "ulid = 'q'\nbase_revision = 5\nprompt = 'A/B?'\nblind = true\n[[candidates]]\nid = 'A'\nlabel = 'old'\naudio_path = '.muzdesk/audio/A.wav'\nrecommended = true\n[[candidates]]\nid = 'B'\nlabel = 'new'\nrecommended = false\n"
+        std.sys.write_text("$root/.muzdesk/requests/q.toml", record)?
+        std.sys.Fs.make_dir_all("$root/.muzdesk/changes")?
+        std.sys.write_text("$root/.muzdesk/changes/c.toml", "ulid = 'c'\nsummary = 'move reed'\ntarget_file = '.'\nbase_revision = 5\nbase_tree_digest = '6371d26f135f1d8b684fa9e8ce2d3b915896a8432c613a28a8ceb581aaeedf89'\n[[mutations]]\n[mutations.Param]\nnode_path = 'reed'\nparam_id = 'gain_db'\n")?
+        std.sys.write_text("$root/.muzdesk/state.toml", "revision = 5\n[[reviewed.c]]\nproposal='move'\nsource='direct value'\naffected=['flute.gain_db (control)']\n")?
+        let source = journal.Os.directory(-100, root)
+        migration_check(source, root, "open source")?
+        defer journal.Os.close(source)
+        let desk = journal.Os.lock("/proc/self/fd/$source/.muzdesk")
+        migration_check(desk, root, "lock")?
+        defer journal.Os.close(desk)
+        let m = migration_plan(source, root, Request { job: .Migrate, path: root.clone(), into: dest.clone() })?
+        migration_publish(mut m, source, desk)?
+        let q = std.json.decode<ImportedRequest>(text("$dest/.bmz/legacy/requests/q.json")?)?
+        assert q.candidates.len() == 2 && q.candidates[0].recommended && q.blind && q.candidates[1].id == "B"
+        assert m.report.links[0].status == "preserved" && m.report.links[0].resolved == ".bmz/legacy/audio/A.wav"
+        let loaded = feedback(dest, false, true)?
+        let migrated = loaded.inbox.requests[0]
+        assert migrated.blind && !migrated.candidates[0].recommended
+        assert migrated.candidates[0].audio_path == .Some(m.report.links[0].resolved.clone())
+        assert text("$dest/.bmz/legacy/requests/q.toml")? == record
+        let changes = legacy_changes(dest)?
+        assert changes[0].base_check == "matched" && changes[0].review.contains("scope mismatch at reed.gain_db")
+        assert !std.sys.Fs.exists("$root/.bmz")? && !std.sys.Fs.exists("$dest/.muzdesk")?
+    }
+}

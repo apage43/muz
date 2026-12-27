@@ -1,0 +1,101 @@
+namespace output
+
+// Independent 128-pitch banks for Keys, preview and hardware MIDI.
+@derive(Copy)
+priv enum Gate { Idle, Attack, Held, Tap, Release }
+
+@derive(Copy)
+pub struct Monitor { sound: dsp.Studio, left: f32, right: f32 }
+
+@derive(Copy)
+priv struct LiveVoice {
+    gate: Gate = .Idle
+    voice: dsp.StudioVoice = dsp.studio_voice()
+    left: f32 = 0.0
+    right: f32 = 0.0
+    take: Take = Take {}
+}
+
+priv fn packet(ticket: u64, value: u64, kind: u64) -> [u64; 18] {
+    let words = [0u64; 18]
+    words[0] = WIRE; words[1] = ticket; words[2] = value; words[3] = kind
+    words
+}
+
+priv fn key_packet(ticket: u64, key: u64, velocity: u64, preview: bool, mix: Monitor) -> [u64; 18] {
+    let slot = if preview { 128 + key } else { key }
+    let words = packet(ticket, slot * 128 + velocity, KEY)
+    if velocity != 0 {
+        words[4] = mix.left.to_bits().to_u64()
+        words[5] = mix.right.to_bits().to_u64()
+        for i in 0..mix.sound.values.len() { words[6 + i] = mix.sound.values[i].to_bits() }
+    }
+    words
+}
+
+priv fn key_event(mut voices: [LiveVoice], words: [u64]) -> bool {
+    if words.len() != 18 { return false }
+    let slot = words[2] / 128
+    if slot >= voices.len() { return false }
+    let velocity = words[2] % 128
+    if velocity > 0 {
+        if words[4] > 0xffffffff || words[5] > 0xffffffff { return false }
+        let left = std.f32.from_bits(words[4].to_u32())
+        let right = std.f32.from_bits(words[5].to_u32())
+        if !left.is_finite() || !right.is_finite() || left < 0.0 || right < 0.0 { return false }
+        let bank = dsp.Studio { values: [0.0; 12] }
+        let params = device.CATALOGUE[0].params
+        for i in 0..bank.values.len() {
+            let x = std.f64.from_bits(words[6 + i])
+            if !x.is_finite() || x < params[i].min || x > params[i].max { return false }
+            if params[i].scale == "stepped" && x != x.trunc() { return false }
+            bank.values[i] = x
+        }
+        voices[slot].take = Take {}
+        dsp.attack(mut voices[slot].voice, bank, 48000.0, (slot % 128).to_f64(), velocity.to_f32() / 127.0)
+        voices[slot].left = left; voices[slot].right = right
+        voices[slot].gate = .Attack
+    } else if voices[slot].gate is .Attack {
+        // A quick down/up can be in the same batch. Preserve the attack.
+        voices[slot].gate = .Tap
+    } else if voices[slot].gate is .Held {
+        if voices[slot].take.frames == 0 { dsp.release(mut voices[slot].voice) }
+        voices[slot].gate = .Release
+    }
+    true
+}
+
+priv fn silence(mut voices: [LiveVoice]) {
+    for v in mut voices { v.gate = .Idle }
+}
+
+priv fn voice_period(mut v: LiveVoice, mut l: [f32], mut r: [f32]) {
+    let start: u64 = 0
+    if v.gate is .Tap {
+        start = 120
+        dsp.studio_block(mut v.voice, mut l[..start], mut r[..start], v.left, v.right)
+        dsp.release(mut v.voice)
+        v.gate = .Release
+    }
+    dsp.studio_block(mut v.voice, mut l[start..], mut r[start..], v.left, v.right)
+    if !v.voice.active { v.gate = .Idle }
+    else if v.gate is .Attack { v.gate = .Held }
+}
+
+// No active voices means no arithmetic on the original PCM, including signed
+// zero and out-of-range float samples. Mapped transport data is read-only.
+priv fn mix_keys(mut voices: [LiveVoice], mut block: [f32]) -> bool {
+    let first: u64 = 0
+    while first < voices.len() && (voices[first].gate is .Idle || voices[first].take.frames != 0) { first += 1 }
+    if first == voices.len() { return false }
+    let l = [0f32; 480]
+    let r = [0f32; 480]
+    for i in first..voices.len() {
+        if !(voices[i].gate is .Idle) && voices[i].take.frames == 0 { voice_period(mut voices[i], mut l, mut r) }
+    }
+    for i in 0..PERIOD {
+        block[i * 2] += l[i]
+        block[i * 2 + 1] += r[i]
+    }
+    true
+}

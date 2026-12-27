@@ -1,0 +1,127 @@
+namespace fx
+
+@derive(Copy)
+priv struct TimeSaved { epoch: u64 = 0, sample: TimePair = TimePair {} }
+
+@derive(Copy)
+priv struct TimeFade {
+    live: bool = false
+    position: f64 = 0.0
+    speed: f64 = 1.0
+    length: f64 = 0.0
+    remaining: f64 = 0.0
+}
+
+priv struct TimeCapture {
+    saved: Vec<TimeSaved> = []
+    epoch: u64 = 0
+    holding: bool = false
+    anchor: f64 = 0.0
+    length: f64 = 0.0
+    speed: f64 = 1.0
+    fade: TimeFade = TimeFade {}
+}
+
+priv fn time_saved(s: TimeFx, i: u64) -> TimePair {
+    let old = s.capture.saved[i]
+    if old.epoch == s.capture.epoch { old.sample } else { s.line[i] }
+}
+
+priv fn time_cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let a0 = -0.5 * a + 1.5 * b - 1.5 * c + 0.5 * d
+    let a1 = a - 2.5 * b + 2.0 * c - 0.5 * d
+    let a2 = -0.5 * a + 0.5 * c
+    ((a0 * t + a1) * t + a2) * t + b
+}
+
+priv fn time_captured(s: TimeFx, position: f64) -> TimePair {
+    let n = s.line.len()
+    let pos = position.rem_euclid(n.to_f64())
+    let i = pos.to_u64() % n
+    let b = time_saved(s, i)
+    let t = (pos - pos.floor()).to_f32()
+    if t == 0.0 { return b }
+    let a = time_saved(s, if i == 0 { n - 1 } else { i - 1 })
+    let c = time_saved(s, (i + 1) % n)
+    let d = time_saved(s, (i + 2) % n)
+    TimePair { l: time_cubic(a.l, b.l, c.l, d.l, t), r: time_cubic(a.r, b.r, c.r, d.r, t) }
+}
+
+priv fn time_hann(t: f64) -> f32 needs { dsp.Math } { (0.5 * (1.0 - dsp.Math.cos64(std.f64.PI * t))).to_f32() }
+
+priv fn time_crossfade(a: TimePair, b: TimePair, w: f32) -> TimePair {
+    TimePair { l: a.l * (1.0 - w) + b.l * w, r: a.r * (1.0 - w) + b.r * w }
+}
+
+priv fn time_stop(speed: f64) -> f32 { (speed.abs() / 0.02).min(1.0).to_f32() }
+
+priv fn time_stutter(mut s: TimeFx, p: [f64], x: TimePair, synced: bool, interval: f64) -> TimePair needs { dsp.Math } {
+    let active = p[0].to_f32() >= 0.5
+    let seconds = if synced && s.capture.holding { s.capture.length / s.rate }
+        else if synced { interval } else { p[1] }
+    // Preserve the fractional loop endpoint. The time slot is single
+    // precision; the loop length, read position and wraps are double.
+    let length = (seconds.to_f32().clamp(0.005, 4.0).to_f64() * s.rate).clamp(16.0, s.line.len().to_f64() - 16.0)
+    let fade = (0.004 * s.rate).min(0.45 * length)
+    let reverse = if p[3].to_f32() >= 0.5 { -1.0f32 } else { 1.0f32 }
+    let speed = (p[2].to_f32().clamp(-2.0, 4.0) * reverse * (1.0 - p[4].to_f32().clamp(0.0, 1.0))).to_f64()
+    if active && !s.capture.holding {
+        s.capture.fade = TimeFade { live: true, length: fade, remaining: fade }
+        s.capture.epoch += 1
+        s.capture.anchor = s.head.to_f64()
+        s.capture.length = length
+        s.capture.holding = true
+        s.phase = if speed < 0.0 { length - 1.0 } else { 0.0 }
+    }
+    // Shortening a fixed slice preserves its start; lengthening can reveal
+    // earlier audio, never input recorded after the trigger.
+    let start = s.capture.anchor - s.capture.length.max(length)
+    let wet = x
+    if active {
+        if s.phase >= length || s.phase < 0.0 { s.phase = s.phase.rem_euclid(length) }
+        let pos = start + s.phase
+        wet = time_captured(s, pos)
+        if speed > 0.0 && fade >= 1.0 && s.phase >= length - fade {
+            let weight = time_hann((s.phase - (length - fade)) / fade)
+            wet = time_crossfade(wet, time_captured(s, pos - length), weight)
+        }
+        let f = p[5].to_f32().clamp(-0.95, 0.95)
+        if f != 0.0 {
+            let i = pos.round().rem_euclid(s.line.len().to_f64()).to_u64() % s.line.len()
+            let old = time_saved(s, i)
+            let sample = TimePair { l: (old.l + wet.l * f).clamp(-16.0, 16.0), r: (old.r + wet.r * f).clamp(-16.0, 16.0) }
+            s.capture.saved[i] = TimeSaved { epoch: s.capture.epoch, sample }
+        }
+        s.phase += speed
+        if s.phase < 0.0 {
+            s.capture.fade = TimeFade { position: start + s.phase, speed, length: fade, remaining: fade }
+        }
+        if s.phase >= length || s.phase < 0.0 { s.phase = s.phase.rem_euclid(length) }
+        let gain = time_stop(speed)
+        wet.l *= gain
+        wet.r *= gain
+    } else if s.capture.holding {
+        s.capture.fade = TimeFade {
+            position: start + s.phase.rem_euclid(length), speed: s.capture.speed, length: fade, remaining: fade,
+        }
+        s.capture.holding = false
+    }
+    // Copy on overwrite (or feedback), not a whole loop on the trigger.
+    // The live line keeps recording so a re-trigger always sees recent input.
+    let old = s.capture.fade
+    if (s.capture.holding || old.remaining > 0.0) && s.capture.saved[s.head].epoch != s.capture.epoch {
+        s.capture.saved[s.head] = TimeSaved { epoch: s.capture.epoch, sample: s.line[s.head] }
+    }
+    time_push(mut s, x)
+    s.capture.speed = speed
+    if old.remaining > 0.0 {
+        let outgoing = if old.live { x } else { time_captured(s, old.position) }
+        let gain = time_stop(old.speed).min(time_stop(speed))
+        outgoing.l *= gain
+        outgoing.r *= gain
+        s.capture.fade.position = (old.position + old.speed).rem_euclid(s.line.len().to_f64())
+        s.capture.fade.remaining = (old.remaining - 1.0).max(0.0)
+        wet = time_crossfade(outgoing, wet, time_hann(1.0 - old.remaining / old.length))
+    } else if !active { return x }
+    time_crossfade(x, wet, p[6].to_f32().clamp(0.0, 1.0))
+}

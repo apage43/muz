@@ -1,0 +1,115 @@
+namespace session
+
+// Position is measured at the playback rate. Use the source frame index for
+// each tick rather than accumulating a fractional cursor over long clips.
+priv fn review_audio(move clip: waves.Clip) -> Audio fails { Error } {
+    if clip.rate == 0 || clip.frames == 0 || clip.frames != clip.pcm.len() / 2 { fail conflict("empty or incomplete attachment") }
+    let frames = (clip.frames * RATE + clip.rate / 2) / clip.rate
+    if frames == 0 || frames > MAX_FRAMES { fail conflict("choose a listening passage up to five minutes") }
+    let pcm = if clip.rate == RATE { move clip.pcm } else {
+        let result = Vec.with_capacity<f32>(frames * 2)
+        for i in 0..frames {
+            let phase = i * clip.rate
+            let from = phase / RATE
+            let to = std.num.min(clip.frames - 1, from + 1)
+            let mix = (phase % RATE).to_f64() / RATE.to_f64()
+            for ch in 0u64..2u64 {
+                let a = clip.pcm[2 * from + ch].to_f64()
+                let b = clip.pcm[2 * to + ch].to_f64()
+                result.push((a + (b - a) * mix).to_f32())
+            }
+        }
+        result
+    }
+    let l = Levels {}
+    measure_block(mut l, pcm)
+    let rms = (l.energy / pcm.len().to_f64()).sqrt()
+    if !rms.is_finite() { fail conflict("non-finite candidate audio") }
+    Audio { pcm, start: 0, end: frames, rms, peak: l.peak }
+}
+
+@derive(std.Json)
+priv struct ReviewSource { stamp: str = "", sha256: str = "" }
+
+priv struct ReviewTake { audio: Audio, proof: Option<Receipt> = .None, source: ReviewSource = ReviewSource {} }
+
+priv fn review_source_stamp(root: str, row: RequestRecord, index: u64) -> str needs { std.sys.Fs } {
+    let .Some(relative) = row.candidates[index].audio_path else { return "" }
+    let path = request_path(root, relative)
+    let hash = std.hash.Blake3.new()
+    if index < row.matched_sha256.len() { hash.update(row.matched_sha256[index]) }
+    if !row.unverified && row.matched_sha256.is_empty() { watch_stats(mut hash, [path.clone(), "$path.receipt.json"]) }
+    else { watch_stats(mut hash, [move path]) }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn load_review_take(p: Project, r: RequestRecord, i: u64) -> ReviewTake
+        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let .Some(relative) = r.candidates[i].audio_path else { fail conflict("candidate ${i + 1} has no audio attachment") }
+    let path = request_path(p.root, relative)
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail conflict("candidate ${i + 1} · missing attachment") }
+    if stat.kind != .File || stat.len == 0 || stat.len > MAX_FRAMES * 32 + 1048576 {
+        fail conflict("candidate ${i + 1} · expected a regular audio file up to five minutes")
+    }
+    if !r.unverified && r.matched_sha256.is_empty() && exists("$path.receipt.json")? {
+        let (proof, audio) = checked_take(p, path)?
+        let source = ReviewSource { stamp: review_source_stamp(p.root, r, i), sha256: proof.file_sha256.clone() }
+        return ReviewTake { audio, proof: .Some(move proof), source }
+    }
+    let clip = try { waves.read(path)? } catch { e => fail invalid(e) }
+    if !r.matched_sha256.is_empty() && (i >= r.matched_sha256.len() || clip.digest != r.matched_sha256[i]) {
+        fail conflict("the matched listening copy was replaced or modified")
+    }
+    let source = ReviewSource { stamp: review_source_stamp(p.root, r, i), sha256: std.mem.take(mut clip.digest) }
+    ReviewTake { audio: review_audio(move clip)?, source }
+}
+
+priv struct ListeningPair {
+    owner: str, a: str, b: str, label_a: str, label_b: str
+    alignment: str, rms: f64, left: Audio, right: Audio, staged: bool = false
+    receipt: Option<Receipt> = .None
+    source_a: ReviewSource = ReviewSource {}, source_b: ReviewSource = ReviewSource {}
+}
+
+priv fn review_label(r: RequestRecord, index: u64) -> str {
+    if r.blind { return "Candidate ${index + 1}" }
+    let c = r.candidates[index]
+    "${c.id} · ${c.label}"
+}
+
+priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> ListeningPair
+        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if a == b || a >= r.candidates.len() || b >= r.candidates.len() { fail conflict("choose two distinct candidates") }
+    let first = r.candidates[a].id
+    let second = r.candidates[b].id
+    let _ = choice_index(r, first)?
+    let _ = choice_index(r, second)?
+    let left = load_review_take(p, r, a)?
+    let right = load_review_take(p, r, b)?
+    let aligned = !r.unverified && !r.matched_sha256.is_empty()
+    if left.proof is .Some(x) && right.proof is .Some(y) {
+        if !same_review_timeline(x, y) { fail conflict("receipts cover different intervals") }
+        aligned = true
+    }
+    let rms = match_level(mut left.audio, mut right.audio)?
+    ListeningPair { owner: r.ulid.clone(), a: first.clone(), b: second.clone(), label_a: review_label(r, a), label_b: review_label(r, b),
+        alignment: if aligned { "Aligned · verified receipts" } else { "Unverified alignment · duration only" }, rms,
+        left: move left.audio, right: move right.audio, source_a: move left.source, source_b: move right.source }
+}
+
+priv fn pending_review_pair(saved: Project, input: ComparisonInput) -> ListeningPair
+        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let pending = if input.draft is .Some(d) { candidate_score(saved, d)? } else { resolve(saved, input.change)? }
+    authorize_review(mut pending, saved.trust)
+    let left = render(saved, input.name)?
+    let right = render(pending, input.name)?
+    if left.start != right.start || left.end != right.end { fail conflict("pending edits changed the comparison interval") }
+    // Apply attests to the untrimmed candidate. The locally randomized lab
+    // never receives that authority, even for the same immutable edit set.
+    let receipt: Option<Receipt> = if input.mode == "listen" {
+        .Some(evidence(pending, right, input.name, saved.revision, input.change))
+    } else { .None }
+    let rms = match_level(mut left, mut right)?
+    ListeningPair { owner: input.change.clone(), a: "", b: "", label_a: "Saved", label_b: "Pending edits",
+        alignment: "Aligned · saved vs pending", rms, left, right, staged: true, receipt }
+}

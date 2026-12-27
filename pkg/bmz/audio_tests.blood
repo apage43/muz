@@ -1,0 +1,113 @@
+namespace bmz
+
+test "render preserves repeated and comma-separated mix IDs and exact half-open bounds" {
+    let parsed = parse(words(["render", "p.mz", "--only=drums.kick, reed", "--only", "bass", "--out", "mix.wav",
+        "--sample-rate=44100", "--bit-depth", "24", "--block-size=127", "--tail", "0.25", "--frames=150001:250123",
+        "--profile", "--fresh", "--interpreted", "--receipt"]))?
+    assert parsed is .Project(r) && r.job is .Render && r.output == "mix.wav" && r.only == ["drums.kick", "reed", "bass"] &&
+        r.rate == 44100 && r.depth == 24 && r.block == 127 && r.tail is .Some(s) && s == 0.25 && r.span_start == 150001 && r.span_end == 250123 &&
+        r.profile && r.fresh && r.interpreted && r.receipt && !r.preview
+    let full = parse(words(["render", "."]))?
+    assert full is .Project(r) && r.output.is_empty() && r.tail.is_none() && r.span_end == 0
+    assert refused(["render", ".", "--out=a.wav", "--output=b.wav"])
+    assert refused(["render", ".", "--buses"])
+}
+
+test "stems keep selection separate from all buses and previews require a bounded range" {
+    let all = parse(words(["stems", ".", "--out-dir", "new stems", "--buses", "--format=wavpack", "--section=a#2", "--preview"]))?
+    assert all is .Project(r) && r.job is .Stems && r.buses && r.output == "new stems" && r.format == "wavpack" && r.section == "a#2" && r.preview
+    let selected = parse(words(["stems", ".", "-o=parts", "--only=a,b", "--only=c", "--frames", "0:1", "--block-size=1", "--format=wav"]))?
+    assert selected is .Project(r) && !r.buses && r.only == ["a", "b", "c"] && r.output == "parts" && r.block == 1 && r.span_end == 1
+    assert refused(["stems", ".", "--buses", "--only", "drums"])
+    assert refused(["stems", ".", "--format=flac"])
+    assert refused(["stems", ".", "--preview"])
+    let range = parse(words(["render", ".", "--preview", "--frames", "1:2"]))?
+    assert range is .Project(r) && r.preview && r.span_start == 1 && r.span_end == 2
+    assert refused(["render", ".", "--section", "a#2", "--frames", "0:4"])
+}
+
+test "malformed export ranges and empty selection components are usage errors" {
+    let options: Vec<str> = ["--sample-rate=7999", "--sample-rate=384001", "--bit-depth=20", "--tail=-0.1", "--tail=NaN", "--tail=1e999",
+        "--block-size=0", "--block-size=8193", "--frames=-1:2", "--frames=0:0", "--frames=2:1", "--frames=1:2:3", "--frames=0:18446744073709551616",
+        "--only=a,,b", "--only=,b", "--only=a,", "--only=a, ,b"]
+    for flag in options { assert refused(["render", ".", flag.clone()]) }
+}
+
+test "each acoustic check option independently enables exact audio and reference paths preserve equals" {
+    let options: Vec<str> = ["--section=a#2", "--baseline=old.json", "--save-baseline=new.json", "--reference=master=x.wav"]
+    for flag in options {
+        let parsed = parse(words(["check", ".", flag.clone()]))?
+        assert parsed is .Project(r) && r.job is .Check && r.audio && !r.preview
+    }
+    let combined = parse(words(["check", ".", "--reference", " reed =a=b.wav", "--reference=master=full.wav", "--baseline", "old.json",
+        "--save-baseline", "new.json", "--section", "chorus#2"]))?
+    assert combined is .Project(r) && r.references == ["reed=a=b.wav", "master=full.wav"] && r.baseline == "old.json" &&
+        r.save_baseline == "new.json" && r.section == "chorus#2"
+    assert refused(["check", ".", "--reference", "x.wav"])
+    assert refused(["check", ".", "--reference", " =x.wav"])
+    assert refused(["check", ".", "--reference", "master= "])
+    assert refused(["check", ".", "--reference=a=x.wav", "--reference", " a =y.wav"])
+    assert refused(["check", ".", "--preview", "--section=a#2"])
+}
+
+priv fn device_output(args: Vec<str>) -> str needs { std.test.Asserts, host.Worker, relay.Os } fails { cli.Usage, std.Malformed } {
+    let raw = words(args)
+    let .Devices(action) = parse(raw)? else { fail cli.refuse("expected a devices command") }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        assert devices_command(action)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "device inspection resolves aliases, discloses port layout and retains slot metadata" {
+    provide { host.Worker, relay.Os } {
+    let list = device_output(["devices", "list", "--json"])?
+    let rows = std.json.Cursor.new(list)
+    let count = 0u64
+    while rows.next_elem()? is .Some(row) {
+        assert row.field("type_id")?.as_str()? == device.CATALOGUE[count].id
+        count += 1
+    }
+    assert count == device.CATALOGUE.len()
+    let inspect = device_output(["devices", "inspect", "comp", "--json"])?
+    let d = std.json.Cursor.new(inspect)
+    assert d.field("type_id")?.as_str()? == "fx.comp" && d.field("sidechain_in_channels")?.as_u64()? == 2
+    let p = d.field("params")?.index(0)?
+    assert p.field("id")?.as_str()? == "threshold_db" && p.field("unit")?.as_str()? == "dB" && p.field("automatable")?.as_bool()?
+    assert device_output(["devices", "list"])?.contains("fx.comp | InsertFx | 2/2+sc2")
+    assert device_output(["devices", "inspect", "synth.woodwind"])?.contains("in=0, out=2")
+    assert refused(["devices", "inspect"])
+    assert refused(["devices", "list", "--json", "--json"])
+    assert refused(["devices", "state", "fx.comp"])
+    let unknown = try { let _ = device_output(["devices", "inspect", "not.a.device"])?; false }
+        catch { cli.Usage { code, message, .. } => code == 2 && message.contains("not.a.device"), _ => ? }
+    assert unknown
+    assert refused(["devices", "inspect", "probe", "--daemon", "--no-daemon"])
+    let native = try { let _ = device_output(["devices", "state", "comp", "-o", "state"])?; false }
+        catch { cli.Usage { message, .. } => message.contains("built-in device"), _ => ? }
+    assert native
+    let untrusted = try { let _ = device_output(["devices", "state", "file.clap", "--out", "state"])?; false }
+        catch { cli.Usage { message, .. } => message.contains("--trust-external"), _ => ? }
+    assert untrusted
+    }
+}
+
+test "audio help distinguishes mix, capture and exact checks without requiring a project" {
+    let commands: Vec<str> = ["render", "stems", "check", "devices"]
+    for name in commands {
+        let help = try {
+            let _ = parse(words([name.clone(), "--help"]))?
+            ""
+        } catch { cli.Usage { code, message, .. } => {
+            assert code == 0
+            message
+        } }
+        match name {
+            "render" => assert help.contains("--out") && help.contains("--receipt") && help.contains("--frames"),
+            "stems" => assert help.contains("--out-dir") && help.contains("--buses") && help.contains("--format"),
+            "check" => assert help.contains("--save-baseline") && help.contains("--reference") && !help.contains("--preview"),
+            _ => assert help.contains("list") && help.contains("inspect")
+        }
+    }
+}

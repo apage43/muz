@@ -1,0 +1,142 @@
+namespace session
+
+// The UI receives timing and local score text, never profiles, prompts,
+// resource paths, worker output or a copy of the voice PCM.
+pub struct ChoirWord {
+    text: str
+    event: u64
+    start: u64
+    end: u64
+    aligned: bool = false
+}
+
+pub struct ChoirPhrase {
+    group: u64 = 0
+    start: u64 = std.u64.MAX
+    end: u64 = 0
+    cached: bool = false
+    words: Vec<ChoirWord> = []
+}
+
+pub struct ChoirVoice {
+    track: u64
+    vocal: bool = false
+    external: bool = false
+    preview: bool = false
+    input: str = ""
+    take: str = ""
+    hits: u64 = 0
+    phrases: Vec<ChoirPhrase> = []
+}
+
+priv fn choir_words(plan: perform.Plan, events: Map<u64, u64>, lyrics: Map<u64, u64>,
+        phrase: singer.PhraseInfo, cached: bool) -> ChoirPhrase {
+    let row = ChoirPhrase { group: phrase.group, cached }
+    let seen = Map.new<u64, u64>()
+    let alignment = Map.new<u64, u64>()
+    if cached {
+        for i in 0..phrase.alignment.len() { alignment.insert(phrase.alignment[i].note, i) }
+    }
+    for i in 0..phrase.score.len() {
+        let note = phrase.score[i]
+        let .Some(event) = events.lookup(note.tone_id) else { continue }
+        let syllable = lyrics.lookup(note.tone_id)
+        let timing = alignment.lookup(i)
+        // Only add the signed padding offset once. Clamping it before the
+        // addition shifts a singer at bar one by the entire lead-in.
+        let a = if timing is .Some(k) { phrase.alignment[k].start_us.to_f64() / 1000000.0 } else { note.onset_s }
+        let b = if timing is .Some(k) { phrase.alignment[k].end_us.to_f64() / 1000000.0 } else { note.release_s }
+        let start = audio_frame(phrase.start_s + a)
+        let end = audio_frame(phrase.start_s + b)
+        row.start = std.num.min(row.start, start)
+        row.end = std.num.max(row.end, end)
+        if syllable is .Some(k) && seen.lookup(k) is .Some(j) {
+            row.words[j].start = std.num.min(row.words[j].start, start)
+            row.words[j].end = std.num.max(row.words[j].end, end)
+            row.words[j].aligned = row.words[j].aligned && timing.is_some()
+            continue
+        }
+        let text = if syllable is .Some(k) { plan.syllables[k].text.clone() } else { "(vowel)" }
+        if syllable is .Some(k) { seen.insert(k, row.words.len()) }
+        row.words.push(ChoirWord { text, event, start, end, aligned: timing.is_some() })
+    }
+    row.words.sort_by { a, b => a.start.cmp(b.start) }
+    row
+}
+
+// Lyrics may be carried by a non-singing instrument, or the singer profile
+// may not resolve. Show the performed line without claiming a cache plan.
+priv fn choir_written(plan: perform.Plan, events: Map<u64, u64>) -> ChoirPhrase {
+    let row = ChoirPhrase {}
+    for syllable in plan.syllables {
+        if syllable.tones.is_empty() { continue }
+        let .Some(event) = events.lookup(syllable.tones[0]) else { continue }
+        let start = audio_frame(syllable.onset)
+        let end = audio_frame(syllable.release)
+        row.start = std.num.min(row.start, start)
+        row.end = std.num.max(row.end, end)
+        row.words.push(ChoirWord { text: syllable.text.clone(), event, start, end })
+    }
+    row.words.sort_by { a, b => a.start.cmp(b.start) }
+    row
+}
+
+// Called by cached_singing while it still owns the exact phrases, hits and
+// timing records that were mixed. A second cache scan could describe a take
+// finished in another process after this score's live audio was prepared.
+priv fn choir_loaded(mut p: Project, track: u64, audio: singer.Audio) {
+    let plan = p.music.tracks[track]
+    let external = audio.realization is "preview" | "external"
+    let voice = ChoirVoice { track, vocal: true, external, preview: audio.realization == "preview",
+        input: audio.input_key.clone() }
+    if audio.realization == "external" { voice.take = audio.key.clone() }
+    let events = Map.new<u64, u64>()
+    let lyrics = Map.new<u64, u64>()
+    for i in 0..plan.tones.len() { events.insert(plan.tones[i].id, i) }
+    for i in 0..plan.syllables.len() {
+        for id in plan.syllables[i].tones { lyrics.insert(id, i) }
+    }
+    for part in audio.loaded.phrases {
+        let row = choir_words(plan, events, lyrics, part, external && part.cached)
+        if row.words.is_empty() { continue }
+        if row.cached { voice.hits += 1 }
+        voice.phrases.push(move row)
+    }
+    voice.phrases.sort_by { a, b => a.start.cmp(b.start) }
+    p.voices.push(move voice)
+}
+
+priv fn choir_voices(mut p: Project) -> Vec<ChoirVoice> {
+    let result = std.mem.take(mut p.voices)
+    let loaded = Vec.filled<bool>(p.music.tracks.len(), false)
+    for voice in result { loaded[voice.track] = true }
+    for track in 0..p.music.tracks.len() {
+        if loaded[track] { continue }
+        let plan = p.music.tracks[track]
+        let vocal = plan.instrument == "vocal.synth"
+        if !vocal && plan.syllables.is_empty() { continue }
+        let voice = ChoirVoice { track, vocal, preview: vocal }
+        if !plan.syllables.is_empty() {
+            let events = Map.new<u64, u64>()
+            for i in 0..plan.tones.len() { events.insert(plan.tones[i].id, i) }
+            let row = choir_written(plan, events)
+            if !row.words.is_empty() { voice.phrases.push(move row) }
+        }
+        result.push(move voice)
+    }
+    result.sort_by { a, b => a.track.cmp(b.track) }
+    result
+}
+
+pub fn choir_can_replace(s: Desk) -> bool {
+    s.playable && !s.unsaved && !s.staged && s.writing.is_none() && !s.recorder.busy &&
+        !s.worker_failed && !adjusted(s) && s.history_playing.is_empty() && !s.trial
+}
+
+pub fn choir_keeps_cuts(live: Desk, next: Desk) -> bool {
+    if live.cuts.len() != next.cuts.len() { return false }
+    for i in 0..live.cuts.len() {
+        if live.cuts[i].id != next.cuts[i].id || live.cuts[i].digest != next.cuts[i].digest { return false }
+    }
+    true
+}

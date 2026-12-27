@@ -1,0 +1,196 @@
+namespace sampling
+
+@derive(Copy)
+priv struct SamplePole { one: f64 = 0.0, two: f64 = 0.0 }
+
+@derive(Copy)
+priv struct StudioSample {
+    attack: bool = true
+    env: f64 = 0.0
+    release: f64 = -1.0
+    phase: f64 = 0.0
+    left: SamplePole = SamplePole {}
+    right: SamplePole = SamplePole {}
+}
+
+priv fn sample_filter(mut f: SamplePole, x: f64, g: f64, k: f64, mode: u64) -> f64 {
+    let band = (f.one + g * (x - f.two)) / (1.0 + g * (g + k))
+    let low = f.two + g * band
+    f.one = 2.0 * band - f.one
+    f.two = 2.0 * low - f.two
+    if mode == 1 { x - k * band - low } else if mode == 2 { band } else { low }
+}
+
+priv fn sample_studio(mut s: StudioSample, released: bool, params: [f64], rate: f64, left: f64, right: f64) -> (f64, f64) {
+    if released {
+        if s.release < 0.0 { s.release = s.env }
+        s.env = (s.env - s.release / (params[7] * rate).max(1.0)).max(0.0)
+    } else if s.attack {
+        s.env = (s.env + 1.0 / (params[4] * rate).max(1.0)).min(1.0)
+        s.attack = s.env < 1.0
+    } else { s.env = (s.env - (1.0 - params[6]) / (params[5] * rate).max(1.0)).max(params[6]) }
+    let g = (std.f64.PI * (params[1] / rate).clamp(0.00001, 0.48)).tan()
+    let k = 1.0 / params[2].clamp(0.1, 30.0)
+    let mode = params[9].round().to_u64()
+    let l = sample_filter(mut s.left, left, g, k, mode)
+    let r = sample_filter(mut s.right, right, g, k, mode)
+    ((l * params[8]).tanh() * s.env, (r * params[8]).tanh() * s.env)
+}
+
+priv fn sample_advance(mut v: SampleVoice, zone: bool) {
+    advance_sample_ramp(mut v.lanes.tuning)
+    advance_sample_ramp(mut v.lanes.expression, zone)
+    advance_sample_ramp(mut v.lanes.volume, zone)
+    advance_sample_ramp(mut v.lanes.level, zone)
+    advance_sample_ramp(mut v.lanes.pan)
+    advance_sample_ramp(mut v.lanes.brightness)
+    advance_sample_ramp(mut v.lanes.pressure)
+    v.age += 1
+    v.fade = (v.fade - v.fade_step).min(1.0)
+    if v.fade >= 1.0 && v.fade_step < 0.0 { v.fade_step = 0.0 }
+    if v.fade <= 0.0 { v.active = false }
+}
+
+priv fn sample_speed(mut v: SampleVoice, b: Bank, r: Region, s: Span, rate: f64, bend: f64, params: [f64]) needs { dsp.Math } {
+    let factor = if b.zones { 1.0 } else if bend < 0.0 { r.bend_down } else { r.bend_up }
+    let pitch = if b.zones { (v.pitch.now.to_f32() + v.lanes.tuning.now.to_f32() + bend.to_f32()).to_f64() - r.root }
+        else { (v.pitch.now - r.root) * r.track + r.transpose + v.lanes.tuning.now + v.pitch_random + bend * factor + v.modulation.pitch }
+    if b.studio && params[11] != 0.0 {
+        pitch += params[11] * (std.f64.TAU * v.studio.phase).sin()
+        v.studio.phase = (v.studio.phase + params[10] / rate).rem_euclid(1.0)
+    }
+    // Zero step marks a new voice, even when the first pitch equals the cache's default.
+    if v.step == 0.0 || pitch != v.cached_pitch {
+        v.cached_pitch = pitch
+        let octaves = (pitch / 12.0).clamp(-16.0, 16.0)
+        v.step = s.rate / rate * if b.zones { dsp.Math.pow64(2.0, octaves) } else { octaves.exp2() }
+    }
+}
+
+priv fn zone_level(mut v: SampleVoice, s: Span, rate: f32, params: [f64]) -> f32 needs { dsp.Math } {
+    if v.choked { v.level -= 1.0 / (0.006 * rate).max(1.0) }
+    else if v.released && v.fade_step == 0.0 { v.level -= 1.0 / (params[2].to_f32().clamp(0.0, 20.0) * rate).max(1.0) }
+    else if v.joining {
+        v.level = (v.level + 1.0 / (0.006 * rate).max(1.0)).min(1.0)
+        if v.level >= 1.0 { v.joining = false }
+    } else { v.level = (v.level + 1.0 / (params[4].to_f32().clamp(0.0, 10000.0) * rate / 1000.0).max(1.0)).min(1.0) }
+    if v.level <= 0.0 { v.active = false; return 0.0 }
+    let track = params[3].to_f32().clamp(0.0, 2.0)
+    if track != v.tracking {
+        v.tracking = track
+        v.velocity_gain = dsp.Math.pow(v.note.velocity.to_f32(), track)
+    }
+    let edge = 1.0f32
+    if s.fade > 1.0 {
+        let t = ((v.pos - s.start).min(s.end - 1.0 - v.pos) / s.fade).clamp(0.0, 1.0)
+        edge = (0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * t)).to_f32()
+    }
+    edge * v.velocity_gain * v.lanes.expression.now.to_f32() * v.lanes.volume.now.to_f32() * v.lanes.level.now.to_f32() * v.level
+}
+
+priv fn sample_voice_tick(mut v: SampleVoice, b: Bank, cc: [f64], rate: f64, bend: f64, params: [f64], pad: bool) -> (f32, f32) needs { dsp.Math } {
+    if v.delay > 0 { v.delay -= 1; return (0.0, 0.0) }
+    let r: view Region = b.program.regions[v.zone]
+    let s = b.spans[v.zone]
+    let looping = s.hi > s.lo && ((b.zones && !v.choked) || r.mode is .Continuous || (r.mode is .Sustain && !v.released))
+    if wrap_frame(s, mut v.pos, looping) { v.wrapped = true }
+    if v.pos < s.start || v.pos >= s.end { v.active = false; return (0.0, 0.0) }
+    // Interpolate with the step that brought the cursor here; the new
+    // wheel, glide and modulation values determine the next position.
+    let taps = looping && (!b.zones || (v.pos >= s.lo && v.pos < s.hi))
+    let (left, right) = if pad {
+        let (l, y) = linear_frame(b, v.zone, v.pos, looping)
+        (l.to_f64(), y.to_f64())
+    } else { read_frame(b, v.zone, v.pos, v.step, taps, b.zones || v.wrapped) }
+    let pan = v.lanes.pan.now.to_f32()
+    if b.zones && !pad {
+        let gain = zone_level(mut v, s, rate.to_f32(), params)
+        if !v.active { return (0.0, 0.0) }
+        let l = left.to_f32() * s.gain.to_f32() * (1.0 - s.pan.to_f32().max(0.0))
+        let y = right.to_f32() * s.gain.to_f32() * (1.0 + s.pan.to_f32().min(0.0))
+        sample_speed(mut v, b, r, s, rate, bend, params)
+        v.pos += if s.reverse { -v.step } else { v.step }
+        advance_sample_ramp(mut v.pitch, true)
+        sample_advance(mut v, true)
+        return (gain * (1.0 - pan).sqrt() * l, gain * (1.0 + pan).sqrt() * y)
+    }
+    let gain = v.gain * v.fade * v.lanes.volume.now * v.lanes.expression.now * v.lanes.level.now
+    if pad {
+        if v.released && v.fade_step == 0.0 { v.active = false; return (0.0, 0.0) }
+        gain *= v.note.velocity
+        left *= gain
+        right *= gain
+        if b.kit {
+            left *= 1.0 - s.pan.max(0.0)
+            right *= 1.0 + s.pan.min(0.0)
+        }
+    } else {
+        v.modulation.brightness = v.lanes.brightness.now
+        v.modulation.pressure = v.lanes.pressure.now
+        let (l, y) = sfz_tick(mut v.modulation, r, cc, rate, v.pitch.now, v.note.velocity, v.age.to_f64() / rate,
+            v.release_env, (left * gain, right * gain))
+        left = l
+        right = y
+        if v.modulation.done { v.active = false }
+    }
+    if !b.zones { advance_sample_ramp(mut v.pitch) }
+    sample_speed(mut v, b, r, s, rate, bend, params)
+    if b.zones { advance_sample_ramp(mut v.pitch) }
+    if b.studio {
+        let (l, y) = sample_studio(mut v.studio, v.released, params, rate, left, right)
+        left = l
+        right = y
+        if v.released && v.studio.env <= 0.0 { v.active = false }
+    }
+    v.pos += if s.reverse { -v.step } else { v.step }
+    sample_advance(mut v, false)
+    (left.to_f32() * (1.0 - pan).sqrt(), right.to_f32() * (1.0 + pan).sqrt())
+}
+
+priv fn sample_render(mut p: Player, b: Bank, params: [f64]) -> (f32, f32) needs { dsp.Math } {
+    let left = 0.0f32
+    let right = 0.0f32
+    for i in b.timeline {
+        if p.pad { break }
+        let s = b.spans[i]
+        let step = s.rate / p.rate
+        let elapsed = (p.frame.to_f64() - (s.seconds * p.rate).round()) * s.rate / p.rate
+        if elapsed < 0.0 { continue }
+        let pos = if s.reverse { initial_frame(s) - elapsed } else { s.start + elapsed }
+        if pos < s.start || pos >= s.end { continue }
+        let (l, r) = read_frame(b, i, pos, step, false, false)
+        left += l.to_f32() * s.gain.to_f32() * (1.0 - s.pan.to_f32().max(0.0))
+        right += r.to_f32() * s.gain.to_f32() * (1.0 + s.pan.to_f32().min(0.0))
+    }
+    if p.dirty {
+        p.count = 0
+        for i in 0..p.voices.len() {
+            if p.voices[i].active { p.active[p.count] = i; p.count += 1 }
+        }
+        p.dirty = false
+    }
+    for j in 0..p.count {
+        let i = p.active[j]
+        let (l, r) = sample_voice_tick(mut p.voices[i], b, p.cc, p.rate, p.bend.now, params, p.pad || b.kit)
+        left += l
+        right += r
+        if !p.voices[i].active { p.dirty = true }
+    }
+    p.frame += 1
+    advance_sample_ramp(mut p.bend)
+    if p.count == 0 && b.timeline.is_empty() { return (0.0, 0.0) }
+    let gain = if b.zones { zone_gain(params[0]) } else { sample_db(params[0]).to_f32() }
+    let pan = if b.studio || params.len() < 2 { 0.0f32 } else { params[1].to_f32().clamp(-1.0, 1.0) }
+    if b.kit { return (left * gain * (1.0 - pan.max(0.0)), right * gain * (1.0 + pan.min(0.0))) }
+    (left * gain * (1.0 - pan).sqrt(), right * gain * (1.0 + pan).sqrt())
+}
+
+pub fn tick(mut state: Player, bank: Bank, params: [f64]) -> (f32, f32) needs { dsp.Math } {
+    let values: [f64] = if params.is_empty() { bank.defaults[..] } else { params }
+    if state.pad {
+        // A raw kit sample is already balanced by the pad strip.
+        let unity: [f64; 2] = [0.0, 0.0]
+        return sample_render(mut state, bank, unity)
+    }
+    sample_render(mut state, bank, values)
+}

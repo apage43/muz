@@ -1,0 +1,126 @@
+namespace session
+
+// A gesture addresses a live instance and slot, never a row in a filtered bank.
+@derive(Copy, Eq)
+pub enum ControlPoint {
+    Level { strip: u64 }
+    Pan { strip: u64 }
+    Knob { device: u64, control: u64 }
+}
+
+pub fn control_values(s: Desk, point: ControlPoint) -> (f64, f64) {
+    match point {
+        .Level(i) => (s.strips[i].db, s.strips[i].saved_db)
+        .Pan(i) => (s.strips[i].pan, s.strips[i].saved_pan)
+        .Knob { device, control } => {
+            let k = s.devices[device].controls[control]
+            (k.value, k.saved)
+        }
+    }
+}
+
+pub fn control_restore(mut s: Desk, point: ControlPoint, value: f64)
+        needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    match point {
+        .Level(i) => level(mut s, i, value)?
+        .Pan(i) => balance(mut s, i, value)?
+        .Knob { device, control } => knob(mut s, device, control, value)?
+    }
+}
+
+priv fn control_request(s: Desk, point: ControlPoint, linked: bool) -> Request fails { Error } {
+    if s.writing.is_some() { fail conflict("Save or return to Sketch before staging a mix change") }
+    let (node, param, index) = match point {
+        .Level(i) | .Pan(i) => {
+            require_open(s, i, true)?
+            let pan = point is .Pan(_)
+            (s.strips[i].id.clone(), if pan { "pan" } else { "gain_db" }, if pan { 1u64 } else { 0u64 })
+        }
+        .Knob { device, control } => {
+            let d = s.devices[device]
+            let k = d.controls[control]
+            if d.definition || k.fixed || k.automated { fail conflict("Fixed or scheduled control · edit its written value") }
+            require_open(s, d.strip, false)?
+            (d.path.clone(), k.id.clone(), control)
+        }
+    }
+    let (after, before) = control_values(s, point)
+    let summary = "Adjust $node.$param"
+    Request { job: .Stage, node, param, index, before, after, linked, summary }
+}
+
+// The only object the approval panel can return is tied to this live slot,
+// this project generation and the exact source projection it displayed.
+pub struct ControlReview {
+    priv point: ControlPoint
+    priv request: Request
+    priv project: str
+    priv revision: str
+    priv generation: u64
+    priv pending: Vec<str>
+    title: str
+    detail: str
+    buses: Vec<str>
+    withdraw: bool
+}
+
+pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlReview
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    let req = control_request(s, point, linked)?
+    let p = fresh(s)?
+    let result = project_stage(p, req)?
+    let c = result.draft
+    let withdraw = c.controls.is_empty()
+    let pending: Vec<str> = []
+    let title = "${c.node}.${c.param}[${c.index}]  ·  ${c.from_db} to ${c.to_db}"
+    let detail = if withdraw { "At the saved value · withdraw the pending move in this scope" } else { review_impact(c) }
+    if !c.binding.is_empty() { detail.push("\nBinding · ${c.binding}") }
+    for m in c.controls {
+        if !m.routes.is_empty() { detail.push("\n${m.owner} routes · ${std.text.join(m.routes, ", ")}") }
+    }
+    if !c.diff.is_empty() { detail.push("\n\nSOURCE DIFF\n${c.diff}") }
+    for row in change_rows(p, false)? {
+        let old = row.draft
+        if old.node != c.node || old.param != c.param || old.linked != linked { continue }
+        let label = if withdraw { "Withdraw" } else if old.review == c.review && old.summary == c.summary { "Already pending" } else { "Supersede" }
+        detail.push("\n$label · ${row.id}\n${review_impact(old)}")
+        pending.push(row.id.clone())
+    }
+    if withdraw && pending.is_empty() { fail conflict("At the saved value · no pending move in this scope to withdraw") }
+    detail.push("\nScope review · ${c.review}")
+    req.target = c.target_file.clone()
+    req.review_id = c.review.clone()
+    ControlReview { point, request: move req, project: s.project.clone(), revision: move p.revision, generation: p.generation,
+        pending, title, detail, buses: c.buses.clone(), withdraw }
+}
+
+pub fn control_stage(mut s: Desk, review: ControlReview, acknowledged: [str])
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if s.project != review.project || s.revision != review.revision { fail conflict("Project changed · review the control again") }
+    let prior = review.request
+    let req = control_request(s, review.point, prior.linked)?
+    if req.node != prior.node || req.param != prior.param || req.index != prior.index ||
+            req.before != prior.before || req.after != prior.after {
+        fail conflict("Control moved since preview · review the current value again")
+    }
+    let p = fresh(s)?
+    if p.generation != review.generation { fail conflict("Pending decisions changed · review the current scope again") }
+    req.target = prior.target.clone()
+    req.review_id = prior.review_id.clone()
+    req.ack_buses = acknowledged.to_vec()
+    let result = stage(p, req)?
+    // Retiring one member invalidates the whole installed batch, not just
+    // that member. Never offer the remainder as an approved comparison.
+    if s.staged && std.text.split_views(s.change, ",").any({ id => review.pending.contains(id) && id != result.change }) {
+        forget_comparison(mut s)
+        s.change = ""; s.summary = ""; s.diff = ""; s.scope = ""; s.staged = false
+        s.candidate_db = s.strips[s.selected].db
+    }
+    let generation = recover(p.root)?
+    if s.saved.take() is .Some(saved) {
+        saved.generation = generation
+        s.saved = .Some(move saved)
+    }
+    if result.withdrawn { s.status = "Withdrawn · saved source unchanged"; return }
+    review_attach(mut s, p, result.change)?
+}

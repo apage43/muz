@@ -1,0 +1,51 @@
+namespace session
+
+test "freeze slot reopens exact stereo bits and rejects a different mix, damage or an over-budget restore" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-freeze")?
+        defer temp.close_quiet()
+        let root = temp.join(".")?
+        let key = std.enc.hex_32(std.hash.blake3("first mix"))
+        let other = std.enc.hex_32(std.hash.blake3("other mix"))
+        let samples = Vec.filled<f32>(16386, -0.25f32)
+        samples[16385] = 0.015625f32
+        let dir = freeze_folder(root, true)?
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+        let checksum = freeze_store(dir, "a.cut", key, samples)?
+        let size = samples.len() * 4 + FREEZE_OVERHEAD
+        assert freeze_space(dir, "b.cut")? == (FREEZE_LIMIT - size - FREEZE_OVERHEAD) / 4
+        let reader = freeze_folder(root, false)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let .Some(audio) = freeze_read(reader, "a.cut", key, size)? else { assert false; return }
+        assert audio.pcm == samples && audio.digest == checksum
+        assert (try freeze_read(reader, "a.cut", key, size - 1)).is_err()
+        assert (try freeze_read(reader, "a.cut", other, size)).is_err()
+        let path = "$root/.bmz-freeze/a.cut"
+        let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert std.sys.Fs.write_at(file, FREEZE_HEADER + 1, [4u8])? == 1
+        assert (try freeze_read(reader, "a.cut", key, size)).is_err()
+        let _ = freeze_store(dir, "a.cut", other, [1.0f32, -1.0f32])?
+        assert (try freeze_read(reader, "a.cut", key, size)).is_err()
+        freeze_remove(dir, "a.cut")?
+        assert freeze_read(reader, "a.cut", other, size)?.is_none()
+    }
+}
+
+test "freeze storage refuses a directory link without writing through it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-freeze-link")?
+        defer temp.close_quiet()
+        let root = temp.join(".")?
+        let outside = temp.join("unrelated")?
+        std.sys.Fs.create_dir_mode(outside, 448u32)?
+        std.sys.Fs.symlink(outside, "$root/.bmz-freeze")?
+        let refused = try {
+            let fd = freeze_folder(root, true)?
+            std.sys.Fs.close_quiet(move fd)
+            false
+        } catch { _ => true }
+        assert refused && std.sys.Fs.list(outside)?.is_empty()
+    }
+}

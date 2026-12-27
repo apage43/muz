@@ -1,0 +1,244 @@
+namespace wire
+
+test "named patch routes keep independent controls and instance identity" {
+    provide { dsp.Math } {
+        let src = r#"form a:1
+patch blend(scale: Float = 1, mix: Float = 0.1) : Fx { out audio.in_l * scale * mix }
+patch boost(id: Float = 1) : Fx { out audio.in_l * id }
+track t = synth.studio() -> blend(1.2, 0.3).id("first").id("wet").id("") -> boost(0.25).with(id = "trim") -> master with pan = -25%
+automate t.wet.mix: 0.3 -> 0.5
+automate t.trim.id: 0.25 -> 0.75
+"#
+        let env = fixture(src)?
+        let r = build(mut env)?
+        let fx = r.tracks[0].effects
+        assert r.tracks[0].pan == -0.25
+        assert fx[0].path == "t.wet" && fx[1].path == "t.trim"
+        assert lookup(r, "t.wet.mix", 0) == .Some(0.3)
+        assert lookup(r, "t.trim.id", 0) == .Some(0.25)
+        assert failure("${src}automate t.wet.id: 0 -> 1\n") == "E0306"
+        assert failure(src.replace(".id(\"wet\")", ".id(\"not a name\")")) == "E0305"
+
+        let read = muse.probe(mut env, 0, r#"[blend().id("wet").id, boost(0.25).id("trim").id]"#)?
+        assert muse.json(env, read) == r#"["wet",0.25]"#
+        let hidden = try { muse.probe(mut env, 0, r#"blend().id("wet")[".id"]"#)?; "" } catch { e => e.code.clone() }
+        assert hidden == "E0331"
+        let json = muse.json(env, fx[1].device)
+        assert json.contains(r#""id":0.25"#) && !json.contains("trim")
+    }
+}
+
+test "rack branches keep local patch instances, canonical modulations and clock domains" {
+    provide { dsp.Math } {
+        let env = fixture(r#"form a:1
+patch colour(tone: Freq = 800Hz) : Fx { out stereo(audio.in_l, audio.in_r) }
+let layer = rack([
+  {devices: [fx.delay(time = 1beats).id("echo"), colour(tone = 1kHz).id("shade")], gain: -7dB, pan: -30%},
+  [fx.comp(attack = 10ms), fx.pitch_shift()]
+], mods = [
+  {source: "tri", target: "0.0.time", base: 1beats, depth: 0.25beats, rate: 2Hz, phase: 25%},
+  {source: "env", target: {branch: 1, device: 0, param: "attack"}, base_value: 12ms, depth: 5ms, attack: 4ms, release: 0.1s},
+  {source: "square", target: "1.65535.invert"},
+  {target: "1.1.cents", base: 0.5st, depth: 20c},
+  {target: "0.1.tone", base: 1kHz, depth: 200Hz}
+]).id("layer")
+bus master = [rack([[layer], [fx.stutter(slice = 300ms)]]).id("split")]
+automate master.split.layer.shade.tone: 1kHz -> 2kHz
+automate master.echo.time: 0.5beats -> 1beats
+automate master.split.stutter.slice: 100ms -> 0.2s
+"#)?
+        let r = build(mut env)?
+        let layer = r.buses[0].effects[0].branches[0].effects[0]
+        assert layer.path == "master.split.layer" && layer.branches[0].db == -7.0 && layer.branches[0].pan == -0.3
+        let patch = layer.branches[0].effects[1]
+        assert patch.path == "master.split.layer.shade" && text_at(env, patch.origin).starts_with("patch colour")
+        assert text_at(env, patch.args[0].site) == "1kHz"
+        let delay = layer.mods[0]
+        assert delay.source == "triangle" && delay.param == "time_s" && delay.base == 1.0 && delay.depth == 0.25 && delay.rate_hz == 2.0 && delay.phase == 0.25
+        let follower = layer.mods[1]
+        assert follower.source == "follower" && follower.branch == 1 && follower.device == 0 && follower.param == "attack_ms"
+        assert follower.base == 12.0 && follower.depth == 5.0 && follower.attack_ms == 4.0 && follower.release_ms == 100.0
+        assert layer.mods[2].device == 65535 && layer.mods[2].param == "invert" && layer.mods[2].source == "square"
+        assert layer.mods[3].base == 50.0 && layer.mods[3].depth == 20.0 && layer.mods[4].base == 1000.0
+        assert lookup(r, "master.split.layer.shade.tone", 2 * roll.PPQ) == .Some(1500.0)
+        assert lookup(r, "master.split.layer.echo.time_s", 0) == .Some(0.5)
+        assert lookup(r, "master.split.stutter.slice_s", env.clock.end) == .Some(0.2)
+        let clocks = Vec.new<str>()
+        for port in r.ports { if port.synced { clocks.push(port.address.clone()) } }
+        assert clocks.len() == 1 && clocks[0] == "master.split.layer.echo"
+    }
+}
+
+test "duplicate implicit rack ancestry distinguishes sidechain sinks, ambiguous names require qualification" {
+    provide { dsp.Math } {
+        let r = compiled(r#"track a = synth.studio() -> master
+track b = synth.studio() -> master
+bus master = [rack([[comp(sidechain = a @ -4dB), comp(sidechain = b)]]), rack([[comp(sidechain = a)]])]
+"#)?
+        let first = r.buses[0].effects[0].branches[0].effects
+        let second = r.buses[0].effects[1].branches[0].effects
+        assert first[0].path == "master.rack#1.comp#1" && first[1].path == "master.rack#1.comp#2"
+        assert second[0].path == "master.rack#2.comp"
+        let sinks = Map.new<str, str>()
+        for e in r.edges { if e.kind == "sidechain" { assert e.tap == "output"; sinks.insert(e.stage.clone(), e.from.clone()) } }
+        assert sinks.get(first[0].path)? == "a" && sinks.get(first[1].path)? == "b" && sinks.get(second[0].path)? == "a"
+        let mapped = compiled("bus master = map([-1dB, -2dB], fn(db) => gain(db).id(\"trim\"))")?
+        assert mapped.buses[0].effects[1].path == "master.trim#2"
+        assert failure("bus master = [gain().id(\"trim\"), eq().id(\"trim\")]\nautomate master.trim.gain_db: 0 -> 1") == "E0305"
+        assert failure("track a = synth.studio().id(\"x\") -> fx.gain().id(\"x\") -> master\nautomate a.x.gain_db: 0 -> 1") == "E0305"
+        assert failure("bus master = [rack([[gain().id(\"x\")], [eq().id(\"x\")]])]\nautomate master.x.gain_db: 0 -> 1") == "E0305"
+        assert failure("bus master = [rack([[comp(sidechain = \"missing\")]])]") == "E0307"
+        assert failure("track a = synth.studio() -> rack([[comp(sidechain = master)]]) -> master") == "E0372"
+        assert failure("bus master = [rack([[eq()]], mods = [{target: \"0.0.freq\"}, {target: \"0.0.frequency_hz\"}])]") == "E0324"
+    }
+}
+
+test "rack qualification and canonical addresses for simultaneous authored ramps" {
+    provide { dsp.Math } {
+        let base = "bus master = [rack([[fx.lp().id(\"tone\")]]).id(\"wet\"), rack([[fx.lp().id(\"tone\")]]).id(\"dry\")]\n"
+        assert failure("${base}automate master.tone.cutoff: 1kHz -> 4kHz") == "E0305"
+        let r = compiled("${base}automate master.wet.tone.freq: 1kHz -> 4kHz\nautomate master.dry.tone.cutoff_hz: 300Hz -> 600Hz")?
+        assert lookup(r, "master.wet.tone.cutoff_hz", 0) == .Some(1000.0)
+        assert lookup(r, "master.dry.tone.cutoff_hz", 0) == .Some(300.0)
+        let paired = compiled("${base}automate master.wet.tone.freq: 1kHz -> 4kHz\nautomate master.wet.tone.cutoff_hz: 300Hz -> 600Hz")?
+        assert lookup(paired, "master.wet.tone.cutoff_hz", 0) == .Some(300.0)
+        let nested = compiled("form a:1 b:1 c:1\nautomate master.pan: -1 -> 1\nautomate master.out.pan in b: 0 -> -1")?
+        assert lookup(nested, "master.pan", 6 * roll.PPQ) == .Some(-0.5)
+        assert lookup(nested, "master.pan", 10 * roll.PPQ) == .Some(-1.0)
+        assert lookup(nested, "master.pan", 12 * roll.PPQ) == .Some(1.0)
+    }
+}
+
+test "pad samples have the struck root and become routed devices with precise tap points" {
+    provide { dsp.Math } {
+        let env = fixture(r#"track drums = note(42) -> kit({hat: {source: "hat.wav", midi_note: 42, fx: [rack([[gain().id("trim")]])], sends: {room: {gain: -10dB, pre: true}}}}) -> group, sends = {room: -5dB}
+bus group = [eq()] -> master, sends = {room: {gain_db: -8dB, pre_fader: true}}
+bus room = [comp(sidechain = drums.hat @ -9dB)] -> master
+automate drums.hat.trim.level: -6dB -> -3dB
+automate drums.hat.zones.release: 10ms -> 30ms
+automate drums.hat.send.room.gain_db: -10dB -> -20dB
+"#)?
+        let r = build(mut env)?
+        let pad = r.tracks[0].pads[0]
+        assert r.tracks[0].expanded && env.parts.contains("drums.hat") && pad.sample && pad.source.text == "sampler.zones"
+        let zones = muse.field(pad.source, "zones")
+        assert muse.field(zones.items[0], "path").text == "hat.wav" && muse.field(zones.items[0], "root_midi").n == 42.0
+        assert lookup(r, "drums.hat.rack.trim.gain_db", 0) == .Some(-6.0)
+        assert lookup(r, "drums.hat.instrument.release_s", 0) == .Some(0.01)
+        assert lookup(r, "drums.hat.send.room.gain_db", 0) == .Some(-10.0)
+        let taps = Map.new<str, str>()
+        for e in r.edges {
+            if e.kind == "send" { taps.insert(e.from.clone(), e.tap.clone()) }
+            if e.kind == "sidechain" && e.db == -9.0 && e.stage == "room.comp" { taps.insert("key", e.from.clone()) }
+        }
+        assert taps.get("drums.hat")? == "insert" && taps.get("drums")? == "output" && taps.get("group")? == "input" && taps.get("key")? == "drums.hat"
+        let fast = compiled("track t = note(42) -> kit({hat: {path: \"hat.wav\", midi_note: 42}}) -> master")?
+        assert !fast.tracks[0].expanded && fast.tracks[0].pads[0].source.text == pad.source.text
+        assert failure("track t = synth.studio() -> master, sends = [{bus: \"room\", gain: -6dB}, {bus_id: \"room\", gain: -7dB}]\nbus room = -> master") == "E0324"
+    }
+}
+
+test "backward clock lookup crosses a tempo step, the tail and pre-score time" {
+    provide { dsp.Math } {
+        let env = fixture("form a:1 b:1\ntempo 120bpm, b: 60bpm\n")?
+        assert interval(env.clock, 0, 1.0) == 0.5
+        assert interval(env.clock, roll.PPQ * 4, 1.0) == 0.5
+        assert interval(env.clock, roll.PPQ * 4 + roll.PPQ / 2, 1.0) == 0.75
+        assert interval(env.clock, env.clock.end + roll.PPQ, 1.0) == 1.0
+        let ramp = fixture("form a:1\ntempo ramp(120bpm -> 60bpm)\n")?
+        let end = interval(ramp.clock, ramp.clock.end, 1.0)
+        assert (end - 4.0 * 1.25f64.ln()).abs() < 1.0e-12
+        assert failure("bus master = [rack([[fx.stutter(slice = 0.5beats)]])]\nautomate master.stutter.slice: 10ms -> 20ms") == "E0346"
+        assert failure("bus master = [fx.delay(time = 0.5)]\nautomate master.delay.time_s: 1beats -> 2beats") == "E0346"
+    }
+}
+
+test "alias ramps hold through gaps, later boundary wins and equal-time points retain both sides" {
+    provide { dsp.Math } {
+        let r = compiled(r#"form a:1 gap:1 b:1 c:1
+track t = synth.studio().id("lead") -> master
+automate t.lead.gain in c: -4dB -> -3dB step
+automate t.inst.gain_db in b: -10dB -> -20dB linear
+automate t.instrument.gain_db in a: -2dB -> -6dB smooth
+automate t.pan = curve([[1beats, -1], [2beats, 0], [2beats, 0.5], [3beats, 1]], "linear")
+"#)?
+        let path = "t.instrument.gain_db"
+        assert lookup(r, path, 6 * roll.PPQ) == .Some(-6.0)
+        assert lookup(r, path, 8 * roll.PPQ) == .Some(-10.0)
+        assert lookup(r, path, 12 * roll.PPQ) == .Some(-4.0)
+        assert lookup(r, path, 16 * roll.PPQ) == .Some(-3.0)
+        assert lookup(r, "t.pan", 0).is_none() && lookup(r, "t.pan", roll.PPQ * 3 / 2) == .Some(-0.5)
+        assert lookup(r, "t.pan", 2 * roll.PPQ) == .Some(0.5)
+    }
+}
+
+test "a split kit's continuous lane reaches every pad device and not the parent fader" {
+    provide { dsp.Math } {
+        let r = compiled(r#"track kit_line = note(36).lane("gain_db", curve([[0, -4], [1, -3]])) -> kit({
+        kick: {source: synth.studio(), midi_note: 36, fx: [fx.gain(), fx.gain()]},
+        layer: {source: synth.studio(), midi_note: 36}
+    }) -> master
+"#)?
+        assert lookup(r, "kit_line.kick.instrument.gain_db", 0) == .Some(-4.0)
+        assert lookup(r, "kit_line.layer.instrument.gain_db", roll.PPQ) == .Some(-3.0)
+        assert lookup(r, "kit_line.kick.gain#1.gain_db", 0) == .Some(-4.0)
+        assert lookup(r, "kit_line.kick.gain#2.gain_db", 0) == .Some(-4.0)
+        assert lookup(r, "kit_line.gain_db", 0).is_none() && lookup(r, "kit_line.kick.gain_db", 0).is_none()
+    }
+}
+
+test "a nested authored segment does not hide an overlapping part lane" {
+    provide { dsp.Math } {
+        assert failure(r#"form a:1 b:1 c:1
+track t = note(60).lane("gain_db", curve([[9, -12], [10, -6]])) -> synth.studio() -> master
+automate t.instrument.gain_db: -1 -> -3
+automate t.inst.gain in b: -6 -> -9
+"#) == "E0557"
+    }
+}
+
+test "lane takeover cuts the original easing rather than stretching its first half" {
+    provide { dsp.Math } {
+        let env = fixture("track t = line -> synth.studio() -> master\n")?
+        let v = muse.pattern(mut env, roll.Pattern { span: 4 * roll.PPQ, lanes: [
+            roll.Lane { name: "gain_db", shape: "smooth", points: [roll.Point { at: 0, value: 0.0 }, roll.Point { at: 4 * roll.PPQ, value: -16.0 }] },
+            roll.Lane { name: "gain_db", points: [roll.Point { at: 2 * roll.PPQ, value: -12.0 }] },
+        ] })
+        muse.bind(mut env, 0, "line", move v)
+        let r = build(mut env)?
+        assert lookup(r, "t.instrument.gain_db", roll.PPQ) == .Some(-2.5)
+        assert lookup(r, "t.instrument.gain_db", 2 * roll.PPQ) == .Some(-12.0)
+    }
+}
+
+test "expanded kit lanes require a target on every routed pad" {
+    provide { dsp.Math } {
+        assert failure(r#"track beat = note(36).lane("cutoff_hz", curve([[0, 500]])) -> kit({
+        a: {source: synth.studio(), midi_note: 36},
+        b: {source: synth.drums(), midi_note: 38}
+    }) -> master"#) == "E0556"
+    }
+}
+
+test "offsets allow anticipations and empty cuts never change adjacent windows" {
+    provide { dsp.Math } {
+        let r = compiled(r#"form a:1 b:1
+automate master.pan in b = curve([[-0.5beats, -1], [0.5beats, 1]])
+mute master during [{start: -1, end: 1, ramp: -1, floor: -20dB}, {start: 1, end: 1, silent: true}, [2, 1]]
+"#)?
+        assert lookup(r, "master.pan", 3 * roll.PPQ).is_none()
+        assert lookup(r, "master.pan", 4 * roll.PPQ) == .Some(0.0)
+        assert (mute_gain(r, "master", 0) - 0.1).abs() < 1.0e-12
+        assert mute_gain(r, "master", roll.PPQ) == 1.0
+    }
+}
+
+test "kit records allocate in canonical key order but explicit pad lists retain their order" {
+    provide { dsp.Math } {
+        let r = compiled(r#"track a = note(36) -> kit({zed: {source: synth.drums(), midi_note: 36}, alpha: {source: synth.drums(), midi_note: 36}}) -> master
+track b = note(36) -> kit([{name: "zed", source: synth.drums(), midi_note: 36}, {name: "alpha", source: synth.drums(), midi_note: 36}]) -> master
+"#)?
+        assert r.tracks[0].pads[0].id == "a.alpha" && r.tracks[0].pads[1].id == "a.zed"
+        assert r.tracks[1].pads[0].id == "b.zed" && r.tracks[1].pads[1].id == "b.alpha"
+    }
+}

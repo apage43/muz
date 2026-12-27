@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Qualify the live graph and clocked null device: tools/check-engine.py build/bmz."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+BMZ = Path(sys.argv[1]).resolve(strict=True)
+SCORE = '''piece paced
+meter 1/4
+tempo 240bpm
+form lead:1 answer:1
+tail 0.031s
+part line = stack([note(C4, 0.5beats).shift(0.5beats), note(E4, 1beats).shift(1beats)])
+track lead_voice = line -> synth.studio(waveform = "sine") -> group @ -6dB
+bus group = [fx.gain(-3dB)] -> master
+bus master = [fx.limiter(lookahead_ms = 3ms, ceiling_db = -6dB)]
+'''
+FRAMES = 24_000 + 1_488  # Including the explicit tail; neither packet nor callback aligned.
+
+# A dense late entrance after the four-second chase, with sustained voices
+# across the cue and real processor latency. The second chase falls inside
+# a page; neither the first traversal nor the combined stream ends on one.
+SEEK_SCORE = '''piece paged
+tempo 120bpm
+form stretch:6
+part line = stack([note(C4, 24beats), note(E4, 5beats).shift(9beats), note(G4, 4beats).shift(10beats), note(A4, 1beats).shift(11beats), note(B4, 2beats).shift(12beats), note(D5, 1beats).shift(13beats)])
+track lead = line -> synth.studio(waveform = "sine") -> group @ -12dB
+bus group = [fx.gain(-3dB)] -> master
+bus master = [fx.limiter(lookahead_ms = 3ms, ceiling_db = -6dB)]
+'''
+
+# No prefix replay to sample this upcoming load. One light opening note,
+# then a held eight-voice chord on a four-times oversampled instrument.
+SEEK_RISE = '''piece rise
+tempo 120bpm
+form stretch:2
+patch banked() : Instrument {
+  oversample(4)
+  node bank = map([1, 2, 3], fn(k) => osc.sine(note.freq * k))
+  out stereo(sum(bank) * 0.025 * env.adsr(2ms, 10ms, 100%, 12ms))
+}
+track opening = note(C4, 1beats) -> synth.studio() -> master @ -12dB
+track held = stack([note(C3, 4beats), note(E3, 4beats), note(G3, 4beats), note(B3, 4beats), note(D4, 4beats), note(F4, 4beats), note(A4, 4beats), note(C5, 4beats)]).shift(3beats) -> banked() -> master
+'''
+
+
+def environment(root):
+    env = {'PATH': os.defpath, 'LC_ALL': 'C.UTF-8', 'BMZ_OUTPUT': 'null'}
+    for name in ('HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+                 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR'):
+        folder = root / name
+        folder.mkdir(mode=0o700)
+        env[name] = str(folder)
+    return env
+
+
+def family(pid):
+    """Only inspect processes spawned by this qualification."""
+    proc = Path('/proc') / str(pid)
+    yield proc
+    for task in (proc / 'task').glob('*'):
+        try:
+            children = (task / 'children').read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for child in children:
+            yield from family(child)
+
+
+def inspect_devices(pid, outputs):
+    for proc in family(pid):
+        try:
+            if (proc / 'exe').readlink().name == 'bmz-output':
+                outputs.add(proc.name)
+            for fd in (proc / 'fd').glob('*'):
+                try:
+                    target = os.readlink(fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                assert not target.startswith(('/dev/snd/', '/dev/dri/')), (proc, target)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def check(root, env, mode, period, *, interrupt=False):
+    command = [BMZ, 'desk', '.', '--check-engine', '--json', '--period', str(period)]
+    outputs = set()
+    started = time.monotonic()
+    with subprocess.Popen(command, cwd=root, env={**env, 'BMZ_PROFILE': mode},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            while True:
+                inspect_devices(process.pid, outputs)
+                if interrupt and outputs:
+                    # Only terminate our own loopback child, retaining a stable
+                    # process identity even if its numeric PID is recycled.
+                    worker = next(iter(outputs))
+                    fd = os.pidfd_open(int(worker))
+                    try:
+                        child = Path('/proc', worker)
+                        if child not in family(process.pid) or (child / 'exe').readlink().name != 'bmz-output':
+                            raise AssertionError('loopback worker changed during interruption test')
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    finally:
+                        os.close(fd)
+                    stdout, stderr = process.communicate(timeout=3)
+                    assert process.returncode == 4, (process.returncode, stdout, stderr)
+                    assert 'worker' in (stdout + stderr).lower() or 'bmz-output' in (stdout + stderr)
+                    return
+                try:
+                    stdout, stderr = process.communicate(timeout=0.02)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() - started > 10:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert process.returncode == 0, (command, process.returncode, stdout, stderr)
+    if mode == 'seek':
+        assert len(outputs) == 1, ('expected one paced seek worker', outputs)
+    else:
+        assert len(outputs) >= 2, ('no observed restart of the paced worker', outputs)
+    r = json.loads(stdout)
+    assert (r['profile'], r['rate'], r['period'], r['block']) == (mode or 'check', 48000, period, 256), r
+    if mode == 'seek':
+        q = r['seek']
+        if env.get('BMZ_SEEK_HEAD'):
+            assert q['start'] == q['cue'] == 0 and q['end'] == r['frames'] == 144000, r
+            assert q['pages'] == 6 and q['intro_blocks'] == q['repeat_setup_ns'] == 0, r
+            assert q['chase_frames'] == 0 and r['loop_wraps'] >= 1, r
+        else:
+            assert q['start'] == 9 * 24000 and q['end'] - q['start'] == 144000, r
+            assert q['end'] - q['cue'] == 84001 and r['frames'] == 228001, r
+            assert q['pages'] == 10 and q['intro_blocks'] > 0 and q['repeat_setup_ns'] > 0, r
+            assert q['chase_frames'] == 8 * 48000 and q['latency_frames'] > 0 and r['loop_wraps'] >= 2, r
+        assert 0 < q['setup_ns'] <= q['first_page_ns'] <= q['prepared_ns'] <= r['warm_ns'], r
+        assert q['startup_ns'] > 0 and r['warm_ns'] <= q['first_consumed_ns'] <= q['first_signal_ns'], r
+        assert 3 <= q['required_pages'] <= q['ready_pages'] < q['pages'], r
+        assert q['lead_frames'] <= q['ready_pages'] * 24000 <= q['prepared_frames'] < r['frames'], r
+        assert q['pumps'] > 3 and 0 < q['streamed_blocks'] <= q['loop_blocks'] + q['intro_blocks'], r
+        assert q['loop_blocks'] > 0 and q['loop_blocks'] + q['intro_blocks'] == r['blocks'], r
+        assert r['blocks'] >= (q['rendered_frames'] + 255) // 256, r
+        assert q['rendered_frames'] == r['frames'] + q['chase_frames'] + q['latency_frames'], r
+        assert 0 < r['p50_ns'] <= r['p95_ns'] <= r['p99_ns'] <= r['max_ns'], r
+        assert r['max_ns'] == r['slow_blocks'][0]['ns'] and q['starved_frames'] == 0, r
+        assert 24000 < q['stress_frames'] < q['lead_frames'] < r['frames'], r
+        assert q['cancelled'] and q['stopped'] and r['warm_ns'] > 0, r
+        assert r['seeks'] == 1 and r['paused_periods'] >= 3, r
+        assert r['periods'] * period >= r['paced_frames'] > r['frames'], r
+        assert r['master_peak'] > 0 and r['sink_peak'] > 0, r
+        assert r['missing_frames'] == r['sink_underruns'] == 0, r
+        assert r['reference_blake3'] == r['pcm_blake3'] and len(r['pcm_blake3']) == 64, r
+        print(f"seek {period}: pages={q['pages']} ready={q['ready_pages']} required={q['required_pages']} "
+              f"lead={q['lead_frames']} stress={q['stress_frames']} wraps={r['loop_wraps']} "
+              f"first_page={q['first_page_ns']}ns signal={q['first_signal_ns']}ns blocks={r['blocks']} "
+              f"p99={r['p99_ns']}ns max={r['max_ns']}ns misses={r['missing_frames']}")
+        return r['pcm_blake3']
+    assert r['frames'] == FRAMES if mode else 8192 <= r['frames'] < FRAMES, r
+    assert r['master_peak'] > 0 and r['strip_peak'] > 0 and r['noodle_peak'] > 0 and r['sink_peak'] > 0, r
+    assert r['seeks'] >= 2 and r['loop_wraps'] >= 4 and r['mix_changes'] >= 2 and r['paused_periods'] >= 6, r
+    assert 0 < r['recovery_ns'] <= 2_000_000_000, r
+    assert r['periods'] * period >= r['paced_frames'] and r['peak_ns'] >= r['cpu_ns'] > 0, r
+    assert r['missing_frames'] == r['sink_underruns'] == r['replayed_frames'] == 0, r
+    if mode == 'offline':
+        assert r['paced_frames'] == r['pad_frames'] == 0, r
+    else:
+        assert r['paced_frames'] == r['frames'] + r['pad_frames'] and r['pad_frames'] < 480, r
+        assert r['paced_frames'] % 480 == 0, r
+    assert 0 < r['p50_ns'] <= r['p95_ns'] <= r['p99_ns'] <= r['max_ns'], r
+    assert r['blocks'] >= (r['frames'] + 255) // 256 and len(r['slow_blocks']) == min(40, r['blocks']), r
+    assert r['slow_blocks'][0]['ns'] == r['max_ns'], r
+    assert len([n for n in r['nodes'] if n['frames'] >= r['frames'] and n['ns'] > 0]) >= 3, r
+    if mode == 'audition':
+        assert r['warm_ns'] > 0 and r['reference_blake3'] == r['pcm_blake3'], r
+    else:
+        assert not r['reference_blake3'], r
+    print(f"{r['profile']} {period}: frames={r['frames']} periods={r['periods']} "
+          f"p99={r['p99_ns']}ns max={r['max_ns']}ns misses={r['missing_frames']}")
+    return r['pcm_blake3']
+
+
+def main(root):
+    env = environment(root)
+    source = root / 'spine.mz'
+    source.write_text(SCORE)
+    # The public CLI must reject hardware input before bootstrapping a GPU,
+    # a physical sink, or even an otherwise valid offline profile.
+    for flags in (['--silent', '--midi-in'], ['--check-engine', '--midi-in', '20:0'],
+                  ['--check-render', 'no.png', '--midi-in'], ['--check-engine', '--period', '481']):
+        result = subprocess.run([BMZ, 'desk', '.', *flags], env=env, cwd=root,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
+        assert result.returncode == 2, (flags, result.returncode, result.stdout, result.stderr)
+    assert not (root / 'no.png').exists()
+    check(root, env, 'full', 480, interrupt=True)
+    check(root, env, '', 512)
+    offline = check(root, env, 'offline', 480)
+    assert check(root, env, 'full', 480) == offline
+    assert check(root, env, 'audition', 512) == offline
+    assert source.read_text() == SCORE
+    source.write_text(SEEK_SCORE)
+    check(root, env, 'seek', 512, interrupt=True)
+    seek = check(root, env, 'seek', 480)
+    assert check(root, {**env, 'BMZ_SEEK_AT': str(9 * 24000)}, 'seek', 512) == seek
+    assert source.read_text() == SEEK_SCORE
+    source.write_text(SEEK_RISE)
+    check(root, {**env, 'BMZ_SEEK_AT': '0', 'BMZ_SEEK_HEAD': '1'}, 'seek', 512)
+    assert source.read_text() == SEEK_RISE
+    assert not list(root.rglob('*.receipt.json')) and not list(root.rglob('*.wav'))
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='bmz-engine-') as tmp:
+        main(Path(tmp))

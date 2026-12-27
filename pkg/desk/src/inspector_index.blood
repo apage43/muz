@@ -1,0 +1,166 @@
+namespace desk
+
+// Port ordinals survive even for x*x. Feedback is a separate, delayed edge
+// from the paired writer to the reader, not another instantaneous operand.
+@derive(Copy, Eq)
+priv enum InspectWire { Audio, Modulation, Fixed, Delayed }
+
+@derive(Copy)
+priv struct InspectEdge { peer: u64, port: u64, kind: InspectWire }
+
+priv struct InspectVertex {
+    inputs: Vec<InspectEdge> = []
+    users: Vec<InspectEdge> = []
+    head: u64 = std.u64.MAX
+    members: u64 = 0
+    left: bool = false
+    right: bool = false
+    audio: bool = false
+}
+
+priv struct InspectIndex {
+    vertices: Vec<InspectVertex> = []
+    rails: Vec<Vec<u64>> = []
+    outputs: Vec<u64> = []
+}
+
+priv fn inspect_opaque(d: session.DeviceView) -> bool { d.opaque || d.graph.nodes.is_empty() }
+
+priv fn inspect_edge(mut index: InspectIndex, src: u64, dst: u64, port: u64, kind: InspectWire) {
+    index.vertices[src].users.push(InspectEdge { peer: dst, port, kind })
+    index.vertices[dst].inputs.push(InspectEdge { peer: src, port, kind })
+}
+
+priv fn inspect_wire(src: InspectVertex, port: str) -> InspectWire {
+    if port.starts_with("fixed:") { return .Fixed }
+    if !src.audio { return .Modulation }
+    match port {
+        "freq" | "cutoff" | "q" | "gain" | "fm" | "speed" | "time" | "delay" | "warp" | "position" | "phase" => .Modulation
+        _ => .Audio
+    }
+}
+
+priv fn inspect_index(g: patch.Graph) -> InspectIndex {
+    let ix = InspectIndex { vertices: Vec.with_capacity<InspectVertex>(g.nodes.len()) }
+    let heads = Map.new<str, u64>()
+    for i in 0..g.nodes.len() {
+        ix.vertices.push(InspectVertex {})
+        let group = g.nodes[i].group
+        if !group.is_empty() {
+            let head = heads.get(group) ?? i
+            if head == i { heads.insert(group.clone(), i) }
+            ix.vertices[i].head = head
+            ix.vertices[head].members += 1
+        }
+    }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.op == "output" { ix.outputs.push(i) }
+        // Only feed-forward signal provenance propagates within the frame.
+        // A delay read is a source here, with the memory boundary drawn below.
+        let input = n.op == "input" && (n.expression is "audio.in_l" | "audio.in_r" | "audio.left" | "audio.right")
+        let audio = input || n.op.starts_with("osc") || n.op.starts_with("noise") ||
+            n.op.starts_with("waveguide") || n.op == "delay.read" || n.op == "zone_reader" ||
+            n.op == "wavetable" || n.op == "resonator" || n.op == "bow_junction"
+        for p in 0..n.inputs.len() {
+            let source = n.inputs[p]
+            let kind = inspect_wire(ix.vertices[source], n.ports[p])
+            if kind == .Audio { audio = true }
+            inspect_edge(mut ix, source, i, p, kind)
+        }
+        ix.vertices[i].audio = audio
+        for writer in n.feedback { inspect_edge(mut ix, writer, i, 0, .Delayed) }
+    }
+    for out in ix.outputs {
+        let reaches = inspect_path(ix, out, .Upstream)
+        for j in 0..reaches.len() {
+            if g.nodes[out].name == "out_l" { ix.vertices[j].left = reaches[j] }
+            if g.nodes[out].name == "out_r" { ix.vertices[j].right = reaches[j] }
+        }
+        // One representative audio path per output. All other operands,
+        // including the delayed return, are reachable in the focused graph.
+        let rail: Vec<u64> = [out]
+        let at = out
+        loop {
+            let next = for e in ix.vertices[at].inputs { if e.kind == .Audio { break e.peer } } else { std.u64.MAX }
+            if next == std.u64.MAX { break }
+            rail.push(next)
+            at = next
+        }
+        rail.reverse()
+        ix.rails.push(move rail)
+    }
+    ix
+}
+
+priv fn inspect_path(ix: InspectIndex, anchor: u64, direction: InspectPath) -> Vec<bool> {
+    if direction == .All { return [] }
+    let seen = Vec.filled<bool>(ix.vertices.len(), false)
+    let queue: Vec<u64> = [anchor]
+    seen[anchor] = true
+    let at = 0u64
+    while at < queue.len() {
+        let vertex = ix.vertices[queue[at]]
+        if direction == .Upstream {
+            for edge in vertex.inputs {
+                if !seen[edge.peer] { seen[edge.peer] = true; queue.push(edge.peer) }
+            }
+        } else {
+            for edge in vertex.users {
+                if !seen[edge.peer] { seen[edge.peer] = true; queue.push(edge.peer) }
+            }
+        }
+        at += 1
+    }
+    seen
+}
+
+priv fn inspect_in_path(x: Inspector, i: u64) -> bool { x.path.is_empty() || x.path[i] }
+
+priv fn inspect_peers(mut x: Inspector, i: u64) {
+    x.input = 0
+    x.consumer = 0
+    x.incoming.clear()
+    x.outgoing.clear()
+    if x.index.vertices.is_empty() { return }
+    for e in x.index.vertices[i].inputs {
+        if x.path.is_empty() || x.path[e.peer] { x.incoming.push(e) }
+    }
+    for e in x.index.vertices[i].users {
+        if x.path.is_empty() || x.path[e.peer] { x.outgoing.push(e) }
+    }
+}
+
+priv fn inspect_matches(n: patch.Node, q: str) -> bool {
+    std.text.ascii_lower_str(n.name).contains(q) || std.text.ascii_lower_str(n.op).contains(q) ||
+        std.text.ascii_lower_str(n.group).contains(q) || std.text.ascii_lower_str(n.expression).contains(q)
+}
+
+priv fn inspect_filter(mut x: Inspector, d: session.DeviceView, mut selected: u64) {
+    x.rows.clear()
+    x.cursor = 0
+    let q = std.text.ascii_lower_str(x.query.trim())
+    if inspect_opaque(d) {
+        for i in 0..d.controls.len() {
+            if q.is_empty() || std.text.ascii_lower_str(d.controls[i].id).contains(q) { x.rows.push(i) }
+        }
+    } else {
+        for i in 0..d.graph.nodes.len() {
+            if !inspect_in_path(x, i) { continue }
+            if !q.is_empty() {
+                if !inspect_matches(d.graph.nodes[i], q) { continue }
+            } else if x.isolate == .All {
+                let head = x.index.vertices[i].head
+                if head != std.u64.MAX && head != x.expanded && head != i {
+                    if selected == i { selected = head }
+                    continue
+                }
+            }
+            x.rows.push(i)
+        }
+    }
+    if x.rows.is_empty() { return }
+    for k in 0..x.rows.len() { if x.rows[k] == selected { x.cursor = k; break } }
+    selected = x.rows[x.cursor]
+    inspect_peers(mut x, selected)
+}

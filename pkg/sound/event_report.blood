@@ -1,0 +1,149 @@
+namespace sound
+
+// Ordinary events retain all source segments. A seek restores a single
+// state per numeric slot, even before a host resolves its symbolic keys.
+priv struct NodeParameters {
+    events: Vec<Event> = []
+    prior: Map<u64, Point> = Map.new<u64, Point>()
+}
+
+priv fn restored_parameters(move node: NodeParameters, first: u64) -> Vec<Event> {
+    for j in 0..node.prior.len() {
+        let param = node.prior.keys_view()[j]
+        let p = node.prior.values_view()[j]
+        let elapsed = first - p.at
+        let value = if p.duration == 0 { p.value } else {
+            ramp_position(p.value.to_f32(), p.target.to_f32(), elapsed, p.duration).to_f64()
+        }
+        node.events.push(Event { frame: first, order: 5, index: 0, lane: param, value, sequence: param, chased: true })
+        if p.duration > elapsed {
+            node.events.push(Event { frame: first, order: 6, index: 0, lane: param, value: p.target,
+                duration: p.duration - elapsed, sequence: param, chased: true })
+        }
+    }
+    move node.events
+}
+
+priv fn parameter_events(mut node: NodeParameters, c: Curve, param: u64, opts: Options, ranks: [u64]) {
+    let next = 0u64
+    while next < c.points.len() && c.points[next].at < opts.first { next += 1 }
+    if next != 0 {
+        let p = c.points[next - 1]
+        if node.prior.lookup(param) is .Some(old) {
+            if p.at > old.at || (p.at == old.at && ranks[p.segment] > ranks[old.segment]) {
+                node.prior.insert(param, p)
+            }
+        } else { node.prior.insert(param, p) }
+    }
+    for i in next..c.points.len() {
+        let p = c.points[i]
+        if opts.end != 0 && p.at >= opts.end { break }
+        let sequence = ranks[p.segment]
+        node.events.push(Event { frame: p.at, order: 5, index: i, lane: param, value: p.value, sequence })
+        if p.duration > 0 {
+            node.events.push(Event { frame: p.at, order: 6, index: i, lane: param, value: p.target, duration: p.duration, sequence })
+        }
+    }
+}
+
+// Lookup groups curves by address. The renderer instead emits a whole
+// segment before the next, in start-tick and then declaration order. At a
+// shared frame this puts the ending set before a different lane's new ramp.
+priv fn segment_ranks(lanes: [roll.Lane]) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(lanes.len())
+    for i in 0..lanes.len() { order.push(i) }
+    order.sort_by { i, j =>
+        let a = lanes[i]
+        let b = lanes[j]
+        if a.points[0].at != b.points[0].at { a.points[0].at.cmp(b.points[0].at) }
+        else { a.declaration.cmp(b.declaration) }
+    }
+    let ranks = Vec.filled<u64>(order.len(), 0)
+    for i in 0..order.len() { ranks[order[i]] = i }
+    ranks
+}
+
+priv fn scheduled_parameters(m: score.Score, opts: Options, mut unsupported: Vec<str>) -> Map<str, NodeParameters> needs { dsp.Math } {
+    let out = Map.new<str, NodeParameters>()
+    let ports = Map.new<str, u64>()
+    let ranks = segment_ranks(m.routing.automation)
+    for i in 0..m.routing.ports.len() { ports.insert(m.routing.ports[i].address.clone(), i) }
+    let i = 0u64
+    while i < m.routing.automation.len() {
+        let name = m.routing.automation[i].name
+        let ids = lanes(m.routing, name)
+        i += ids.len()
+        let pos = std.text.rfind(name, ".") ?? 0
+        let path = name[..pos]
+        let .Some(index) = ports.lookup(path) else { unsupported.push("missing_automation_port"); continue }
+        let port = m.routing.ports[index]
+        let .Some(param) = automation_slot(port, name[pos + 1..]) else { unsupported.push("missing_automation_parameter"); continue }
+        let events = out.remove(port.path) ?? NodeParameters {}
+        parameter_events(mut events, curve(m, opts, ids, name, 0.0), param, opts, ranks)
+        out.insert(port.path.clone(), move events)
+    }
+    out
+}
+
+priv fn event_rank(e: Event, plan: perform.Plan) -> u64 {
+    if e.order is 5 | 6 { return if e.chased { 4 } else { 2 } }
+    if e.order == 7 { return if e.chased { 1 } else { 0 } }
+    if e.order == 8 { return 6 }
+    if e.order == 9 { return if e.chased { 2 } else { 4 } }
+    if e.order == 4 && !plan.strings.is_empty() && plan.controls[e.index].kind == "expression" {
+        return if e.chased { 2 } else { 4 }
+    }
+    let rank = priority(e, plan)
+    if e.chased && rank == 1 { 3 } else { rank }
+}
+
+priv fn event_node(mut w: std.json.Writer, path: str, plan: perform.Plan, opts: Options, resume: bool,
+                   mut events: Vec<Event>) {
+    order_events(mut events, plan, true)
+    let opened = false
+    for e in events {
+        if opts.end != 0 && e.frame >= opts.end { break }
+        if !opened { w.key(path); w.begin_array(); opened = true }
+        write_event(mut w, e, plan, opts, resume)
+    }
+    if opened { w.end_array() }
+}
+
+/// Pre-plugin block stream. No sampler, plugin, singer, or output device is
+/// opened. Time is absolute; offsets start at the first requested frame.
+pub fn event_report(m: score.Score, p: Plan, opts: Options) -> str needs { dsp.Math } {
+    let w = std.json.Writer.new()
+    let unsupported = Vec.new<str>()
+    let automation = scheduled_parameters(m, opts, mut unsupported)
+    w.begin_object()
+    w.field_u64("sample_rate", opts.rate)
+    w.field_u64("block_size", opts.block)
+    w.field_u64("start_frame", opts.first)
+    w.field_u64("end_frame", opts.end)
+    w.key("nodes")
+    w.begin_object()
+    for r in p.routes {
+        if r.source == std.u64.MAX { continue }
+        let t = m.routing.tracks[r.track]
+        if t.assumed || t.part.is_empty() || (r.note != std.u64.MAX) != t.expanded { continue }
+        let plan = score.playing(m, r.track, r.id)
+        let d = p.devices[r.source]
+        let kind = if d.hosted { Source.Hosted } else if d.id == "synth.string_instrument" { Source.String } else { Source.Basic }
+        let s = Player { rate: opts.rate, kind }
+        schedule_edges(mut s, plan, m.routing, r, opts.first)
+        if automation.remove(d.path) is .Some(params) {
+            for e in restored_parameters(move params, opts.first) { s.events.push(e) }
+        }
+        event_node(mut w, d.path, plan, opts, d.hosted && !d.legato_notes, mut s.events)
+    }
+    let empty = perform.Plan { part: "", mode: "", instrument: "" }
+    for path in automation.keys() {
+        let .Some(params) = automation.remove(path) else { continue }
+        let events = restored_parameters(move params, opts.first)
+        event_node(mut w, path, empty, opts, false, mut events)
+    }
+    w.end_object()
+    w.field("unsupported", unsupported)
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,149 @@
+namespace desk
+
+priv const USAGE: str = "Usage: bmz desk [PROJECT] [--root DIR]… [--change ID[,ID...]] [--size WxH] [--silent] [--midi-in [SOURCE]] [--daemon | --no-daemon] [--trust-external]\n  [--scene NAME] [--check-render PNG | --check-engine [--period 480|512] [--json]]\nScenes: default, auto-lanes, playing-meters, mix-view, signal-flow, flow-devices, signal-flow-graph, sketch-keys, review-abx, source-view, switcher, patch, health, vocals, record, review, keys, sketch, library.\nHardware MIDI cannot be combined with silent, engine or image checks. External workers require explicit trust."
+
+priv struct Args {
+    dense: bool = false
+    patch: bool = false
+    mix: bool = false
+    record: bool = false
+    library: bool = false
+    keys: bool = false
+    sketch: bool = false
+    source: bool = false
+    roots: Vec<str> = []
+    path: str = ""
+    change: str = ""
+    render: str = ""
+    scene: str = ""
+    silent: bool = false
+    midi: str = ""
+    engine: bool = false
+    period: u64 = 512
+    daemon: str = "auto"
+    trust: bool = false
+    json: bool = false
+    width: f32 = 1440.0
+    height: f32 = 900.0
+}
+
+priv fn parse_args(args: Vec<str>) -> Option<Args> {
+    let opts = Args {}
+    let i = 0u64
+    let seen = Set.new<str>()
+    while i < args.len() {
+        let arg = args[i]
+        let name = try { arg.split_once("=")?.before.clone() } catch { std.NotFound { .. } => arg.clone() }
+        if arg.starts_with("-") && name != "--root" && !seen.insert(name.clone()) { return .None }
+        if arg.eq("--dense") { opts.dense = true }
+        else if arg.eq("--patch") { opts.patch = true }
+        else if arg == "--mix" { opts.mix = true }
+        else if arg == "--record" { opts.record = true }
+        else if arg == "--library" { opts.library = true }
+        else if arg == "--keys" { opts.keys = true }
+        else if arg == "--sketch" { opts.sketch = true }
+        else if arg == "--source" { opts.source = true }
+        else if arg == "--silent" { opts.silent = true }
+        else if arg == "--trust-external" { opts.trust = true }
+        else if arg == "--json" { opts.json = true }
+        else if arg == "--check-engine" { opts.engine = true }
+        else if arg == "--daemon" || arg == "--no-daemon" {
+            if opts.daemon != "auto" { return .None }
+            opts.daemon = if arg == "--daemon" { "required" } else { "forbidden" }
+        }
+        else if name == "--midi-in" {
+            opts.midi = if arg.starts_with("--midi-in=") { arg[10..].clone() }
+                else if i + 1 < args.len() && !args[i + 1].starts_with("-") { i += 1; args[i].clone() } else { "auto" }
+            if opts.midi.trim().is_empty() { return .None }
+        }
+        else if name is "--size" | "--scene" | "--period" {
+            let value = if name != arg { arg[name.len() + 1..].clone() }
+                else if i + 1 < args.len() { i += 1; args[i].clone() } else { return .None }
+            if value.is_empty() || value.starts_with("-") { return .None }
+            if name == "--size" {
+                let size = value.split_once("x") ?? return .None
+                let w = std.num.parse_u64(size.before) ?? return .None
+                let h = std.num.parse_u64(size.after) ?? return .None
+                if w < 800 || h < 560 || w > 8192 || h > 8192 || w * h > 33554432 { return .None }
+                opts.width = w.to_f32(); opts.height = h.to_f32()
+            } else if name == "--period" {
+                opts.period = std.num.parse_u64(value) ?? return .None
+                if opts.period != 480 && opts.period != 512 { return .None }
+            } else {
+                if !(value is "default" | "auto-lanes" | "playing-meters" | "mix-view" | "signal-flow" | "flow-devices" | "signal-flow-graph" |
+                    "sketch-keys" | "review-abx" | "source-view" | "switcher" | "patch" | "health" | "vocals" | "record" | "review" | "keys" | "sketch" | "library") { return .None }
+                opts.scene = move value
+            }
+        }
+        else if arg == "--root" && i + 1 < args.len() {
+            i += 1
+            if args[i].trim().is_empty() { return .None }
+            opts.roots.push(args[i].clone())
+        }
+        else if arg.eq("--change") && i + 1 < args.len() {
+            i += 1
+            if args[i].is_empty() { return .None }
+            opts.change = args[i].clone()
+        }
+        else if arg.eq("--narrow") { opts.width = 800.0; opts.height = 560.0 }
+        else if arg.eq("--check-render") && i + 1 < args.len() {
+            i += 1
+            if args[i].len() == 0 { return .None }
+            opts.render = args[i].clone()
+        } else if arg.starts_with("-") || opts.path.len() != 0 { return .None }
+        else { opts.path = arg.clone() }
+        i += 1
+    }
+    let modes = 0u64
+    for selected in [opts.dense, opts.patch, opts.library, opts.source, opts.sketch, opts.keys, opts.mix, opts.record] { if selected { modes += 1 } }
+    if !opts.scene.is_empty() { modes += 1 }
+    if modes > 1 || (opts.dense && (!opts.roots.is_empty() || !opts.path.is_empty() || !opts.change.is_empty())) { return .None }
+    if opts.engine && (modes != 0 || !opts.change.is_empty() || !opts.render.is_empty()) { return .None }
+    if !opts.engine && (opts.json || seen.contains("--period")) { return .None }
+    if seen.contains("--size") && seen.contains("--narrow") { return .None }
+    if !opts.midi.is_empty() && (opts.dense || opts.silent || opts.engine || !opts.render.is_empty()) { return .None }
+    .Some(move opts)
+}
+
+priv fn dense(args: Args) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let c = Camera { event: 13 }
+    if args.render.len() > 0 { return check_render(c, args.render, args.width, args.height, dense_draw) }
+    let win = ui.Window.open(args.width, args.height, "BMZ Desk  /  Density study", .Dark, .Standard { min_w_pt: 800.0, min_h_pt: 560.0 })
+    if !win.is_open() { std.sys.Stdio.eprintln("Desk: no window available; check your display and GPU"); return 2 }
+    defer win.close()
+    let scene = ui.Scene.open<Nav>(512, args.width, args.height)
+    win.run_with(mut scene, mut c, 16, dense_draw, navigate)
+    0
+}
+
+priv fn print_result(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        if !text.ends_with("\n") { std.sys.Stdio.write_out_no_sigpipe("\n")? }
+        code
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => code
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Desk: cannot write output: $kind"); 4 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.Titlebar, journal.Os, output.Linux, std.tasks.PoolTasks, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+        let words = std.os.args()
+        if words.len() == 1 && (words[0] is "--help" | "-h") { return print_result(USAGE, 0) }
+        let .Some(args) = parse_args(words) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if args.engine {
+            let profile = std.sys.Env.var("BMZ_PROFILE") ?? (std.sys.Env.var("MZ_PROFILE") ?? "")
+            let result = try { session.check_engine(if args.path.is_empty() { "." } else { args.path }, profile, args.period)? }
+                catch { e => {
+                    if args.json { return print_result("{\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}}}", e.code) }
+                    std.sys.Stdio.eprintln(e.message); return e.code
+                } }
+            return print_result(if args.json { result.json } else { result.text }, result.exit)
+        }
+        if args.dense { dense(args) } else { run_studio(args) }
+    }
+}

@@ -1,0 +1,175 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum HealthTab { Output, Jobs, Nodes }
+
+@derive(Copy)
+priv enum HealthAction {
+    Tab { tab: HealthTab }
+    Run { audio: bool }
+    Cancel
+    Auto
+    ConfirmRestart
+    Rescan
+    Step { delta: i64 }
+    Select { index: u64 }
+    Locate
+}
+
+@derive(Copy, Eq)
+priv enum CheckPhase { Ready, Running, Verifying, Complete, Failed, Stale, Cancelled }
+
+priv struct HealthJob {
+    id: u64 = 0
+    generation: u64 = 0
+    revision: str = ""
+    audio: bool = false
+    phase: CheckPhase = .Ready
+    task: relay.Task = relay.idle()
+    verify: u64 = 0
+    elapsed: u64 = 0
+    report: session.HealthReport = session.HealthReport {}
+}
+
+priv struct Health {
+    tab: HealthTab = .Output
+    watch: HealthWatch = HealthWatch {}
+    sequence: u64 = 0
+    job: HealthJob = HealthJob {}
+    row: u64 = 0
+    auto_reload: bool = true
+    confirm_restart: bool = false
+    node: u64 = 0
+}
+
+priv fn checking(j: HealthJob) -> bool { j.phase is .Running | .Verifying }
+
+priv fn health_active(s: Studio) -> bool {
+    s.page == .Health || checking(s.health.job) || (!s.live.project.is_empty() && !s.live.unsaved)
+}
+
+priv fn health_close(mut s: Studio) needs { relay.Os } {
+    if checking(s.health.job) {
+        relay.cancel(mut s.health.job.task)
+        s.health.job.task = relay.idle()
+        s.health.job.phase = .Cancelled
+    }
+}
+
+priv fn health_stale(mut h: Health) needs { relay.Os } {
+    if h.job.phase is .Ready | .Cancelled | .Stale { return }
+    if checking(h.job) { relay.cancel(mut h.job.task); h.job.task = relay.idle() }
+    h.job.phase = .Stale
+}
+
+priv fn health_bind(mut s: Studio) needs { relay.Os } {
+    let next = s.health.watch.path != s.live.project
+    if !next && s.health.watch.revision == s.live.revision && s.health.watch.unsaved == s.live.unsaved { return }
+    health_stale(mut s.health)
+    s.health.confirm_restart = false
+    if next || s.health.job.id == 0 {
+        s.health.job = HealthJob { report: session.health_issues(s.live) }
+        s.health.row = 0
+    }
+    s.health.node = 0
+    let expected = if s.live.unsaved { "" } else { session.installed_sources(s.live) }
+    s.health.watch = HealthWatch { path: s.live.project.clone(), revision: s.live.revision.clone(), unsaved: s.live.unsaved,
+        observed: expected.clone(), installed: move expected }
+}
+
+priv fn health_runnable(s: Studio) -> bool {
+    !s.disconnected && !s.live.files.is_empty() && !s.live.revision.is_empty() && s.library.pending.is_empty() &&
+        !s.health.watch.changed && !checking(s.health.job)
+}
+
+priv fn health_start(mut s: Studio, audio: bool) needs { relay.Os } {
+    health_bind(mut s)
+    if !health_runnable(s) { return }
+    s.health.sequence += 1
+    s.health.tab = .Jobs
+    s.health.row = 0
+    let job = HealthJob { id: s.health.sequence, generation: s.library.generation, revision: s.live.revision.clone(), audio, phase: .Running }
+    let req = session.Request { job: .Check, audio, path: s.live.project.clone(), trust: s.trust, daemon: s.live.daemon.clone() }
+    let error = relay.start(mut job.task, s.live.project, s.live.daemon, session.snapshot_job(s.live, move req))
+    if !error.is_empty() {
+        job.phase = .Failed
+        job.report = session.HealthReport { failed: true, error: move error }
+    }
+    s.health.job = move job
+}
+
+priv fn health_outdated(s: Studio) -> bool {
+    let j = s.health.job
+    let w = s.health.watch
+    w.changed || w.path != s.live.project || w.revision != s.live.revision || j.phase == .Stale ||
+        (j.id != 0 && (j.generation != s.library.generation || j.revision != s.live.revision))
+}
+
+// A child owns one immutable snapshot. Even after it exits, wait for a *new*
+// loader probe before delivering: a short check can finish between two scans.
+priv fn health_poll(mut s: Studio) -> bool needs { relay.Os } {
+    let phase = s.health.job.phase
+    if phase is .Ready | .Stale | .Cancelled { return false }
+    if health_outdated(s) {
+        health_stale(mut s.health)
+        return true
+    }
+    if phase == .Running {
+        let before = s.health.job.task.elapsed_ms / 100
+        if !relay.poll(mut s.health.job.task) { return s.page == .Health && before != s.health.job.task.elapsed_ms / 100 }
+        s.health.job.elapsed = s.health.job.task.elapsed_ms
+        s.health.job.phase = .Verifying
+        s.health.job.verify = s.health.sequence + 1
+        s.health.watch.force = true
+    }
+    if s.health.job.phase != .Verifying { return false }
+    if !s.live.unsaved && s.health.watch.seen < s.health.job.verify { return phase == .Running }
+    let task = std.mem.replace(mut s.health.job.task, relay.idle())
+    let report = if task.error.is_empty() { session.health_report(s.live.files, task.reply, task.code) }
+        else { session.HealthReport { failed: true, error: move task.error } }
+    s.health.job.phase = if report.failed { .Failed } else { .Complete }
+    s.health.row = report.rows.find_index({ r => r.status == "Failed" }) ?? (report.rows.find_index({ r => r.status is "Warned" | "Unverified" }) ?? 0)
+    s.health.job.report = move report
+    true
+}
+
+priv fn health_tick(mut s: Studio, now: u64) -> bool
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    health_bind(mut s)
+    let changed = health_poll(mut s)
+    if s.page != .Health || !s.managed || s.live.daemon != "auto" { s.health.confirm_restart = false }
+    health_watch_tick(mut s, now) || changed
+}
+
+priv fn health_action(mut s: Studio, move action: HealthAction) needs { relay.Os } {
+    match action {
+        .Tab(tab) => s.health.tab = tab
+        .Run(audio) => health_start(mut s, audio)
+        .Cancel => health_close(mut s)
+        .Auto => s.health.auto_reload = !s.health.auto_reload
+        .ConfirmRestart => s.health.confirm_restart = !s.health.confirm_restart
+        .Rescan => { s.health.watch.force = true; s.health.watch.manual = true }
+        .Select(index) => {
+            if s.health.tab == .Jobs { s.health.row = index }
+            if s.health.tab == .Nodes { s.health.node = index }
+        }
+        .Step(delta) => {
+            if s.health.tab == .Jobs && !s.health.job.report.rows.is_empty() {
+                s.health.row = offset(s.health.row, delta, s.health.job.report.rows.len())
+            }
+            if s.health.tab == .Nodes {
+                let rows = health_nodes(s)
+                if !rows.is_empty() { s.health.node = offset(s.health.node, delta, rows.len()) }
+            }
+        }
+        .Locate => {
+            if s.health.tab == .Nodes {
+                let rows = health_nodes(s)
+                if s.health.node < rows.len() { open_device(mut s, rows[s.health.node].index) }
+            } else if s.health.tab == .Jobs && !health_outdated(s) && s.health.row < s.health.job.report.rows.len() {
+                let site = s.health.job.report.rows[s.health.row].site
+                expression(mut s, site)
+            }
+        }
+    }
+}

@@ -1,0 +1,153 @@
+namespace sampling
+
+priv struct SfzEnvelope {
+    target: u64
+    start: SfzParam
+    depth: SfzParam
+    params: Vec<SfzParam> = []
+    velocity: [f64; 6] = [0.0; 6]
+    dynamic: bool
+    legacy_decay: bool
+    attack_shape: f64
+    decay_shape: f64
+    release_shape: f64
+}
+
+@derive(Copy)
+priv struct SfzEnvState {
+    stage: u64 = 0
+    elapsed: f64 = 0.0
+    value: f64 = 0.0
+    origin: f64 = 0.0
+    times: [f64; 6] = [0.0; 6]
+}
+
+priv fn sfz_envelope(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str, target: u64) -> SfzEnvelope fails { roll.Error } {
+    let dynamic = sfz_num(s, "${name}_dynamic", 0.0)?
+    if dynamic != 0.0 && dynamic != 1.0 { fail sfz_bad(s, "${name}_dynamic") }
+    let e = SfzEnvelope { target, start: sfz_param(s, curves, "${name}_start", 0.0)?, depth: sfz_param(s, curves, "${name}_depth", 0.0)?,
+        dynamic: dynamic != 0.0, legacy_decay: !s.ops.contains("${name}_decay_shape"),
+        attack_shape: sfz_num(s, "${name}_attack_shape", 0.0)?, decay_shape: sfz_num(s, "${name}_decay_shape", -10.3616)?,
+        release_shape: sfz_num(s, "${name}_release_shape", -10.3616)? }
+    for field in ["delay", "attack", "hold", "decay", "release", "sustain"] {
+        let initial = match field { "release" => 0.001f64, "sustain" => 100.0f64, _ => 0.0f64 }
+        e.velocity[e.params.len()] = sfz_num(s, "${name}_vel2$field", 0.0)?
+        e.params.push(sfz_param(s, curves, "${name}_$field", initial)?)
+    }
+    e
+}
+
+priv fn sfz_env_times(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzSources) {
+    for i in 0..6 {
+        let value = sfz_get(e.params[i], cc, v).to_f32() + e.velocity[i].to_f32() * v.velocity.to_f32()
+        state.times[i] = if i == 5 { (value.clamp(0.0, 100.0) / 100.0).to_f64() } else { value.max(0.0).to_f64() }
+    }
+}
+
+priv fn sfz_shape(shape: f64, t: f64) -> f64 {
+    if shape.abs() < 0.00001 { return t }
+    if shape < 0.0 { return ((shape * t).exp() - 1.0) / (shape.exp() - 1.0) }
+    let a = (-shape).exp()
+    ((shape * (t - 1.0)).exp() - a) / (1.0 - a)
+}
+
+priv fn sfz_env_step(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzSources, dt: f64, released: bool) -> f64 {
+    if e.dynamic { sfz_env_times(mut state, e, cc, v) }
+    if released && state.stage < 5 {
+        state.stage = 5
+        state.elapsed = 0.0
+        state.origin = state.value
+    }
+    let sustain = state.times[5]
+    // Every iteration either returns a sample or advances to a distinct stage.
+    while state.stage < 6 {
+        if state.stage == 4 {
+            state.value = sustain
+            if sustain > 0.0 { return sustain }
+            state.stage = 5
+            state.origin = 0.0
+            state.elapsed = 0.0
+            continue
+        }
+        let duration = state.times[std.num.min(state.stage, 4u64)]
+        if duration <= state.elapsed + 1.0e-9 {
+            state.value = match state.stage { 0 => state.value, 1 | 2 => 1.0, 3 => sustain, _ => 0.0 }
+            state.stage += 1
+            state.elapsed = 0.0
+            state.origin = state.value
+            continue
+        }
+        state.elapsed = std.num.min(duration, state.elapsed + dt)
+        let t = (state.elapsed / duration).to_f32().to_f64()
+        state.value = match state.stage {
+            0 => state.origin,
+            1 => state.origin + (1.0 - state.origin) * sfz_shape(e.attack_shape, t),
+            2 => 1.0,
+            3 if e.legacy_decay => std.num.max(sustain, (-9.0 * t).exp()),
+            3 => 1.0 + (sustain - 1.0) * sfz_shape(e.decay_shape, t),
+            _ => state.origin * (1.0 - sfz_shape(e.release_shape, t)),
+        }
+        if state.stage == 3 && e.legacy_decay && state.value <= sustain { state.stage = 4 }
+        return state.value
+    }
+    0.0
+}
+
+priv struct SfzPoint { time: SfzParam, level: SfzParam, curve: SfzCurve }
+priv struct SfzMulti { points: Vec<SfzPoint> = [], sustain: u64, pitch: SfzParam }
+@derive(Copy)
+priv struct SfzMultiState {
+    point: u64 = 0
+    elapsed: f64 = 0.0
+    value: f64 = 0.0
+    origin: f64 = 0.0
+    released: bool = false
+}
+
+priv fn sfz_multi(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str) -> SfzMulti fails { roll.Error } {
+    let count = 1u64
+    for k in s.ops.keys_view() {
+        if !k.starts_with(name) { continue }
+        let field = k[name.len()..k.len()]
+        for stem in ["time", "level", "curve"] {
+            if !field.starts_with(stem) { continue }
+            let end = field.find_from("_", stem.len()) ?? field.len()
+            let index = std.num.parse_u64(field[stem.len()..end]) ?? 8
+            if index >= 8 { fail sfz_error(s, "$k: envelope point exceeds supported bound 7") }
+            count = std.num.max(index + 1, count)
+        }
+    }
+    let sustain = sfz_num(s, "${name}sustain", (count - 1).to_f64())?
+    if sustain < 0.0 || sustain >= count.to_f64() || sustain.trunc() != sustain { fail sfz_bad(s, "${name}sustain") }
+    let e = SfzMulti { sustain: sustain.to_u64(), pitch: sfz_param(s, curves, "${name}pitch", 0.0)? }
+    for i in 0..count {
+        e.points.push(SfzPoint { time: sfz_param(s, curves, "${name}time$i", 0.0)?, level: sfz_param(s, curves, "${name}level$i", 0.0)?,
+            curve: sfz_curve(s, curves, "${name}curve$i")? })
+    }
+    e
+}
+
+priv fn sfz_multi_step(mut state: SfzMultiState, e: SfzMulti, cc: [f64], v: SfzSources, dt: f64, released: bool) {
+    if released && !state.released {
+        state.released = true
+        state.origin = state.value
+        state.elapsed = 0.0
+        state.point = e.sustain + 1
+    }
+    while state.point < e.points.len() {
+        let p: view SfzPoint = e.points[state.point]
+        let time = sfz_get(p.time, cc, v)
+        let target = sfz_get(p.level, cc, v).clamp(-1.0, 1.0)
+        if state.elapsed + 1.0e-9 >= time {
+            state.value = target
+            if state.point == e.sustain && !released { break }
+            state.origin = target
+            state.point += 1
+            state.elapsed = 0.0
+            continue
+        }
+        state.elapsed = std.num.min(time, state.elapsed + dt)
+        state.value = state.origin + (target - state.origin) * sfz_lookup(p.curve, state.elapsed / time)
+        break
+    }
+}

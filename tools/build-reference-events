@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Build the detached scheduler oracle: tools/build-reference-events MUZ2 SCRATCH_DIR."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def render_inputs(crates):
+    # Use the renderer's actual fallback routing and device lane declarations,
+    # without linking muz-render (which brings in plugin hosts and audio kernels).
+    def extract(source, pattern):
+        matches = re.findall(pattern, (crates / source).read_text(), re.MULTILINE)
+        if len(matches) != 1:
+            raise SystemExit(f'expected one matching declaration in {source}')
+        return matches[0]
+
+    topology = extract('muz-render/src/topology.rs', r'^pub fn ensure_renderable_topology\([\s\S]*?^\}')
+    yield topology
+    for name, source in [('PLUGIN', 'muz-plugins/src/host.rs'),
+                         ('ZONES', 'muz-kernels/src/sampler_zones.rs'),
+                         ('WOODWIND', 'muz-kernels/src/woodwind/mod.rs')]:
+        lanes = extract(source, r'^\s*pub const RAMP_LANES:\s*[^=]+?=\s*(&\[[^\]]*\]);')
+        yield f'pub const {name}_LANES: &[u16] = {lanes};'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('muz2', type=Path)
+    parser.add_argument('scratch_dir', type=Path)
+    args = parser.parse_args()
+    tools = Path(__file__).resolve().parent
+    upstream = args.muz2.resolve(strict=True)
+    scratch = args.scratch_dir.resolve()
+    if any(scratch.is_relative_to(root) for root in (tools.parent, upstream)):
+        parser.error('use a scratch directory outside both checkouts')
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    crates = upstream / 'crates'
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        root = Path(tmp)
+        (root / 'src').mkdir()
+        shutil.copyfile(tools / 'reference-events.rs', root / 'src/main.rs')
+        (root / 'src/render_inputs.rs').write_text('\n'.join(render_inputs(crates)))
+        # Seed dependency versions from the checkout; only this copy gets pruned.
+        shutil.copyfile(upstream / 'Cargo.lock', root / 'Cargo.lock')
+        with (root / 'Cargo.toml').open('w') as manifest:
+            manifest.write('''[workspace]
+resolver = "3"
+[package]
+name = "reference-events"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[profile.dev]
+debug = 0
+incremental = false
+[dependencies]
+serde_json = "1"
+''')
+            for name in ('muz-types', 'muz-score', 'muz-perform'):
+                path = json.dumps(str(crates / name), ensure_ascii=False)
+                manifest.write(f'{name} = {{ path = {path} }}\n')
+        target = root / 'target'
+        subprocess.run(['cargo', 'build', '--offline', '--quiet'], cwd=root, check=True,
+                       env=dict(os.environ, CARGO_TARGET_DIR=str(target),
+                                RUSTC_WRAPPER='', RUSTC_WORKSPACE_WRAPPER=''))
+        (target / 'debug/reference-events').replace(scratch / 'reference-events')
+
+
+if __name__ == '__main__':
+    main()

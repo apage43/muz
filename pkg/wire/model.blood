@@ -1,0 +1,150 @@
+namespace wire
+
+@derive(std.Json)
+pub struct Argument { name: str, site: roll.Site }
+
+/// Parallel branches retain their declaration order. Indices in modulation
+/// targets refer to these arrays, never to the order of the flat port list.
+@derive(std.Json)
+pub struct Branch {
+    effects: Vec<Stage> = []
+    db: f64 = 0.0
+    pan: f64 = 0.0
+}
+
+/// A device index of 65535 addresses the branch mix (gain_db/pan/mute/invert).
+/// Base and depth are stored in the target's native units, including beats.
+@derive(std.Json)
+pub struct Modulation {
+    branch: u64
+    device: u64
+    param: str
+    source: str
+    base: f64
+    depth: f64
+    rate_hz: f64
+    phase: f64
+    attack_ms: f64
+    release_ms: f64
+}
+
+/// The call lives at `site`. For a patch, `origin` points back into its
+/// defining module, even when this instance came through an imported chain.
+@derive(std.Json)
+pub struct Stage {
+    id: str
+    path: str
+    device: muse.Value
+    site: roll.Site
+    origin: roll.Site = roll.Site {}
+    args: Vec<Argument> = []
+    branches: Vec<Branch> = []
+    mods: Vec<Modulation> = []
+}
+
+@derive(std.Json)
+pub struct Send { bus: str, db: f64, pre: bool = false, site: roll.Site }
+
+@derive(std.Json)
+pub struct Pad {
+    id: str
+    source: muse.Value
+    site: roll.Site = roll.Site {}
+    origin: roll.Site = roll.Site {}
+    sample: bool = false
+    midi_note: u64
+    choke_group: u64 = 0
+    effects: Vec<Stage> = []
+    sends: Vec<Send> = []
+    db: f64 = 0.0
+    pan: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Track {
+    id: str
+    part: str = ""
+    role: str = "Poly"
+    site: roll.Site
+    source_site: roll.Site = roll.Site {}
+    instrument: muse.Value
+    device_site: roll.Site
+    origin: roll.Site = roll.Site {}
+    args: Vec<Argument> = []
+    effects: Vec<Stage> = []
+    pads: Vec<Pad> = []
+    expanded: bool = false
+    automatic: bool = false
+    output: str
+    output_site: roll.Site
+    db: f64 = 0.0
+    level: roll.Site = roll.Site {}
+    binding: str = ""
+    definition: roll.Site = roll.Site {}
+    pan: f64 = 0.0
+    sends: Vec<Send> = []
+    assumed: bool = false
+}
+
+pub fn instrument_path(t: Track) -> str {
+    if t.automatic { "${t.id}.inst" } else { "${t.id}.instrument" }
+}
+
+@derive(std.Json)
+pub struct Bus {
+    id: str
+    output: str = ""
+    site: roll.Site = roll.Site {}
+    output_site: roll.Site = roll.Site {}
+    effects: Vec<Stage> = []
+    db: f64 = 0.0
+    level: roll.Site = roll.Site {}
+    binding: str = ""
+    definition: roll.Site = roll.Site {}
+    pan: f64 = 0.0
+    sends: Vec<Send> = []
+    assumed: bool = false
+}
+
+/// Route dependencies, not an audio graph. Within each route, inserts run
+/// in declaration order before the fader. Sidechains address a single stage.
+@derive(std.Json)
+pub struct Edge {
+    from: str
+    to: str
+    kind: str
+    stage: str = ""
+    tap: str = "output"
+    db: f64 = 0.0
+    pre: bool = false
+    site: roll.Site
+}
+
+@derive(std.Json)
+pub struct Mute {
+    target: str
+    start: u64
+    end: u64
+    ramp: u64 = 76800
+    floor_db: f64 = -76.0
+    silent: bool = false
+    site: roll.Site
+}
+
+@derive(std.Json)
+pub struct Routing {
+    tracks: Vec<Track> = []
+    buses: Vec<Bus> = []
+    ports: Vec<Port> = []
+    edges: Vec<Edge> = []
+    order: Vec<str> = []
+    automation: Vec<roll.Lane> = []
+    mutes: Vec<Mute> = []
+    warnings: Vec<roll.Error> = []
+}
+
+pub fn json(routing: Routing) -> str { std.json.encode(routing) }
+
+priv fn issue(site: roll.Site, code: str, move message: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message }
+}

@@ -1,0 +1,84 @@
+namespace desk
+
+priv fn text_block(mut v: ui.View<Msg>, id: str, text: str, size: f32, color: u32, face: u8) {
+    v.text_box(id, text, .Fill, .Hug, v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font { size_pt: size, face } }))
+}
+
+priv fn review(mut v: ui.View<Msg>, s: Studio) {
+    let live = s.live
+    v.scroll("review", ui.Box { h: .Fill, pad: ui.Insets.all(18.0), gap: 12.0 }) { mut v =>
+        if live.staged || live.writing.is_some() {
+            caption(mut v, "title", "SOURCE CHANGE    /    BASE ${short_id(live.revision)}")
+            text_block(mut v, "summary", live.summary, 20.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "proposal", "Staged  ${short_id(live.change)}    /    ${live.scope}", 14.0, AMBER, ui.FACE_MEDIUM)
+            if live.writing.is_some() {
+                let style = v.style(ui.Style { bg: .Some(rgb(PLANE)), color: .Some(rgb(INK)), pad: ui.Insets.xy(10.0, 7.0), radius: 4.0,
+                    font: ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR } })
+                v.field("annotation", "Optional note · saved with this change and bar range", s.annotation, ui.FieldSpec { style }) { move value => .Annotate(move value) }
+                v.row("write", ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center }) { mut v =>
+                    button(mut v, "apply", if s.annotation.trim().is_empty() { "Save score" } else { "Save with note" }, true, .Save)
+                    button(mut v, "unstage", "Return to Sketch", false, .Unstage)
+                    button(mut v, "diff", "Inspect diff", false, .Read(.Tab(.Diff)))
+                }
+            }
+            v.col("diff", ui.Box { pad: ui.Insets.all(14.0), gap: 6.0, style: surface(mut v, PANEL) }) { mut v =>
+                let ix = 0u64
+                for line in std.text.split_views(live.diff, "\n") {
+                    let color = if line.starts_with("+") { MINT } else if line.starts_with("-") { ROSE } else { DIM }
+                    v.row_ix(ix, ui.Box {}) { mut v => text_block(mut v, "code", line, 13.0, color, ui.FACE_MONO) }
+                    ix += 1
+                }
+            }
+            if live.staged {
+                caption(mut v, "range", "Listening loop   ·   ${section_title(live.clock, live.section)}   ·   Matched RMS")
+                let a = if live.heard is .Saved | .Both { "played" } else { "not played" }
+                let b = if live.heard is .Staged | .Both { "played" } else { "not played" }
+                v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    button(mut v, "compare", "C  Compare", true, .Act(.Compare))
+                    if live.heard == .Both { button(mut v, "apply", "A  Apply", false, .Act(.Apply)) }
+                    label(mut v, "scope", "A  Saved · $a        B  Staged · $b", 13.0, DIM, ui.FACE_MEDIUM)
+                }
+            }
+        } else {
+            label(mut v, "empty", "No staged changes", 19.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "hint", "Stage a passage in Sketch or a level in Mix to compare it with the saved score.", 14.0, DIM, ui.FACE_REGULAR)
+            v.row("empty-actions", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "write", "Open Sketch", true, .View(.Sketch))
+                button(mut v, "back", "Open Mix", false, .View(.Mix))
+            }
+        }
+    }
+}
+
+priv fn studio_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
+    let width = v.width()
+    let live = s.live
+    let transport_visible = live.playable && s.page != .Library
+    let body = desk_body(s, v.height())
+    v.col("desk", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        studio_keys(mut v, s)
+        header(mut v, s, width)
+        if transport_visible {
+            transport(mut v, s, width)
+            if s.page != .Arrange { song_map(mut v, s, Camera { span: tl_total(s) }, width) }
+        }
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            match s.page {
+                .Arrange => timeline_view(mut v, s, width, body)
+                .Source => read_view(mut v, s, width, body)
+                .Mix => mix(mut v, s, width, body)
+                .Record => bounce(mut v, s, width, body)
+                .Review => discussion_view(mut v, s, width, body)
+                .Control => approval_view(mut v, s, width, body)
+                .Health => health_view(mut v, s, width, body)
+                .Plugin => plugin_view(mut v, s, width, body)
+                .Choir => choir_view(mut v, s, width, body)
+                .Patch => inspector(mut v, s, width, body)
+                .Keys => keys_view(mut v, s, width, body)
+                .Sketch => sketch_view(mut v, s, width, body)
+                .Library => browse_view(mut v, s, width, body)
+            }
+        }
+        status_bar(mut v, s, width)
+    }
+}

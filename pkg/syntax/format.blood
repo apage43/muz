@@ -1,0 +1,173 @@
+namespace syntax
+
+@derive(Copy)
+priv struct Open { indent: u64, line: u64, statement: bool, harmony: bool }
+priv struct Layout {
+    stack: Vec<Open> = []
+    line: u64 = 0
+    continuation: bool = false
+}
+priv fn modal(r: Role) -> bool {
+    r is .Music | .Note | .Suffix | .SlurOpen | .SlurClose | .Bar | .Lane | .DrumBar
+}
+priv fn opener(k: str, role: Role) -> bool {
+    k == "LBrace" || k == "HashLBrace" || (!modal(role) && k is "LParen" | "LBracket")
+}
+priv fn closer(k: str, role: Role) -> bool {
+    k == "RBrace" || (!modal(role) && k is "RParen" | "RBracket")
+}
+priv fn indent(layout: Layout, p: Parser, first: u64, own: bool) -> u64 {
+    let n = layout.stack.len()
+    let base = if n == 0 { 0u64 } else { layout.stack[n - 1].indent + 1 }
+    let continued = layout.continuation
+    if first < p.tokens.len() {
+        let k = p.tokens[first].kind
+        let role = p.roles[first]
+        if closer(k, role) {
+            if own && base > 0 { return base - 1 }
+        } else if !modal(role) {
+            if k is "Arrow" | "Dot" || role == .Binary || (k == "KwLyrics" && role == .Lyrics && n == 0) ||
+               (k == "Pipe" && role == .Harmony && (n == 0 || !layout.stack[n - 1].harmony)) { continued = true }
+        }
+    }
+    let fresh = n > 0 && layout.stack[n - 1].line + 1 == layout.line
+    if continued && !fresh { base + 1 } else { base }
+}
+priv fn layout_token(mut layout: Layout, k: str, r: Role, level: u64) {
+    if opener(k, r) {
+        layout.stack.push(Open { indent: level, line: layout.line, statement: k == "LBrace" && r != .Record, harmony: r == .HarmonyBrace })
+    } else if closer(k, r) && !layout.stack.is_empty() {
+        layout.stack.truncate(layout.stack.len() - 1)
+    }
+    if modal(r) { layout.continuation = false }
+    else if k == "Comma" { layout.continuation = layout.stack.is_empty() || layout.stack[layout.stack.len() - 1].statement }
+    else {
+        layout.continuation = k is "Eq" | "FatArrow" | "Arrow" | "Colon" | "At" | "DotDot" | "Plus" | "Minus" | "Star" | "Slash" | "Percent" | "AmpAmp" | "PipePipe" | "EqEq" | "NotEq" | "Lt" | "LtEq" | "Gt" | "GtEq"
+    }
+}
+
+priv fn needs_gap(p: Parser, a: u64, b: u64) -> bool {
+    let x = p.tokens[a].kind
+    let y = p.tokens[b].kind
+    let left = p.roles[a]
+    let right = p.roles[b]
+    if comment(y) { return true }
+    if comment(x) { return !(y is "Comma" | "RParen" | "RBracket" | "Semi") }
+    if right == .Suffix || x == "HashLBrace" || (y == "RBrace" && right == .Interpolation) { return false }
+    if right == .SlurOpen { return true }
+    if right == .SlurClose || left == .SlurOpen { return false }
+    if x == "LParen" && left == .Suffix { return true }
+    if x == "Tilde" || x == "TildeArrow" { return false }
+    if y == "Hash" {
+        let t = p.tokens[a]
+        let c = p.src.byte(t.start)
+        return t.end == t.start + 1 && c >= 'A' && c <= 'G'
+    }
+    if y is "Comma" | "Semi" | "RParen" | "RBracket" | "Dot" { return false }
+    if x is "LParen" | "LBracket" | "Dot" | "DotDotDot" | "Hash" | "Bang" { return false }
+    if x == "LBrace" && y == "RBrace" { return false }
+    if right == .Index { return false }
+    if y == "LParen" && (right == .Call || x is "Ident" | "KwRamp" | "KwGate" | "KwCheck" | "KwMeter" | "KwTempo" | "KwDrums" | "KwScore" | "KwFn") { return false }
+    if y == "Colon" { return right == .Header }
+    if x == "Colon" { return left != .Form }
+    if left == .Meter || right == .Meter { return false }
+    if y == "DotDot" { return x == "UnitLit" }
+    if x == "DotDot" { return y == "Minus" || y == "UnitLit" }
+    left != .Unary
+}
+
+priv fn next_code(p: Parser, at: u64) -> u64 {
+    let i = at
+    while i < p.tokens.len() && ignored(p.tokens[i].kind) { i += 1 }
+    i
+}
+priv fn render(p: Parser) -> str {
+    let out = ""
+    let layout = Layout {}
+    let n = p.tokens.len()
+    let i = 0u64
+    let blank = false
+    let first = 0u64
+    while i < n {
+        while i < n && p.tokens[i].kind == "Whitespace" { i += 1 }
+        if i == n { break }
+        if p.tokens[i].kind == "Newline" { blank = !out.is_empty(); i += 1; continue }
+        let end = i
+        while end < n && p.tokens[end].kind != "Newline" { end += 1 }
+        if first <= i { first = next_code(p, i) }
+        let own = first < end
+        if blank && (!own || !closer(p.tokens[first].kind, p.roles[first])) { out.push("\n") }
+        blank = false
+        let level = indent(layout, p, first, own)
+        for _ in 0..level { out.push("  ") }
+        let prev = n
+        while i < end {
+            let t = p.tokens[i]
+            if t.kind != "Whitespace" {
+                if prev != n && needs_gap(p, prev, i) { out.push(" ") }
+                out.push(p.src[t.start..t.end])
+                if !comment(t.kind) { layout_token(mut layout, t.kind, p.roles[i], level) }
+                prev = i
+            }
+            i += 1
+        }
+        out.push("\n")
+        if own { layout.line += 1 }
+        if i < n { i += 1 }
+    }
+    out
+}
+
+priv fn refusal(p: Parser, index: u64) -> roll.Error {
+    let start = if index < p.tokens.len() { p.tokens[index].start } else { p.src.len() }
+    let end = if index < p.tokens.len() { p.tokens[index].end } else { start }
+    diagnostic(p, start, end, "E0149", "Formatting would change tokens, comments or meaning; source left unchanged.")
+}
+
+// The parser's decision stream includes every whitespace-sensitive choice:
+// bar vs. lane boundary, prefix vs. postfix slur, note suffix, grouping vs.
+// call, record vs. statement block, unary vs. binary, index vs. list. Compare
+// those decisions as well as the exact token text and declaration boundaries.
+priv fn verify(p: Parser, candidate: str) fails { roll.Error } {
+    let q = parse(candidate, p.file)
+    let a = 0u64
+    let b = 0u64
+    let d = 0u64
+    while true {
+        let old_line = false
+        let new_line = false
+        while a < p.tokens.len() && blanks(p.tokens[a].kind) {
+            if p.tokens[a].kind == "Newline" { old_line = true }
+            a += 1
+        }
+        while b < q.tokens.len() && blanks(q.tokens[b].kind) {
+            if q.tokens[b].kind == "Newline" { new_line = true }
+            b += 1
+        }
+        if a == p.tokens.len() || b == q.tokens.len() { break }
+        let t = p.tokens[a]
+        let u = q.tokens[b]
+        if t.kind != u.kind || p.roles[a] != q.roles[b] || p.src[t.start..t.end] != candidate[u.start..u.end] || (t.start > 0 && u.start > 0 && old_line != new_line) { fail refusal(p, a) }
+        if d < p.decls.len() {
+            if d >= q.decls.len() { fail refusal(p, a) }
+            let x = p.decls[d]
+            let y = q.decls[d]
+            if (t.start == x.start) != (u.start == y.start) || (t.end == x.end) != (u.end == y.end) { fail refusal(p, a) }
+            if t.end == x.end {
+                if x.kind != y.kind || x.name != y.name { fail refusal(p, a) }
+                d += 1
+            }
+        }
+        a += 1
+        b += 1
+    }
+    if q.issue.is_some() || d != q.decls.len() || d != p.decls.len() || a != p.tokens.len() || b != q.tokens.len() { fail refusal(p, a) }
+}
+
+pub fn format(source: str) -> str fails { roll.Error } {
+    let p = parse(source, 0)
+    if p.issue is .Some(e) { fail e.clone() }
+    let candidate = render(p)
+    verify(p, candidate)?
+    candidate
+}

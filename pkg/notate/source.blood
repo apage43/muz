@@ -1,0 +1,232 @@
+namespace notate
+
+/// Expressions to evaluate in the caller's lexical environment. All spans
+/// refer to the original source, including expressions inside modal blocks.
+pub struct Input { kind: str, site: roll.Site }
+pub struct Splice {
+    site: roll.Site
+    kind: str
+    pattern: roll.Pattern = roll.Pattern {}
+    pitches: Vec<f64> = []
+    origins: Vec<roll.Site> = []
+    value: f64 = 0.0
+    unit: str = ""
+    text: str = ""
+}
+
+priv fn issue(site: roll.Site, code: str, move message: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message }
+}
+
+priv fn warn(mut warnings: Vec<roll.Error>, site: roll.Site, code: str, move message: str) {
+    for w in warnings {
+        if w.site == site && w.code == code && (code == "W0301" || w.message == message) { return }
+    }
+    warnings.push(issue(site, code, move message))
+}
+
+priv struct Sheet { text: view str, sites: Vec<roll.Site>, eof: roll.Site }
+
+priv fn sheet(text: str, site: roll.Site) -> Sheet fails { roll.Error } {
+    if site.start > site.end || site.end > text.len() || !text.is_char_boundary(site.start) || !text.is_char_boundary(site.end) {
+        fail issue(site, "E0110", "invalid notation source span")
+    }
+    let sites = Vec.new<roll.Site>()
+    for t in syntax.lex(text[site.start..site.end]) {
+        if t.kind == "Whitespace" || t.kind == "Newline" || t.kind == "LineComment" || t.kind == "BlockComment" { continue }
+        sites.push(roll.Site { file: site.file, start: site.start + t.start, end: site.start + t.end })
+    }
+    Sheet { text, sites, eof: roll.Site { file: site.file, start: site.end, end: site.end } }
+}
+
+priv fn spot(s: Sheet, i: u64) -> roll.Site {
+    if i >= s.sites.len() { s.eof } else { s.sites[i] }
+}
+
+priv fn word(s: Sheet, i: u64) -> view str {
+    let p = spot(s, i)
+    s.text[p.start..p.end]
+}
+
+priv fn range_site(s: Sheet, i: u64, end: u64) -> roll.Site {
+    let p = spot(s, i)
+    roll.Site { file: p.file, start: p.start, end: if end > i { spot(s, end - 1).end } else { p.start } }
+}
+
+priv fn glued(s: Sheet, i: u64) -> bool {
+    i > 0 && i < s.sites.len() && s.sites[i - 1].end == s.sites[i].start
+}
+
+priv fn newline(s: Sheet, i: u64) -> bool {
+    i > 0 && i < s.sites.len() && s.text[s.sites[i - 1].end..s.sites[i].start].contains("\n")
+}
+
+priv fn expect(s: Sheet, mut i: u64, name: str) fails { roll.Error } {
+    if word(s, i) != name { fail issue(spot(s, i), "E0110", "expected `$name` in notation") }
+    i += 1
+}
+
+priv fn opening(w: str) -> bool { w == "(" || w == "[" || w == "{" || w == "#{" }
+priv fn closing(w: str) -> bool { w == ")" || w == "]" || w == "}" }
+
+// A score may have slurs spanning several bars. Only braces delimit the
+// outside of a block; the score reader interprets the slurs itself.
+priv fn closer(s: Sheet, first: u64) -> u64 fails { roll.Error } {
+    let braces = word(s, first) == "{" || word(s, first) == "#{"
+    let depth: u64 = 1
+    for i in (first + 1)..s.sites.len() {
+        let w = word(s, i)
+        if w == "{" || w == "#{" || (!braces && opening(w)) { depth += 1 }
+        if w == "}" || (!braces && closing(w)) {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    fail issue(spot(s, first), "E0110", "unclosed `${word(s, first)}` in notation")
+}
+
+priv fn in_splice(s: Sheet, i: u64) -> bool {
+    word(s, i) == "#{" || (word(s, i) == "#" && word(s, i + 1) == "{" && glued(s, i + 1))
+}
+
+priv fn interpolation(s: Sheet, mut i: u64) -> roll.Site fails { roll.Error } {
+    if word(s, i) == "#" { i += 1 }
+    let end = closer(s, i)?
+    let expr = range_site(s, i + 1, end)
+    if expr.start == expr.end { fail issue(expr, "E0375", "expected an expression inside `#{...}`") }
+    i = end + 1
+    expr
+}
+
+priv struct Annotation { site: roll.Site, name: str, args: Vec<roll.Site> = [], onset: bool = false }
+
+priv fn annotation(s: Sheet, mut i: u64) -> Annotation fails { roll.Error } {
+    let start = i
+    i += 1
+    if !glued(s, i) { fail issue(spot(s, start), "E0111", "expected an annotation name after `@`") }
+    let name = word(s, i)
+    if name.is_empty() || (!(name == "<" || name == ">") && !std.text.is_ascii_alpha(name.byte(0))) {
+        fail issue(spot(s, i), "E0111", "expected an annotation name after `@`")
+    }
+    let a = Annotation { site: spot(s, start), name: std.text.ascii_lower_str(name.to_owned()) }
+    i += 1
+    if glued(s, i) && word(s, i) == "(" && name != "<" && name != ">" {
+        i += 1
+        while i < s.sites.len() && word(s, i) != ")" {
+            let named = word(s, i + 1) == "="
+            let align = named && (word(s, i) == "align" || word(s, i) == "mode")
+            if named { i += 2 }
+            let begin = i
+            while i < s.sites.len() && word(s, i) != "," && !closing(word(s, i)) {
+                if opening(word(s, i)) { i = closer(s, i)? }
+                i += 1
+            }
+            let expr = range_site(s, begin, i)
+            if begin == i { fail issue(expr, "E0376", "missing argument of `@$name`") }
+            if name == "glide" && (align || (!named && !a.args.is_empty())) {
+                let mode = std.text.trim_matches(s.text[expr.start..expr.end].clone(), "\"")
+                if mode != "onset" && mode != "split" && mode != "midpoint" && mode != "half" {
+                    fail issue(expr, "E0110", "glide alignment must be `onset` or `split`")
+                }
+                a.onset = mode == "onset"
+            } else { a.args.push(expr) }
+            if word(s, i) == "," { i += 1 } else { break }
+        }
+        expect(s, mut i, ")")?
+    }
+    a.site = range_site(s, start, i)
+    a
+}
+
+pub fn inputs(text: str, site: roll.Site) -> Vec<Input> fails { roll.Error } {
+    if site.start <= site.end && site.end <= text.len() && text.is_char_boundary(site.start) && text.is_char_boundary(site.end) {
+        let body = text[site.start..site.end]
+        if !body.contains("@") && !body.contains("#{") { return [] }
+    }
+    let s = sheet(text, site)?
+    let out = Vec.new<Input>()
+    let i: u64 = 0
+    while i < s.sites.len() {
+        if in_splice(s, i) {
+            out.push(Input { kind: "splice", site: interpolation(s, mut i)? })
+        } else if word(s, i) == "@" {
+            let a = annotation(s, mut i)?
+            for arg in a.args { out.push(Input { kind: a.name.clone(), site: arg }) }
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn supplied(values: Vec<Splice>, site: roll.Site) -> Option<view Splice> {
+    let lo: u64 = 0
+    let hi = values.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        if values[m].site.start < site.start { lo = m + 1 } else { hi = m }
+    }
+    if lo < values.len() && values[lo].site == site { return .Some(values[lo]) }
+    .None
+}
+
+priv fn is_clause(w: str) -> bool {
+    w == "score" || w == "drums" || w == "with" || w == "lyrics" || w == "meter" || w == "harmony" || w == "voicing"
+}
+
+/// Return block clauses in written order, or the right side of `part p = ...`.
+/// A list after `with` contributes one independent expression per modifier.
+pub fn clauses(text: str, site: roll.Site) -> Vec<Input> fails { roll.Error } {
+    let s = sheet(text, site)?
+    let i: u64 = 0
+    let end = s.sites.len()
+    let out = Vec.new<Input>()
+    let header = word(s, i) == "part" || word(s, i) == "override"
+    if header {
+        i = 2
+        while i < end && word(s, i) != "{" && word(s, i) != "=" && word(s, i) != "with" {
+            if opening(word(s, i)) { i = closer(s, i)? }
+            i += 1
+        }
+    }
+    let body = word(s, i) == "{"
+    if body { end = closer(s, i)?; i += 1 }
+    let seen = Map.new<str, roll.Site>()
+    while i < end {
+        if word(s, i) == ";" { i += 1; continue }
+        let begin = i
+        let key = word(s, i)
+        let kind = if key == "=" && !body { "pattern" } else { key.to_owned() }
+        if kind != "pattern" && !is_clause(kind) { fail issue(spot(s, i), "E0109", "unexpected part clause `$key`") }
+        if kind != "with" {
+            if seen.lookup(kind) is .Some(first) {
+                fail roll.Error { code: "E0136", message: "duplicate `$kind` clause", site: spot(s, i), related: [first] }
+            }
+            seen.insert(kind.clone(), spot(s, i))
+        }
+        i += 1
+        if kind == "score" || kind == "drums" {
+            if word(s, i) != "{" { fail issue(spot(s, i), "E0110", "expected `{` after `$kind`") }
+            i = closer(s, i)? + 1
+            out.push(Input { kind: kind.clone(), site: range_site(s, begin, i) })
+            continue
+        }
+        if kind == "harmony" && word(s, i) == "=" { i += 1 }
+        loop {
+            let expr = i
+            while i < end && word(s, i) != ";" {
+                let w = word(s, i)
+                if kind == "with" && w == "," { break }
+                if i > expr && is_clause(w) && (kind != "pattern" || w == "lyrics") {
+                    let before = word(s, i - 1)
+                    if !(before is "." | "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "||" | "&&" | "=>" | "=" | "!") { break }
+                }
+                if opening(w) { i = closer(s, i)? }
+                i += 1
+            }
+            if i == expr { fail issue(spot(s, begin), "E0109", "expected a value after `$key`") }
+            out.push(Input { kind: kind.clone(), site: range_site(s, expr, i) })
+            if kind != "with" || word(s, i) != "," { break }
+            i += 1
+        }
+    }
+    out
+}

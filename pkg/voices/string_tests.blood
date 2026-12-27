@@ -1,0 +1,584 @@
+namespace voices
+
+priv fn string_test_note(pitch: f64, id: u64, onset: f64) -> perform.Tone {
+    perform.Tone { index: 0, id, group: 1, at: 0, dur: 960000, onset, release: onset + 0.5,
+        pitch, velocity: 0.8, written: roll.Site {}, pitch_site: roll.Site {}, call: roll.Site {}, placement: roll.Site {} }
+}
+
+priv fn string_test_plan() -> perform.Plan {
+    perform.Plan { part: "solo", mode: "Poly", instrument: "synth.string_instrument" }
+}
+
+priv fn string_test_pose(tone: u64, idx: u64, stroke: str) -> perform.Fingering {
+    perform.Fingering { tone, player: 0, string_idx: idx, hand_position: 2.0, bow_dir: "down", bow_span_id: 1,
+        stroke: stroke.clone(), contact: "", harmonic: 1.0, mute: "", vibrato: "" }
+}
+
+priv fn string_test_on(mut v: StringVoice, t: perform.Tone, plan: perform.Plan, values: [f64]) {
+    let at = string_frame(t.onset, v.rate)
+    string_on(mut v, t, plan, values, at, 0.0)
+}
+
+priv fn string_test_tick(mut voice: StringVoice, values: [f64], g: Gesture) -> (f32, f32) needs { dsp.Math } {
+    let pending = voice.pending.len()
+    let frame = if pending > 0 { voice.pending[pending - 1].frame } else { voice.frame }
+    if g.gate {
+        let id = if pending > 0 { voice.pending[pending - 1].id } else { voice.lines[voice.end - 1].note.id }
+        string_input(mut voice, id, g)
+    }
+    string_mix(mut voice, values, frame)
+}
+
+// Drive the track as the host does: all gestures on this frame, then one
+// coupled render, never a separate bank per written slot.
+priv fn string_test_frame(mut v: StringVoice, plan: perform.Plan, values: [f64], frame: u64) -> (f32, f32) needs { dsp.Math } {
+    for t in plan.tones {
+        let start = string_frame(t.onset, v.rate)
+        if start == frame { string_on(mut v, t, plan, values, frame, 0.0) }
+        if frame >= start && frame < string_frame(t.release, v.rate) {
+            string_input(mut v, t.id, Gesture { pitch: t.pitch, velocity: t.velocity, brightness: -1.0 })
+        }
+    }
+    string_mix(mut v, values, frame)
+}
+
+// Goertzel evaluates the same Hann-windowed DFT on the half-cent grid
+// as X_kernels_bowed_string, without sin/cos in the innermost loop.
+priv fn string_test_peak(window: [f64], pitch: f64) -> f64 {
+    let best = -1.0f64
+    let error = 0.0f64
+    let hz = 440.0 * ((pitch - 69.0) / 12.0).exp2()
+    for i in 0..241 {
+        let cents = i.to_f64() * 0.5 - 60.0
+        let a = 2.0 * (STRING_TAU * hz * (cents / 1200.0).exp2() / 48000.0).cos()
+        let z1 = 0.0f64
+        let z2 = 0.0f64
+        for x in window {
+            let y = x + a * z1 - z2
+            z2 = z1
+            z1 = y
+        }
+        let power = z1 * z1 + z2 * z2 - a * z1 * z2
+        if power > best { best = power; error = cents }
+    }
+    error
+}
+
+priv fn string_test_measure(bank: [f64], pitch: f64, mut window: [f64]) -> (f64, f64) needs { dsp.Math } {
+    let plan = string_test_plan()
+    let note = string_test_note(pitch, 1, 0.0)
+    let voice = string_new(plan.instrument, 48000, bank)
+    string_prepare(mut voice, plan)
+    string_test_on(mut voice, note, plan, bank)
+    let energy = 0.0f64
+    for i in 0..24000 {
+        let (l, r) = string_test_tick(mut voice, bank, Gesture { pitch, velocity: note.velocity, brightness: -1.0, age: i.to_f64() / 48000.0 })
+        if i >= 12000 {
+            let x = (l.to_f64() + r.to_f64()) * 0.5
+            let n = i - 12000
+            energy += x * x
+            window[n] = x * (0.5 - 0.5 * (STRING_TAU * n.to_f64() / 12000.0).cos())
+        }
+    }
+    ((energy / 12000.0).sqrt(), string_test_peak(window, pitch))
+}
+
+test "bowed upper registers speak within fifteen cents for all three reference seeds" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[3] = 0.0
+        dev.values[10] = 0.0
+        let window = Vec.filled<f64>(12000, 0.0)
+        let failures = ""
+        for family in 0..2 {
+            dev.values[1] = family.to_f64()
+            let base = if family == 0 { 84u64 } else { 74u64 }
+            for seed in [1.0f64, 7.0, 100.0] {
+                dev.values[5] = seed
+                for key in base..base + 13 {
+                    let (level, error) = string_test_measure(dev.values, key.to_f64(), mut window)
+                    if !(level >= 0.005 && error.abs() <= 15.0) {
+                        failures.push("family $family seed $seed MIDI $key rms $level error $error; ")
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() { fail roll.Error { site: roll.Site {}, code: "pitch", message: move failures } }
+    }
+}
+
+priv fn string_test_power(mut voice: StringVoice, bank: [f64], pitch: f64, first: u64, count: u64, gate: bool) -> f64 needs { dsp.Math } {
+    let power = 0.0f64
+    for i in first..first + count {
+        let (l, r) = string_test_tick(mut voice, bank, Gesture { pitch, velocity: 0.8, brightness: -1.0, age: i.to_f64() / voice.rate, gate })
+        let x = (l.to_f64() + r.to_f64()) * 0.5
+        power += x * x
+    }
+    power / count.to_f64()
+}
+
+test "section seating follows overlapping divisi and timing varies by onset not renderer id" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[4] = 4.0
+        let plan = string_test_plan()
+        let a = string_test_note(67.0, 1, 0.0)
+        let b = string_test_note(74.0, 9, 0.05)
+        b.release = 0.1
+        b.voice = 1
+        plan.tones = [a.clone(), move b]
+        plan.strings = [string_test_pose(1, 1, "detache"), string_test_pose(9, 2, "detache")]
+        plan.strings[1].player = 1
+        plan.strings[1].bow_span_id = 2
+        let voice = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut voice, plan)
+        let image = 0.0f64
+        for i in 0..7200 {
+            let (l, r) = string_test_frame(mut voice, plan, dev.values, i)
+            image += (l - r).abs().to_f64()
+            // The incoming line borrows the two highest seats. The leader
+            // stays on the held pitch rather than moving across the panorama.
+            assert voice.lines[0].mask == (if i < 2400 || i >= 4800 { 15u64 } else { 3u64 })
+            assert voice.lines[1].mask == (if i < 2400 || i >= 4800 { 0u64 } else { 12u64 })
+        }
+        assert image > 0.1
+        let raw = string_test_plan()
+        let x = string_new(raw.instrument, 48000, dev.values)
+        let y = string_new(raw.instrument, 48000, dev.values)
+        let z = string_new(raw.instrument, 48000, dev.values)
+        string_test_on(mut x, a, raw, dev.values)
+        string_test_on(mut y, string_test_note(a.pitch, 0x5eed00000101, 0.0), raw, dev.values)
+        string_test_on(mut z, string_test_note(a.pitch, a.id, 1.0), raw, dev.values)
+        let difference = 0.0f64
+        for i in 0..4800 {
+            let g = Gesture { pitch: a.pitch, velocity: a.velocity, age: i.to_f64() / 48000.0 }
+            let (xl, xr) = string_test_tick(mut x, dev.values, g)
+            let (yl, yr) = string_test_tick(mut y, dev.values, g)
+            let (zl, zr) = string_test_tick(mut z, dev.values, g)
+            assert xl == yl && xr == yr
+            difference += ((xl - zl).abs() + (xr - zr).abs()).to_f64()
+        }
+        assert difference > 0.1
+    }
+}
+
+test "unmeasured tremolo varies its turns with the onset, not the note ID" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        let plan = string_test_plan()
+        plan.strings = [string_test_pose(1, 1, "tremolo(0)"), string_test_pose(2, 1, "tremolo(0)")]
+        let turns = [0u64; 3]
+        for j in 0..3 {
+            let v = string_new(plan.instrument, 48000, dev.values)
+            let t = string_test_note(64.0, if j == 1 { 2 } else { 1 }, if j == 2 { 1.0 } else { 0.0 })
+            string_test_on(mut v, t, plan, dev.values)
+            let g = Gesture { pitch: t.pitch, velocity: t.velocity, brightness: -1.0 }
+            let _ = string_test_tick(mut v, dev.values, g)
+            let first = v.seats[0].next
+            assert first > 0 && first < 4800
+            for k in 0..first { let _ = string_test_tick(mut v, dev.values, g) }
+            turns[j] = v.seats[0].next
+            assert turns[j] > first && turns[j] < first + 4800
+        }
+        assert turns[0] == turns[1] && turns[0] != turns[2]
+    }
+}
+
+test "adjacent stops follow one measured bow and keep their own waves across a hand shift" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(57.0, 1, 0.0), string_test_note(64.0, 2, 0.0), string_test_note(68.0, 3, 0.1)]
+        plan.tones[1].voice = 1
+        plan.tones[2].voice = 1
+        plan.tones[2].glide_s = 0.05
+        plan.tones[2].legato = true
+        plan.tones[2].tie_from = 2
+        plan.tones[0].release = 0.1
+        plan.tones[1].release = 0.1
+        plan.strings = [string_test_pose(1, 0, "tremolo(16)"), string_test_pose(2, 1, "tremolo(16)"), string_test_pose(3, 1, "legato")]
+        plan.strings[2].hand_position = 6.0
+        plan.strings[2].bow_dir = "up"
+        plan.controls = [perform.Control { kind: "string", lane: "bow_turn", at: 0.05, value: 1.0, tone: 1, site: roll.Site {} }]
+        let v = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut v, plan)
+        for c in plan.controls {
+            string_control(mut v, string_frame(c.at, v.rate), c.tone, c.lane, c.value, string_frame(c.duration, v.rate))
+        }
+        let attack = 0.0f64
+        let turned = 0.0f64
+        let continuity = 0.0f64
+        for i in 0..7200 {
+            let (l, r) = string_test_frame(mut v, plan, dev.values, i)
+            let x = (l.to_f64() + r.to_f64()) * 0.5
+            if i < 2400 { attack += x * x }
+            else if i < 4800 { turned += x * x }
+            else if i < 4808 { continuity += x * x }
+            if i == 2399 {
+                assert v.seats[0].player.performer.speed > 0.0
+                assert v.seats[0].player.performer.other_string == 1
+            }
+            if i == 4799 { assert v.seats[0].player.performer.speed < 0.0 }
+            if i == 4800 {
+                assert v.seats[0].player.hands[1].glide_left > 0
+                assert v.seats[0].player.performer.note_string == 1
+            }
+        }
+        assert attack / 2400.0 > 0.00001 && turned / 2400.0 > 0.00001
+        assert continuity / 8.0 > 0.000001
+        let sustain = string_test_power(mut v, dev.values, 68.0, 2400, 4800, true)
+        let ring = string_test_power(mut v, dev.values, 68.0, 7200, 4800, false)
+        let late = string_test_power(mut v, dev.values, 68.0, 12000, 84000, false)
+        assert sustain > 0.0001 && ring > 0.000001 && late < ring * 0.1
+        assert v.end == 0 && !v.seats[0].bowing
+        assert v.seats[0].player.diagnostics.non_finite_resets == 0
+    }
+}
+
+test "an unweighted sordino follows the instrument mass until a tone requests grams or removes it" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[12] = 4.5
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(64.0, 1, 0.0)]
+        plan.strings = [string_test_pose(1, 1, "detache")]
+        plan.strings[0].mute = "sordino()"
+        let v = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut v, plan)
+        string_control(mut v, 1, 1, "mute_grams", 2.5, 0)
+        let _ = string_test_frame(mut v, plan, dev.values, 0)
+        assert v.seats[0].player.performer.mute_grams == 4.5
+        let _ = string_test_frame(mut v, plan, dev.values, 1)
+        assert v.seats[0].player.performer.mute_target == 2.5
+        plan.strings[0].mute = "senza_sordino"
+        let bare = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut bare, plan)
+        string_control(mut bare, 0, 1, "mute_grams", 2.5, 0)
+        let _ = string_test_frame(mut bare, plan, dev.values, 0)
+        assert bare.seats[0].player.performer.mute_grams == 0.0
+    }
+}
+
+test "a pluck is a finite pull; a bridge mute damps the ringing low extension" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[1] = 3.0
+        let plan = string_test_plan()
+        plan.player.low_extension = true
+        plan.tones = [string_test_note(24.0, 1, 0.0)]
+        plan.strings = [string_test_pose(1, 0, "pizz")]
+        plan.strings[0].hand_position = 0.0
+        let v = string_new(plan.instrument, 44100, dev.values)
+        let muted = string_new(plan.instrument, 44100, dev.values)
+        string_test_on(mut v, plan.tones[0], plan, dev.values)
+        plan.strings[0].mute = "sordino(15)"
+        string_test_on(mut muted, plan.tones[0], plan, dev.values)
+        let attack = string_test_power(mut v, dev.values, 24.0, 0, 4410, true)
+        let quiet = string_test_power(mut muted, dev.values, 24.0, 0, 4410, true)
+        // Compare equal-length windows, separated by a second of ringing.
+        let _ = string_test_power(mut v, dev.values, 24.0, 4410, 39690, true)
+        let _ = string_test_power(mut muted, dev.values, 24.0, 4410, 39690, true)
+        let decay = string_test_power(mut v, dev.values, 24.0, 44100, 4410, true)
+        let damped = string_test_power(mut muted, dev.values, 24.0, 44100, 4410, true)
+        assert attack > 0.0001 && quiet > 0.00001 && quiet < attack
+        assert decay > 0.000001 && decay < 0.5 * attack && damped < 0.5 * decay
+        assert (v.seats[0].player.hands[0].pitch_hz - str_midi_hz(24.0)).abs() < 0.0001
+    }
+}
+
+test "changing the touched node changes the spectrum without transposing the sounding note" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[1] = 2.0
+        dev.values[3] = 2.0
+        dev.values[10] = 0.0
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(69.0, 1, 0.0)]
+        plan.strings = [string_test_pose(1, 3, "legato")]
+        plan.strings[0].hand_position = 12.0
+        let stopped = string_new(plan.instrument, 48000, dev.values)
+        string_test_on(mut stopped, plan.tones[0], plan, dev.values)
+        plan.strings[0].hand_position = 0.0
+        plan.strings[0].harmonic = 2.0
+        let harmonic = string_new(plan.instrument, 48000, dev.values)
+        string_test_on(mut harmonic, plan.tones[0], plan, dev.values)
+        let window = Vec.filled<f64>(12000, 0.0)
+        let difference = 0.0f64
+        let level = 0.0f64
+        for i in 0..24000 {
+            let g = Gesture { pitch: 69.0, velocity: 0.8, age: i.to_f64() / 48000.0 }
+            let (a, _) = string_test_tick(mut stopped, dev.values, g)
+            let (b, _) = string_test_tick(mut harmonic, dev.values, g)
+            if i >= 12000 {
+                let n = i - 12000
+                window[n] = b.to_f64() * (0.5 - 0.5 * (STRING_TAU * n.to_f64() / 12000.0).cos())
+                difference += (a - b).abs().to_f64()
+                level += (b * b).to_f64()
+            }
+        }
+        assert difference > 1.0 && level > 0.3
+        assert string_test_peak(window, 69.0).abs() <= 15.0
+    }
+}
+
+test "zero hair roughness and light pressure still bow a pitched note in every family" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[9] = 0.0
+        dev.values[10] = 0.0
+        let plan = string_test_plan()
+        let pitches = [72.0f64, 65.0, 55.0, 47.0]
+        let window = Vec.filled<f64>(12000, 0.0)
+        for family in 0..4 {
+            dev.values[1] = family.to_f64()
+            let pitch = pitches[family]
+            let v = string_new(plan.instrument, 48000, dev.values)
+            string_test_on(mut v, string_test_note(pitch, 1, 0.0), plan, dev.values)
+            let attack = 0.0f64
+            let sustain = 0.0f64
+            for i in 0..24000 {
+                let (x, _) = string_test_tick(mut v, dev.values, Gesture { pitch, velocity: 0.8, pressure: 0.0, age: i.to_f64() / 48000.0 })
+                let power = x.to_f64() * x.to_f64()
+                if i < 4800 { attack += power }
+                if i >= 12000 {
+                    sustain += power
+                    let n = i - 12000
+                    window[n] = x.to_f64() * (0.5 - 0.5 * (STRING_TAU * n.to_f64() / 12000.0).cos())
+                }
+            }
+            assert attack > 0.01 && sustain > 0.3
+            assert string_test_peak(window, pitch).abs() <= 15.0
+        }
+    }
+}
+
+test "a pluck following a tied bow has its own pull clock and survives a short gate" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(64.0, 1, 0.0), string_test_note(64.0, 2, 0.5)]
+        plan.tones[1].legato = true
+        plan.tones[1].tie_from = 1
+        plan.tones[1].release = 0.501
+        plan.strings = [string_test_pose(1, 1, "legato"), string_test_pose(2, 1, "pizz")]
+        plan.strings[1].bow_span_id = 0
+        let short = string_new(plan.instrument, 48000, dev.values)
+        let held = string_new(plan.instrument, 48000, dev.values)
+        string_test_on(mut short, plan.tones[0], plan, dev.values)
+        string_test_on(mut held, plan.tones[0], plan, dev.values)
+        for i in 0..24000 {
+            let g = Gesture { pitch: 64.0, velocity: 0.8, age: i.to_f64() / 48000.0 }
+            let _ = string_test_tick(mut short, dev.values, g)
+            let _ = string_test_tick(mut held, dev.values, g)
+        }
+        string_test_on(mut short, plan.tones[1], plan, dev.values)
+        string_test_on(mut held, plan.tones[1], plan, dev.values)
+        let energy = 0.0f64
+        for i in 0..4800 {
+            let age = i.to_f64() / 48000.0
+            let (x, _) = string_test_tick(mut short, dev.values, Gesture { pitch: 64.0, velocity: 0.8, age: 0.5 + age, gate: i < 48 })
+            let (y, _) = string_test_tick(mut held, dev.values, Gesture { pitch: 64.0, velocity: 0.8, age })
+            assert x == y
+            if i >= 960 { energy += x.to_f64() * x.to_f64() }
+        }
+        assert energy > 0.01
+    }
+}
+
+test "a rolled stop joins the moving bow and takes over when the first stop releases" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(57.0, 1, 0.0), string_test_note(64.0, 2, 0.025), string_test_note(71.0, 3, 0.05)]
+        plan.tones[0].release = 0.05
+        plan.tones[0].velocity = 0.3
+        plan.tones[1].voice = 1
+        plan.tones[2].voice = 2
+        plan.strings = [string_test_pose(1, 0, "legato"), string_test_pose(2, 1, "legato"), string_test_pose(3, 2, "legato")]
+        let v = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut v, plan)
+        let join = 0.0f64
+        let carry = 0.0f64
+        let light = 0.0f64
+        for i in 0..6000 {
+            let (l, r) = string_test_frame(mut v, plan, dev.values, i)
+            let x = (l.to_f64() + r.to_f64()) * 0.5
+            if i >= 1200 && i < 2400 { join += x * x }
+            if i >= 2400 { carry += x * x }
+            if i == 2399 {
+                assert v.seats[0].player.performer.note_string == 0 && v.seats[0].player.performer.other_string == 1
+                light = v.seats[0].player.performer.speed.abs()
+            }
+            if i == 2400 {
+                assert v.seats[0].player.performer.note_string == 1 && v.seats[0].player.performer.other_string == 2
+            }
+        }
+        assert v.seats[0].player.performer.speed.abs() > light
+        assert join / 1200.0 > 0.000001 && carry / 3600.0 > 0.00001
+    }
+}
+
+test "a section glide keeps its seats and returns them on the successor release" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[4] = 2.0
+        dev.values[16] = 0.0
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(57.0, 1, 0.0), string_test_note(64.0, 2, 0.025), string_test_note(71.0, 3, 0.05)]
+        plan.tones[1].voice = 1
+        plan.tones[1].sustained = true
+        plan.tones[1].release = 0.05
+        plan.tones[2].voice = 1
+        plan.tones[2].legato = true
+        plan.tones[2].tie_from = 2
+        plan.tones[2].release = 0.075
+        plan.strings = [string_test_pose(1, 0, "legato"), string_test_pose(2, 1, "legato"), string_test_pose(3, 2, "legato")]
+        plan.strings[1].player = 1
+        plan.strings[2].player = 1
+        let v = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut v, plan)
+        let before = 0.0f64
+        let during = 0.0f64
+        let after = 0.0f64
+        for i in 0..6000 {
+            let (l, r) = string_test_frame(mut v, plan, dev.values, i)
+            if i >= 1200 && i < 3600 {
+                assert v.lines[0].mask == 1 && v.lines[1].mask == 2
+                assert v.lines[1].note.id == (if i < 2400 { 2u64 } else { 3u64 })
+            } else { assert v.lines[0].mask == 3 }
+            let side = (l - r).abs().to_f64()
+            if i < 1200 { before += side }
+            if i >= 3000 && i < 3600 { during += side }
+            if i >= 4800 { after += side }
+        }
+        assert before > 0.01 && after > 0.01 && during > 0.01
+    }
+}
+
+test "a delayed section player enters at the settled pitch after a short tuning ramp" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[4] = 2.0
+        dev.values[15] = 0.0
+        dev.values[16] = 50.0
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(64.0, 1, 0.0)]
+        plan.strings = [string_test_pose(1, 1, "legato")]
+        let v = string_new(plan.instrument, 48000, dev.values)
+        let delay = str_delay(v, 1, 0)
+        assert delay > 0
+        string_test_on(mut v, plan.tones[0], plan, dev.values)
+        string_input(mut v, 1, Gesture { pitch: 64.5, velocity: 0.8, brightness: -1.0 }, 0.0, 1)
+        let _ = string_mix(mut v, dev.values, 0)
+        for i in 1..(delay + 1) { let _ = string_test_frame(mut v, plan, dev.values, i) }
+        let entered = v.seats[1].player.hands[1]
+        assert (entered.pitch_hz - str_midi_hz(64.0)).abs() < 0.000001
+        assert entered.tune_left == 0
+    }
+}
+
+test "a tuning takeover keeps a stopped slide moving and lands on its retuned target" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[9] = 0.0
+        dev.values[10] = 0.0
+        let plan = string_test_plan()
+        plan.tones = [string_test_note(64.0, 13, 0.0), string_test_note(67.0, 14, 0.01)]
+        plan.tones[0].release = 0.01
+        plan.tones[1].legato = true
+        plan.tones[1].tie_from = 13
+        plan.tones[1].glide_s = 0.01
+        plan.strings = [string_test_pose(13, 1, "legato"), string_test_pose(14, 1, "legato")]
+        let v = string_new(plan.instrument, 48000, dev.values)
+        string_prepare(mut v, plan)
+        for i in 0..480 { let _ = string_test_frame(mut v, plan, dev.values, i) }
+        string_test_on(mut v, plan.tones[1], plan, dev.values)
+        for i in 0..480 {
+            let goal = if i < 120 { 0.5f64 } else { -0.25f64 }
+            let left = if i < 120 { 240 - i } else { 480 - i }
+            let pitch = if i < 120 { 67.0 + 0.5 * i.to_f64() / 240.0 } else { 67.25 - 0.5 * (i - 120).to_f64() / 360.0 }
+            string_input(mut v, 14, Gesture { pitch, velocity: 0.8 }, goal, left)
+            let _ = string_mix(mut v, dev.values, i + 480)
+            if i == 120 {
+                let hand = v.seats[0].player.hands[1]
+                assert hand.glide_left == 359 && hand.tune_left == 359
+                assert hand.tune_from < 1.0 && hand.tune_ratio > 1.0
+            }
+        }
+        let hand = v.seats[0].player.hands[1]
+        assert hand.glide_left == 0 && hand.tune_left == 0
+        assert (hand.pitch_hz - str_midi_hz(66.75)).abs() < 0.000001
+        assert (str_hand_ratio_now(hand) - str_hand_target_ratio(hand)).abs() < 1.0e-12
+    }
+}
+
+test "a chased section attack uses the transport frame and last bow direction, not the old onset" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        dev.values[4] = 2.0
+        dev.values[5] = 7.0
+        let old = string_test_plan()
+        old.tones = [string_test_note(64.0, 7, 0.0)]
+        old.strings = [string_test_pose(7, 1, "detache")]
+        old.controls = [perform.Control { kind: "string", lane: "vibrato_depth", at: 0.025, value: 0.0, tone: 7, site: roll.Site {} }]
+        let fresh = string_test_plan()
+        fresh.tones = [string_test_note(64.0, 8, 0.025)]
+        fresh.strings = [string_test_pose(8, 1, "detache")]
+        fresh.strings[0].bow_dir = "up"
+        let a = string_new(old.instrument, 48000, dev.values)
+        let b = string_new(fresh.instrument, 48000, dev.values)
+        string_prepare(mut a, old)
+        string_prepare(mut b, fresh)
+        // Resuming a lane emits a set followed by its remaining ramp.
+        // The first look is at local sample zero, not the next multiple
+        // of 64 on the transport. A mute present at reset seats immediately.
+        string_control(mut a, 1200, 7, "vibrato_depth", 14.0, 0)
+        string_control(mut a, 1200, 7, "vibrato_depth", 38.0, 128)
+        string_control(mut a, 1200, 7, "mute_grams", 1.8, 0)
+        string_control(mut b, 1200, 8, "vibrato_depth", 14.0, 0)
+        string_control(mut b, 1200, 8, "vibrato_depth", 38.0, 128)
+        string_control(mut b, 1200, 8, "mute_grams", 1.8, 0)
+        string_on(mut a, old.tones[0], old, dev.values, 1200, 1.0)
+        string_on(mut b, fresh.tones[0], fresh, dev.values, 1200, 0.0)
+        let energy = 0.0f64
+        for frame in 1200..3600 {
+            let g = Gesture { pitch: 64.0, velocity: 0.8, brightness: -1.0 }
+            string_input(mut a, 7, g)
+            string_input(mut b, 8, g)
+            let (l, r) = string_mix(mut a, dev.values, frame)
+            let (x, y) = string_mix(mut b, dev.values, frame)
+            assert l == x && r == y
+            if frame == 1200 {
+                assert a.seats[0].player.performer.mute_grams == 1.8f32.to_f64()
+                assert a.seats[0].player.performer.vibrato_cents == 14.1875
+            }
+            if frame < 1328 {
+                let depth = 14.0 + (frame - 1199).to_f64() * (24.0 / 128.0)
+                assert a.seats[0].player.hands[1].vibrato_cents == depth
+            }
+            energy += (x * x + y * y).to_f64()
+        }
+        assert energy > 0.01
+        assert a.seats[0].player.performer.speed < 0.0
+        assert a.seats[0].player.hands[1].vibrato_cents == 38.0
+    }
+}
+
+test "string expression advances before sound and a new ramp takes over the interpolated value" {
+    provide { dsp.Math } {
+        let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+        let p = string_test_plan()
+        p.tones = [string_test_note(64.0, 1, 0.0)]
+        p.strings = [string_test_pose(1, 1, "detache")]
+        let v = string_new(p.instrument, 48000, dev.values)
+        string_control(mut v, 0, 1, "volume", 0.0, 4)
+        string_control(mut v, 0, 1, "pan", -1.0, 0)
+        string_control(mut v, 2, 1, "volume", 1.0, 2)
+        for frame in 0..4 {
+            let _ = string_test_frame(mut v, p, dev.values, frame)
+            let gain = [0.75f32, 0.5, 0.75, 1.0]
+            assert v.seats[0].gain[0] == gain[frame] * 2.0f32.sqrt()
+            assert v.seats[0].gain[1] == 0.0
+        }
+    }
+}

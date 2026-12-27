@@ -1,0 +1,237 @@
+namespace patch
+
+priv fn dimension(v: muse.Value) -> str {
+    if v.kind is "bool" | "pitch" { return v.kind.clone() }
+    v.dim.clone()
+}
+
+// The score evaluator owns module resolution and collection computations.
+// Introduce only referenced, proven-constant lexical inputs, in a block so
+// a patch instance never adds or overwrites a name in the module environment.
+priv fn written_value(f: Fact) -> str {
+    if f.dim == "bool" { return if f.n == 0.0 { "false" } else { "true" } }
+    let s = std.json.encode(f.n)
+    if f.dim == "ratio" { return "($s * 100%)" }
+    if f.dim == "pitch" { return "midi_to_pitch($s)" }
+    "$s${f.dim}"
+}
+
+priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, mut names: Set<str>, mut scope: str, depth: u64) fails { roll.Error } {
+    if depth >= 100 { fail issue(m, x, "E0247", "table dependency nesting exceeds 100") }
+    let computed = table && word(m, x.a) != "["
+    let code = if table { "E0248" } else { "E0236" }
+    for i in x.a..x.b {
+        if i > x.a && word(m, i - 1) == "." { continue }
+        let key = word(m, i)
+        if i + 1 < x.b && (word(m, i + 1) is ":" | "=") { continue }
+        if key == "recip" && word(m, i + 1) == "(" {
+            if !names.contains(key) { names.insert("recip"); scope.push("let recip = fn(x) => 1.0 / x; ") }
+            continue
+        }
+        if binding(c, key) is .Some(j) {
+            if names.contains(key) { continue }
+            let b = c.bindings[j]
+            if computed && b.table.b > 0 && b.table.b <= x.a && !b.element {
+                names.insert(key.to_owned())
+                fixed_scope(c, m, env, b.table, true, mut deps, mut names, mut scope, depth + 1)?
+                let source = location(m, b.table)
+                scope.push("let $key = (")
+                scope.push(env.sources[source.file].text[source.start..source.end])
+                scope.push("); ")
+                continue
+            }
+            if b.reg == NO_REG || !c.facts[b.reg].known || (computed && (b.element || b.node)) {
+                fail issue(m, span(i, i + 1), code, "`$key` is not available in this compile-time expression")
+            }
+            names.insert(key.to_owned())
+            deps.push(b.reg)
+            scope.push("let $key = ${written_value(c.facts[b.reg])}; ")
+        } else if (key is "tempo" | "sample_rate") || ((key is "note" | "audio" | "song") && word(m, i + 1) == ".") {
+            fail issue(m, span(i, i + 1), code, "patch signals are not available at compile time")
+        } else if !c.helpers.is_empty() && m.words[i].kind == "Ident" && word(m, i + 1) != "(" {
+            fail issue(m, x, "E0230", "pass `$key` explicitly to the signal helper")
+        }
+    }
+}
+
+priv fn evaluate_fixed(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+    let site = location(m, x)
+    let code = if table { "E0248" } else { "E0236" }
+    let scope = ""
+    let names = Set.new<str>()
+    fixed_scope(c, m, env, x, table, mut deps, mut names, mut scope, 0)?
+    let attempt = if scope == "" { try muse.eval(mut env, site) } else {
+        let source = "{ "
+        source.push(scope)
+        source.push("(")
+        source.push(env.sources[site.file].text[site.start..site.end])
+        source.push(") }")
+        try muse.probe(mut env, site.file, source)
+    }
+    match move attempt {
+        .Ok(v) => move v,
+        .Err(e) => {
+            let error = if table { "E0247" } else if e.code is "E0334" | "E0335" { "E0246" } else { code.clone() }
+            fail muse.problem(site, error, "cannot evaluate compile-time expression: ${e.message}")
+        },
+    }
+}
+
+// Propagate structural roles through let aliases, arithmetic and helper calls.
+// Walk iteratively: a chain of bindings may be much deeper than an expression.
+priv fn fix_inputs(mut c: Lower, deps: [u64]) {
+    let stack = Vec.new<u64>()
+    for id in deps { stack.push(id) }
+    while !stack.is_empty() {
+        let id = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if c.p.graph.nodes[id].fixed { continue }
+        c.p.graph.nodes[id].fixed = true
+        if c.p.code[id].op == .Param { c.p.code[id].fixed = true }
+        for input in c.p.graph.nodes[id].inputs { stack.push(input) }
+    }
+}
+
+priv fn table_span(c: Lower, m: Module, input: Span) -> Span fails { roll.Error } {
+    let x = ungroup(m, input)
+    let remaining = c.bindings.len()
+    while x.a + 1 == x.b {
+        let .Some(id) = binding(c, word(m, x.a)) else { break }
+        let table = c.bindings[id].table
+        if table.b == 0 || remaining == 0 { fail issue(m, x, "E0248", "a patch signal is not a table") }
+        x = ungroup(m, table)
+        remaining -= 1
+    }
+    x
+}
+
+priv fn convert_table(mut c: Lower, op: Op, v: muse.Value, site: roll.Site) -> Table fails { roll.Error } {
+    if v.kind != "list" || (op == .Shape && v.items.len() < 2) || (op == .Wavetable && v.items.is_empty()) {
+        fail muse.problem(site, "E0247", "expected a list of points, frames or segments")
+    }
+    let table = Table { rows: Vec.with_capacity<Vec<f64>>(v.items.len()) }
+    for item in v.items {
+        let n = item.items.len()
+        if item.kind != "list" || n == 0 || (op == .Shape && n != 2) || (op == .Mseg && (n < 2 || n > 3)) {
+            fail muse.problem(site, "E0247", "invalid table row ${table.rows.len()}")
+        }
+        c.cells += n
+        if c.cells > 4194304 { fail muse.problem(site, "E0247", "patch tables exceed 4194304 values") }
+        let row = Vec.with_capacity<f64>(if op == .Mseg { 3u64 } else { n })
+        for k in 0..n {
+            let cell = item.items[k]
+            if op == .Mseg && k == 2 && cell.kind == "str" {
+                row.push(match cell.text.lower() {
+                    "lin" | "linear" => 0.0, "smooth" => 1.0, "exp" | "exponential" => 2.0,
+                    _ => fail muse.problem(site, "E0237", "unknown envelope curve `${cell.text}`"),
+                })
+            } else {
+                if cell.kind != "num" || !cell.n.to_f32().is_finite() { fail muse.problem(site, "E0247", "expected a finite table entry") }
+                row.push(cell.n.to_f32().to_f64())
+            }
+        }
+        if op == .Mseg {
+            if row[0] < 0.0 { fail muse.problem(site, "E0247", "negative segment time") }
+            if n == 2 { row.push(0.0) }
+        }
+        table.rows.push(move row)
+    }
+    if op == .Shape {
+        table.rows.sort_by { a, b => if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal } }
+        for n in 1..table.rows.len() {
+            if table.rows[n][0] == table.rows[n - 1][0] { fail muse.problem(site, "E0247", "shape points need distinct x values") }
+        }
+    }
+    move table
+}
+
+priv fn normalize_zone(mut z: muse.Value) {
+    for j in 0..z.keys.len() {
+        let n = z.items[j].n
+        match z.keys[j] {
+            "lokey" | "hikey" | "lovel" | "hivel" => { z.items[j].n = n.clamp(0.0, 127.0).trunc() },
+            "choke_group" => { z.items[j].n = n.clamp(0.0, 16.0).trunc() },
+            "stretch" => { z.items[j].n = n.max(0.01) },
+            _ => {},
+        }
+    }
+}
+
+priv fn zone_records(mut v: muse.Value, literal: bool, site: roll.Site) fails { roll.Error } {
+    if v.kind != "list" || v.items.is_empty() { fail muse.problem(site, "E0247", "zone_reader requires a non-empty list of zones") }
+    for z in v.items {
+        let path = muse.field(z, "path")
+        if z.kind != "record" || path.kind != "str" || path.text.trim() == "" { fail muse.problem(site, "E0247", "expected a zone with a sample path") }
+        let start = 0.0
+        let finish = -1.0
+        let has_end = false
+        for j in 0..z.keys.len() {
+            let key: view str = z.keys[j]
+            let field: view muse.Value = z.items[j]
+            if key == "path" { continue }
+            if !literal && (key is "loop_bounds_s" | "loop_seconds" | "loop") {
+                if field.kind != "list" || field.items.len() != 2 || field.items[0].kind != "num" || field.items[1].kind != "num"
+                    || !(field.items[0].n >= 0.0 && field.items[1].n > field.items[0].n && field.items[1].n.is_finite()) {
+                    fail muse.problem(site, "E0247", "expected increasing sample loop bounds")
+                }
+                continue
+            }
+            if key == "warp" {
+                if field.kind != "str" || !(std.text.ascii_lower_str(field.text) is "none" | "beats" | "wsola" | "beats_wsola" | "spectral") {
+                    fail muse.problem(site, "E0237", "invalid zone warp mode")
+                }
+                continue
+            }
+            if !(key is "gain_db" | "gain" | "root_midi" | "root" | "lokey" | "hikey" | "lovel" | "hivel" | "offset_s" | "offset_seconds" | "offset" | "end_s" | "end_seconds" | "end" | "one_shot" | "reverse" | "choke_group" | "stretch" | "warp" | "song_seconds") {
+                fail muse.problem(site, "E0232", "unknown zone field `$key`")
+            }
+            if !(field.kind is "num" | "pitch" | "bool") || !field.n.is_finite() { fail muse.problem(site, "E0247", "expected a numeric zone `$key`") }
+            if key is "offset_s" | "offset_seconds" | "offset" { start = field.n }
+            if key is "end_s" | "end_seconds" | "end" { finish = field.n; has_end = true }
+        }
+        if has_end && finish <= start { fail muse.problem(site, "E0247", "empty zone sample span") }
+        if literal { continue }
+        for pair in [["lokey", "hikey"], ["lovel", "hivel"]] {
+            let lo = muse.field(z, pair[0])
+            let hi = muse.field(z, pair[1])
+            let end = if hi.kind == "null" { 127.0 } else { hi.n }
+            if lo.n < 0.0 || end > 127.0 || end < lo.n || lo.n.trunc() != lo.n || end.trunc() != end {
+                fail muse.problem(site, "E0247", "invalid zone ${pair[0]} .. ${pair[1]}")
+            }
+        }
+    }
+    if literal { for z in mut v.items { normalize_zone(mut z) } }
+}
+
+priv fn resource(mut c: Lower, m: Module, mut env: muse.Env, arg: Span, op: Op, mut deps: Vec<u64>) -> u64 needs { dsp.Math } fails { roll.Error } {
+    let x = table_span(c, m, arg)?
+    let site = location(m, x)
+    let literal = word(m, x.a) == "["
+    if op == .Mseg && !literal { fail issue(m, x, "E0247", "env.mseg requires a literal segment list") }
+    let key = if literal && c.group != "" { "$op:${x.a}:${c.group}" } else { "$op:${env.sources[site.file].text[site.start..site.end]}" }
+    if op == .ZoneReader {
+        if c.zone_cache.lookup(key) is .Some(id) {
+            for reg in c.zone_deps[id] { deps.push(reg) }
+            return id
+        }
+    } else if c.table_cache.lookup(key) is .Some(id) {
+        for reg in c.table_deps[id] { deps.push(reg) }
+        return id
+    }
+    let v = evaluate_fixed(c, m, mut env, x, true, mut deps)?
+    if op == .ZoneReader {
+        zone_records(mut v, literal, site)?
+        let id = c.zone_deps.len()
+        c.zones.push(move v)
+        c.zone_sites.push(site)
+        c.zone_deps.push(deps.clone())
+        c.zone_cache.insert(move key, id)
+        return id
+    }
+    let table = convert_table(mut c, op, v, site)?
+    let id = c.p.tables.len()
+    c.p.tables.push(move table)
+    c.table_deps.push(deps.clone())
+    c.table_cache.insert(move key, id)
+    id
+}

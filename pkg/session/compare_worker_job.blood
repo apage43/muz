@@ -1,0 +1,127 @@
+namespace session
+
+priv struct ComparisonJob {
+    task: relay.Task = relay.idle(), input: ComparisonInput, token: str
+    sequence: u64, invalid: bool = false, result: Option<ComparisonReport> = .None
+    left: Vec<f32> = [], right: Vec<f32> = []
+}
+
+pub fn comparison_pending(s: Desk) -> bool { s.comparing_job.is_some() }
+
+pub fn comparison_status(s: Desk) -> str {
+    let .Some(job) = s.comparing_job else { return "" }
+    if job.result is .Some(report) && report.frames > 0 {
+        let percent = (job.left.len() + job.right.len()) * 100 / (4 * report.frames)
+        return "Loading matched pair · $percent%"
+    }
+    "${comparison_label(job.input.mode)} · ${job.task.progress}%"
+}
+
+priv fn comparison_label(mode: str) -> str {
+    match mode {
+        "invite" => "Creating listening request"
+        "verify" => "Checking heard candidate before apply"
+        "pair" => "Checking listening files"
+        _ => "Rendering saved and pending audio"
+    }
+}
+
+priv fn invalidate_comparison(mut s: Desk) {
+    if s.comparing_job.take() is .Some(job) { job.invalid = true; s.comparing_job = .Some(move job) }
+}
+
+pub fn cancel_comparison(mut s: Desk) needs { relay.Os } {
+    let .Some(job) = s.comparing_job.take() else { return }
+    relay.cancel(mut job.task)
+    s.status = if job.input.mode == "invite" { "Request interrupted · refresh before resending" } else { "Comparison cancelled" }
+}
+
+priv fn start_comparison(mut s: Desk, move input: ComparisonInput) needs { relay.Os } fails { Error } {
+    if comparison_pending(s) { fail conflict("Finish or cancel the current comparison first") }
+    let extra = std.json.encode(input)
+    let job = ComparisonJob { input: move input, sequence: s.sequence, token: digest(extra) }
+    let error = relay.start_audio(mut job.task, s.project, s.daemon, snapshot_audio(s, "compare", extra), "compare")
+    if !error.is_empty() { relay.cancel(mut job.task); fail conflict(error) }
+    s.status = "${comparison_label(job.input.mode)} · Stop cancels"
+    s.comparing_job = .Some(move job)
+}
+
+priv fn same_comparison(s: Desk, input: ComparisonInput) -> bool {
+    if s.project != input.path || s.revision != input.revision || s.trust != input.trust || s.unsaved != input.unsaved ||
+            s.change != input.change || s.staged != input.staged || s.section != input.section { return false }
+    if s.section < s.sections.len() {
+        let section = s.sections[s.section]
+        if section.name != input.name || section.start != input.start || section.end != input.end { return false }
+    } else if input.end != 0 { return false }
+    if input.mode == "lab" && std.json.encode(s.writing) != std.json.encode(input.draft) { return false }
+    if input.mode is "listen" | "verify" {
+        if s.worker_failed || !s.staged || s.writing.is_some() { return false }
+        if input.mode == "verify" && (s.heard != .Both || s.comparison.is_none() || s.review_generation != input.generation) { return false }
+    }
+    if input.row is .Some(row) {
+        if s.review.selected >= s.review.requests.len() || std.json.encode(s.review.requests[s.review.selected]) != std.json.encode(row) { return false }
+    }
+    true
+}
+
+priv fn comparison_report(data: str, code: u8, token: str, mode: str, count: u64) -> ComparisonReport fails { Error } {
+    if code != 0 {
+        let error = try { std.json.decode<WorkerFailure>(data)? } catch { _ => fail conflict("Comparison worker exited $code without a valid report") }
+        fail conflict(error.error.message)
+    }
+    let reply = try { std.json.decode<Reply>(data)? } catch { _ => fail conflict("Incomplete comparison reply") }
+    let report = try { std.json.decode<ComparisonReport>(reply.json)? } catch { _ => fail conflict("Malformed comparison result") }
+    let audio = mode is "listen" | "pair" | "lab"
+    if reply.exit != 0 || report.token != token || (mode == "invite") != !report.created.is_empty() ||
+            (mode is "listen" | "verify") != report.receipt.is_some() || audio != (report.frames > 0) ||
+            report.frames > MAX_FRAMES || count != 4 * report.frames ||
+            (audio && (report.rms <= 0.0 || !report.rms.is_finite() || report.start.saturating_add(report.frames) - report.start != report.frames)) {
+        fail conflict("Wrong or incomplete comparison result")
+    }
+    report
+}
+
+// Keep input, stop and disconnect responsive even for two five-minute takes.
+// Consume a bounded portion of the sealed output at a time, in scalar samples.
+priv fn comparison_chunk(task: relay.Task, mut out: Vec<f32>, offset: u64, total: u64) needs { relay.Os } fails { Error } {
+    let start = out.len()
+    let count = std.num.min(total - start, 1048576u64)
+    let block = Vec.filled<f32>(count, 0.0)
+    if !relay.read_audio(task, mut block, offset + start) { fail conflict("Incomplete comparison audio") }
+    out.append_copy(block)
+}
+
+priv fn transfer_comparison(mut job: ComparisonJob) -> bool needs { relay.Os } fails { Error } {
+    if job.result.is_none() {
+        if !relay.poll(mut job.task) { return false }
+        if !job.task.error.is_empty() { fail conflict(job.task.error) }
+        let report = comparison_report(job.task.reply, job.task.code, job.token, job.input.mode, relay.audio_count(job.task))?
+        job.task.reply = ""
+        if report.frames > 0 {
+            job.left.reserve(2 * report.frames); job.right.reserve(2 * report.frames)
+        }
+        job.result = .Some(move report)
+    }
+    let .Some(report) = job.result else { fail conflict("Missing comparison result") }
+    let total = 2 * report.frames
+    if job.left.len() < total { comparison_chunk(job.task, mut job.left, 0, total)? }
+    if job.left.len() == total && job.right.len() < total { comparison_chunk(job.task, mut job.right, total, total)? }
+    job.right.len() == total
+}
+
+priv fn unpack_comparison(mut job: ComparisonJob, move report: ComparisonReport) -> ListeningPair fails { Error } {
+    let input = job.input
+    let left = Audio { start: report.start, end: report.start + report.frames, rms: report.rms, peak: 0.0, pcm: std.mem.take(mut job.left) }
+    let right = Audio { start: left.start, end: left.end, rms: report.rms, peak: 0.0, pcm: std.mem.take(mut job.right) }
+    if input.row is .Some(row) {
+        if "${report.source_a.stamp}:${report.source_b.stamp}" != input.stamp ||
+                !take_hex(report.source_a.sha256) || !take_hex(report.source_b.sha256) { fail conflict("Listening files changed · reload the pair") }
+        return ListeningPair { owner: row.ulid.clone(), a: row.candidates[input.a].id.clone(), b: row.candidates[input.b].id.clone(),
+            label_a: review_label(row, input.a), label_b: review_label(row, input.b), left, right, alignment: move report.alignment, rms: report.rms,
+            source_a: move report.source_a, source_b: move report.source_b }
+    }
+    if report.receipt is .Some(proof) && (proof.base != input.revision || proof.change != input.change || proof.section != input.name ||
+            proof.start != left.start || proof.end != left.end || proof.frames != report.frames) { fail conflict("Wrong staged passage") }
+    ListeningPair { owner: input.change.clone(), a: "", b: "", label_a: "Saved", label_b: "Pending edits", staged: true,
+        left, right, alignment: move report.alignment, rms: report.rms, receipt: report.receipt.take() }
+}

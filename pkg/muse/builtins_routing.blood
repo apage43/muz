@@ -1,0 +1,295 @@
+namespace muse
+
+priv fn device_option(r: Value, primary: str, alias: str) -> Value {
+    if has_field(r, primary) { return field(r, primary) }
+    field(r, alias)
+}
+
+priv fn pan_option(v: Value, site: roll.Site) fails {roll.Error} {
+    require_unit("pan", v, "ratio", site)?
+    if v.n < -1.0 || v.n > 1.0 { fail problem(site, "E0347", "Pan must be between -1 and 1") }
+}
+
+priv fn flatten_fx(mut chain: Vec<Value>, value: Value, site: roll.Site) fails {roll.Error} {
+    if value.kind == "list" {
+        for item in value.items { flatten_fx(mut chain, item, site)? }
+        return
+    }
+    if value.kind != "device" && !(value.kind == "fn" && value.dim == "Fx") {
+        fail problem(site, "E0327", "Effect chain contains ${value.kind} instead of a device")
+    }
+    if value.dim == "Instrument" { fail problem(site, "E0351", "Cannot use instrument `${value.text}` as an effect") }
+    chain.push(value.clone())
+}
+
+priv fn rack_chains(value: Value, site: roll.Site) -> Value fails {roll.Error} {
+    if value.kind != "list" { fail problem(site, "E0327", "`rack` expects a list of branches") }
+    let out = Vec.with_capacity<Value>(value.items.len())
+    for branch in value.items {
+        let r = record()
+        let effects = Vec.new<Value>()
+        let gain = qty(0.0, "dB")
+        let pan = num(0.0)
+        if branch.kind == "record" {
+            require_keys(branch, ["chain", "devices", "gain", "gain_db", "pan"], "rack branch", site)?
+            let g = device_option(branch, "gain_db", "gain")
+            if g.kind != "null" { require_unit("gain_db", g, "dB", site)?; gain = move g }
+            let p = field(branch, "pan")
+            if p.kind != "null" { pan_option(p, site)?; pan = move p }
+            let index = field_slot(branch, if has_field(branch, "devices") { "devices" } else { "chain" })
+            if index >= branch.items.len() { fail problem(site, "E0327", "A branch record requires `chain` or `devices`") }
+            flatten_fx(mut effects, branch.items[index], site)?
+        } else { flatten_fx(mut effects, branch, site)? }
+        put(mut r, "chain", list(move effects))
+        put(mut r, "gain_db", move gain)
+        put(mut r, "pan", move pan)
+        out.push(move r)
+    }
+    list(move out)
+}
+
+priv fn rack_slot(text: str, site: roll.Site) -> u64 fails {roll.Error} {
+    let n = 0u64
+    if text.is_empty() { fail problem(site, "E0348", "Missing rack target index") }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { fail problem(site, "E0348", "Invalid rack target index `$text`") }
+        n = n * 10 + (c - 48).to_u64()
+        if n > 65535 { fail problem(site, "E0348", "Rack target index exceeds 65535") }
+    }
+    n
+}
+
+priv fn target_unit(chains: Value, target: Value, site: roll.Site) -> str fails {roll.Error} {
+    let branch = 0u64
+    let index = 0u64
+    let key = ""
+    if target.kind == "str" {
+        let parts = target.text.split(".")
+        if parts.len() != 3 { fail problem(site, "E0348", "Use a rack target `branch.device.param`") }
+        branch = rack_slot(parts[0], site)?
+        index = rack_slot(parts[1], site)?
+        key = parts[2].clone()
+    } else if target.kind == "record" {
+        require_keys(target, ["branch", "device", "param"], "rack modulation target", site)?
+        let b = field(target, "branch")
+        let d = field(target, "device")
+        key = field(target, "param").text
+        if b.kind != "num" || d.kind != "num" || b.n < 0.0 || d.n < 0.0 || d.n > 65535.0 || b.n > 65535.0 {
+            fail problem(site, "E0348", "Invalid rack target indices")
+        }
+        branch = whole_count(b, site)?.to_u64()
+        index = whole_count(d, site)?.to_u64()
+    } else { fail problem(site, "E0348", "Missing or invalid rack modulation target") }
+    if branch >= chains.items.len() { fail problem(site, "E0348", "Unknown rack branch $branch") }
+    if index == 65535 {
+        if key == "gain_db" { return "dB" }
+        if key is "pan" | "mute" | "invert" { return "ratio" }
+        fail problem(site, "E0348", "Unknown rack branch parameter `$key`")
+    }
+    let r: view Value = chains.items[branch]
+    let chain: view Value = r.items[field_slot(r, "chain")]
+    if index >= chain.items.len() { fail problem(site, "E0348", "Unknown device $index in branch $branch") }
+    let dev: view Value = chain.items[index]
+    if device.param(dev.text, key) is .Some(p) {
+        if !p.automatable { fail problem(site, "E0348", "`${dev.text}.$key` is not automatable") }
+        if p.synced {
+            for i in 0..dev.keys.len() {
+                if device.param(dev.text, dev.keys[i]) is .Some(q) {
+                    if p.index == q.index && dev.items[i].dim == "beats" { return "beats" }
+                }
+            }
+        }
+        return match p.unit { "ms" => "s", "c" => "st", "" => "ratio", _ => p.unit.clone() }
+    }
+    if !device.known(dev.text) && has_field(dev, key) && field(dev, key).kind == "num" { return field(dev, key).dim }
+    fail problem(site, "E0348", "Unknown modulation target `${dev.text}.$key`")
+}
+
+priv fn check_modulations(dev: Value, site: roll.Site) fails {roll.Error} {
+    let mods = field_slot(dev, "mods")
+    if mods == dev.items.len() { return }
+    let branches = field_slot(dev, "chains")
+    for m in dev.items[mods].items {
+        require_keys(m, ["source", "target", "base", "base_value", "rate_hz", "rate", "depth", "phase", "attack_ms", "attack", "release_ms", "release"], "rack modulation", site)?
+        if branches == dev.items.len() { fail problem(site, "E0348", "A modulation needs a rack branch") }
+        let unit = target_unit(dev.items[branches], field(m, "target"), site)?
+        let src = field(m, "source")
+        if src.kind != "null" {
+            if src.kind != "str" { fail problem(site, "E0327", "Modulation source must be a string") }
+            let text = std.text.ascii_lower_str(src.text)
+            if !(text is "lfo_sine" | "sine" | "lfo_triangle" | "triangle" | "tri" | "lfo_saw" | "saw" | "lfo_square" | "square" | "env" | "follower" | "envelope_follower") {
+                fail problem(site, "E0348", "Unknown modulation source `$text`")
+            }
+        }
+        for i in 0..m.keys.len() {
+            let need = match m.keys[i] {
+                "source" | "target" => continue,
+                "rate_hz" | "rate" => "Hz",
+                "attack_ms" | "attack" | "release_ms" | "release" => "s",
+                "phase" => "ratio",
+                _ => unit.clone(),
+            }
+            require_unit(m.keys[i], m.items[i], need, site)?
+        }
+    }
+}
+
+priv fn pitch_option(v: Value, site: roll.Site) -> f64 fails {roll.Error} {
+    if v.kind == "str" { return conductor.pitch(v.text, site)?.to_f64() }
+    if v.kind != "pitch" && !(v.kind == "num" && v.dim == "") { fail problem(site, "E0327", "Expected a pitch or MIDI number") }
+    v.n
+}
+
+priv fn midi_option(v: Value, site: roll.Site) -> f64 fails {roll.Error} {
+    let midi = pitch_option(v, site)?
+    if !(midi >= 0.0 && midi <= 127.0) { fail problem(site, "E0347", "MIDI value must be between 0 and 127") }
+    midi
+}
+
+// A zone root is a tuning reference, not a MIDI key used for selection.
+pub fn sample_root_midi(v: Value, site: roll.Site) -> f64 fails {roll.Error} {
+    let root = pitch_option(v, site)?
+    if !root.is_finite() { fail problem(site, "E0347", "Sample root tuning must be finite") }
+    root
+}
+
+priv fn zone_field(key: str) -> bool {
+    key is "path" | "gain_db" | "gain" | "pan" | "root_midi" | "root" | "keys" | "key" | "lokey" | "hikey" | "velocity" | "vel" | "lovel" | "hivel" | "offset_s" | "offset_seconds" | "offset" | "end_s" | "end_seconds" | "end" | "loop_bounds_s" | "loop_seconds" | "loop" | "one_shot" | "reverse" | "choke_group" | "stretch" | "warp" | "song_seconds"
+}
+
+priv fn check_zone(zone: Value, site: roll.Site) fails {roll.Error} {
+    if zone.kind != "record" { fail problem(site, "E0327", "`sampler.zones` expects sample zone records") }
+    for i in 0..zone.keys.len() {
+        let k: view str = zone.keys[i]
+        let v: view Value = zone.items[i]
+        if !zone_field(k) { fail problem(site, "E0323", "Unknown sample zone option `$k`") }
+        if v.kind == "null" { continue }
+        match k {
+            "path" => if v.kind != "str" { fail problem(site, "E0327", "Zone `path` must be a string") },
+            "gain_db" | "gain" => require_unit(k, v, "dB", site)?,
+            "pan" => pan_option(v, site)?,
+            "root_midi" | "root" => { let _ = sample_root_midi(v, site)? },
+            "key" | "lokey" | "hikey" | "lovel" | "hivel" => { let _ = midi_option(v, site)? },
+            "keys" | "velocity" | "vel" => {
+                if v.kind != "list" || v.items.len() != 2 { fail problem(site, "E0327", "`$k` requires a [low, high] pair") }
+                if midi_option(v.items[0], site)? > midi_option(v.items[1], site)? { fail problem(site, "E0347", "Reversed zone bounds for `$k`") }
+            },
+            "offset_s" | "offset_seconds" | "offset" | "end_s" | "end_seconds" | "end" | "song_seconds" => require_unit(k, v, "s", site)?,
+            "loop_bounds_s" | "loop_seconds" | "loop" => {
+                if v.kind != "list" || v.items.len() != 2 { fail problem(site, "E0327", "`$k` requires a pair of times") }
+                for t in v.items { require_unit(k, t, "s", site)? }
+            },
+            "one_shot" | "reverse" => if v.kind != "bool" { fail problem(site, "E0327", "`$k` must be boolean") },
+            "warp" => if v.kind != "str" { fail problem(site, "E0327", "`warp` must be a string") },
+            "choke_group" => { let _ = whole_count(v, site)? },
+            "stretch" => require_unit(k, v, "ratio", site)?,
+            _ => fail problem(site, "E0323", "Unknown sample zone field `$k`"),
+        }
+    }
+    if field(zone, "path").text.trim().is_empty() { fail problem(site, "E0352", "Every zone needs a nonempty sample path") }
+}
+
+priv fn check_sfz(dev: Value, site: roll.Site) fails {roll.Error} {
+    if field(dev, "path").text.trim().is_empty() { fail problem(site, "E0326", "`sampler.sfz` requires a path") }
+    let k = field_slot(dev, "articulations")
+    if k >= dev.items.len() { return }
+    for a in dev.items[k].items {
+        if a.kind != "record" { let _ = midi_option(a, site)?; continue }
+        require_keys(a, ["key", "cc"], "SFZ articulation", site)?
+        if has_field(a, "key") { let _ = midi_option(field(a, "key"), site)? }
+        if has_field(a, "cc") {
+            let cc = field(a, "cc")
+            if cc.kind != "list" { fail problem(site, "E0327", "CC must be a list of [number, value] pairs") }
+            for pair in cc.items {
+                if pair.kind != "list" || pair.items.len() != 2 { fail problem(site, "E0327", "CC requires [number, value] pairs") }
+                for v in pair.items { let _ = midi_option(v, site)? }
+            }
+        }
+    }
+}
+
+priv fn kit_pad(name: str, value: Value, site: roll.Site) -> Value fails {roll.Error} {
+    let pad = record()
+    let midi = notate.drum_pitch(name)
+    if midi < 0 { midi = 60 }
+    if value.kind == "record" {
+        let zone = record()
+        for i in 0..value.keys.len() {
+            let k: view str = value.keys[i]
+            let v: view Value = value.items[i]
+            match k {
+                "name" => if v.kind != "str" { fail problem(site, "E0327", "A kit pad name must be a string") },
+                "midi_note" | "note" => midi = midi_option(v, site)?.round().to_i32(),
+                "source" => put(mut pad, "source", value.items[i].clone()),
+                "gain_db" | "gain" => { require_unit(k, v, "dB", site)?; put(mut pad, "gain_db", value.items[i].clone()) },
+                "pan" | "pan_bias" => { pan_option(v, site)?; put(mut pad, "pan", value.items[i].clone()) },
+                "choke_group" => {
+                    if v.kind != "null" {
+                        let n = whole_count(v, site)?
+                        if n < 1.0 || n > 16.0 { fail problem(site, "E0347", "Choke group must be between 1 and 16") }
+                        put(mut pad, "choke_group", value.items[i].clone())
+                    }
+                },
+                "fx" => {
+                    let chain = Vec.new<Value>()
+                    flatten_fx(mut chain, v, site)?
+                    put(mut pad, "fx", list(move chain))
+                },
+                "sends" => {
+                    if !(v.kind is "record" | "list" | "null") { fail problem(site, "E0327", "Kit sends must be a record or list") }
+                    for route in v.items {
+                        if route.kind == "record" {
+                            require_keys(route, ["bus", "bus_id", "gain_db", "gain", "pre", "pre_fader"], "send", site)?
+                            require_unit("send gain", device_option(route, "gain_db", "gain"), "dB", site)?
+                        } else if v.kind == "record" { require_unit("send gain", route, "dB", site)? }
+                        else { fail problem(site, "E0327", "A send list requires route records") }
+                    }
+                    put(mut pad, "sends", value.items[i].clone())
+                },
+                _ if zone_field(k) => put(mut zone, value.keys[i], value.items[i].clone()),
+                _ => fail problem(site, "E0323", "Unknown kit pad field `$k` on `$name`"),
+            }
+        }
+        if !zone.keys.is_empty() {
+            if has_field(pad, "source") { fail problem(site, "E0324", "Pad `$name` has both a source and sample fields") }
+            put(mut pad, "source", move zone)
+        }
+    } else { put(mut pad, "source", value.clone()) }
+    let i = field_slot(pad, "source")
+    if i == pad.items.len() { fail problem(site, "E0326", "Pad `$name` needs a source or path") }
+    if pad.items[i].kind == "record" {
+        check_zone(pad.items[i], site)?
+        if !has_field(pad.items[i], "root_midi") && !has_field(pad.items[i], "root") { put(mut pad.items[i], "root_midi", num(midi.to_f64())) }
+    } else if pad.items[i].kind == "str" {
+        if pad.items[i].text.trim().is_empty() { fail problem(site, "E0352", "Empty sample path for pad `$name`") }
+    } else if pad.items[i].kind == "device" || (pad.items[i].kind == "fn" && pad.items[i].dim == "Instrument") {
+        if pad.items[i].dim == "Fx" { fail problem(site, "E0351", "Pad `$name` requires an instrument, not an effect") }
+    } else { fail problem(site, "E0327", "Invalid source for pad `$name`") }
+    put(mut pad, "midi_note", num(midi.to_f64()))
+    pad
+}
+
+priv fn kit_pads(value: Value, site: roll.Site) -> Value fails {roll.Error} {
+    if !(value.kind is "record" | "list" | "null") { fail problem(site, "E0327", "`kit` expects a record or list of pads") }
+    let pads = record()
+    // A record has key order; a list explicitly supplies the pad order.
+    if value.kind == "record" {
+        let order = Vec.with_capacity<u64>(value.keys.len())
+        for i in 0..value.keys.len() { order.push(i) }
+        order.sort_by { i, j => value.keys[i].cmp(value.keys[j]) }
+        for i in order {
+            let name = value.keys[i]
+            put(mut pads, name, kit_pad(name, value.items[i], site)?)
+        }
+        return pads
+    }
+    for i in 0..value.items.len() {
+        if value.items[i].kind != "record" { fail problem(site, "E0327", "Kit list entries must be pad records") }
+        let name = field(value.items[i], "name").text
+        if name.is_empty() { name = "voice$i" }
+        if has_field(pads, name) { fail problem(site, "E0324", "Duplicate kit pad `$name`") }
+        put(mut pads, name, kit_pad(name, value.items[i], site)?)
+    }
+    pads
+}

@@ -1,0 +1,85 @@
+namespace patch
+
+// Non-finite register values are preserved inside the graph but cannot
+// poison the next voice in a shared decimator.
+test "native instructions preserve signed zero and guard nonfinite output before mixing" {
+    provide { Jit } {
+        let div = Instruction { op: .Div, count: 2 }
+        div.args[1] = 1
+        let filter = Instruction { op: .OnePoleLp, count: 2, slot: 0 }
+        filter.args[1] = 3
+        let p = Program {
+            graph: Graph {}, slots: 1, left: 2, right: 4, params: [2.0],
+            code: [Instruction { op: .Left }, Instruction { op: .Param, value: 2.0 }, div,
+                   Instruction { op: .Number, value: 8000.0 }, filter],
+        }
+        let vm = start(p, 48000, false)?
+        let native = start(p, 48000, true)?
+        defer finish(mut native)
+        let x = Input { left: -0.0 }
+        let y = process(p, mut native, [], x)
+        assert y.left.to_bits() == 0x8000000000000000u64
+        assert process(p, mut vm, [], x).left.to_bits() == y.left.to_bits()
+        let note = Input { left: 1.0 }
+        let a = process(p, mut vm, [4.0], note)
+        let b = process(p, mut native, [4.0], note)
+        assert a.left == 0.25 && a.right == (-dsp.Math.expm1(-std.f32.TAU * (8000.0f32 / 48000.0))).to_f64()
+        assert same_pair(a, b) && same_state(native, vm)
+        assert process(p, mut native, [0.0], x).left == 0.0
+        assert process(p, mut vm, [0.0], x).left == 0.0
+        assert native.regs[2].is_nan() && vm.regs[2].is_nan()
+    }
+}
+
+test "f32 overflow survives inside a patch but only silences the overflowing output" {
+    provide { Jit } {
+        let mul = Instruction { op: .Mul, count: 2 }
+        mul.args[1] = 1
+        let sat = Instruction { op: .Tanh, count: 1 }
+        sat.args[0] = 2
+        let p = Program { graph: Graph {}, left: 3, right: 2, code: [
+            Instruction { op: .Left }, Instruction { op: .Number, value: 2.0 }, mul, sat,
+        ] }
+        for compiled in [false, true] {
+            let s = start(p, 48000, compiled)?
+            defer finish(mut s)
+            let y = process(p, mut s, [], Input { left: std.f32.MAX.to_f64() })
+            assert y.left == 1.0 && y.right == 0.0
+        }
+    }
+}
+
+test "polyphase reconstruction has unity DC gain and the reported sample latency" {
+    provide { Jit } {
+        for factor in [1u64, 2, 4] {
+            let p = Program { graph: Graph {}, factor, code: [Instruction { op: .Left }, Instruction { op: .Right }], right: 1 }
+            let s = start(p, 48000, true)?
+            let copy = fork(s)
+            finish(mut s)
+            defer finish(mut copy)
+            let peak = 0.0f64
+            let peak_at = 0u64
+            let sum = 0.0f64
+            for n in 0..80 {
+                let x = Input { left: if n == 0 { 1.0 } else { 0.0 }, right: 1.0 }
+                let y = process(p, mut copy, [], x)
+                if y.left.abs() > peak { peak = y.left.abs(); peak_at = n }
+                if n > 60 { assert (y.right - 1.0).abs() <= 4.0 * std.f32.EPSILON.to_f64() }
+                sum += y.left
+            }
+            assert peak_at == latency(p) && (sum - 1.0).abs() <= 4.0 * std.f32.EPSILON.to_f64()
+        }
+    }
+}
+
+test "incomplete parameter bank is rejected before either backend can access it" {
+    provide { Jit } {
+        let p = Program { graph: Graph {}, code: [Instruction { op: .Param }] }
+        for compiled in [false, true] {
+            let failure = try start(p, 48000, compiled)
+            if move failure is .Err(e) {
+                assert e.code == "E0249" && e.message.contains("parameter bank")
+            } else { assert false }
+        }
+    }
+}

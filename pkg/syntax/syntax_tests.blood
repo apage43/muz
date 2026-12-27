@@ -1,0 +1,150 @@
+namespace syntax
+
+priv fn tokens_of_kind(s: str, kind: str) -> Vec<str> {
+    let texts = Vec.new<str>()
+    let at = 0u64
+    for t in lex(s) {
+        assert t.start == at && t.end > at && s.is_char_boundary(t.end)
+        if t.kind == kind { texts.push(s[t.start..t.end].clone()) }
+        at = t.end
+    }
+    assert at == s.len()
+    texts
+}
+priv fn refusal_code(s: str) -> str {
+    match try format(s) {
+        .Ok(_) => "",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+test "JSON byte spans include CRLF and nested comments in an incomplete editor buffer" {
+    assert tokens_json("") == "[]"
+    assert tokens_json("// à\r\n?") == r#"[{"kind":"LineComment","start":0,"end":5},{"kind":"Newline","start":5,"end":7},{"kind":"ErrorToken","start":7,"end":8}]"#
+    let s = "/* ♪ /* x */ */\npart p : Poly { score { | C#4:16. [e4 g4 ?é"
+    assert tokens_of_kind(s, "BlockComment") == ["/* ♪ /* x */ */"]
+    assert tokens_of_kind(s, "PitchLit") == ["C#4", "e4", "g4"]
+    assert tokens_of_kind(s, "DurationLit") == [":16."]
+    assert tokens_of_kind(s, "ErrorToken") == ["?é"]
+    assert refusal_code(s) == "E0110"
+    assert refusal_code("let x = 1 /* outer /* inner */") == "E0100"
+}
+
+test "pitch-shaped names are retroactive outside notation, including in interpolation" {
+    let s = "let first = F1 + Bb3 + Dbb4 + C#4\nfn read(Bb3, Dbb4) = Bb3\nlet F1 = 1\npart lead in A#2 = score { | F1:q Bb3 #{read(F1, 2)} | }"
+    let ds = declarations(s, 3)?
+    assert ds.len() == 4 && ds[3].name == "lead"
+    assert tokens_of_kind(s, "PitchLit") == ["C#4", "F1", "Bb3"]
+    assert tokens_of_kind(s, "Hash") == ["#"]
+    assert tokens_of_kind(s, "HashLBrace") == ["#{"]
+    assert refusal_code("let C#4 = 3") == "E0132"
+    assert refusal_code("fn f(return) = 0") == "E0133"
+    assert refusal_code("let q = score { | b#9:q | }") == "E0143"
+    assert refusal_code("let q = { C#4: F1, fn: 2 }.C#4") == ""
+}
+
+test "comments and multiline lyrics do not split declarations" {
+    let s = "// pre\npart a : Vocal(\"girl\") = tune\n  lyrics \"here\n    there\" // trailing\nlet b = 1 + /* note */\n2; let c = b\n  .field\n"
+    let ds = declarations(s, 9)?
+    assert ds.len() == 3
+    assert s[ds[0].start..ds[0].end] == "part a : Vocal(\"girl\") = tune\n  lyrics \"here\n    there\""
+    assert s[ds[1].start..ds[1].end] == "let b = 1 + /* note */\n2"
+    assert s[ds[2].start..ds[2].end] == "let c = b\n  .field"
+    assert tokens_of_kind(s, "StringLit") == ["\"girl\"", "\"here\n    there\""]
+    assert refusal_code("let x = \"broken\nlet z = 2") == "E0130"
+    assert unquote("\"\"\"\r\n  a\\n\r\n    b\r\n  \"\"\"") == "a\n\n  b"
+    assert unquote("r##\"a\\n\"#b\"##") == "a\\n\"#b"
+    assert unquote("\"a\\z\\n\\t\"") == "a\\z\n\t"
+}
+
+test "quantities, percentages and leading operators remain unambiguous" {
+    let s = "let a = [1/2beats, 1 / 2beats, 2.5E-4s, 16%n, 10%3, 50%, 2%(n + 1)]"
+    assert tokens_of_kind(s, "UnitLit") == ["1/2beats", "2beats", "2.5E-4s", "50%"]
+    assert tokens_of_kind(s, "Percent") == ["%", "%", "%"]
+    assert refusal_code("let a = 16% n") == "E0102"
+    assert refusal_code("fn a() { let b = 1 b }") == "E0142"
+    assert refusal_code("let x = 1\n+ 2") == "E0141"
+    assert refusal_code("let x = (1\n+ 2)") == ""
+    assert refusal_code("let x = 1 /\n 2") == ""
+    assert refusal_code("let x = 1 +") == "E0114"
+    assert refusal_code("let x = f(1, /* next */ )") == ""
+    assert refusal_code("let x = f(1, /* next */ , 3)") != ""
+}
+
+test "legacy diagnostics exclude comments, strings, members and local function names" {
+    assert refusal_code("let x = phrase /* h */ (\"x\")") == "E0002"
+    assert refusal_code("let x = drum_grid(\"x\")") == "E0002"
+    assert refusal_code("gate main: range(A1..A4)") == "E0120"
+    assert refusal_code("pub let x = 0") == "E0371"
+    assert refusal_code("// phrase(\"x\")\nlet x = mod.phrase(\"x\")\nlet y = phrase(\"x\")\nfn phrase(t) = t\nlet g = fx.gate()") == ""
+}
+
+test "score drum and harmony subgrammars switch back to ordinary expressions" {
+    let s = "harmony v = | G7(b9, #11) D/F# | % | #{h} |\nlet x = score { | ^3_5~>>b^4:q./3@vel(1 / 2) |1,3 [C4 E4]:h | * 3 }\nlet d = drums { | kick: x.@bad | }"
+    assert tokens_of_kind(s, "ChordLit") == ["G7(b9, #11)", "D/F#"]
+    assert tokens_of_kind(s, "DegreeLit") == ["^3_5", "b^4"]
+    assert tokens_of_kind(s, "DurationLit") == [":q./3", ":h"]
+    assert tokens_of_kind(s, "EndingLit") == ["1,3"]
+    assert tokens_of_kind(s, "TildeArrow") == ["~>>"]
+    assert tokens_of_kind(s, "DrumStepLit") == ["x", "."]
+    assert refusal_code("let d = drums { | hit: x . | x . |\n | hat: X o | }") == "E0148"
+    assert refusal_code("let p = score { | c4:q d4:g | }") == "E0145"
+    assert refusal_code("let p = score { |1 c4 |3 d4 | * 2 }") == "E0146"
+    assert refusal_code("let p = score { | c4@< d4 | }") == "E0147"
+}
+
+test "checked formatting preserves glued notation, comments, operators, layout and occurrence boundaries" {
+    let src = "\nform A : 2\npart p in A#2:Mono {\nscore{ | e5:q  (g5:q f#5:q)  e5:q(  d5:q) | }\n}\n\n\nfn bars (meter) =\nmeter [0] + - 1\nlet a=f(1, /* optional */ )// keep\ntrack p = p -> synth.studio()\n-> master @ - 6dB\n"
+    let fixed = format(src)?
+    assert fixed == "form A:2\npart p in A #2 : Mono {\n  score { | e5:q (g5:q f#5:q) e5:q( d5:q) | }\n}\n\nfn bars(meter) =\n  meter[0] + -1\nlet a = f(1, /* optional */) // keep\ntrack p = p -> synth.studio()\n  -> master @ -6dB\n"
+    assert format(fixed)? == fixed
+    assert format("let q = score { | ( c4:q e4:q ) | }")? == "let q = score { | (c4:q e4:q) | }\n"
+    let p = parse("let x = score { | e5:q (g5:q f#5:q) | }", 0)
+    assert (try verify(p, "let x = score { | e5:q(g5:q f#5:q) | }")).is_err()
+    let q = parse("let a = 1 / 2beats // comment", 0)
+    assert (try verify(q, "let a = 1/2beats // comment")).is_err()
+    assert (try verify(q, "let a = 1 / 2beats")).is_err()
+}
+
+test "every UTF-8 prefix partitions under modal recovery" {
+    let examples: [str; 4] = [
+        "/* plain /* é */ */\r\nlet x = [1/3beats, 1.4e-3, r###\"中\\\"##\"###]",
+        "part p in A#2 { score { | (C4:q [e4~ g4]:q) #{f(é)} | } lyrics \"a\nb\" }",
+        "let d = drums { | tom: X@vel(70%)..g | .-oX | * 3 }",
+        "harmony intro = { | Cm(maj7) | G7(b9, #11) | C6/9 | D/F# | #{next} | }",
+    ]
+    for s in examples {
+        for i in 0..=s.len() {
+            if s.is_char_boundary(i) { tokens_of_kind(s[..i], "ErrorToken") }
+        }
+    }
+}
+
+test "diagnostics are bounded and recovery resumes after missing delimiters" {
+    let s = "part lead { score { | c4:h\nlet after = 2\ntrack t = synth.studio() -> master"
+    let ds = discover(s)
+    assert ds.len() == 2 && ds[0].name == "after" && ds[1].name == "t"
+    match try declarations(s, 7) {
+        .Err(e) => { assert e.code == "E0131" && e.site.file == 7 && s[e.site.start..e.site.end] == "{" },
+        .Ok(_) => { assert false },
+    }
+    for prefix_text in ["fn() ", "if 1 ", "f(", "(", "-"] {
+        let deep = "let x = "
+        for _ in 0..120 { deep.push(prefix_text) }
+        deep.push("1\nlet tail = 1")
+        assert refusal_code(deep) == "E0140"
+    }
+    assert refusal_code("harmony s = | Cxyz |") == "E0106"
+    assert refusal_code("harmony s = | G7(#11,) |") == "E0106"
+    assert refusal_code("harmony s = | G7(b9, #11) Cm(maj7)/G C(6/9) NC |") == ""
+    assert refusal_code("let a = score { | c4:1/ | }") == "E0138"
+    assert (try expression_tokens("score { | C4:q | } .repeat(2)", 3)).is_ok()
+    assert (try expression_tokens("1 2", 3)).is_err()
+}
+
+test "whole-form automation permits a bar range without a section" {
+    let source = "automate t.pan[bars 1 .. 3]: -1->1 smooth"
+    assert format(source)? == "automate t.pan [bars 1..3]: -1 -> 1 smooth\n"
+    assert refusal_code("phrase(\"old\")") == "E0002"
+    assert refusal_code("fn f() { let phrase = fn(x) => x; phrase(\"local\") }") == ""
+}

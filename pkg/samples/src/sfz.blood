@@ -1,0 +1,422 @@
+namespace samples
+
+priv const SOURCE_LIMIT: u64 = 67108864
+
+pub struct Origin { path: str = "", line: u64 = 0 }
+
+pub struct SfzRegion {
+    origin: Origin
+    path: str
+    group_id: u64
+    ops: Map<str, str>
+    keys: SfzRange
+}
+
+pub struct SfzFile { path: str, digest: str, overlay: bool }
+
+pub struct SfzProgram {
+    directory: bool = false
+    regions: Vec<SfzRegion> = []
+    cc: Vec<f64> = Vec.filled(128, -1.0)
+    labels: Map<u64, str> = Map.new()
+    curves: Map<u64, Vec<f64>> = Map.new()
+    files: Vec<SfzFile> = []
+}
+
+priv fn invalid(here: Origin, reason: str) -> roll.Error {
+    roll.problem(0, 0, "sfz", "${here.path}:${here.line}: $reason")
+}
+
+priv struct Parser {
+    root: str
+    base: str
+    stack: Set<str> = Set.new()
+    bytes: u64 = 0
+    definitions: Map<str, str> = Map.new()
+    locked: Set<str> = Set.new()
+    header: Origin = Origin {}
+    scope: u64 = 6
+    failure_origin: Origin = Origin {}
+    levels: Vec<Map<str, str>> = Vec.filled(4, Map.new())
+    curve: Map<str, str> = Map.new()
+    count: u64 = 0
+    group_id: u64 = 0
+    retain: bool
+    program: SfzProgram = SfzProgram {}
+    result: Profile = Profile {}
+}
+
+/// The coverage and playback paths share all source-level decisions, but
+/// profiling neither stores the flattened regions nor opens audio files.
+pub fn sfz(path: str, defines: Map<str, str>, overlays: Map<str, str>) -> Profile needs { std.sys.Fs } fails { roll.Error } {
+    let parsed = parse_program(path, defines, overlays, false)?
+    parsed.result
+}
+
+pub fn sfz_program(path: str, defines: Map<str, str>, overlays: Map<str, str>) -> SfzProgram needs { std.sys.Fs } fails { roll.Error } {
+    let parsed = parse_program(path, defines, overlays, true)?
+    parsed.program
+}
+
+/// Keep the successfully read include graph on a parse error. Error messages
+/// contain local names; consumers of this result never need to parse them.
+pub struct SfzInspection {
+    program: SfzProgram
+    failure: str = ""
+    origin: Origin = Origin {}
+}
+
+pub fn sfz_switch(z: SfzRegion) -> Option<i32> {
+    let key = switch_bound(z.ops, "sw_last", -1)
+    if key < switch_bound(z.ops, "sw_lokey", 0) || key > switch_bound(z.ops, "sw_hikey", 127) { return .None }
+    .Some(key)
+}
+
+pub fn sfz_keyed(z: SfzRegion) -> bool {
+    if z.keys.disabled { return false }
+    for op in z.ops.keys_view() {
+        if op.starts_with("on_locc") || op.starts_with("on_hicc") { return false }
+    }
+    true
+}
+
+pub fn inspect_sfz(path: str, defines: Map<str, str>, overlays: Map<str, str>) -> SfzInspection needs { std.sys.Fs } {
+    let p = Parser { root: "", base: "", retain: true }
+    try { parse_sfz(mut p, path, defines, overlays)? } catch {
+        roll.Error { code, .. } => {
+            let failure = if code != "E0374" { "InvalidProgram" }
+                else if p.program.files.is_empty() { "ProgramNotFound" } else { "IncludeNotFound" }
+            let origin = if p.failure_origin.path.is_empty() { move p.header } else { move p.failure_origin }
+            return SfzInspection { program: move p.program, failure, origin }
+        }
+    }
+    SfzInspection { program: move p.program }
+}
+
+priv fn parse_program(path: str, defines: Map<str, str>, overlays: Map<str, str>, retain: bool) -> Parser needs { std.sys.Fs } fails { roll.Error } {
+    let p = Parser { root: "", base: "", retain }
+    parse_sfz(mut p, path, defines, overlays)?
+    p
+}
+
+priv fn parse_sfz(mut p: Parser, path: str, defines: Map<str, str>, overlays: Map<str, str>) needs { std.sys.Fs } fails { roll.Error } {
+    if path.trim().is_empty() { fail roll.problem(0, 0, "sfz", "missing SFZ path") }
+    let entry = case_path(std.path.normalize(path))
+    p.root = std.path.parent(entry) ?? "."
+    p.base = p.root.clone()
+    if kind(entry) is .Dir {
+        directory(mut p, entry)?
+        return
+    }
+    for key in defines.keys_view() {
+        let name = key.trim_matches("$$")
+        let _ = p.locked.insert(name.clone())
+        p.definitions.insert(name, defines.get(key) ?? "")
+    }
+    load(mut p, entry, overlays, Origin { path: entry.clone() })?
+    finish(mut p)?
+    if p.count == 0 { fail roll.problem(0, 0, "sfz", "$path: no regions") }
+    p.result.keyswitches.sort()
+}
+
+priv fn overlay(overlays: Map<str, str>, root: str, path: str) -> Option<u64> {
+    if overlays.is_empty() { return .None }
+    let candidate = overlays.index_of_opt(relative_name(root, path))
+    if candidate.is_some() { return candidate }
+    overlays.index_of_opt(path)
+}
+
+priv fn load(mut p: Parser, path: str, overlays: Map<str, str>, caller: Origin) needs { std.sys.Fs } fails { roll.Error } {
+    let identity = std.sys.Fs.resolve(path) ?? path.clone()
+    if p.stack.len() >= 64 || !p.stack.insert(identity.clone()) { fail invalid(caller, "recursive include: $path") }
+    if overlay(overlays, p.root, path) is .Some(index) {
+        source(mut p, path, overlays.values_view()[index], overlays)?
+    } else {
+        let text = try {
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            if stat.kind != .File { fail invalid(caller, "not an SFZ file: $path") }
+            if stat.len > SOURCE_LIMIT - p.bytes { fail invalid(caller, "program too large") }
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail roll.Error {
+                code: "E0374", message: "${caller.path}:${caller.line}: SFZ file not found: $path",
+                path: path.clone(), site: roll.Site {}
+            },
+            std.sys.IoError { .. } => fail invalid(caller, "cannot read SFZ file: $path"),
+            std.Malformed { .. } => fail invalid(caller, "invalid UTF-8 in SFZ file: $path"),
+            _ => ?,
+        }
+        source(mut p, path, text, overlays)?
+    }
+    let _ = p.stack.remove(identity)
+}
+
+priv fn source(mut p: Parser, path: str, text: str, overlays: Map<str, str>) needs { std.sys.Fs } fails { roll.Error } {
+    let here = Origin { path: path.clone() }
+    if text.len() > SOURCE_LIMIT - p.bytes { fail invalid(here, "program too large") }
+    p.bytes = p.bytes + text.len()
+    if p.retain {
+        p.program.files.push(SfzFile { path: path.clone(), digest: std.enc.hex_32(std.crypto.sha256(text)),
+            overlay: overlay(overlays, p.root, path).is_some() })
+    }
+    let dir = std.path.parent(path) ?? "."
+    let block = 0u64
+    let at = 0u64
+    while at + 3 <= text.len() && text.byte(at) == 239 && text.byte(at + 1) == 187 && text.byte(at + 2) == 191 {
+        at = at + 3
+    }
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        here.line = here.line + 1
+        let line = comments(text[at..end], here.line, mut block)
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            try { statement(mut p, trimmed, here, dir, overlays)? } catch {
+                e => {
+                    if p.failure_origin.path.is_empty() { p.failure_origin = here.clone() }
+                    fail move e
+                }
+            }
+        }
+        at = end + 1
+    }
+    if block != 0 { here.line = block; p.failure_origin = here.clone(); fail invalid(here, "unterminated comment") }
+}
+
+priv fn comments(line: str, number: u64, mut block: u64) -> str {
+    let text = ""
+    let quoted = false
+    let start = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if block != 0 {
+            if c == 42 && i + 1 < line.len() && line.byte(i + 1) == 47 {
+                block = 0
+                i = i + 2
+                start = i
+                continue
+            }
+        } else if c == 34 {
+            quoted = !quoted
+        } else if !quoted && c == 47 && i + 1 < line.len() {
+            let next = line.byte(i + 1)
+            if next == 47 || next == 42 {
+                text.push(line[start..i])
+                if next == 47 { return text }
+                block = number
+                i = i + 2
+                continue
+            }
+        }
+        i = i + 1
+    }
+    if block == 0 { text.push(line[start..line.len()]) }
+    text
+}
+
+priv fn word_end(line: str, start: u64) -> u64 {
+    let end = start
+    while end < line.len() && (std.text.is_ascii_alnum(line.byte(end)) || line.byte(end) == 95) { end = end + 1 }
+    end
+}
+
+priv fn expand(line: str, defs: Map<str, str>, here: Origin) -> str fails { roll.Error } {
+    let out = ""
+    let at = 0u64
+    while at < line.len() {
+        let i = line.find_from("$$", at) ?? line.len()
+        out.push(line[at..i])
+        if i == line.len() { break }
+        at = word_end(line, i + 1)
+        let name = line[i + 1..at]
+        let .Some(value) = defs.get_view(name) else { fail invalid(here, "undefined #define: $name") }
+        if out.len() + value.len() > SOURCE_LIMIT { fail invalid(here, "program too large") }
+        out.push(value)
+    }
+    out
+}
+
+priv fn unquote(text: str) -> str from {} {
+    text.trim().trim_matches("\"")
+}
+
+priv fn statement(mut p: Parser, raw: str, here: Origin, dir: str, overlays: Map<str, str>) needs { std.sys.Fs } fails { roll.Error } {
+    if raw.starts_with("#define") {
+        let rest = raw[7..raw.len()].trim_view()
+        let end = 0u64
+        while end < rest.len() && !std.text.is_ascii_space(rest.byte(end)) { end = end + 1 }
+        let name = rest[0..end].clone().trim_matches("$$")
+        if !p.locked.contains(name) {
+            let value = expand(rest[end..rest.len()].trim_view(), p.definitions, here)?
+            p.definitions.insert(name, value)
+        }
+        return
+    }
+    if !raw.contains("$$") && !raw.starts_with("#include") { tokens(mut p, raw, here)?; return }
+    let line = expand(raw, p.definitions, here)?
+    if !line.starts_with("#include") { tokens(mut p, line, here)?; return }
+    let target = line[8..line.len()].trim_view()
+    let name = unquote(target)
+    if name.is_empty() || target.starts_with("\"") != target.ends_with("\"") || name.contains("\0") {
+        fail invalid(here, "malformed include")
+    }
+    for base in [dir.clone(), p.root.clone(), p.base.clone()] {
+        let path = sfz_path(base, name)
+        if overlay(overlays, p.root, path).is_none() { path = case_path(path) }
+        if overlay(overlays, p.root, path).is_none() {
+            let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { .. } => fail invalid(here, "cannot read include: $path"),
+            }
+            if info.kind != .File { fail invalid(here, "not an SFZ file: $path") }
+        }
+        load(mut p, path, overlays, here)?
+        return
+    }
+    fail roll.Error { code: "E0374", site: roll.Site {}, path: here.path.clone(),
+        message: "${here.path}:${here.line}: include not found: $name" }
+}
+
+// Values (notably sample paths) may contain unquoted spaces. Only a new
+// header or a whitespace-delimited identifier immediately followed by '='
+// begins the next token. Quoted values protect both syntax and comments.
+priv fn tokens(mut p: Parser, line: str, here: Origin) fails { roll.Error } {
+    let at = 0u64
+    while at < line.len() {
+        if std.text.is_ascii_space(line.byte(at)) { at = at + 1; continue }
+        if line.byte(at) == 60 {
+            let end = line.find_from(">", at + 1) ?? line.len()
+            if end == line.len() { fail invalid(here, "malformed header") }
+            section(mut p, std.text.ascii_lower_str(line[at + 1..end].clone()), here)?
+            at = end + 1
+            continue
+        }
+        let eq = word_end(line, at)
+        if !std.text.is_ascii_alpha(line.byte(at)) || eq == line.len() || line.byte(eq) != 61 {
+            fail invalid(here, "malformed line: $line")
+        }
+        let name = std.text.ascii_lower_str(line[at..eq].clone())
+        let quoted = false
+        at = eq + 1
+        while at < line.len() {
+            let c = line.byte(at)
+            if c == 34 { quoted = !quoted }
+            if !quoted {
+                if c == 60 { break }
+                if std.text.is_ascii_alpha(c) && std.text.is_ascii_space(line.byte(at - 1)) {
+                    let end = word_end(line, at)
+                    if end < line.len() && line.byte(end) == 61 { break }
+                    at = end
+                    continue
+                }
+            }
+            at = at + 1
+        }
+        if quoted { fail invalid(here, "unclosed quote") }
+        let value = unquote(line[eq + 1..at])
+        opcode(mut p, name, value, here)?
+    }
+}
+
+priv fn finish(mut p: Parser) fails { roll.Error } {
+    if p.scope == 3 {
+        if p.count >= 65536 { fail invalid(p.header, "program too large") }
+        let keys = key_range(p.levels[3], p.header)?
+        if p.retain {
+            let sample = p.levels[3].get("sample") ?? ""
+            let path = if sample == "*silence" { "" } else { sfz_path(p.base, sample) }
+            p.program.regions.push(SfzRegion { origin: p.header.clone(), path, group_id: p.group_id,
+                ops: std.mem.replace(mut p.levels[3], Map.new<str, str>()), keys })
+        } else { add_region(mut p.result, p.levels[3], keys) }
+        p.count = p.count + 1
+    } else if p.scope == 4 {
+        let id = p.curve.get("curve_index") ?? ""
+        if (std.num.parse_u64(id) ?? 65536) >= 65536 { fail invalid(p.header, "invalid curve_index=$id") }
+        let table = Vec.filled(128, std.f64.INFINITY)
+        table[0] = 0.0
+        table[127] = 1.0
+        for k in p.curve.keys_view() {
+            if !k.starts_with("v") { continue }
+            let v = p.curve.get(k) ?? ""
+            let index = std.num.parse_u64(k[1..k.len()]) ?? 128
+            let value = std.num.parse_f64(v) ?? std.f64.INFINITY
+            if index > 127 || !value.to_f32().is_finite() { fail invalid(p.header, "invalid value: $k=$v") }
+            table[index] = value
+        }
+        if p.retain {
+            sfz_interpolate(mut table)
+            p.program.curves.insert(std.num.parse_u64(id) ?? 0, move table)
+        }
+        p.curve.clear()
+    }
+}
+
+priv fn section(mut p: Parser, name: str, here: Origin) fails { roll.Error } {
+    try { finish(mut p)? } catch { e => { p.failure_origin = p.header.clone(); fail move e } }
+    p.header = here.clone()
+    p.scope = match name {
+        "global" => 0, "master" => 1, "group" => 2, "region" => 3,
+        "curve" => 4, "control" => 5, _ => 6,
+    }
+    if p.scope < 4 {
+        if p.scope < 3 { p.group_id += 1 }
+        // Clear abandoned child scopes and inherit the nearest active parent.
+        for i in p.scope..4 {
+            if i == 0 { p.levels[0].clear() }
+            else { let parent = p.levels[i - 1].clone(); p.levels[i] = parent }
+        }
+    }
+}
+
+priv fn opcode(mut p: Parser, name: str, value: str, here: Origin) fails { roll.Error } {
+    if p.scope < 4 {
+        if p.retain {
+            for level in p.scope..4 { p.levels[level].insert(name.clone(), value.clone()) }
+        } else {
+            // Only controllers routed by an actual region read per-note
+            // overrides. A trigger or range gate reads channel state.
+            let key = if name.starts_with("on_locc") || name.starts_with("on_hicc") { "on_cc" }
+                else if name.ends_with("cc74") && name != "locc74" && name != "hicc74" { "routes_cc74" }
+                else if name.ends_with("cc129") && name != "locc129" && name != "hicc129" { "routes_cc129" }
+                else { name.clone() }
+            match key {
+                "key" | "lokey" | "hikey" | "lovel" | "hivel" | "sw_last" | "sw_lokey" | "sw_hikey" | "sample" | "on_cc" | "routes_cc74" | "routes_cc129" => {
+                    for level in p.scope..4 { p.levels[level].insert(key.clone(), value.clone()) }
+                },
+                _ => {},
+            }
+        }
+    } else if p.scope == 4 {
+        p.curve.insert(name.clone(), value.clone())
+    } else if p.scope == 5 {
+        if name == "default_path" { p.base = sfz_path(p.root, value) }
+        for prefix in ["set_cc", "set_hdcc", "label_cc"] {
+            if !name.starts_with(prefix) { continue }
+            let cc = std.num.parse_u64(name[prefix.len()..name.len()]) ?? 128
+            if cc >= 128 { continue }
+            if prefix == "label_cc" {
+                if p.retain { p.program.labels.insert(cc, value.clone()) }
+            } else {
+                let n = std.num.parse_f64(value) ?? std.f64.INFINITY
+                if !n.to_f32().is_finite() { fail invalid(here, "invalid value: $name=$value") }
+                p.program.cc[cc] = (if prefix == "set_cc" { n / 127.0 } else { n }).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Linear interpolation between sparse anchors, including the two endpoints.
+pub fn sfz_interpolate(mut table: Vec<f64>) {
+    let start = 0u64
+    for end in 1..table.len() {
+        if !table[end].is_finite() { continue }
+        let delta = (table[end] - table[start]) / (end - start).to_f64()
+        for i in start + 1..end { table[i] = table[start] + (i - start).to_f64() * delta }
+        start = end
+    }
+}
+
+pub fn sfz_sample_path(path: str) -> str needs { std.sys.Fs } { case_path(path) }
+
+pub fn sfz_midi(text: str) -> i32 { midi(text) }

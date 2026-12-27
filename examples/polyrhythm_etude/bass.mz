@@ -1,0 +1,48 @@
+// Polyrhythm Etude — Bass Part (`examples/polyrhythm_etude/bass.mz`)
+// Compiles and renders in isolation via `mz check bass.mz` against `spine.mz`.
+
+use "std/physical.mz"
+
+part bass in intro : MonoLegato {
+  score {
+    | d2:h. a2:q | c2:h. g2:q | * 2
+  }
+  with gate(88%)
+}
+
+part bass in verse : MonoLegato {
+  score {
+    | d2:q. d2:e a2:q f2:q | g2:q. g2:e d2:q g2:q | f2:q. f2:e c3:q a2:q | e2:q. e2:e g2:q c2:q | * 2
+  }
+  with humanize(time = 5ms, vel = 6%), gate(84%)
+}
+
+part bass in chorus : MonoLegato {
+  score {
+    | bb1:q. f2:e bb2:q a2:q | c2:q. g2:e c3:q g2:q | d2:q. a2:e d3:q c3:q | a1:q. e2:e a2:q g2:q | * 2
+  }
+  with humanize(time = 4ms, vel = 7%), gate(86%)
+}
+
+part bass in bridge#1 : MonoLegato {
+  score {
+    | g2:q. d2:q g2:q | a2:q. e2:q a2:q | bb2:q. f2:q bb2:q | c3:q. g2:q c2:q |
+  }
+  with gate(82%)
+}
+
+part bass in outro#1 : MonoLegato {
+  score {
+    | d2:w | c2:w | d2:w | d2:w |
+  }
+  with gate(96%)
+}
+
+override chorus#2 / bass [bars 7..9] {
+  score {
+    | d2:q d2~>a2:q@glide(32ms) d3:q c3:q | a1:h e2~>a2:h@glide(38ms) |
+  }
+}
+
+track bass_trk = bass -> electric_finger_bass(tone = 880Hz, drive = 20%)
+  -> [hp(32Hz), comp(thresh = -14dB, ratio = 4.0)] -> band_bus @ -3.5dB

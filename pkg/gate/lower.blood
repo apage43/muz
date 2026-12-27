@@ -1,0 +1,283 @@
+namespace gate
+
+priv struct Word { text: str, site: roll.Site, literal: bool }
+
+priv fn tokens(s: str, site: roll.Site) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for t in syntax.lex(s[site.start..site.end]) {
+        if t.start == t.end || t.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+        let span = roll.Site { file: site.file, start: site.start + t.start, end: site.start + t.end }
+        if s[span.start..span.end] == ";" && t.end == site.end - site.start { continue }
+        out.push(Word { text: s[span.start..span.end].clone(), site: span, literal: t.kind == "UnitLit" })
+    }
+    out
+}
+
+priv fn extent(words: [Word]) -> roll.Site {
+    let s = words[0].site
+    s.end = words[words.len() - 1].site.end
+    s
+}
+
+/// Only separators at the declaration's own nesting level delimit expressions.
+priv fn separator(words: [Word], needle: str) -> u64 {
+    let depth = 0u64
+    for i in 0..words.len() {
+        let t = words[i].text
+        if depth == 0 && needle == t { return i }
+        if t is "(" | "[" | "{" { depth += 1 }
+        else if t is ")" | "]" | "}" {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+    }
+    words.len()
+}
+
+priv fn unwrapped(words: [Word]) -> [Word] {
+    let start = 0u64
+    let end = words.len()
+    while end - start > 2 && words[start].text == "(" && words[end - 1].text == ")" {
+        if separator(words[start + 1..end], ")") != end - start - 2 { break }
+        start += 1
+        end -= 1
+    }
+    words[start..end]
+}
+
+priv fn comparison(words: [Word]) -> u64 {
+    let depth = 0u64
+    let found = words.len()
+    for i in 0..words.len() {
+        let t = words[i].text
+        if t is "(" | "[" | "{" { depth += 1 }
+        else if t is ")" | "]" | "}" { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if t is "&&" | "||" | ".." | "->" | "@" | "if" | "=>" { return words.len() }
+            if t is "<" | ">" | "<=" | ">=" | "==" | "!=" { found = i }
+        }
+    }
+    found
+}
+
+priv fn operand(env: muse.Env, value: muse.Value) -> str {
+    let text = if value.kind == "str" { std.json.encode(value.text) } else { muse.display(env, value) }
+    if text.len() > 160 { return "${text[0..text.floor_char_boundary(160)]}..." }
+    text
+}
+
+priv fn assertion(mut env: muse.Env, words: [Word], site: roll.Site) -> Assertion needs { dsp.Math } fails { roll.Error } {
+    let comma = separator(words, ",")
+    if comma == 0 || comma + 1 == words.len() { fail muse.problem(site, "E0401", "Expected a check expression and optional message.") }
+    let expr = words[0..comma]
+    let v = muse.eval(mut env, extent(expr))?
+    if v.kind != "bool" { fail muse.problem(extent(expr), "E0422", "A check assertion must be a boolean, found ${v.kind}.") }
+    let a = Assertion { passed: v.n != 0.0, file: env.sources[site.file].path.clone(), span: Span { start: site.start, end: site.end }, line: position(env.sources[site.file].text, site.start).0 }
+    if comma < words.len() {
+        let at = extent(words[comma + 1..])
+        let msg = muse.eval(mut env, at)?
+        if msg.kind != "str" { fail muse.problem(at, "E0423", "A check message must be a string, found ${msg.kind}.") }
+        a.message = .Some(move msg.text)
+    }
+    if !a.passed {
+        let terms = unwrapped(expr)
+        let op = comparison(terms)
+        if op > 0 && op + 1 < terms.len() {
+            let left = muse.eval(mut env, extent(terms[0..op]))?
+            let right = muse.eval(mut env, extent(terms[op + 1..]))?
+            let name = match terms[op].text { "<" => "Lt", "<=" => "LtEq", ">" => "Gt", ">=" => "GtEq", "==" => "Eq", _ => "NotEq" }
+            a.comparison = .Some(Comparison { op: move name, lhs: operand(env, left), rhs: operand(env, right) })
+            if (left.kind is "num" | "pitch") && (right.kind is "num" | "pitch") { a.operands = .Some([left.n, right.n]) }
+        }
+    }
+    a
+}
+
+priv fn numeric(v: muse.Value, unit: str, site: roll.Site) -> f64 fails { roll.Error } {
+    if v.kind != "num" && v.kind != "pitch" { fail muse.problem(site, "E0416", "Expected a numeric check operand, found ${v.kind}.") }
+    let dim = if v.kind == "pitch" { "pitch" } else { v.dim.clone() }
+    let expected = if unit is "LUFS" | "dBTP" | "LU" { "dB" } else { unit.clone() }
+    if !dim.is_empty() && dim != expected { fail muse.problem(site, "E0414", "Expected $unit, found $dim.") }
+    if !v.n.is_finite() { fail muse.problem(site, "E0418", "Check bounds must be finite.") }
+    v.n
+}
+
+/// A decibel dimension alone cannot distinguish a loudness from a peak.
+priv fn suffixes(words: [Word], unit: str) fails { roll.Error } {
+    if !(unit is "dB" | "LUFS" | "dBTP" | "LU") { return }
+    let skip = 0u64
+    for i in 0..words.len() {
+        let w = words[i]
+        if skip > 0 {
+            if w.text == "(" { skip += 1 } else if w.text == ")" { skip -= 1 }
+            continue
+        }
+        if w.text == "(" && i > 0 && !(words[i - 1].text is "(" | "-" | "+" | "*" | "/" | ".." | "<" | ">" | "<=" | ">=") { skip = 1; continue }
+        if !w.literal { continue }
+        for suffix in ["dB", "LUFS", "dBTP", "LU"] {
+            if w.text.ends_with(suffix) && suffix != unit && !(suffix == "dB" && (unit is "LU" | "dBTP")) {
+                fail muse.problem(w.site, "E0414", "Expected $unit, found $suffix.")
+            }
+        }
+    }
+}
+
+priv fn evaluate(mut env: muse.Env, site: roll.Site) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+    try { muse.eval(mut env, site)? } catch {
+        roll.Error { message, .. } => { fail muse.problem(site, "E0417", "Cannot evaluate check argument: $message") },
+    }
+}
+
+priv fn shape(mut env: muse.Env, words: [Word], unit: str, form: str) -> Bound needs { dsp.Math } fails { roll.Error } {
+    let site = extent(words)
+    suffixes(words, unit)?
+    let terms = unwrapped(words)
+    let b = Bound {}
+    let first = terms[0].text
+    if first is "<" | ">" | "<=" | ">=" {
+        if terms.len() == 1 { fail muse.problem(site, "E0415", "Missing comparator operand.") }
+        let at = extent(terms[1..])
+        b.op = first.clone()
+        b.low = numeric(evaluate(mut env, at)?, unit, at)?
+        b.high = b.low
+    } else {
+        let split = separator(terms, "..")
+        if split > 0 && split + 1 < terms.len() {
+            let left = extent(terms[0..split])
+            let right = extent(terms[split + 1..])
+            b.op = ".."
+            b.low = numeric(evaluate(mut env, left)?, unit, left)?
+            b.high = numeric(evaluate(mut env, right)?, unit, right)?
+        } else {
+            let value = evaluate(mut env, site)?
+            if value.kind == "range" {
+                b.op = ".."
+                b.low = numeric(value.items[0], unit, site)?
+                b.high = numeric(value.items[1], unit, site)?
+            } else {
+                b.low = numeric(value, unit, site)?
+                b.high = b.low
+            }
+        }
+    }
+    let accepted = match form {
+        "scalar" => b.op == "",
+        "window" => b.op == "..",
+        "cutoff" => b.op is "" | "<" | "<=",
+        _ => b.op != "",
+    }
+    if !accepted { fail muse.problem(site, "E0415", "Expected $form in $unit; use a comparator or inclusive window for a bound.") }
+    if b.low > b.high { fail muse.problem(site, "E0418", "Lower check bound exceeds upper bound.") }
+    if unit == "ratio" && (b.low < -1.0 || b.high > 1.0) { fail muse.problem(site, "E0418", "Correlation must be between -1 and 1.") }
+    if unit == "s" && b.low <= 0.0 { fail muse.problem(site, "E0418", "Maximum phrase duration must be positive.") }
+    if unit == "beats" && (b.low < 0.0 || b.low * roll.PPQ.to_f64() >= 18446744073709551616.0) { fail muse.problem(site, "E0418", "Tolerance must be a nonnegative, representable beat count.") }
+    if unit == "Hz" && (b.low < 0.0 || !b.high.to_f32().is_finite() || (form == "cutoff" && b.low <= 0.0) || (form == "window" && b.low.to_f32() == b.high.to_f32())) {
+        fail muse.problem(site, "E0418", "Expected a positive cutoff or nonnegative band with positive bandwidth.")
+    }
+    b
+}
+
+priv fn lower_scope(mut env: muse.Env, mut rule: Rule, words: [Word]) needs { dsp.Math } fails { roll.Error } {
+    let site = extent(words)
+    if words.len() == 1 {
+        let name = words[0].text
+        if name is "full" | "section" | "any" { rule.scope = name.clone(); return }
+        if name.starts_with("\"") || name.starts_with("r\"") || name.starts_with("r#") {
+            let value = muse.eval(mut env, site)?
+            for s in env.clock.sections {
+                if value.text == s.name || value.text == s.id {
+                    rule.scope = "named"
+                    rule.section = move value.text
+                    return
+                }
+            }
+            fail muse.problem(site, "E0421", "Unknown check section `${value.text}`.")
+        }
+    }
+    fail muse.problem(site, "E0421", "Scope must be full, section, any or a quoted section name.")
+}
+
+priv fn lower_rule(mut env: muse.Env, target: str, words: [Word]) -> Rule needs { dsp.Math } fails { roll.Error } {
+    let site = extent(words)
+    let name = words[0].text
+    let unit = match name {
+        "range" => "pitch", "prosody" => "s", "monophonic" => "beats",
+        "overrun" | "sample_overrun" | "zone_coverage" => "",
+        "lufs" => "LUFS", "lra" => "LU", "true_peak" => "dBTP",
+        "ltas" | "crest" | "ms_ratio" | "stem_null" => "dB",
+        "sub_mono_corr" => "ratio",
+        _ => { fail muse.problem(words[0].site, "E0410", "Unknown check rule `$name`.") },
+    }
+    let acoustic = !(unit is "pitch" | "s" | "beats" | "")
+    let rule = Rule { name: name.clone(), target: target.clone(), site, acoustic }
+    let optional = name is "prosody" | "monophonic"
+    let count = if unit == "" { 0u64 } else if name is "ltas" | "sub_mono_corr" { 2u64 } else { 1u64 }
+    let pos = 0u64
+    let got_value = false
+    let got_scope = false
+    if name == "prosody" { rule.bound = Bound { low: 5.5, high: 5.5 } }
+    if words.len() > 1 {
+        if words.len() < 3 || words[1].text != "(" || words[words.len() - 1].text != ")" { fail muse.problem(site, "E0411", "Malformed arguments to `$name`.") }
+        let args = words[2..words.len() - 1]
+        let start = 0u64
+        while start < args.len() {
+            let end = start + separator(args[start..], ",")
+            if end == start { fail muse.problem(args[start].site, "E0411", "Missing check argument.") }
+            let arg = args[start..end]
+            start = end + 1
+            let named = arg.len() > 1 && arg[1].text == "="
+            if named && arg.len() == 2 { fail muse.problem(extent(arg), "E0411", "Missing named check argument.") }
+            if named && arg[0].text == "scope" && acoustic {
+                if got_scope { fail muse.problem(extent(arg), "E0413", "Duplicate scope.") }
+                lower_scope(mut env, mut rule, arg[2..])?
+                got_scope = true
+                continue
+            }
+            if named {
+                if !((name == "prosody" && arg[0].text == "max_phrase") || (name == "monophonic" && arg[0].text == "tolerance")) {
+                    fail muse.problem(arg[0].site, "E0412", "`$name` has no argument `${arg[0].text}`.")
+                }
+            } else {
+                pos += 1
+                if pos > count { fail muse.problem(site, "E0411", "Too many arguments to `$name`.") }
+            }
+            if count == 2 && pos == 1 {
+                rule.band = shape(mut env, arg, "Hz", if name == "ltas" { "window" } else { "cutoff" })?
+            } else {
+                if got_value { fail muse.problem(extent(arg), "E0413", "Duplicate `$name` argument.") }
+                let offset = if named { 2u64 } else { 0u64 }
+                rule.bound = shape(mut env, arg[offset..], unit, if optional { "scalar" } else { "bound" })?
+                got_value = true
+            }
+        }
+    }
+    if !optional && pos != count { fail muse.problem(site, "E0411", "`$name` expects $count positional arguments.") }
+    rule
+}
+
+priv fn lower(mut env: muse.Env, routing: wire.Routing, parts: [perform.Plan], mut report: Report, site: roll.Site) needs { dsp.Math } fails { roll.Error } {
+    let words = tokens(env.sources[site.file].text, site)
+    if words.len() < 2 { fail muse.problem(site, "E0401", "Expected a check expression.") }
+    if words.len() < 3 || words[2].text != ":" {
+        let a = assertion(mut env, words[1..], site)?
+        report.assertions.push(move a)
+        return
+    }
+    let target = words[1].text
+    let plays = env.parts.contains(target)
+    for p in parts { if p.part == target { plays = true } }
+    for t in routing.tracks { if t.id == target { plays = true } }
+    let known = plays || target == "master"
+    for b in routing.buses { if b.id == target { known = true } }
+    if !known { fail muse.problem(words[1].site, "E0419", "`$target` is not a part, track, bus or master.") }
+    let start = 3u64
+    while start < words.len() {
+        let end = start + separator(words[start..], ",")
+        if end == start { fail muse.problem(words[start].site, "E0410", "Expected a check rule.") }
+        let rule = lower_rule(mut env, target, words[start..end])?
+        if !plays && !rule.acoustic { fail muse.problem(rule.site, "E0420", "`${rule.name}` requires a part or track, not `$target`.") }
+        report.rules.push(move rule)
+        start = end + 1
+    }
+    if words.len() == 3 || words[words.len() - 1].text == "," { fail muse.problem(site, "E0410", "Expected a check rule.") }
+}

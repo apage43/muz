@@ -1,0 +1,45 @@
+namespace dsp
+
+// Render identical event streams with and without internal splits. Preserve a
+// nonzero dry signal, compare exact samples, and check the release tail ends.
+test "stereo mix and release do not depend on block boundaries" {
+    let a = prepare(48000.0)
+    let b = prepare(48000.0)
+    let l = [0.25f32; 600]
+    let r = [-0.5f32; 600]
+    let x = l
+    let y = r
+    note(mut a, 69, 0.8)
+    note(mut b, 69, 0.8)
+    block(mut a, mut l[17..304], mut r[17..304], 0.25, -0.5)
+    block(mut b, mut x[17..18], mut y[17..18], 0.25, -0.5)
+    block(mut b, mut x[18..77], mut y[18..77], 0.25, -0.5)
+    note(mut b, 70, 0.0)
+    block(mut b, mut x[77..304], mut y[77..304], 0.25, -0.5)
+    note(mut a, -1, 0.0)
+    note(mut b, 69, 0.0)
+    block(mut a, mut l[304..], mut r[304..], 0.25, -0.5)
+    block(mut b, mut x[304..539], mut y[304..539], 0.25, -0.5)
+    block(mut b, mut x[539..], mut y[539..], 0.25, -0.5)
+    for i in 0..l.len() {
+        assert l[i] == x[i] && r[i] == y[i]
+        assert r[i] == -2.0 * l[i]
+        if i < 17 || i >= 546 { assert l[i] == 0.25 }
+    }
+    assert l[44] > 0.30 && l[99] < 0.09 && l[307] != 0.25
+}
+
+test "reset silences and rewinds an active voice" {
+    let v = prepare(44100.0)
+    let l = [0.0f32; 128]
+    let r = [0.0f32; 128]
+    note(mut v, 81, 1.0)
+    block(mut v, mut l, mut r, 0.5, 0.0)
+    reset(mut v)
+    block(mut v, mut r, mut l, 1.0, 0.0)
+    for s in r { assert s == 0.0 }
+    note(mut v, 81, 1.0)
+    block(mut v, mut r, mut l, 0.5, 0.0)
+    for i in 0..r.len() { assert r[i] == l[i] }
+    assert l[113] > 0.49
+}

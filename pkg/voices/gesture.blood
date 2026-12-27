@@ -1,0 +1,15 @@
+namespace voices
+
+/// Pitch is absolute sounding MIDI, including glide, bend and tuning. Negative
+/// pressure/vibrato means use the instrument's playing policy, not silence.
+@derive(Copy)
+pub struct Gesture {
+    pitch: f64
+    velocity: f64
+    age: f64 = 0.0
+    gate: bool = true
+    pressure: f64 = -1.0
+    brightness: f64 = 0.5
+    vibrato: f64 = -1.0
+    expression: f64 = 1.0
+}

@@ -1,0 +1,278 @@
+namespace score
+
+priv fn vocal_options(mut pat: roll.Pattern, value: muse.Value, site: roll.Site, defaults: bool) fails { roll.Error } {
+    for i in 0..value.keys.len() {
+        let key = value.keys[i]
+        let v = value.items[i]
+        if key == "take" || key == "seed" {
+            if v.kind != "num" || !v.dim.is_empty() || v.n < 0.0 || v.n > 9007199254740991.0 || v.n != v.n.floor() {
+                fail issue(site, "E0347", "'$key' must be a whole non-negative number")
+            }
+            for n in mut pat.notes {
+                if key == "take" {
+                    if !defaults || !n.has_take { n.take = v.n.to_u64(); n.has_take = true }
+                } else if !defaults || !n.has_seed { n.seed = v.n.to_u64(); n.has_seed = true }
+            }
+        } else if key == "style" || key == "prompt" || key == "control" {
+            if v.kind != "str" { fail issue(site, "E0346", "'$key' must be text") }
+            for n in mut pat.notes {
+                if key == "style" && (!defaults || n.style.is_empty()) { n.style = v.text.clone() }
+                if key == "prompt" && (!defaults || n.prompt.is_empty()) { n.prompt = v.text.clone() }
+                if key == "control" && (!defaults || n.control.is_empty()) { n.control = v.text.clone() }
+            }
+        } else if key == "voice" {
+            if v.kind != "str" { fail issue(site, "E0346", "'voice' must be text") }
+            for n in mut pat.notes {
+                if !defaults || n.singer.is_empty() { n.singer = v.text.clone(); n.section_singer = !defaults }
+            }
+        } else if key == "depends" {
+            if v.kind != "list" { fail issue(site, "E0346", "'depends' must be a list of paths") }
+            for path in v.items {
+                if path.kind != "str" || path.text.trim().is_empty() { fail issue(site, "E0346", "expected a vocal dependency path") }
+                for n in mut pat.notes { n.vocal_depends.push(path.text.clone()) }
+            }
+        } else if key != "mode" {
+            fail issue(site, "E0353", "unknown vocal option '$key'")
+        }
+    }
+}
+
+priv fn evaluate(mut env: muse.Env, b: Block, w: Window, voicing: roll.Site,
+                 scope: u64, label: str, mut places: Vec<perform.Placement>, mut lyrics: Map<u64, str>) -> roll.Pattern needs { dsp.Math } fails { roll.Error } {
+    env.part = b.name.clone()
+    env.start = w.start
+    let pat = roll.Pattern {}
+    let placed = false
+    // Both blocks use the same clock and outer clause. Their voicings
+    // and local ties, however, are lowered in separate placement domains.
+    let mixed = b.inputs.any({ e => e.kind == "score" }) && b.inputs.any({ e => e.kind == "drums" })
+    for kind in ["pattern", "score", "drums"] {
+        for e in b.inputs {
+            if e.kind != kind { continue }
+            let v = muse.eval(mut env, e.site)?
+            if v.kind != "pattern" { fail issue(e.site, "E0373", "'${b.name}' must be a Pattern, not ${v.kind}") }
+            let p = env.patterns[v.id].clone()
+            if kind == "pattern" { notate.relayout(mut p, e.site, env.clock, b.name, w.start, mut env.warnings) }
+            let local = 0u64
+            if mixed {
+                local = if kind == "score" { std.u64.MAX - 1 } else { std.u64.MAX }
+                for n in mut p.notes { n.scopes.push(local) }
+            }
+            let origin = if kind == "pattern" { label.clone() } else { "$label $kind" }
+            places.push(perform.Placement { scope: scoped(scope, local), start: w.start, label: move origin })
+            if !placed { pat = move p }
+            else {
+                // Drums always follow the score. Keep the score's bar grid
+                // for lyric placement, even if the drums were written first.
+                pat.span = std.num.max(pat.span, p.span)
+                pat.notes.append_move(std.mem.take(mut p.notes))
+                pat.controls.append_move(std.mem.take(mut p.controls))
+                pat.lanes.append_move(std.mem.take(mut p.lanes))
+                pat.modifiers.append_move(std.mem.take(mut p.modifiers))
+                pat.warnings.append_move(std.mem.take(mut p.warnings))
+            }
+            placed = true
+        }
+    }
+    if !placed && !b.replacement { fail issue(b.site, "E0373", "'${b.name}' has no music") }
+    if !b.voice.is_empty() {
+        for n in mut pat.notes { n.singer = b.voice.clone(); n.section_singer = b.rank != 0 || b.replacement }
+    }
+    let policy = if b.replacement { roll.Site {} } else { voicing }
+    for e in b.inputs { if e.kind == "voicing" { policy = e.site } }
+    if policy.end != 0 { notate.voicing(mut pat, env.sources[policy.file].text, policy)? }
+    notate.resolve(mut pat, env.clock, b.name, w.start)?
+    for e in b.inputs {
+        if e.kind == "lyrics" {
+            let v = muse.eval(mut env, e.site)?
+            if v.kind != "str" { fail issue(e.site, "E0346", "lyrics must evaluate to text") }
+            // Syllable text is also stamped onto the pattern for subsequent
+            // placements. It is not a vocal option on the original attack.
+            for i in 0..pat.notes.len() {
+                if !pat.notes[i].lyric.is_empty() { lyrics.insert(scoped(scope, i + 1), std.mem.take(mut pat.notes[i].lyric)) }
+            }
+            notate.lyrics(mut pat, v.text, e.site, env.clock, b.name, w.start, mut env.warnings)
+            for i in 0..pat.notes.len() {
+                let id = scoped(scope, i + 1)
+                if !pat.notes[i].lyric.is_empty() && !lyrics.contains(id) { lyrics.insert(id, "") }
+            }
+        } else if e.kind == "with" {
+            let v = muse.eval_modifier(mut env, e.site)?
+            if v.kind == "record" { vocal_options(mut pat, v, e.site, false)? }
+            else {
+                let mods = muse.modifiers(env, v, e.site)?
+                for m in move mods { pat.modifiers.push(move m) }
+            }
+        }
+    }
+    env.start = 0
+    env.part = ""
+    for warning in move pat.warnings { env.warnings.push(move warning) }
+    pat.warnings = []
+    pat
+}
+
+priv struct Overlay {
+    hidden: Set<u64> = Set.new<u64>()
+    trims: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+// Overrides replace attacks and their words. Channel gestures from both
+// layers survive. Record edits without disturbing the original local graph.
+priv fn remove_window(out: roll.Pattern, w: Window, clip: bool, mut overlay: Overlay) {
+    for n in out.notes {
+        if n.at >= w.start && n.at < w.end {
+            overlay.hidden.insert(n.identity)
+        } else if clip && n.at < w.start && n.dur > w.start - n.at {
+            let room = w.start - n.at
+            let old = overlay.trims.lookup(n.identity) ?? n.dur
+            overlay.trims.insert(n.identity, std.num.min(room, old))
+        }
+    }
+}
+
+priv fn apply_overlay(mut out: roll.Pattern, mut events: Vec<perform.Atom>, overlay: Overlay) {
+    let next = 0u64
+    for i in 0..out.notes.len() {
+        let id = out.notes[i].identity
+        if overlay.hidden.contains(id) { continue }
+        if overlay.trims.lookup(id) is .Some(room) {
+            out.notes[i].gate = perform.clipped_gate(out.notes[i].gate, out.notes[i].dur, room)
+            out.notes[i].dur = room
+            events[i].gate = perform.clipped_gate(events[i].gate, events[i].dur, room)
+            events[i].dur = room
+        }
+        if next != i { events[next] = events[i] }
+        next += 1
+    }
+    events.truncate(next)
+    if !overlay.hidden.is_empty() { out.notes.retain { n => !overlay.hidden.contains(n.identity) } }
+}
+
+priv fn scoped(scope: u64, local: u64) -> u64 {
+    // Scope ordinals are local to this part. Moving a track or adding another
+    // part never renumbers a humanization or note-group seed.
+    std.u64.wrapping_add(std.u64.wrapping_mul(scope, 0x9e3779b97f4a7c15), local)
+}
+
+priv fn outranked(clock: conductor.Clock, blocks: [Block], at: u64) -> bool {
+    let section = clock.sections[occurrence(clock, at)]
+    for b in blocks { if !b.replacement && b.rank != 0 && applies(b, section) { return true } }
+    false
+}
+
+priv fn append(mut out: roll.Pattern, move p: roll.Pattern, env: muse.Env, blocks: [Block], w: Window,
+               scope: u64, mut warnings: Vec<roll.Error>, mut overlay: Overlay) fails { roll.Error } {
+    let b = blocks[w.block]
+    let clock = env.clock
+    let room = w.end - w.start
+    if b.replacement { remove_window(out, w, b.clip, mut overlay) }
+    if p.span > room { warnings.push(issue(b.site, "W0311", "'${b.name}' extends beyond its placement; trailing duration omitted")) }
+    out.span = std.num.max(out.span, w.start + std.num.min(room, p.span))
+    let ordinal = 0u64
+    for n in move p.notes {
+        ordinal += 1
+        if n.at >= room {
+            let err = issue(n.written, "E0365", "note in '${b.name}' starts outside its placement; extend the section or request spill")
+            err.related.push(b.site)
+            fail err
+        }
+        n.at += w.start
+        if b.rank == 0 && outranked(clock, blocks, n.at) { overlay.hidden.insert(scoped(scope, ordinal)) }
+        n.placement = b.site
+        if n.written.end == 0 { n.written = b.site }
+        if n.pitch_site.end == 0 { n.pitch_site = n.written }
+        n.occurrence = occurrence(clock, n.at)
+        n.identity = scoped(scope, ordinal)
+        for local in mut n.scopes { local = scoped(scope, local) }
+        n.scopes.push(scoped(scope, 0))
+        out.notes.push(move n)
+    }
+    for m in move p.modifiers {
+        m.scope = scoped(scope, m.scope)
+        m.start = w.start + std.num.min(room, m.start)
+        m.end = w.start + std.num.min(room, m.end)
+        out.modifiers.push(move m)
+    }
+    for c in move p.controls {
+        if c.at > room { continue }
+        c.at += w.start
+        out.controls.push(move c)
+    }
+    for lane in move p.lanes {
+        if lane.points.is_empty() || lane.points[0].at > room { continue }
+        if lane.points[lane.points.len() - 1].at > room {
+            lane = muse.pat_cut_lane(lane, 0, room)
+        }
+        for x in mut lane.points { x.at += w.start }
+        out.lanes.push(move lane)
+    }
+    for i in 0..p.bars.len() {
+        if p.bars[i] >= room { break }
+        out.bars.push(w.start + p.bars[i])
+        if i < p.music.len() { out.music.push(p.music[i]) }
+    }
+}
+
+// Part-wide clauses wrap the already placed notes, not a separate musical
+// window. Each declaration is one enclosing scope (including override notes).
+priv fn defaults(mut env: muse.Env, mut out: roll.Pattern, b: Block, scope: u64) needs { dsp.Math } fails { roll.Error } {
+    env.part = b.name.clone()
+    let first = out.modifiers.len()
+    for e in b.inputs {
+        if e.kind != "with" { continue }
+        let v = muse.eval_modifier(mut env, e.site)?
+        if v.kind == "record" { vocal_options(mut out, v, e.site, true)? }
+        else {
+            let mods = muse.modifiers(env, v, e.site)?
+            for m in move mods {
+                m.scope = scope
+                out.modifiers.push(move m)
+            }
+        }
+    }
+    if first != out.modifiers.len() {
+        for n in mut out.notes { n.scopes.push(scope) }
+    }
+    env.part = ""
+}
+
+priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding: Reading) -> roll.Pattern needs { dsp.Math } fails { roll.Error } {
+    let places = Vec.new<perform.Placement>()
+    let overlay = Overlay {}
+    let order = windows(env.clock, blocks, open_end, mut env.warnings)?
+    let decls = 0u64
+    let replacements = 0u64
+    let voicing = roll.Site {}
+    let ordinal = Vec.with_capacity<u64>(blocks.len())
+    for b in blocks {
+        if b.defaults {
+            ordinal.push(0)
+            for e in b.inputs { if e.kind == "voicing" { voicing = e.site } }
+        } else if b.replacement { ordinal.push(replacements); replacements += 1 }
+        else { ordinal.push(decls); decls += 1 }
+    }
+    let out = roll.Pattern {}
+    let extra: Vec<roll.Error> = []
+    for i in 0..order.len() {
+        let w = order[i]
+        let b = blocks[w.block]
+        let what = if b.replacement { "override" } else { "decl" }
+        let place_name = if b.rank == 0 { "the form" } else { env.clock.sections[w.section].id.clone() }
+        let label = "$what ${ordinal[w.block]} in $place_name"
+        if b.replacement && b.clip { binding.clips.push(w.start) }
+        let p = evaluate(mut env, b, w, voicing, i + 1, label, mut places, mut binding.lyrics)?
+        append(mut out, move p, env, blocks, w, i + 1, mut extra, mut overlay)?
+    }
+    for i in 0..blocks.len() {
+        if blocks[i].defaults { defaults(mut env, mut out, blocks[i], scoped(order.len() + i + 1, 0))? }
+    }
+    for warning in move extra { env.warnings.push(move warning) }
+    out.notes.sort_by { a, b => a.at.cmp(b.at) }
+    binding.events = perform.prepare_local(binding.part, out, places)?
+    if !overlay.hidden.is_empty() || !overlay.trims.is_empty() { apply_overlay(mut out, mut binding.events, overlay) }
+    binding.clips.sort()
+    // Written gestures retain declaration order. The performer orders
+    // their placed events, including same-frame ties, independently.
+    out
+}

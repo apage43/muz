@@ -1,0 +1,161 @@
+namespace desk
+
+priv fn inspect_ink(kind: InspectWire) -> u32 {
+    match kind { .Delayed => AMBER, .Fixed => DIM, .Audio => BLUE, .Modulation => MINT }
+}
+
+priv fn inspect_port_name(g: patch.Graph, selected: u64, e: InspectEdge, incoming: bool) -> str {
+    if e.kind == .Delayed { return "Feedback · memory ${g.nodes[e.peer].slot}" }
+    let dst = if incoming { selected } else { e.peer }
+    let port = g.nodes[dst].ports[e.port]
+    let signal = match e.kind { .Audio => "Audio", .Fixed => "Fixed", .Modulation => "Mod", .Delayed => "Feedback" }
+    let name = if e.kind == .Fixed { port[6..port.len()] } else { port }
+    "$signal · $name"
+}
+
+priv fn inspect_channel(v: InspectVertex) -> str {
+    if v.left && v.right { return "L+R" }
+    if v.left { return "L" }
+    if v.right { return "R" }
+    "–"
+}
+
+priv fn inspect_card_style(mut v: ui.View<Msg>, selected: bool, ink: u32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(if selected { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })),
+        pressed_bg: .Some(rgb(ACTIVE)), hover_border: .Some(rgb(ACCENT)), pressed_border: .Some(rgb(LIME)),
+        border_w: if selected { 1.5 } else { 1.0 }, border: .Some(rgb(ink)),
+        radius: 3.0, clip_children: true
+    })
+}
+
+// Leave both ends horizontal: even a steep fan-out has an unambiguous
+// arrowhead. At most 11 strokes per cable and 20 visible ports per side.
+priv fn inspect_cable(mut pen: ui.canvas.Ctx, from: f32, to: f32, kind: InspectWire, w: f32, active: bool) {
+    let ink = inspect_ink(kind)
+    let stroke = if active { 2.0f32 } else { 1.25f32 }
+    let lead = 7.0f32
+    let span = w - 2.0 * lead
+    line(mut pen, 0.0, from, lead, from, stroke, ink)
+    let pieces = match kind { .Modulation => 4u64, .Fixed => 7u64, _ => 1u64 }
+    for j in 0..pieces {
+        let a = j.to_f32() / pieces.to_f32()
+        let b = if j + 1 == pieces { 1.0f32 } else { (j.to_f32() + 0.6) / pieces.to_f32() }
+        line(mut pen, lead + a * span, from + (to - from) * a, lead + b * span, from + (to - from) * b, stroke, ink)
+    }
+    line(mut pen, w - lead, to, w, to, stroke, ink)
+    if kind == .Delayed {
+        line(mut pen, 0.0, from + 4.0, lead, from + 4.0, 1.0, ink)
+        line(mut pen, lead, from + 4.0, w - lead, to + 4.0, 1.0, ink)
+        line(mut pen, w - lead, to + 4.0, w, to + 4.0, 1.0, ink)
+    }
+    line(mut pen, w - 5.0, to - 3.0, w, to, stroke, ink)
+    line(mut pen, w - 5.0, to + 3.0, w, to, stroke, ink)
+}
+
+priv const INSPECT_WIRE_WIDTH: f32 = 48.0
+
+priv fn inspect_side(mut v: ui.View<Msg>, s: Studio, edges: [InspectEdge], cursor: u64, incoming: bool, width: f32, h: f32) {
+    let d = s.live.devices[s.device]
+    let g = d.graph
+    let x = s.inspector
+    let pane = h - 34.0
+    let base = 51.0f32 + x.zoom.to_f32() * 4.0
+    let page = std.num.clamp((pane / base).to_u64(), 1u64, 20u64)
+    let first = inspect_first(cursor, edges.len(), page)
+    let count = std.num.min(edges.len(), page)
+    let card = std.f32.min(base, pane / std.num.max(count, 1u64).to_f32())
+    let pt = 13.0 + x.zoom.to_f32() * 0.5
+    let cells = ((width - INSPECT_WIRE_WIDTH - 56.0) / (pt * 0.66)).to_u64()
+    let gap = (pane - card * count.to_f32()) * 0.5
+    let id = if incoming { "inputs" } else { "consumers" }
+    v.stack(id, ui.Box { h: .Fill }) { mut v =>
+        v.row("side", ui.Box { h: .Fill }) { mut v =>
+            if !incoming { inspect_wires(mut v, edges, cursor, first, count, gap, card, h, incoming) }
+            v.col("cards", ui.Box { h: .Fill }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(34.0), gap: 3.0, align: .Center }) { mut v =>
+                    let title = if incoming { "INPUTS" } else { "FEEDS" }
+                    let position = if edges.len() > 1 { "${cursor + 1} / ${edges.len()}" } else { "${edges.len()}" }
+                    caption(mut v, "name", "$title   $position")
+                    v.space()
+                    if edges.len() > 1 {
+                        inspect_button(mut v, "prev", "‹", false, .Inspect(.Port { incoming, delta: -1 }))
+                        inspect_button(mut v, "next", "›", false, .Inspect(.Port { incoming, delta: 1 }))
+                    }
+                }
+                if edges.is_empty() {
+                    v.col("boundary", ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                        let end = if incoming { "No inputs" } else { "No consumers" }
+                        caption(mut v, "none", if x.isolate == .All { end } else { "Path boundary" })
+                    }
+                } else {
+                    if gap > 0.0 { v.spacer("space", .Fixed(1.0), .Fixed(gap)) }
+                    for k in first..first + count {
+                        let e = edges[k]
+                        let n = g.nodes[e.peer]
+                        let ink = inspect_ink(e.kind)
+                        let active = k == cursor
+                        let style = inspect_card_style(mut v, false, if active { ink } else { EDGE })
+                        v.col_ix(k, ui.Box { h: .Fixed(card - 3.0), pad: ui.Insets.xy(9.0, 0.0), justify: .Center, style }) { mut v =>
+                            v.on_click(.Inspect(.Select(e.peer)))
+                            v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(e.peer)))
+                            let channels = inspect_channel(x.index.vertices[e.peer])
+                            v.row("identity", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                                inspect_fit(mut v, "peer", n.name, cells, pt, INK, ui.FACE_MONO)
+                                inspect_cell(mut v, "channel", channels, .Fixed(30.0), 11.0, if active { ink } else { DIM }, ui.FACE_SEMIBOLD)
+                            }
+                            inspect_line(mut v, "port", inspect_port_name(g, s.node, e, incoming), 11.5, ink, ui.FACE_MEDIUM)
+                        }
+                        v.spacer("gap-$k", .Fixed(1.0), .Fixed(3.0))
+                    }
+                }
+            }
+            if incoming { inspect_wires(mut v, edges, cursor, first, count, gap, card, h, incoming) }
+        }
+    }
+}
+
+priv fn inspect_wires(mut v: ui.View<Msg>, edges: [InspectEdge], cursor: u64, first: u64, count: u64, gap: f32, card: f32, h: f32, incoming: bool) {
+    let w = INSPECT_WIRE_WIDTH
+    v.canvas_static("wires", ui.Size { w, h }) { mut pen =>
+        let center = (h + 34.0) * 0.5
+        let pitch = 42.0 / std.num.max(1u64, count.saturating_sub(1)).to_f32()
+        for row in 0..count {
+            let tip = 34.0 + gap + (row.to_f32() + 0.5) * card - 1.5
+            let kind = edges[first + row].kind
+            let socket = center + (row.to_f32() - (count.to_f32() - 1.0) * 0.5) * pitch
+            let active = first + row == cursor
+            if incoming { inspect_cable(mut pen, tip, socket, kind, w, active) }
+            else { inspect_cable(mut pen, socket, tip, kind, w, active) }
+        }
+    }
+}
+
+priv fn inspect_graph(mut v: ui.View<Msg>, s: Studio, width: f32, h: f32) {
+    let x = s.inspector
+    let g = s.live.devices[s.device].graph
+    let n = g.nodes[s.node]
+    let vertex = x.index.vertices[s.node]
+    let column = (width - 24.0) / 3.0
+    v.row("graph", ui.Box { h: .Fixed(h), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        inspect_side(mut v, s, x.incoming, x.input, true, column, h)
+        v.col("focus", ui.Box { h: .Fill }) { mut v =>
+            v.row("legend", ui.Box { h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
+                let channels = inspect_channel(vertex)
+                label(mut v, "selection", "NODE ${s.node + 1}   /   $channels", 11.5, ACCENT, ui.FACE_SEMIBOLD)
+            }
+            v.space()
+            let style = inspect_card_style(mut v, true, ACCENT)
+            v.col("node", ui.Box { pad: ui.Insets.xy(10.0, 8.0), gap: 2.0, style }) { mut v =>
+                v.on_click(.Inspect(.Details))
+                let pt = 15.0 + x.zoom.to_f32()
+                inspect_fit(mut v, "name", n.name, ((column - 24.0) / (pt * 0.66)).to_u64(), pt, INK, ui.FACE_MONO)
+                inspect_line(mut v, "op", n.op, 12.5, BLUE, ui.FACE_SEMIBOLD)
+                inspect_line(mut v, "owner", inspect_owner(g, n), 12.0, LIME, ui.FACE_MEDIUM)
+                if !n.group.is_empty() { inspect_line(mut v, "group", n.group, 11.5, DIM, ui.FACE_MONO) }
+            }
+            v.space()
+        }
+        inspect_side(mut v, s, x.outgoing, x.consumer, false, column, h)
+    }
+}

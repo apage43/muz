@@ -1,0 +1,138 @@
+namespace fx
+
+// Only the selected kernel owns state. Keeping the delay storage out of line
+// also keeps a rack's array of insert handles small.
+pub struct Space {
+    priv room: Vec<SpaceRoom> = []
+    priv stage: Vec<SpaceStage> = []
+    priv spring: Vec<SpaceSpring> = []
+    priv convolution: Vec<SpaceConv> = []
+}
+
+pub fn space_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: waves.Clip) -> Space needs { dsp.Math } fails { roll.Error } {
+    match id {
+        "fx.reverb" => Space { room: [space_room(rate.to_f32(), values)] },
+        "fx.stage" => Space { stage: [space_stage(rate.to_f32().max(8000.0), values)] },
+        "fx.spring" => Space { spring: [space_spring(rate.to_f32(), values)] },
+        "fx.convolution" => Space { convolution: [space_convolution(rate, dev, ir)?] },
+        _ => fail muse.problem(dev.site, "E0340", "Unknown space processor `$id`"),
+    }
+}
+
+pub fn space_tick(mut state: Space, values: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    if !state.room.is_empty() { return space_room_tick(mut state.room[0], values, x) }
+    if !state.stage.is_empty() { return space_stage_tick(mut state.stage[0], values, x) }
+    if !state.spring.is_empty() { return space_spring_tick(mut state.spring[0], values, x) }
+    space_conv_tick(mut state.convolution[0], values, x.left, x.right)
+}
+
+// Acoustic flight time and musical pre-delay are not processing latency.
+// The FIR head runs synchronously, even for long partitioned responses.
+pub fn space_latency(state: Space) -> u64 { 0 }
+
+pub fn space_tail(state: Space) -> u64 {
+    if !state.room.is_empty() { return state.room[0].tail }
+    if !state.stage.is_empty() { return state.stage[0].tail }
+    if !state.spring.is_empty() { return state.spring[0].tail }
+    state.convolution[0].frames - 1
+}
+
+// Call only for event-free spans with stationary controls. Stage freezes
+// its hall clock for the entire silent span, never for a prefix of a block
+// containing an attack. The selected in-place planes are already silent.
+pub fn space_skip_silent(state: Space, left: [f32], right: [f32]) -> bool {
+    let asleep = if !state.stage.is_empty() { state.stage[0].tail_energy < 1e-6 }
+        else { !state.room.is_empty() && state.room[0].quiet >= state.room[0].settle }
+    if !asleep { return false }
+    for x in left { if x != 0.0 { return false } }
+    for x in right { if x != 0.0 { return false } }
+    true
+}
+
+priv const SPACE_SPRING_MS: [f32; 3] = [31.7, 38.9, 44.3]
+priv const SPACE_SPRING_HZ: [f32; 3] = [0.73, 1.07, 1.31]
+
+priv struct SpaceSpring {
+    rate: f32
+    hp: f32
+    lines: Vec<RoomLine> = []
+    phase: [f64; 3] = [0.0; 3]
+    loss: [f32; 3] = [0.0; 3]
+    dispersion: [f32; 16] = [0.0; 16]
+    input: [f32; 2] = [0.0; 2]
+    loop_gain: [f32; 3] = [0.0; 3]
+    decay: f32 = -1.0
+    damping: f32 = -1.0
+    alpha: f32 = 0.0
+    tail: u64 = 0
+}
+
+priv fn space_spring(rate: f32, p: [f64]) -> SpaceSpring needs { dsp.Math } {
+    let s = SpaceSpring { rate, hp: fx_pole(80.0, rate) }
+    for ms in SPACE_SPRING_MS { s.lines.push(room_line(((ms + 2.0).to_f64() * 0.001 * rate.to_f64()).ceil().to_u64() + 4)) }
+    space_spring_tune(mut s, p)
+    s
+}
+
+priv fn space_spring_tune(mut s: SpaceSpring, p: [f64]) needs { dsp.Math } {
+    let decay = p[0].to_f32().clamp(0.05, 20.0)
+    if s.decay != decay {
+        s.decay = decay
+        for i in 0..3 { s.loop_gain[i] = dsp.Math.exp(-6.907755 * SPACE_SPRING_MS[i] * 0.001 / decay) }
+        s.tail = ((0.06 + 1.5 * decay.to_f64()) * s.rate.to_f64()).ceil().to_u64()
+    }
+    let damping = p[2].to_f32().clamp(0.0, 1.0)
+    if s.damping != damping {
+        s.damping = damping
+        let bright = 1.0 - 0.95 * damping
+        s.alpha = fx_pole(10000.0 * (bright * bright) + 350.0, s.rate)
+    }
+}
+
+priv fn space_excitation(mut s: SpaceSpring, ch: u64, x: f32, boing: f32) -> f32 needs { dsp.Math } {
+    let high = x - fx_low(mut s.input[ch], x, s.hp)
+    let y = dsp.Math.tanh(high * 1.7)
+    let c = 0.16 + 0.56 * boing + ch.to_f32() * 0.018
+    for j in 0..8 {
+        let i = 8 * ch + j
+        let out = c * y + s.dispersion[i]
+        s.dispersion[i] = y - c * out
+        y = out
+    }
+    y
+}
+
+// The spring reads forward from floor(cursor - lag), unlike the room and
+// stage FDNs, which interpolate back from the newer of the two samples.
+priv fn spring_tap(line: RoomLine, lag: f32) -> f32 {
+    let back = lag.clamp(1.0, (line.cells.len() - 2).to_f32())
+    let n = back.to_u64()
+    let newer = room_read(line, n)
+    let t = back - n.to_f32()
+    if t == 0.0 { return newer }
+    let older = room_read(line, n + 1)
+    older + (1.0 - t) * (newer - older)
+}
+
+priv fn space_spring_tick(mut s: SpaceSpring, p: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    space_spring_tune(mut s, p)
+    let dry = TimePair { l: time_safe(x.left), r: time_safe(x.right) }
+    let boing = p[1].to_f32().clamp(0.0, 1.0)
+    let a = space_excitation(mut s, 0, dry.l, boing)
+    let b = space_excitation(mut s, 1, dry.r, boing)
+    let drive = [a, 0.5 * (a + b), b]
+    let y = [0.0f32; 3]
+    for i in 0..3 {
+        let phase = time_phase(mut s.phase[i], SPACE_SPRING_HZ[i].to_f64() / s.rate.to_f64()).to_f32()
+        let ms = SPACE_SPRING_MS[i] + dsp.Math.sin(std.f32.TAU * phase) * boing * 0.28
+        y[i] = spring_tap(s.lines[i], ms * s.rate * 0.001)
+    }
+    let cross = (y[0] + y[1] + y[2]) / 3.0
+    for i in 0..3 {
+        let feedback = fx_low(mut s.loss[i], 0.9 * y[i] - 0.1 * cross, s.alpha)
+        room_push(mut s.lines[i], 0.35 * drive[i] + s.loop_gain[i] * feedback)
+    }
+    let wet = TimePair { l: y[0] + 0.45 * y[1], r: y[2] + 0.45 * y[1] }
+    let out = time_blend(dry, wet, p[3].to_f32().clamp(0.0, 1.0))
+    (time_safe(out.l), time_safe(out.r))
+}

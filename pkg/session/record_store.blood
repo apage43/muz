@@ -1,0 +1,239 @@
+namespace session
+
+// A take is one immutable object: little-endian receipt length, the original
+// JSON receipt, then interleaved f32le. Its name commits to the receipt and
+// the receipt commits to the samples. Listing history never reads all audio.
+priv const TAKE_LIMIT: u64 = 2147483648
+priv const TAKE_HEADER: u64 = 65536
+priv const TAKE_CHUNK: u64 = 524288
+priv const TAKE_HISTORY: u64 = 20
+
+@derive(std.Json)
+priv struct TakeCapture { path: str, format: str, class_id: str, digest: str, size: u64 }
+
+@derive(std.Json)
+priv struct TakeProof {
+    schema: str = "bmz.desk-recording/1"
+    workspace: str, piece: str, revision: str, engine: str, rig: str, mix: str
+    rate: u64, block: u64, first: u64, frames: u64, looped: bool, latency: u64
+    created_ns: u64, pcm_blake3: str, peak: f32
+    controls: Vec<str> = [], muted: Vec<str> = [], only: Vec<str> = []
+    external_inputs: Vec<str> = [], frozen: Vec<str> = [], warnings: Vec<str> = []
+    capture: Option<TakeCapture> = .None
+    cache: str = "fresh", reviewable: bool = false
+    exact: bool = true, format: str = "stereo-f32le"
+}
+
+pub struct Recording {
+    id: str, piece: str, revision: str, engine: str, mix: str, pcm: str
+    rate: u64, first: u64, frames: u64, looped: bool, latency: u64
+    receipt: str, created: u64, peak: f32
+    stored: bool = false, verified: bool = false, hit: bool = false, stale: bool = false
+    priv samples: Vec<f32> = []
+}
+
+priv fn take_row(p: TakeProof, move receipt: str) -> Recording {
+    Recording { id: digest(receipt), piece: p.piece.clone(), revision: p.revision.clone(),
+        engine: p.engine.clone(), mix: p.mix.clone(), pcm: p.pcm_blake3.clone(),
+        rate: p.rate, first: p.first, frames: p.frames, looped: p.looped, latency: p.latency,
+        created: p.created_ns / 1000000000, peak: p.peak, receipt }
+}
+
+priv fn take_base() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(dir) {
+        if dir.starts_with("/") { return dir.clone() }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.starts_with("/") { std.path.join(home, ".cache") } else { "" }
+}
+
+priv fn take_dir(base: str, create: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if base.is_empty() { return "" }
+    if create { std.sys.Fs.make_dir_all(base)? }
+    let dir = base.clone()
+    for name in ["bmz", "bounces"] {
+        dir = std.path.join(dir, name)
+        if create && !std.sys.Fs.exists(dir)? {
+            try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { e => if e.kind != .Exists { fail e } }
+        }
+        let st = std.sys.Fs.lstat(dir)?
+        if st.kind != .Dir || (st.mode & 63) != 0 { return "" }
+    }
+    dir
+}
+
+priv fn take_hex(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for b in id.chars() { if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false } }
+    true
+}
+
+priv fn take_name(name: str) -> bool {
+    if name.len() != 134 || name.byte(64) != 45 || !(name.ends_with(".take") || name.ends_with(".part")) { return false }
+    // Check the byte alphabet before slicing untrusted UTF-8 filenames.
+    for c in name.chars() { if c > 127 { return false } }
+    take_hex(name[0..64]) && take_hex(name[65..129])
+}
+
+priv fn take_path(dir: str, workspace: str, id: str) -> str {
+    std.path.join(dir, "$workspace-$id.take")
+}
+
+priv fn take_metadata(path: str, workspace: str, id: str) -> Option<Recording> needs { std.sys.Fs }
+        fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !cache_private(st) || st.len < 4 || st.len > TAKE_LIMIT { return .None }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 4, mut bytes)? != 4 { return .None }
+    let n = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if n > TAKE_HEADER || n + 4 >= st.len { return .None }
+    bytes.clear()
+    if std.sys.Fs.read_at(fd, 4, n, mut bytes)? != n || digest(bytes) != id { return .None }
+    let receipt = std.bytes.Bytes.into_str(move bytes)?
+    let p = std.json.decode<TakeProof>(receipt)?
+    if p.schema != "bmz.desk-recording/1" || p.workspace != workspace || p.capture.is_some() || !p.exact || p.format != "stereo-f32le"
+        || p.rate != RATE || p.block == 0 || p.block > 8192 || p.frames == 0 || p.frames > MAX_FRAMES || p.first > std.u64.MAX - p.frames
+        || p.engine.is_empty() || p.rig.is_empty() || p.revision.is_empty()
+        || (!p.looped && p.first != 0) || !take_hex(p.pcm_blake3) || !take_hex(p.mix)
+        || !p.peak.is_finite() || p.peak < 0.0 || st.len != 4 + n + p.frames * 8 { return .None }
+    let row = take_row(p, move receipt)
+    row.stored = true
+    .Some(move row)
+}
+
+priv struct TakeFile { name: str, size: u64, modified: i64 }
+
+priv fn take_files(dir: str, workspace: str) -> Vec<TakeFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result: Vec<TakeFile> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File || !take_name(entry.name) { continue }
+        if !workspace.is_empty() && (!entry.name.starts_with(workspace) || !entry.name.ends_with(".take")) { continue }
+        let st = std.sys.Fs.lstat(std.path.join(dir, entry.name))?
+        if cache_private(st) { result.push(TakeFile { name: entry.name.clone(), size: st.len, modified: st.modified.ns }) }
+    }
+    result.sort_by_key(|a| a.modified)
+    result
+}
+
+priv fn take_history(dir: str, workspace: str) -> Vec<Recording> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<Recording> = []
+    if dir.is_empty() { return rows }
+    let files = take_files(dir, workspace)?
+    let i = files.len()
+    while i > 0 && rows.len() < TAKE_HISTORY {
+        i -= 1
+        let name = files[i].name
+        let row = take_metadata(std.path.join(dir, name), workspace, name[65..129]) ?? .None
+        match move row { .Some(r) => rows.push(move r), .None => continue }
+    }
+    rows
+}
+
+// Count reservations as well as completed takes. An interrupted publisher
+// leaves an ordinary eviction candidate, never a playable partial recording.
+priv fn take_room(dir: str, needed: u64, allowance: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if needed > allowance { return false }
+    let files = take_files(dir, "")?
+    let used = 0u64
+    for f in files { used = used.saturating_add(f.size) }
+    for f in files {
+        if used <= allowance - needed { break }
+        std.sys.Fs.remove(std.path.join(dir, f.name))?
+        used -= f.size
+    }
+    used <= allowance - needed
+}
+
+priv struct TakeWrite {
+    path: str, target: str, inode: u64, dev: u64
+    offset: u64 = 0, hash: std.hash.Blake3 = std.hash.Blake3.new()
+}
+
+priv fn take_abort(w: TakeWrite) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(w.path)) is .Ok(st) && st.inode == w.inode && st.dev == w.dev {
+        let _ = try std.sys.Fs.remove(w.path)
+    }
+}
+
+priv fn take_reserve(dir: str, workspace: str, row: Recording) -> Option<TakeWrite> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || !take_hex(workspace) || row.receipt.len() > TAKE_HEADER { return .None }
+    let lock = std.sys.Fs.open(std.path.join(dir, ".lock"), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let path = std.path.join(dir, "$workspace-${row.id}.part")
+    let size = 4 + row.receipt.len() + row.frames * 8
+    if !take_room(dir, size, TAKE_LIMIT)? { return .None }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Fs.truncate(fd, size)?
+    let header = std.bytes.Bytes.with_capacity(4 + row.receipt.len())
+    header.push_u32_le(row.receipt.len().to_u32())
+    header.push_str(row.receipt)
+    std.sys.Fs.write_all(fd, header)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    .Some(TakeWrite { path, target: take_path(dir, workspace, row.id), inode: st.inode, dev: st.dev })
+}
+
+priv fn take_pack(mut bytes: std.bytes.Bytes, samples: [f32]) {
+    bytes.clear()
+    for x in samples { bytes.push_u32_le(x.to_bits()) }
+}
+
+// Read back the exact blocks written. The history name appears only after
+// all bytes (including the original receipt) have passed verification.
+priv fn take_publish(mut w: TakeWrite, row: Recording, samples: [f32], mut bytes: std.bytes.Bytes) -> bool
+        needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(w.path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let head = 4 + row.receipt.len()
+    if !cache_private(st) || st.inode != w.inode || st.dev != w.dev || st.len != head + row.frames * 8 { fail std.Malformed { at: 0 } }
+    let n = std.num.min(TAKE_CHUNK, row.frames * 8 - w.offset)
+    take_pack(mut bytes, samples[w.offset / 4..(w.offset + n) / 4])
+    let at = head + w.offset
+    if std.sys.Fs.write_at(fd, at, bytes)? != n { fail std.Malformed { at } }
+    bytes.clear()
+    if std.sys.Fs.read_at(fd, at, n, mut bytes)? != n { fail std.Malformed { at } }
+    w.hash.update(bytes)
+    w.offset += n
+    if w.offset < row.frames * 8 { return false }
+    if std.enc.hex_32(w.hash.finish()) != row.pcm { fail std.Malformed { at } }
+    bytes.clear()
+    if std.sys.Fs.read_at(fd, 0, head, mut bytes)? != head || std.bytes.load_u32_le(bytes, 0).to_u64() != head - 4
+        || digest(bytes.view_range(4, head)) != row.id { fail std.Malformed { at: 0 } }
+    std.sys.Fs.sync(fd, .Stable)?
+    if std.sys.Fs.lstat(w.path)?.file_id() != st.file_id() { fail std.Malformed { at: 0 } }
+    std.sys.Fs.rename(w.path, w.target)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(w.target) ?? "."))?
+    true
+}
+
+priv fn take_read(path: str, row: Recording, mut samples: Vec<f32>, mut bytes: std.bytes.Bytes, mut hash: std.hash.Blake3) -> bool
+        needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let head = 4 + row.receipt.len()
+    if !cache_private(st) || st.len != head + row.frames * 8 { fail std.Malformed { at: 0 } }
+    if samples.is_empty() {
+        bytes.clear()
+        if std.sys.Fs.read_at(fd, 0, head, mut bytes)? != head || std.bytes.load_u32_le(bytes, 0).to_u64() != head - 4
+            || digest(bytes.view_range(4, head)) != row.id { fail std.Malformed { at: 0 } }
+    }
+    let at = head + samples.len() * 4
+    let n = std.num.min(TAKE_CHUNK, st.len - at)
+    bytes.clear()
+    if std.sys.Fs.read_at(fd, at, n, mut bytes)? != n { fail std.Malformed { at } }
+    hash.update(bytes)
+    for i in 0..n / 4 {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))
+        if !x.is_finite() { fail std.Malformed { at: at + 4 * i } }
+        samples.push(x)
+    }
+    if at + n < st.len { return false }
+    if std.enc.hex_32(hash.finish()) != row.pcm { fail std.Malformed { at } }
+    true
+}

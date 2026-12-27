@@ -1,0 +1,84 @@
+namespace keys
+
+test "paused timing retains rhythm, tempo changes re-anchor, wraps never invert held spans" {
+    let clock = Clock {}
+    let s = State {}
+    let at = clock_tick(mut clock, 220, false, 120.0, 5000000000)
+    pointer(mut s, .Some(4), at)
+    assert clock_tick(mut clock, 220, false, 120.0, 5000000001) == 220
+    let halfway = clock_tick(mut clock, 220, false, 60.0, 5250000000)
+    assert halfway == 480220
+    let resume = clock_tick(mut clock, 220, true, 60.0, 5750000000)
+    assert resume == 960220
+    let rolling = clock_tick(mut clock, 10220, true, 60.0, 5760000000)
+    assert rolling == 970220
+    let wrapped = clock_tick(mut clock, 100, true, 60.0, 5770000000)
+    assert wrapped == 979820
+    pointer(mut s, .None, wrapped)
+    let notes = replay(s)
+    assert notes[0].at == 0 && notes[0].dur == 979600 && notes[0].pitch == 64
+}
+
+test "release order does not reorder replay or separate chord siblings on transfer" {
+    let s = State { armed: true }
+    key(mut s, "A", true, 100)
+    key(mut s, "D", true, 100)
+    key(mut s, "D", false, 130)
+    key(mut s, "F", true, 160)
+    key(mut s, "A", false, 170)
+    key(mut s, "F", false, 190)
+    key(mut s, "G", true, 200)
+    key(mut s, "G", false, 210)
+    assert select(mut s, 200, 100, false) == 3
+    let performance = replay(s)
+    assert performance.len() == 3 && performance[0].pitch == 60 && performance[1].pitch == 64
+    assert performance[0].at == 0 && performance[1].at == 0 && performance[2].at == 60
+    assert performance[0].dur == 70 && performance[1].dur == 30 && performance[2].dur == 30
+    let offer = plan(s, 300, 360)
+    assert offer.ids.len() == 2 && offer.clipped == 1 && offer.skipped == 1
+    assert summary(s.captured, 300, 360) == Summary { count: 2, clipped: 1, skipped: 1 }
+    assert offer.ids[0] == s.captured[1].id && offer.ids[1] == s.captured[0].id
+    assert offer.notes[0].at == 300 && offer.notes[0].dur == 60 && offer.notes[0].velocity == 96.0 / 127.0
+    assert offer.notes[1].at == 300 && offer.notes[1].dur == 30
+    assert s.captured.len() == 4 && s.captured[1].end == 170
+    assert select(mut s, 160, 160, false) == 1
+    assert replay(s)[0].pitch == 65
+    assert select(mut s, 200, 210, true) == 2
+    assert summary(s.captured, 0, 40) == Summary { count: 1, skipped: 1 }
+    assert summary(s.captured, 40, 40) == Summary { skipped: 2 }
+    assert trim(mut s) == 2 && s.captured[0].pitch == 65 && s.captured[1].pitch == 67
+    clear_selection(mut s)
+    assert summary(s.captured, 0, 70) == Summary { count: 2 }
+    assert trim(mut s) == 0 && drop_last(mut s) && s.captured[0].pitch == 65
+}
+
+test "quantize only selected attacks, clamp transposition, and delete by stable id" {
+    let s = State { captured: [
+        Capture { id: 4, pitch: 5, start: 101, end: 190 },
+        Capture { id: 8, pitch: 125, start: 160000, end: 160001 }
+    ] }
+    assert toggle(mut s, 8)
+    assert quantize(mut s, roll.PPQ / 3) == 1
+    assert s.captured[1].start == 320000 && s.captured[1].end == 640000
+    assert transpose(mut s, 7) == 1 && s.captured[1].pitch == 127
+    assert s.captured[0].start == 101 && s.captured[0].end == 190 && s.captured[0].pitch == 5
+    assert delete_selected(mut s) == 1 && !toggle(mut s, 8)
+    assert transpose(mut s, -12) == 1 && s.captured[0].pitch == 0
+    assert quantize(mut s, 0) == 0 && s.captured[0].start == 101
+    assert drop_last(mut s) && !drop_last(mut s) && replay(s).is_empty()
+}
+
+test "rolling eviction keeps release order and never removes an active voice" {
+    let s = State { armed: true }
+    let bass = key(mut s, "A", true, 0)
+    for i in 1..=LIMIT + 1 {
+        pointer(mut s, .Some(4), i * 2)
+        pointer(mut s, .None, i * 2 + 1)
+    }
+    assert s.captured.len() == LIMIT && s.captured[0].start == 4
+    assert held(s, 900)[0].id == bass.events[0].id
+    key(mut s, "A", false, 990)
+    assert s.captured.len() == LIMIT && s.captured[0].start == 6
+    assert s.captured[LIMIT - 1].start == 0 && s.captured[LIMIT - 1].end == 990
+    assert drop_last(mut s) && s.captured[LIMIT - 2].start == (LIMIT + 1) * 2
+}

@@ -1,0 +1,103 @@
+namespace output
+
+test "null gaps count missing periods without advancing over unserved music" {
+    let t = Timeline { deadline: PERIOD_NS }
+    paced(mut t, PERIOD_NS + 200, true)
+    assert t.consumed == 480
+    assert t.missing == 0
+    paced(mut t, 4 * PERIOD_NS + 10, true)
+    assert t.consumed == 960
+    assert t.missing == 960
+    assert t.deadline == 5 * PERIOD_NS
+    paced(mut t, 5 * PERIOD_NS, true)
+    assert t.consumed == 1440
+    assert t.missing == 960
+    paced(mut t, 10 * PERIOD_NS, false)
+    assert t.missing == 960
+}
+
+test "queued samples and fractional latency are not acknowledged early" {
+    let t = Timeline {}
+    accepted(mut t, 10000)
+    assert t.consumed == 0
+    accepted(mut t, 10001)
+    assert t.consumed == 479
+    accepted(mut t, 22000)
+    assert t.consumed == 479
+    accepted(mut t, 0)
+    assert t.consumed == 1920
+}
+
+test "installed replacement stays pending until its first consumed stereo frame" {
+    let p = Player { frames: 1001, requested: 2 }
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 2]
+    let block = [0f32; 960]
+    assert initial(mut t, [WIRE, 1, 680, SILENT], 1001)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.consumed == 480
+    assert p.state.frame == 159
+    assert p.state.pending && p.state.playing
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert update(mut t, mut voices, [WIRE, 2, 0, SWAP], 1001)
+    assert mark(mut t, block)
+    accepted(mut t, 10000)
+    t.missing = 480
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.pending && p.state.frame == 639
+    assert mark(mut t, block)
+    accepted(mut t, 19979)
+    assert acknowledge(mut p, report(t)) == 0
+    assert !p.state.pending && p.state.frame == 640
+    assert p.state.missing == 480
+    let stale = report(t)
+    stale[1] = 1
+    assert acknowledge(mut p, stale) == PROTOCOL
+    stale[1] = 2
+    stale[0] = WIRE - 1
+    assert acknowledge(mut p, stale) == PROTOCOL
+    assert p.state.frame == 640
+}
+
+test "reject a partial stereo pair and require explicit recovery" {
+    provide { Linux } {
+        let p = idle()
+        assert !start(mut p, [1f32], 0, true)
+        assert poll(mut p).code == BAD_LOOP
+        assert !replace(mut p, [1f32, 0f32], false)
+        assert !play(mut p, [0f32, 0f32], 0, true)
+        assert !note(mut p, 60, 127, false, true, monitor_example(0.0))
+        assert !panic(mut p)
+        assert !pause(mut p)
+        let failed = poll(mut p)
+        assert failed.failed && !failed.playing && !failed.pending
+        stop(mut p)
+        let stopped = poll(mut p)
+        assert !stopped.failed && !stopped.playing && stopped.code == 0
+    }
+}
+
+test "a live replacement glides for 960 stereo frames exactly once, even on a shorter loop" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 256]
+    assert initial(mut t, [WIRE, 1, 72, SILENT], 73)
+    assert !update(mut t, mut voices, [WIRE, 2, 2, SWAP], 73)
+    assert update(mut t, mut voices, [WIRE, 2, 1, SWAP], 73)
+    let g = Blend { offset: 0 }
+    for i in 0..960 { g.old[2 * i] = -0.5; g.old[2 * i + 1] = 1.0 }
+    for k in 0..4 {
+        let frame = [0f32; 960]
+        for i in 0..480 { frame[2 * i] = 0.5; frame[2 * i + 1] = -1.0 }
+        glide_period(mut g, mut frame)
+        for i in 0..480 {
+            let x = std.num.min(960u64, k * 480 + i).to_f32() / 960.0
+            assert (frame[2 * i] - (x - 0.5)).abs() < 1e-6
+            assert (frame[2 * i + 1] - (1.0 - 2.0 * x)).abs() < 1e-6
+        }
+        assert mark(mut t, frame)
+        assert t.song.cursor == (72 + (k + 1) * 480) % 73
+    }
+}

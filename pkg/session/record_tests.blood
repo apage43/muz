@@ -1,0 +1,51 @@
+namespace session
+
+test "Desk take publication is atomic, verifies audio by identity and preserves original evidence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-take")?
+        defer tmp.close_quiet()
+        let dir = take_dir(tmp.join("cache")?, true)?
+        let data: Vec<f32> = []
+        for _ in 0..(TAKE_CHUNK / 8 + 1) { data.push(-0.5); data.push(0.25) }
+        let bytes = std.bytes.Bytes.new()
+        take_pack(mut bytes, data)
+        let workspace = digest("one")
+        let proof = TakeProof { workspace: workspace.clone(), piece: "test", revision: "original", engine: "build", rig: "inputs",
+            mix: digest("mix"), rate: RATE, block: 256, first: 1234, frames: data.len() / 2, looped: true, latency: 4,
+            created_ns: 12345678901, pcm_blake3: digest(bytes), peak: 0.5 }
+        let row = take_row(proof, std.json.encode(proof))
+        let cancelled = take_reserve(dir, workspace, row)?.get()?
+        assert !take_publish(mut cancelled, row, data, mut bytes)?
+        take_abort(cancelled)
+        assert !std.sys.Fs.exists(cancelled.path)? && take_history(dir, workspace)?.is_empty()
+        let write = take_reserve(dir, workspace, row)?.get()?
+        assert !take_publish(mut write, row, data, mut bytes)?
+        assert take_history(dir, workspace)?.is_empty()
+        assert take_publish(mut write, row, data, mut bytes)?
+        let loaded = take_history(dir, workspace)?
+        assert loaded.len() == 1 && !loaded[0].verified && loaded[0].receipt == row.receipt
+        assert take_history(dir, digest("another project"))?.is_empty()
+        let samples: Vec<f32> = []
+        let hash = std.hash.Blake3.new()
+        assert !take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
+        assert take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
+        assert samples == data && loaded[0].id == row.id
+        let fd = std.sys.Fs.open(write.target, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let last = std.sys.Fs.size(fd)? - 1
+        let _ = std.sys.Fs.write_at(fd, last, [0u8])?
+        samples.clear(); hash.reset()
+        assert !take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
+        let damaged: Option<bool> = try take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)
+        assert damaged.is_none()
+        let _ = std.sys.Fs.write_at(fd, 4, [0u8])?
+        assert take_history(dir, workspace)?.is_empty()
+        samples.clear(); hash.reset()
+        let replaced: Option<bool> = try take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)
+        assert replaced.is_none() && samples.is_empty()
+        let unrelated = std.path.join(dir, "user.take")
+        std.sys.write_text(unrelated, "untouched")?
+        assert take_room(dir, 1, 32)? && !std.sys.Fs.exists(write.target)?
+        assert std.sys.Fs.read_text(unrelated)? == "untouched"
+    }
+}

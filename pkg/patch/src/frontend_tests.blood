@@ -1,0 +1,266 @@
+namespace patch
+
+priv fn front_program(src: str, call: str) -> Lower needs { dsp.Math } fails { roll.Error } {
+    let file = roll.Source { path: "test.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+    let d = file.decls[file.decls.len() - 1]
+    let at = roll.Site { start: d.start, end: d.end }
+    let env = muse.initialize([move file], conductor.Clock {})?
+    let v = if call == "" { muse.Value {} } else { muse.probe(mut env, 0, call)? }
+    lower_patch(mut env, at, v, "test", "rev")?
+}
+
+priv fn front_reject(source: str, code: str) needs { dsp.Math } {
+    let actual = try { front_program(source, "")?; "accepted" } catch { e => e.code.clone() }
+    assert actual == code
+}
+
+test "named patch instances preserve DSP inputs and reject unknown parameters" {
+    provide { dsp.Math } {
+        let plain = "patch blend(scale: Float = 1, level: Float = 0.1) : Fx { out audio.in_l * scale * level }"
+        let named = front_program(plain, "blend(1.2, 0.3).id(\"wet\")")?
+        assert named.p.params == [1.2, 0.3]
+        let controlled = "patch boost(id: Float = 1) : Fx { out audio.in_l * id }"
+        let instance = front_program(controlled, "boost(id = 0.25).id(\"wet\").with(id = 0.75)")?
+        assert instance.p.params == [0.75]
+        let renamed = front_program(controlled, "boost(0.25).with(id = \"wet\")")?
+        assert renamed.p.params == [0.25]
+        let unknown = try { front_program(plain, "blend(id = 0.25).id(\"wet\")")?; "" } catch { e => e.code.clone() }
+        assert unknown == "E0323"
+
+        // Lowering still rejects undeclared controls in prepared instance values.
+        let file = roll.Source { path: "test.mz", text: plain.clone(), decls: syntax.declarations(plain, 0)? }
+        let at = roll.Site { start: file.decls[0].start, end: file.decls[0].end }
+        let env = muse.initialize([move file], conductor.Clock {})?
+        let device = muse.probe(mut env, 0, "blend().id(\"wet\")")?
+        muse.put(mut device, "id", muse.num(0.25))
+        let unbound = try { lower_patch(mut env, at, device, "test", "rev")?; "" } catch { e => e.code.clone() }
+        assert unbound == "E0245"
+    }
+}
+
+test "dependent patch defaults reach the bank and computed tables with declaration provenance" {
+    provide { dsp.Math } {
+        let src = r#"fn points(k) = [[-1, -k], [1, k]]
+patch tint(a: Float = 0.25, b: Float = a * 2, c: Float = b) : Instrument {
+  let table = points(b)
+  out stereo(shape(note.velocity, table), c)
+}"#
+        let p = front_program(src, "tint(a = 0.4)")?
+        assert p.p.params == [0.4, 0.5, 0.5] && p.p.tables[0].rows[1][1] == 0.5
+        assert p.p.graph.nodes[0].overridden && !p.p.graph.nodes[1].overridden && !p.p.graph.nodes[2].overridden
+        let q = front_program(src, "tint(0.25, 0.75)")?
+        assert q.p.graph.nodes[0].overridden && q.p.graph.nodes[1].overridden && !q.p.graph.nodes[2].overridden
+        assert q.p.tables[0].rows[1][1] == 0.75 && q.p.params[2] == 0.5
+        let rounded = front_program("patch p(a = 1.00000001, b = a - 1) : Instrument { out b }", "p()")?
+        assert rounded.p.params[1] == 0.0 && !rounded.p.graph.nodes[1].overridden
+    }
+}
+
+test "frontend map elements, delay ownership, helper call paths and indexed signals" {
+    provide { dsp.Math } {
+        let src = r#"fn blend(a, b) = a * a + b
+patch bank(size = 2, tone: Freq = 400Hz) : Fx {
+  node bands = map(range(size), fn(i) {
+    let hz = tone * pow(2, i)
+    node d = delay.read(1ms, max_s = 4ms)
+    node band = filter.svf_bp(audio.in_l, hz, 0.8)
+    delay.write(d, band + d * 0.25)
+    blend(band, d)
+  })
+  out stereo(sum(bands), bands[-1])
+}"#
+        let c = front_program(src, "bank(tone = 800Hz)")?
+        let graph = inspect(c.p)
+        assert graph.nodes[0].fixed && !graph.nodes[1].fixed && graph.nodes[1].overridden
+        assert graph.nodes[1].default_value == 400.0 && c.p.params[1] == 800.0
+        let reads = Vec.new<u64>()
+        let filters = Vec.new<u64>()
+        let blended = Vec.new<u64>()
+        for k in 0..graph.nodes.len() {
+            let n = graph.nodes[k]
+            if n.op == "delay.read" {
+                assert n.feedback.len() == 1
+                let w = graph.nodes[n.feedback[0]]
+                assert w.op == "delay.write" && w.slot == n.slot && w.group == n.group
+                reads.push(k)
+            }
+            if n.op == "filter.svf_bp" { filters.push(k) }
+            if n.expression == "a * a + b" {
+                assert src[n.caller.start..n.caller.end] == "blend(band, d)"
+                let product = graph.nodes[n.inputs[0]]
+                assert product.inputs[0] == product.inputs[1] && product.inputs[0] == filters[blended.len()]
+                blended.push(k)
+            }
+        }
+        assert reads.len() == 2 && filters.len() == 2 && blended.len() == 2
+        assert graph.nodes[reads[0]].group == "bands[0]" && graph.nodes[reads[1]].group == "bands[1]"
+        assert graph.nodes[reads[0]].slot != graph.nodes[reads[1]].slot
+        assert graph.nodes[filters[0]].slot != graph.nodes[filters[1]].slot
+        assert graph.nodes[c.p.right].inputs == [blended[1]]
+        assert graph.nodes[graph.nodes[c.p.left].inputs[0]].inputs == blended
+    }
+}
+
+test "frontend computed tables use each instance, share mapped data and trace fixed roles" {
+    provide { dsp.Math } {
+        let src = r#"fn points(k) = [[1, k], [0, 0], [-1, -k]]
+patch curve_fx(slope = 0.25, amount: Ratio = 40%, duration: Time = 20ms) : Fx {
+  let table = points(slope)
+  let t = duration * 2
+  node shapes = map([audio.in_l, audio.in_r], fn(x) => shape(x, table, adaa = false))
+  out stereo(sum(shapes) * amount * env.adsr(t))
+}"#
+        let a = front_program(src, "curve_fx(slope = 0.75)")?
+        let b = front_program(src, "")?
+        assert a.p.tables.len() == 1 && a.p.tables[0].rows[0] == [-1.0, -0.75]
+        assert b.p.tables[0].rows[0] == [-1.0, -0.25] && identity(a.p) != identity(b.p)
+        assert a.p.code[0].fixed && !a.p.code[1].fixed && a.p.code[2].fixed
+        let shapes = 0u64
+        for n in 0..a.p.code.len() {
+            if a.p.code[n].op == .Shape {
+                assert a.p.graph.nodes[n].inputs[1] == 0 && a.p.graph.nodes[n].ports[1] == "fixed:points"
+                assert a.p.code[n].constants[0] == 0.0
+                shapes += 1
+            }
+            if a.p.code[n].op == .Adsr { assert a.p.code[n].constants[0] == 0.04 }
+        }
+        assert shapes == 2
+    }
+}
+
+test "frontend rejects unpaired feedback, impure expressions and nonconstant resource dependencies" {
+    provide { dsp.Math } {
+        front_reject("patch p() { node a = delay.read(1ms); out a }", "E0239")
+        front_reject("patch p() { node a = delay.read(1ms); delay.write(a, 1); delay.write(a, 2); out a }", "E0240")
+        front_reject("patch p() { node a = 1; delay.write(a, 2); out a }", "E0238")
+        front_reject("patch p() { node a = 1 + delay.read(1ms); out a }", "E0210")
+        front_reject("patch p() { let v = abs(noise.white()); out v }", "E0210")
+        front_reject("patch p() { let v = map(range(2), fn(i) => osc.sine(note.freq)); out sum(v) }", "E0210")
+        front_reject("patch p() { out filter.svf_lp(0, 1ms) }", "E0201")
+        front_reject("patch p() { out filter.svf_lp(0, 1Hz, q = 0) }", "E0246")
+        front_reject("patch p() { out env.adsr(note.age) }", "E0236")
+        front_reject("patch p() { out env.adsr(-1ms) }", "E0246")
+        front_reject("patch p() { out clip(0, 2, -1) }", "E0246")
+        front_reject("patch p() { out shape(1, [[0, 0], [0, 1]]) }", "E0247")
+        front_reject("fn pts(x) = [[0,0],[1,x]]\npatch p() { out shape(1, pts(note.freq)) }", "E0248")
+        front_reject("fn pts(x) = [[0,0],[1,x]]\npatch p() { node b = map(range(2), fn(i) => shape(1, pts(i))); out sum(b) }", "E0248")
+        front_reject("fn looped(x) = looped(x)\npatch p() { out looped(1) }", "E0230")
+        front_reject("let base = 3\nfn f(x) = x + base\npatch p() { out f(1) }", "E0230")
+        front_reject("patch p() { node b = range(257); out sum(b) }", "E0230")
+        front_reject("patch p() { node b = map(range(2), fn(i) => clip(i, 0, -i)); out sum(b) }", "E0246")
+    }
+}
+
+test "frontend verifies shipped patch operators and resources without requiring sample packs" {
+    provide { dsp.Math } {
+        for path in ["std/mix.mz", "std/physical.mz", "std/strings.mz", "std/synthesis.mz", "std/vocals.mz", "packs/vsco2.mz"] {
+            let .Some(text) = book.embedded(path) else { fail std.NotFound {} }
+            let sources: Vec<roll.Source> = [roll.Source { path: path.clone(), decls: syntax.declarations(text, 0)?, text: move text }]
+            if path == "std/synthesis.mz" {
+                let .Some(wt) = book.embedded("std/wavetables.mz") else { fail std.NotFound {} }
+                sources[0].imports.push(roll.Import { alias: "wt", file: 1, site: roll.Site {} })
+                sources.push(roll.Source { path: "std/wavetables.mz", decls: syntax.declarations(wt, 1)?, text: move wt })
+            }
+            let env = muse.initialize(move sources, conductor.Clock {})?
+            let verified = 0u64
+            for n in 0..env.sources[0].decls.len() {
+                if env.sources[0].decls[n].kind != "patch" { continue }
+                let d = env.sources[0].decls[n].clone()
+                let site = roll.Site { start: d.start, end: d.end }
+                let p = lower_patch(mut env, site, muse.Value {}, path, "shipped")?
+                assert p.p.graph.name == d.name && p.p.code[p.p.left].op == .Output && p.p.code[p.p.right].op == .Output
+                if d.name == "flue_pipe" { assert p.p.code[0].fixed && p.p.tables[0].rows.len() == 64 }
+                if d.name == "wavetable_bass" { assert p.p.tables[0].rows.len() == 16 && p.p.tables[0].rows[0].len() == 128 }
+                if d.name == "expressive_cello" { assert p.zones.len() == 1 && !p.zones[0].items.is_empty() }
+                verified += 1
+            }
+            assert verified > 0
+        }
+    }
+}
+
+test "frontend table builders inherit earlier constants and table inputs but not nodes" {
+    provide { dsp.Math } {
+        let src = r#"fn pair(k) = [[-1, -k], [1,k]]
+fn mirror(t) = map(t, fn(point) => [point[0], -point[1]])
+patch table_voice(gain = 0.25) : Instrument {
+  let k = gain * 2
+  let original = pair(k)
+  let points = mirror(original)
+  shape(note.velocity, points)
+}"#
+        let c = front_program(src, "table_voice(gain = 0.4)")?
+        assert c.p.code[0].fixed && c.p.tables[0].rows[1][1] == (-0.8f32).to_f64()
+        front_reject(src.replace("let k =", "node k ="), "E0248")
+        front_reject("patch p() { out 1; out 2 }", "E0242")
+        front_reject("patch p() { out 1; 2 }", "E0242")
+        front_reject("patch p() { out x; node x = 2 }", "E0203")
+        front_reject("patch p() { out stereo(stereo(1, 2)) }", "E0212")
+        front_reject(r#"patch p() { out zone_reader([{path:"empty.wav", offset_s:1s, end_s:1s}]) }"#, "E0247")
+    }
+}
+
+test "frontend sample bank validation is independent of file availability" {
+    provide { dsp.Math } {
+        let src = r#"patch p(amount: Ratio = 42%) : Instrument {
+  let zones = [{path:"absent.wav", root_midi:63.25, offset_s:0.2s, end_s:0.6s}]
+  node left = zone_reader(zones, channel = 0)
+  node right = zone_reader(zones, channel = 1)
+  out stereo(left * amount, right * amount)
+}"#
+        let c = front_program(src, "p()")?
+        assert c.zones.len() == 1 && c.p.slots == 2
+        assert muse.field(c.zones[0].items[0], "root_midi").n == 63.25
+        assert !c.p.code[0].fixed
+    }
+}
+
+test "frontend fixed indices, defaults and helper type checks survive nested expansion" {
+    provide { dsp.Math } {
+        let src = r#"let ratios = [1, 2, 4]
+fn harmonic(freq: Freq, factor: Scalar) { freq * factor }
+patch stacked(which = -1, base: Freq = 220Hz, double: Freq = base * 2) : Instrument {
+  node partials = map(range(3), fn(i) => osc.sine(harmonic(double, ratios[i])))
+  out partials[which]
+}"#
+        let c = front_program(src, "")?
+        assert c.p.params == [-1.0, 220.0, 440.0]
+        assert c.p.code[0].fixed && !c.p.code[1].fixed && !c.p.code[2].fixed
+        let last = c.p.code[c.p.left].args[0]
+        assert c.p.code[last].op == .Osc && c.p.code[last].slot == 2
+        let freq = c.p.code[last].args[0]
+        assert c.p.code[freq].op == .Mul && c.p.code[freq].args[0] == 2
+        assert c.p.code[c.p.code[freq].args[1]].value == 4.0
+        front_reject(src.replace("harmonic(double,", "harmonic(1ms,"), "E0202")
+        front_reject(src.replace("which = -1", "which = -4"), "E0230")
+    }
+}
+
+test "frontend static and prepared graph agree for shipped score patches" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        for path in ["examples/midnight_arpeggio.mz", "examples/centrifuge_band.mz", "examples/polyrhythm_etude/lead.mz", "examples/decision/tape_warmth.mz"] {
+            let text = std.sys.Fs.read_text(path)?
+            let decls = Vec.new<roll.Decl>()
+            for d in syntax.declarations(text, 0)? { if d.kind == "patch" { decls.push(d.clone()) } }
+            let count = decls.len()
+            assert count > 0
+            let env = muse.initialize([roll.Source { path: path.clone(), text: move text, decls: move decls }], conductor.Clock {})?
+            for i in 0..count {
+                let d = env.sources[0].decls[i].clone()
+                let site = roll.Site { start: d.start, end: d.end }
+                let device = muse.probe(mut env, 0, "${d.name}()")?
+                let static_graph = analyze(mut env, site, device, path, "a")?
+                let p = build(mut env, site, device, ".", path, "a")?
+                let ready = inspect(p)
+                assert static_graph.site == ready.site && ready.site == site
+                assert static_graph.nodes.len() == ready.nodes.len() && p.slots >= 2
+                for n in 0..ready.nodes.len() {
+                    let a = static_graph.nodes[n]
+                    let b = ready.nodes[n]
+                    assert a.site == b.site && a.inputs == b.inputs && a.slot == b.slot && a.fixed == b.fixed
+                    assert a.expression == env.sources[0].text[b.site.start..b.site.end]
+                }
+            }
+        }
+    }
+}

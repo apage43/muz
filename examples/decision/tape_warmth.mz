@@ -1,0 +1,6 @@
+patch tape_warmth(drive: Ratio = 22%, tone: Freq = 11.5kHz) : Fx {
+  oversample(2)
+  node lpf_l = filter.one_pole_lp(audio.in_l, tone)
+  node lpf_r = filter.one_pole_lp(audio.in_r, tone)
+  out stereo(tanh(lpf_l * (1.0 + drive * 2.0)), tanh(lpf_r * (1.0 + drive * 2.0)))
+}

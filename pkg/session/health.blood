@@ -1,0 +1,117 @@
+namespace session
+
+pub struct HealthRow {
+    status: str
+    title: str
+    message: str = ""
+    site: roll.Site = roll.Site {}
+}
+
+pub struct HealthReport {
+    rows: Vec<HealthRow> = []
+    failed: bool = false
+    warnings: u64 = 0
+    passes: u64 = 0
+    failures: u64 = 0
+    error: str = ""
+}
+
+// A confirmed graph cursor can predate the last consumed comparison or take.
+pub fn cue_revision(s: Desk) -> view str from { s } { s.confirmed_revision }
+
+// Project warnings exist before the first on-demand check. Do not re-compile
+// or probe resources merely because the user opened the shelf.
+pub fn health_issues(s: Desk) -> HealthReport {
+    let result = HealthReport {}
+    let .Some(p) = s.saved else { return result }
+    for row in p.checks.readings {
+        if row.severity != "Fail" && row.severity != "Warn" { continue }
+        if row.severity == "Fail" { result.failed = true; result.failures += 1 } else { result.warnings += 1 }
+        let message = if !row.diagnostic.is_empty() { row.diagnostic.clone() } else { row.reason.clone() }
+        result.rows.push(HealthRow { status: row.status.clone(), title: "${row.gate_id} · ${row.target}", message, site: row.site })
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct HealthLocation { file: str, span: gate.Span }
+
+@derive(std.Json)
+priv struct HealthReading {
+    gate_id: str, target: str, status: str, section: Option<str>, value: std.json.Value
+    threshold: Option<f64>, location: Option<HealthLocation>, detail: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct WorkerProblem { message: str, diagnostic: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+priv struct WorkerFailure { error: WorkerProblem }
+
+priv fn health_site(files: [roll.Source], file: str, start: u64, end: u64) -> roll.Site {
+    if end <= start { return roll.Site {} }
+    for i in 0..files.len() {
+        if files[i].path == file && end <= files[i].text.len() { return roll.Site { file: i, start, end } }
+    }
+    roll.Site {}
+}
+
+priv fn failed_job(files: [roll.Source], data: str, code: u8) -> HealthReport {
+    let failure = try { std.json.decode<WorkerFailure>(data)? } catch { _ => {
+        return HealthReport { failed: true, error: "Check worker exited $code without a valid report · run again" }
+    } }
+    let result = HealthReport { failed: true, error: failure.error.message.clone() }
+    let .Some(diag) = failure.error.diagnostic else { return result }
+    let .Some(value) = diag.get_view("site") else { return result }
+    let site = try { std.json.decode<roll.Site>(std.json.encode(value))? } catch { _ => return result }
+    if diag.get_view("file") is .Some(name) && name.as_str_view() is .Some(path) {
+        site = health_site(files, path, site.start, site.end)
+    }
+    if site.file < files.len() && site.start < site.end && site.end <= files[site.file].text.len() {
+        result.rows.push(HealthRow { status: "Failed", title: "Check stopped", site, message: move failure.error.message })
+    }
+    result
+}
+
+priv fn reading_message(r: HealthReading) -> str {
+    if r.detail is .Some(detail) {
+        if detail.get_view("Diagnostic") is .Some(d) && d.get_view("message") is .Some(v) && v.as_str_view() is .Some(text) { return text.to_owned() }
+        if detail.get_view("Unevaluated") is .Some(why) {
+            if why.as_str_view() is .Some(reason) {
+                if reason == "NoReference" { return "Supply --reference ${r.target}=WAV with bmz check" }
+                return reason.to_owned()
+            }
+            return std.json.encode(why)
+        }
+        if detail.get_view("Assertion") is .Some(a) {
+            if a.get_view("message") is .Some(m) && m.as_str_view() is .Some(text) { return text.to_owned() }
+            if a.get_view("comparison") is .Some(c) && !(c is .Null) { return std.json.encode(c) }
+            return "Assertion ${r.status.lower()}"
+        }
+    }
+    let value = if r.value.as_str_view() is .Some(text) { text.to_owned() } else { std.json.encode(r.value) }
+    if r.threshold is .Some(limit) { return "Value $value · threshold $limit" }
+    "Value $value"
+}
+
+// Decode the public gate rows (including non-finite strings and unverified
+// readings), not the localized text table. A failed gate still has a report.
+pub fn health_report(files: [roll.Source], data: str, code: u8) -> HealthReport {
+    let reply = try { std.json.decode<Reply>(data)? } catch { _ => return failed_job(files, data, code) }
+    if reply.exit != code || code > 1 { return failed_job(files, data, code) }
+    let rows = try { std.json.decode<Vec<HealthReading>>(reply.json)? } catch { _ => {
+        return HealthReport { failed: true, error: "Malformed gate report · run again" }
+    } }
+    let result = HealthReport { failed: code != 0 }
+    for r in move rows {
+        if r.status == "Failed" { result.failed = true; result.failures += 1 }
+        if r.status == "Passed" { result.passes += 1 }
+        if r.status is "Warned" | "Unverified" { result.warnings += 1 }
+        let title = "${r.gate_id} · ${r.target}"
+        if r.section is .Some(section) { title.push(" · $section") }
+        let site = if r.location is .Some(loc) { health_site(files, loc.file, loc.span.start, loc.span.end) } else { roll.Site {} }
+        let message = reading_message(r)
+        result.rows.push(HealthRow { status: move r.status, title, message, site })
+    }
+    result
+}

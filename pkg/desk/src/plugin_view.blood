@@ -1,0 +1,166 @@
+namespace desk
+
+priv fn plugin_button(mut v: ui.View<Msg>, id: str, text: str, active: bool, move action: PluginAction) {
+    inspect_button(mut v, id, text, active, .Plugin(move action))
+}
+
+priv fn plugin_header(mut v: ui.View<Msg>, s: Studio, wide: bool) {
+    let d = s.live.devices[s.device]
+    let e = s.plugin.editor
+    v.row("title", ui.Box { h: .Fixed(38.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        inspect_button(mut v, "back", "Back  Esc", false, .View(s.patch_return))
+        let kind = if d.instrument { "Instrument" } else { "Insert" }
+        let name = if e.descriptor is .Some(info) { info.name.clone() } else { d.id.clone() }
+        v.col("identity", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            inspect_line(mut v, "title", "$kind   /   $name", 13.0, INK, ui.FACE_SEMIBOLD)
+            inspect_line(mut v, "path", d.path, 11.5, BLUE, ui.FACE_MONO)
+        }
+        if session.captured(s.live, d.strip, false).is_some() { label(mut v, "freeze", "FROZEN", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        if !s.live.history_playing.is_empty() { label(mut v, "take", "HISTORY", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        if inspect_failed(s.live) { inspect_button(mut v, "failed", "Last valid · Error", false, .Read(.Evidence)) }
+        if wide { caption(mut v, "type", "EXTERNAL INTERFACE") }
+        caption(mut v, "revision", short_id(s.live.revision))
+        inspect_source_button(mut v, s, "call", "Call  G", d.site)
+    }
+}
+
+priv fn plugin_field(mut v: ui.View<Msg>, id: str, prompt: str, value: str, preset: bool) {
+    let style = inspect_field_style(mut v)
+    if preset {
+        v.field(id, prompt, value, ui.FieldSpec { style }) { move text => .Plugin(.Destination(move text)) }
+    } else {
+        v.field(id, prompt, value, ui.FieldSpec { style }) { move text => .Plugin(.Parent(move text)) }
+    }
+}
+
+priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
+    let e = s.plugin.editor
+    let d = s.live.devices[s.device]
+    let style = surface(mut v, PLANE)
+    let pad = ui.Insets.xy(10.0, 0.0)
+    let trusted = s.trust && s.live.trust
+    let preview = s.live.plugin_preview
+    v.row("worker", ui.Box { h: .Fixed(38.0), pad, gap: 6.0, align: .Center, style }) { mut v =>
+        if !trusted {
+            inspect_line(mut v, "trust", "Read only   /   Relaunch with --trust-external to load a plug-in from a trusted project.", 13.0, AMBER, ui.FACE_MEDIUM)
+        } else {
+            plugin_button(mut v, "score", if e.active || e.failed { "Reload score  L" } else { "Load score  L" }, !e.active, .Exit(.Score))
+            if preview.captures.get_view(d.path).is_some() { plugin_button(mut v, "restore", "Restore  R", false, .Exit(.Restore)) }
+            if e.active {
+                plugin_button(mut v, "stop", "Stop + hide  T", false, .Stop)
+                plugin_button(mut v, "capture", "Capture  C", e.stopped && !e.worker.visible, .Capture)
+                plugin_button(mut v, "close", "Close host  X", false, .Exit(.Close))
+            }
+            let state = if e.failed { "HOST FAILED" } else if !e.active { "NOT LOADED" }
+                else if e.worker.visible { "EDITOR OPEN" } else if e.stopped { "STOPPED" } else { "EDITOR CLOSED" }
+            v.space()
+            label(mut v, "state", state, 11.5, if e.failed { ROSE } else if e.active { MINT } else { DIM }, ui.FACE_SEMIBOLD)
+        }
+    }
+    if trusted && e.active {
+        v.row("window", ui.Box { h: .Fixed(36.0), pad, gap: 8.0, align: .Center, style }) { mut v =>
+            if e.descriptor is .Some(info) && info.editor {
+                if e.worker.visible {
+                    plugin_button(mut v, "hide", "Hide editor  E", true, .Hide)
+                    inspect_line(mut v, "help", "Stop + hide, then Capture to audition editor changes.", 12.5, INK, ui.FACE_MEDIUM)
+                } else {
+                    caption(mut v, "parent", "X11 / XWAYLAND")
+                    plugin_field(mut v, "xid", "Optional parent XID · blank for floating", s.plugin.parent, false)
+                    plugin_button(mut v, "show", if s.plugin.parent.trim().is_empty() { "Open editor  E" } else { "Embed editor  E" }, true, .Show)
+                }
+            } else { inspect_line(mut v, "none", "This class reports no native editor.", 12.5, DIM, ui.FACE_MEDIUM) }
+        }
+    }
+    if trusted && preview.captures.get_view(d.path) is .Some(snapshot) {
+        v.row("preset", ui.Box { h: .Fixed(40.0), pad, gap: 7.0, align: .Center, style }) { mut v =>
+            let suffix = if snapshot.format == "Clap" { ".clap-preset" } else { ".vstpreset" }
+            let mode = if preview.path == d.path { "AUDITION" } else { "CAPTURE" }
+            let state = if snapshot.written.is_empty() { "not written" } else { "written" }
+            label(mut v, "bytes", "$mode   ${snapshot.bytes.len()} B · $state", 12.0, AMBER, ui.FACE_MEDIUM)
+            plugin_field(mut v, "path", "New absolute path$suffix", s.plugin.destination, true)
+            plugin_button(mut v, "write", if wide { "Write new preset  Ctrl Shift W" } else { "Write new preset" }, false, .Write)
+        }
+    }
+}
+
+priv fn plugin_warning(mut v: ui.View<Msg>, s: Studio) {
+    let e = s.plugin.editor
+    let intent = s.plugin.confirm
+    v.row("notice", ui.Box { h: .Fixed(36.0), pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 6.0, style: surface(mut v, PANEL) }) { mut v =>
+        if intent != .None {
+            inspect_line(mut v, "question", "Lose uncaptured changes?", 13.0, ROSE, ui.FACE_SEMIBOLD)
+            plugin_button(mut v, "keep", "Keep session", true, .Exit(.None))
+            let discard = match intent {
+                .Score => "Discard + reload", .Restore => "Discard + restore", _ => "Discard + close host"
+            }
+            plugin_button(mut v, "discard", discard, false, .Exit(intent))
+        } else if e.failed {
+            let loss = if e.uncertain { "Worker lost · uncaptured changes may be lost. Reload or restore explicitly." }
+                else { "Could not load the host · check the diagnostic, then reload or restore." }
+            inspect_line(mut v, "loss", loss, 13.0, ROSE, ui.FACE_MEDIUM)
+        } else if session.editor_dirty(e) {
+            inspect_line(mut v, "dirty", "Uncaptured edits · stop and hide, then capture. Writing a preset is a separate step.", 13.0, AMBER, ui.FACE_MEDIUM)
+        } else if !s.live.plugin_preview.path.is_empty() {
+            inspect_line(mut v, "audition", "Live audition only: ${s.live.plugin_preview.path} · captures expire on project change or quit.", 12.5, AMBER, ui.FACE_MEDIUM)
+        } else {
+            inspect_line(mut v, "source", session.plugin_source(s.live, s.device), 12.5, MINT, ui.FACE_MEDIUM)
+        }
+    }
+}
+
+priv fn plugin_source_view(mut v: ui.View<Msg>, s: Studio, wide: bool) {
+    let d = s.live.devices[s.device]
+    let e = s.plugin.editor
+    v.scroll("source", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0), style: surface(mut v, PLANE) }) { mut v =>
+        if !d.replay.is_empty() { text_block(mut v, "diagnostic", d.replay, 13.0, ROSE, ui.FACE_MEDIUM) }
+        if e.descriptor is .Some(info) {
+            text_block(mut v, "identity", "${info.name}   ${info.version}   /   ${info.vendor}", 15.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "class", info.id, 12.5, BLUE, ui.FACE_MONO)
+            v.rect("hostRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+            let w = e.worker
+            let status = if e.failed { "Last known" } else { "Host" }
+            text_block(mut v, "report", "$status   ·   ${w.latency} frames latency   ·   ${w.tail} tail   ·   ${w.lost} lost events   ·   ${w.restarts} restarts", 12.5, MINT, ui.FACE_MEDIUM)
+            text_block(mut v, "io", "${info.inputs} input buses   ·   ${info.outputs} output buses   ·   ${info.sidechains} sidechains   ·   MIDI ${info.midi}   ·   note expression ${info.note_expression}", 12.5, DIM, ui.FACE_MEDIUM)
+        } else {
+            text_block(mut v, "opaque", "External interface only", 15.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "hint", "The plug-in has no visible patch graph. Load score starts an isolated host to read its ports and parameters.", 13.0, DIM, ui.FACE_MEDIUM)
+        }
+        if d.strip < s.live.strips.len() {
+            let strip = s.live.strips[d.strip]
+            let side = if strip.sidechains.is_empty() { "" } else { "   ·   Sidechain from ${std.text.join(strip.sidechains, ", ")}" }
+            let route = if strip.output.is_empty() { "" } else { "   ›   ${strip.output}" }
+            text_block(mut v, "strip", "${strip.kind}   /   ${strip.id}$route$side", 12.5, BLUE, ui.FACE_MEDIUM)
+        }
+        if session.captured(s.live, d.strip, false).is_some() || !s.live.history_playing.is_empty() {
+            text_block(mut v, "static", "Frozen or historical audio · this interface does not describe a live reading from that recording.", 12.5, AMBER, ui.FACE_MEDIUM)
+        }
+        if s.live.plugin_preview.captures.get_view(d.path) is .Some(saved) && !saved.written.is_empty() {
+            text_block(mut v, "saved", "Written preset   /   ${saved.written}", 12.5, MINT, ui.FACE_MONO)
+        }
+        let binding = session.plugin_binding(s.live, s.device)
+        if !binding.is_empty() {
+            v.rect("bindingRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+            caption(mut v, "settings", if wide { "SCORE AND ALIAS SETTINGS   /   APPLIED BEFORE EDITING" } else { "SCORE AND ALIAS SETTINGS" })
+            text_block(mut v, "values", binding, 12.5, INK, ui.FACE_MONO)
+        }
+    }
+}
+
+priv fn plugin_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    if !session.is_plugin(s.live, s.device) {
+        v.col("missing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            label(mut v, "empty", "External device unavailable", 16.0, INK, ui.FACE_SEMIBOLD)
+            inspect_button(mut v, "back", "Back", false, .View(s.patch_return))
+        }
+        return
+    }
+    let wide = width >= 1060.0
+    v.col("plugin", ui.Box { h: .Fill }) { mut v =>
+        plugin_header(mut v, s, wide)
+        plugin_tools(mut v, s, wide)
+        plugin_warning(mut v, s)
+        if s.plugin.editor.descriptor.is_some() { plugin_tabs(mut v, s, height) }
+        if s.plugin.tab == .Source || s.plugin.editor.descriptor.is_none() { plugin_source_view(mut v, s, wide) }
+        else { plugin_interface(mut v, s, height) }
+    }
+}

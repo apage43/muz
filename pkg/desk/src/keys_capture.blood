@@ -1,0 +1,194 @@
+namespace desk
+
+priv const KEYS_SPAN: u64 = 4 * roll.PPQ
+
+@derive(Copy)
+priv struct KeysRange {
+    left: u64 = 0
+    span: u64 = KEYS_SPAN
+    low: u64 = 54
+    high: u64 = 71
+}
+
+@derive(Copy)
+priv struct KeysDrag {
+    range: KeysRange
+    x: f32
+    to: f32
+    id: u64
+    add: bool
+}
+
+// A capture edit replaces a prefix. Releases are appended in release order,
+// even when a held note started before the edit. Never roll back that suffix.
+priv struct KeysRevision {
+    notes: Vec<keys.Capture>
+    count: u64
+    first: u64
+}
+
+priv struct Keyboard {
+    now: u64 = 0
+    mouse: bool = false
+    mouse_index: Option<u64> = .None
+    replay: Option<f32> = .None
+    scale: bool = true
+    chord: bool = true
+    grid: u64 = 0
+    cursor: u64 = 0
+    drag: Option<KeysDrag> = .None
+    span: u64 = 0
+    behind: u64 = 0
+    undo: Vec<KeysRevision> = []
+    redo: Vec<KeysRevision> = []
+}
+
+@derive(Copy)
+priv enum KeysEdit {
+    Drop
+    Delete
+    Trim
+    Quantize
+    Transpose { delta: i64 }
+}
+
+priv fn keys_reset_history(mut k: Keyboard) {
+    k.undo.clear()
+    k.redo.clear()
+    k.cursor = 0
+    k.drag = .None
+    k.behind = 0
+}
+
+priv fn keys_grid(index: u64) -> str {
+    match index {
+        0 => "1/16"
+        1 => "1/8"
+        2 => "1/4"
+        3 => "1/8T"
+        4 => "1/16T"
+        _ => "1/32"
+    }
+}
+
+priv fn keys_edit(mut k: Keyboard, mut state: keys.State, edit: KeysEdit) -> bool {
+    if state.captured.is_empty() { return false }
+    let notes = state.captured.clone()
+    match edit {
+        .Drop => { let _ = keys.drop_last(mut state) }
+        .Delete => { let _ = keys.delete_selected(mut state) }
+        .Trim => { let _ = keys.trim(mut state) }
+        .Quantize => { let _ = keys.quantize(mut state, sketch.grid(keys_grid(k.grid))) }
+        .Transpose(delta) => { let _ = keys.transpose(mut state, delta) }
+    }
+    if notes == state.captured { return false }
+    let count = state.captured.len()
+    let first = if count == 0 { 0 } else { state.captured[0].id }
+    if k.undo.len() >= 32 { let _ = k.undo.remove(0) ?? return false }
+    k.undo.push(KeysRevision { notes: move notes, count, first })
+    k.redo.clear()
+    k.behind = 0
+    true
+}
+
+priv fn keys_reverse(mut from_stack: Vec<KeysRevision>, mut to_stack: Vec<KeysRevision>, mut notes: Vec<keys.Capture>) -> bool {
+    if from_stack.is_empty() { return false }
+    let entry = from_stack[from_stack.len() - 1]
+    if entry.count > notes.len() || (entry.count > 0 && notes[0].id != entry.first) { return false }
+    // An undo is never permission to discard a more recent performance.
+    if entry.notes.len() + notes.len() - entry.count > keys.LIMIT { return false }
+    let saved = from_stack.pop() ?? return false
+    let count = saved.notes.len()
+    let first = if count == 0 { 0 } else { saved.notes[0].id }
+    for i in saved.count..notes.len() { saved.notes.push(notes[i]) }
+    notes.truncate(saved.count)
+    let old = std.mem.replace(mut notes, move saved.notes)
+    to_stack.push(KeysRevision { notes: move old, count, first })
+    true
+}
+
+priv fn keys_bounds(mut r: KeysRange, n: keys.Capture) {
+    r.left = std.num.min(r.left, n.start)
+    r.span = std.num.max(r.span, n.end)
+    r.low = std.num.min(r.low, n.pitch)
+    r.high = std.num.max(r.high, n.pitch)
+}
+
+priv fn keys_range(k: Keyboard, notes: Vec<keys.Capture>, held: Vec<keys.Capture>) -> KeysRange {
+    if k.drag is .Some(d) { return d.range }
+    if notes.is_empty() && held.is_empty() { return KeysRange {} }
+    // During the scan span holds the absolute right edge.
+    let r = KeysRange { left: std.u64.MAX, span: 0, low: 127, high: 0 }
+    for n in notes { keys_bounds(mut r, n) }
+    for n in held { keys_bounds(mut r, n) }
+    r.left -= r.left % roll.PPQ
+    let right = r.span
+    let fit = std.num.max(KEYS_SPAN, right - r.left)
+    r.span = if k.span == 0 { fit } else { std.num.min(k.span, fit) }
+    r.left = std.num.max(r.left, right.saturating_sub(r.span).saturating_sub(k.behind))
+    let pad = 12u64.saturating_sub(r.high - r.low) / 2 + 1
+    r.low = r.low.saturating_sub(pad)
+    r.high = std.num.min(127, r.high + pad)
+    r
+}
+
+priv fn keys_x(r: KeysRange, w: f32, tick: u64) -> f32 {
+    std.num.min(r.span, tick.saturating_sub(r.left)).to_f32() / r.span.to_f32() * w
+}
+
+priv fn keys_at(r: KeysRange, w: f32, x: f32) -> u64 {
+    let f = (x / w).clamp(0.0, 1.0).to_f64()
+    r.left.saturating_add((r.span.to_f64() * f).round().to_u64())
+}
+
+@derive(Copy)
+priv struct KeysMark { x: f32, end: f32, y: f32, h: f32 }
+
+priv fn keys_mark(r: KeysRange, w: f32, h: f32, n: keys.Capture) -> Option<KeysMark> {
+    if n.end <= r.left || n.start.saturating_sub(r.left) >= r.span { return .None }
+    let row = h / (r.high + 1 - r.low).to_f32()
+    let x = keys_x(r, w, n.start).min(w - 2.0)
+    let end = keys_x(r, w, n.end).max(x + 2.0)
+    let y = (r.high.to_f32() - n.pitch.to_f32() + 0.5) * row
+    if y < 0.0 || y >= h { return .None }
+    .Some(KeysMark { x, end, y, h: (row - 1.0).clamp(2.0, 12.0) })
+}
+
+priv fn keys_pick(notes: Vec<keys.Capture>, r: KeysRange, w: f32, h: f32, x: f32, y: f32) -> u64 {
+    for offset in 0..notes.len() {
+        let n = notes[notes.len() - 1 - offset]
+        let .Some(m) = keys_mark(r, w, h, n) else { continue }
+        if x >= m.x && x < m.end && (y - m.y).abs() <= m.h * 0.5 { return n.id }
+    }
+    0
+}
+
+priv fn keys_finish_drag(mut k: Keyboard, mut state: keys.State, x: f32, w: f32) {
+    let .Some(d) = k.drag else { return }
+    k.drag = .None
+    if (x - d.x).abs() >= 3.0 {
+        let _ = keys.select(mut state, keys_at(d.range, w, d.x), keys_at(d.range, w, x), d.add)
+        k.cursor = 0
+    } else if d.id != 0 {
+        let _ = keys.toggle(mut state, d.id)
+        k.cursor = d.id
+    } else if !d.add {
+        keys.clear_selection(mut state)
+        k.cursor = 0
+    }
+}
+
+// Focus is by stable voice id, not a slot the rolling buffer can recycle.
+priv fn keys_focus(mut k: Keyboard, notes: Vec<keys.Capture>, next: bool) {
+    if notes.is_empty() { return }
+    let index = if next { 0u64 } else { notes.len() - 1 }
+    for i in 0..notes.len() {
+        if notes[i].id == k.cursor {
+            index = if next { (i + 1) % notes.len() } else { (i + notes.len() - 1) % notes.len() }
+            break
+        }
+    }
+    k.cursor = notes[index].id
+    k.span = 0
+    k.behind = 0
+}

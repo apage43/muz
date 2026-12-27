@@ -1,0 +1,112 @@
+namespace desk
+
+test "timeline beat seek uses meter units, pickup and exact rounded ramp boundaries" {
+    provide { dsp.Math } {
+        let p = roll.PPQ
+        let clock = conductor.Clock {
+            end: 6 * p, pickup: p / 2,
+            bars: [
+                conductor.Bar { start: 0, end: p / 2, number: 0, num: 5, den: 8 },
+                conductor.Bar { start: p / 2, end: 3 * p, number: 1, section: 1, num: 5, den: 8 },
+                conductor.Bar { start: 3 * p, end: 6 * p, number: 2, section: 1, num: 3, den: 4 }
+            ],
+            sections: [conductor.Section { end: p / 2 }, conductor.Section { start: p / 2, end: 6 * p }],
+            tempo: [conductor.Tempo { end: 6 * p, bpm: 89.0, last: 127.0, end_seconds: 360.0 * dsp.Math.log64(127.0 / 89.0) / 38.0 }]
+        }
+        let one = tl_frame(clock, p / 2)
+        let two = tl_frame(clock, 3 * p)
+        assert tl_step(clock, 0, .Beat, true) == one
+        assert tl_step(clock, one, .Beat, true) == tl_frame(clock, p)
+        assert tl_step(clock, two, .Beat, false) == tl_frame(clock, 5 * p / 2)
+        assert tl_step(clock, two, .Beat, true) == tl_frame(clock, 4 * p)
+        assert tl_step(clock, two, .Bar, false) == one
+        assert tl_step(clock, two - 1, .Bar, true) == two
+        assert tl_step(clock, two, .Section, false) == one
+        assert tl_nearest(clock, one - 1, .Bar, true) == one
+        assert tl_nearest(clock, one - 1, .Bar, false) == one - 1
+        assert tl_step(clock, 48000, .Time, false) == 0
+        assert tl_step(clock, 48000, .Time, true) == 96000
+    }
+}
+
+test "timeline handle crosses the opposite edge without losing it, clipped handles stay offscreen" {
+    let c = Camera { left: 500, span: 1000 }
+    let span = TimelineRange { start: 600, end: 1200 }
+    let drag = tl_begin(c, 100.0, 11.0, true, span, 610)
+    assert drag.handle && drag.anchor == 1200
+    assert !tl_move(drag, 15.0, 650).moved
+    let crossed = tl_move(drag, 90.0, 1400)
+    assert crossed.moved && tl_range(crossed.anchor, crossed.focus) == TimelineRange { start: 1200, end: 1400 }
+    let clipped = tl_begin(c, 100.0, 0.0, true, TimelineRange { start: 0, end: 1200 }, 500)
+    assert !clipped.handle && clipped.anchor == 500
+}
+
+test "timeline zoom preserves cursor; follow and overscroll stay inside the form" {
+    let c = Camera { left: 10000, span: 20000 }
+    let zoomed = tl_zoom(c, 35000, 25000, true)
+    assert tl_pixel(zoomed, 100.0, 75.0) == 25000
+    assert tl_pixel(zoomed, 100.0, -1.0) == zoomed.left
+    assert tl_pixel(zoomed, 100.0, 108.0) == zoomed.left + zoomed.span
+    assert tl_camera(c, 35000, 32000, true).left == 15000
+    assert tl_camera(c, 35000, 32000, false).left == 10000
+    assert tl_camera(c, 9500, 0, false).span == 9500
+}
+
+test "timeline curves retain steps at their actual tick and ease smooth segments" {
+    let lane = roll.Lane { name: "pressure", shape: "step", points: [
+        roll.Point { at: 12, value: 0.0 }, roll.Point { at: 20, value: 1.0 }
+    ] }
+    assert tl_value(lane, 11) == 0.0
+    assert tl_value(lane, 19) == 0.0
+    assert tl_value(lane, 20) == 1.0
+    lane.shape = "smooth"
+    assert tl_value(lane, 14) == 0.15625
+    lane.shape = "linear"
+    assert tl_value(lane, 14) == 0.25
+}
+
+test "timeline folded groups keep selection; large manual rows cannot displace it" {
+    let t = Timeline {
+        groups: [TimelineGroup { members: [0, 2], folded: true }, TimelineGroup { members: [1] }],
+        lanes: [TimelineLane { group: 0 }, TimelineLane { group: 1, height: 300.0 }, TimelineLane { group: 0, vocal: true }]
+    }
+    tl_reorder(mut t)
+    let frame = tl_layout(t, 2, 128.0)
+    assert frame.first == 0 && frame.last == 1
+    assert tl_track(t, 2, 0) == 2 && tl_track(t, 1, 0) == 0
+    assert tl_height(t, frame, 2) == 128.0
+    t.groups[0].folded = false
+    tl_reorder(mut t)
+    assert t.lanes[2].row == 1
+    let other = tl_layout(t, 1, 128.0)
+    assert other.first == 2 && other.last == 3
+    assert tl_height(t, other, 1) == 128.0
+}
+
+test "timeline reverse sweep includes touched cells; Shift restores exact press and release positions" {
+    provide { dsp.Math } {
+        let clock = conductor.Clock { end: 8 * roll.PPQ }
+        let c = Camera { span: 192000 }
+        let span = TimelineRange { start: 0, end: c.span }
+        let t = Timeline { unit: .Time }
+        let e = ui.InputEvent {
+            kind: .Down { button: .Left, clicks: 1 }, x: 131.0, y: 6.0,
+            rect: ui.Rect { x: 178.0, y: 190.0, w: 192.0, h: TL_RULER }, mods: ui.Mods {}, time_ns: 0
+        }
+        let .Some(.Drag(d)) = tl_gesture(t, clock, c, span, e) else { assert false; return }
+        t.drag = .Some(d)
+        e.kind = .Move
+        e.x = 97.0
+        let .Some(.Drag(preview)) = tl_gesture(t, clock, c, span, e) else { assert false; return }
+        assert preview.anchor == 96000 && preview.focus == 144000
+        t.drag = .Some(preview)
+        e.kind = .Up { button: .Left }
+        e.x = 88.0
+        e.mods.shift = true
+        let .Some(.Mark(free)) = tl_gesture(t, clock, c, span, e) else { assert false; return }
+        assert free.start == 88000 && free.end == 131000
+        e.mods.shift = false
+        let .Some(.Mark(snapped)) = tl_gesture(t, clock, c, span, e) else { assert false; return }
+        assert snapped.start == 48000 && snapped.end == 144000
+    }
+}

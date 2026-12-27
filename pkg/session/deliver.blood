@@ -1,0 +1,221 @@
+namespace session
+
+priv fn export_error(p: Project, e: roll.Error) -> Error {
+    let problem = error_at(p.music.env.sources, e)
+    problem.code = 4
+    problem
+}
+
+priv fn unknown_output(p: Project, id: str, stems: bool) -> Error {
+    let names: Vec<str> = []
+    for route in p.rig.routes {
+        if stems || route.kind is "track" | "pad" { names.push(route.id.clone()) }
+    }
+    let kind = if stems { "track, pad or bus" } else { "track or pad" }
+    conflict("expected a $kind for --only, got '$id'; available: ${std.text.join(names, ", ")}")
+}
+
+// A mix restricts the graph inputs. Stems tap outputs of the original graph;
+// selecting them must not turn off a send, key input or shared bus contributor.
+priv fn export_options(p: Project, req: Request) -> sound.Options needs { dsp.Math } fails { Error } {
+    let opts = options(p, req)?
+    let stems = req.job is .Stems
+    if stems { opts.outputs.clear() }
+    for id in req.only {
+        let .Some(index) = sound.route(p.rig, id) else { fail unknown_output(p, id, stems) }
+        let kind = p.rig.routes[index].kind
+        if !stems && kind != "track" && kind != "pad" { fail unknown_output(p, id, false) }
+        if stems {
+            if !opts.outputs.contains(id) { opts.outputs.push(id.clone()) }
+        } else if !opts.only.contains(id) { opts.only.push(id.clone()) }
+    }
+    if stems && req.only.is_empty() {
+        for r in p.rig.routes {
+            if r.kind == "track" || (r.kind == "pad" && p.music.routing.tracks[r.track].expanded) ||
+                    (req.buses && (r.kind is "bus" | "master")) {
+                opts.outputs.push(r.id.clone())
+            }
+        }
+    }
+    if opts.outputs.is_empty() { fail conflict("no tracks or buses to export") }
+    opts
+}
+
+priv struct Sink {
+    output: u64
+    id: str
+    path: str
+    packed: bool
+    writer: waves.Writer
+    published: Option<std.sys.FileId> = .None
+}
+
+priv fn discard_export(path: str, expected: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if expected.is_some() && (try std.sys.Fs.lstat(path)) is .Ok(st) && st.file_id() == expected {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn close_exports(mut sinks: Vec<Sink>, complete: bool) needs { std.sys.Fs, waves.Codec } {
+    for sink in mut sinks {
+        waves.cancel(mut sink.writer)
+        if !complete { discard_export(sink.path, sink.published) }
+    }
+}
+
+priv fn open_sink(req: Request, output: u64, id: str, move path: str, packed: bool) -> Sink
+        needs { std.sys.Fs, waves.Codec } fails { Error } {
+    let writer = try { waves.begin(path, req.rate, req.depth, packed)? } catch { e => fail conflict(e.message) }
+    Sink { output, id: id.clone(), path, packed, writer }
+}
+
+priv fn destinations(p: Project, req: Request, outputs: [str], mut sinks: Vec<Sink>)
+        needs { std.sys.Fs, waves.Codec } fails { Error } {
+    if req.job is .Render {
+        if req.output.is_empty() && p.music.piece.contains("/") { fail conflict("choose an explicit WAV path with --out") }
+        let path = if req.output.is_empty() { "${p.music.piece}.wav" } else { req.output.clone() }
+        if !path.ends_with(".wav") { fail Error { message: "output must be a .wav file", code: 2 } }
+        if exists("$path.receipt.json")? || (req.receipt && exists("$path.receipt.json.partial")?) {
+            fail conflict("choose a new output path; receipt already exists for $path")
+        }
+        sinks.push(open_sink(req, 0, "master", move path, false)?)
+        return
+    }
+    let dir = if req.output.is_empty() { std.path.join(p.root, "stems") } else { req.output.clone() }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e) }
+    for i in 0..outputs.len() {
+        let id = outputs[i]
+        let .Some(index) = sound.route(p.rig, id) else { fail conflict("unknown stem '$id'") }
+        let leaf = if p.rig.routes[index].kind is "bus" | "master" { "bus_$id" } else { id.clone() }
+        if leaf.contains("/") { fail conflict("unsafe stem filename '$leaf'") }
+        let stem = std.path.join(dir, leaf)
+        if req.format != "wavpack" { sinks.push(open_sink(req, i, id, "$stem.wav", false)?) }
+        if req.format != "wav" { sinks.push(open_sink(req, i, id, "$stem.wv", true)?) }
+    }
+}
+
+priv fn export_block(mut sinks: Vec<Sink>, mut levels: Vec<Levels>, signals: [sound.Signal])
+        needs { std.sys.Fs, waves.Codec } fails { Error } {
+    for i in 0..signals.len() { measure_block(mut levels[i], signals[i].pcm) }
+    for sink in mut sinks {
+        try { waves.append(mut sink.writer, signals[sink.output].pcm)? } catch { e => fail conflict(e.message) }
+    }
+}
+
+priv fn seal_exports(mut sinks: Vec<Sink>, levels: [Levels], depth: u64, frames: u64) -> Vec<ExportFile>
+        needs { std.sys.Fs, waves.Codec } fails { Error } {
+    let files: Vec<ExportFile> = []
+    for sink in mut sinks {
+        let stage = try { std.sys.Fs.lstat("${sink.path}.partial")? } catch { e => fail io_error(e) }
+        let written = try { waves.finish(mut sink.writer)? } catch { e => fail conflict(e.message) }
+        sink.published = stage.file_id()
+        if written.frames != frames { fail conflict("${sink.path}: incomplete output, expected $frames frames, received ${written.frames}") }
+        let level = levels[sink.output]
+        files.push(ExportFile {
+            id: sink.id.clone(), path: sink.path.clone(), format: if sink.packed { "wavpack" } else { "wav" },
+            bit_depth: if sink.packed { 32u64 } else { depth }, clipped: written.clipped,
+            peak: level.peak, rms: (level.energy / (2 * frames).to_f64()).sqrt(),
+            file_sha256: move written.file_sha256, pcm_sha256: move written.pcm_sha256,
+            file_blake3: move written.file_blake3, pcm_blake3: move written.pcm_blake3
+        })
+    }
+    files
+}
+
+priv fn export_summary(proof: Receipt) -> str {
+    let label = if proof.preview { "Approximate preview" } else { "Exact export" }
+    let text = "$label · ${proof.frames} frames @ ${proof.sample_rate} Hz · latency ${proof.latency} · tail ${proof.tail_frames} · cache ${proof.cache.status}"
+    if !proof.section.is_empty() { text.push("\nsection: ${proof.section}") }
+    if !proof.only.is_empty() { text.push("\nonly: ${std.text.join(proof.only, ", ")}") }
+    for file in proof.files { text.push("\n${file.path} · ${file.bit_depth}-bit ${file.format} · peak ${file.peak} · RMS ${file.rms}") }
+    for node in proof.profiles {
+        text.push("\n${node.path} · ${node.backend} · ${node.frames} frames · ${node.ns} ns · latency ${node.latency} · tail ${node.tail} · lost ${node.lost} · restarts ${node.restarts}")
+    }
+    text
+}
+
+priv fn deliver(p: Project, req: Request, base: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let opts = export_options(p, req)?
+    let name = scope_name(p, req)?
+    let start = opts.first
+    let sinks: Vec<Sink> = []
+    // Reserve every output before processing any audio. The codec owns its
+    // .partial until finish; on a later failure undo only our publications.
+    let complete = false
+    defer close_exports(mut sinks, complete)
+    destinations(p, req, opts.outputs, mut sinks)?
+    let levels: Vec<Levels> = []
+    for _ in opts.outputs { levels.push(Levels {}) }
+    let shape = cache_shape(p, opts, stem_selected(p, opts, [])?)
+    let cache = render_cache(p, opts, req.fresh, mut shape)
+    defer cache_close(move cache)
+    let stems = stem_plan(p, opts, shape, cache.hit, req.fresh)?
+    let end = cache.end
+    let latency = cache.latency
+    let profiles: Vec<sound.Profile> = []
+    if cache.hit {
+        while cache.at < cache.end {
+            let n = cache_read(mut cache)?
+            if n == 0 { fail conflict("verified render cache ended before the requested interval") }
+            export_block(mut sinks, mut levels, cache.signals)?
+        }
+    } else {
+        cache_origin(cache, mut opts)
+        let stop = opts.end
+        // A missed opaque stem runs from zero through its full tail. Only
+        // the requested interval is forwarded to the output encoders.
+        if stop != 0 && !stems.captures.is_empty() { opts.end = stems.end }
+        let engine = stem_begin(p, move opts, mut stems)?
+        defer sound.close(mut engine)
+        stem_reserve(mut stems, engine)
+        while !engine.done {
+            let at = engine.at
+            let n = try { sound.step(p.music, p.rig, mut engine, stems.cuts)? } catch { e => fail export_error(p, e) }
+            stem_block(mut stems, engine, engine.at - at)
+            if n == 0 || (stop != 0 && cache.at >= stop) { continue }
+            if stop != 0 && n > stop - cache.at {
+                for signal in mut engine.signals { signal.pcm.truncate(2 * (stop - cache.at)) }
+            }
+            if cache_block(mut cache, mut engine.signals) == 0 { continue }
+            export_block(mut sinks, mut levels, engine.signals)?
+        }
+        end = if stop != 0 { stop } else { engine.end }
+        latency = engine.latency
+        if !stems.captures.is_empty() {
+            sound.cache_continue(mut engine, stems.end)
+            while !engine.done {
+                let at = engine.at
+                let _ = try { sound.step(p.music, p.rig, mut engine, stems.cuts)? } catch { e => fail export_error(p, e) }
+                stem_block(mut stems, engine, engine.at - at)
+            }
+        }
+        if engine.profiles.any({ d => d.lost != 0 }) {
+            cache.writing = false
+            cache.proof.issue = "not stored: processor events were lost"
+            for capture in stems.captures { stems.rows[capture.decision].issue = cache.proof.issue.clone() }
+        } else {
+            for capture in stems.captures {
+                stem_publish(stems.root, mut stems.rows[capture.decision], capture, engine)
+            }
+        }
+        if req.profile || engine.profiles.any({ d => d.lost != 0 || d.restarts != 0 }) {
+            profiles = std.mem.take(mut engine.profiles)
+        }
+    }
+    if end <= start { fail conflict("no audio frames in this passage") }
+    let files = seal_exports(mut sinks, levels, req.depth, end - start)?
+    if !cache.hit { cache_finish(mut cache, end, latency) }
+    cache.proof.stems = std.mem.take(mut stems.rows)
+    let decisions = std.mem.replace(mut cache.proof, CacheProof {})
+    let proof = export_receipt(p, req, base, name, start, end, latency, move files, move profiles, move decisions, shape)
+    let json = std.json.encode(proof)
+    if req.receipt { publish_receipt("${sinks[0].path}.receipt.json", json)? }
+    complete = true
+    for warning in proof.warnings { std.sys.Stdio.eprintln("warning: $warning") }
+    if !proof.cache.issue.is_empty() { std.sys.Stdio.eprintln("warning: checkpoint store · ${proof.cache.issue}") }
+    for row in proof.cache.stems {
+        if !row.issue.is_empty() { std.sys.Stdio.eprintln("warning: ${row.kind} ${row.path} · ${row.issue}") }
+    }
+    Reply { text: export_summary(proof), json }
+}

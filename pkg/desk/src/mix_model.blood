@@ -1,0 +1,200 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum MixTab { Strips, List, Graph, Devices, Chain }
+
+@derive(Copy, Eq)
+priv enum MixFilter { All, Tracks, Buses, Group { member: u64 } }
+
+@derive(Copy)
+priv struct MixDrag {
+    target: session.ControlPoint
+    start: f64
+    x: f32
+    y: f32
+    range: f64
+    low: f64
+    high: f64
+}
+
+@derive(Copy)
+priv struct FlowVisit { strip: u64, edge: u64, device: u64 }
+
+priv struct Console {
+    tab: MixTab = .Strips
+    filter: MixFilter = .All
+    cost_order: bool = false
+    control: u64 = 0
+    edge: u64 = 0
+    trail: Vec<FlowVisit> = []
+    drag: Option<MixDrag> = .None
+    details: bool = false
+}
+
+@derive(Copy)
+priv enum MixAction {
+    Tab { tab: MixTab }
+    Filter { filter: MixFilter }
+    Sort
+    Step { delta: i64 }
+    Follow { strip: u64 }
+    Back
+    Chain { strip: u64 }
+    Focus { device: u64 }
+    Control { index: u64 }
+    Begin { drag: MixDrag }
+    Change { target: session.ControlPoint, value: f64, finish: bool }
+    Details
+}
+
+priv fn mix_rotate(tab: MixTab, forward: bool) -> MixTab {
+    match tab {
+        .Strips => if forward { .List } else { .Chain }
+        .List => if forward { .Graph } else { .Strips }
+        .Graph => if forward { .Devices } else { .List }
+        .Devices => if forward { .Chain } else { .Graph }
+        .Chain => if forward { .Strips } else { .Devices }
+    }
+}
+
+// Keep the first and last clusters: a shared prefix and a voice number are
+// both useful, and a narrow strip must never split a UTF-8 display cluster.
+priv fn mix_abbrev(text: view str, cells: u64) -> str from {} {
+    let width = read_cells(text)
+    if width <= cells { return text.to_owned() }
+    let tail = cells / 3
+    let a = read_cut(text, cells - 1 - tail)
+    let b = read_left(text, width - tail)
+    "${text[0..a]}…${text[b..text.len()]}"
+}
+
+priv fn mix_master(t: session.StripView) -> bool { t.kind == "master" || t.id == "master" }
+
+priv fn mix_visible(strips: [session.StripView], i: u64, filter: MixFilter) -> bool {
+    let t = strips[i]
+    if mix_master(t) { return true }
+    match filter {
+        .All => true
+        .Tracks => t.kind != "bus"
+        .Buses => t.kind == "bus"
+        .Group(member) => member < strips.len() && t.group == strips[member].group
+    }
+}
+
+@derive(Copy)
+priv struct MixCost { ns: u64 = 0, live: bool = false }
+
+priv fn mix_cost(d: session.DeviceView, live: bool) -> MixCost {
+    if live && d.live_ns != 0 { MixCost { ns: d.live_ns, live: true } }
+    else { MixCost { ns: d.offline_ns } }
+}
+
+priv fn mix_measuring(t: session.StripView, history: bool) -> bool {
+    !history && !t.frozen && t.captured.is_empty()
+}
+
+// Never add two measurement modes. When only part of a chain has live
+// timings, its live reading is the sum of just the measured processors.
+priv fn mix_strip_cost(t: session.StripView, devices: [session.DeviceView], history: bool) -> MixCost {
+    let live = mix_measuring(t, history)
+    let a = 0u64
+    let b = 0u64
+    for i in t.devices {
+        if live { a += devices[i].live_ns }
+        b += devices[i].offline_ns
+    }
+    if a > 0 { MixCost { ns: a, live: true } } else { MixCost { ns: b } }
+}
+
+@derive(Copy)
+priv struct MixRow {
+    index: u64
+    group: u64 = 0
+    cost: MixCost = MixCost {}
+    replay: bool = false
+}
+
+priv fn mix_order(a: MixRow, b: MixRow) -> Ordering {
+    if a.group != b.group { return if a.group < b.group { .Less } else { .Greater } }
+    if a.cost.ns != b.cost.ns { return if a.cost.ns > b.cost.ns { .Less } else { .Greater } }
+    if a.replay != b.replay { return if a.replay { .Less } else { .Greater } }
+    if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+}
+
+// Navigation and painting consume exactly the same permutation. Master is
+// always last, never part of a scrolling bank or a CPU sort.
+priv fn mix_strips(strips: [session.StripView], devices: [session.DeviceView], filter: MixFilter,
+        ranked: bool, history: bool) -> Vec<MixRow> {
+    let rows: Vec<MixRow> = []
+    let master = strips.len()
+    let groups = Map.new<str, u64>()
+    for i in 0..strips.len() {
+        let t = strips[i]
+        if mix_master(t) { master = i; continue }
+        if !mix_visible(strips, i, filter) { continue }
+        if ranked {
+            rows.push(MixRow { index: i, cost: mix_strip_cost(t, devices, history) })
+        } else {
+            let group = groups.get(t.group) ?? i
+            if group == i { groups.insert(t.group.clone(), i) }
+            rows.push(MixRow { index: i, group })
+        }
+    }
+    rows.sort_by(mix_order)
+    if master < strips.len() { rows.push(MixRow { index: master }) }
+    rows
+}
+
+priv fn mix_devices(strips: [session.StripView], devices: [session.DeviceView], history: bool) -> Vec<MixRow> {
+    let rows: Vec<MixRow> = []
+    for i in 0..devices.len() {
+        let d = devices[i]
+        if d.definition || d.strip >= strips.len() { continue }
+        let live = mix_measuring(strips[d.strip], history)
+        rows.push(MixRow { index: i, cost: mix_cost(d, live), replay: !d.replay.is_empty() })
+    }
+    rows.sort_by(mix_order)
+    rows
+}
+
+priv fn mix_position(rows: [MixRow], index: u64) -> u64 {
+    for i in 0..rows.len() { if rows[i].index == index { return i } }
+    rows.len()
+}
+
+// Pages, not centered windows: selecting a different visible strip during a
+// gesture must not move its rail out from under the pointer.
+priv fn mix_first(at: u64, count: u64, page: u64) -> u64 {
+    std.num.min(count.saturating_sub(1), at) / page * page
+}
+
+priv fn mix_bank(width: f32) -> u64 {
+    std.num.max(1u64, ((width - 128.0) / 112.0).to_u64())
+}
+
+priv fn mix_move(d: MixDrag, x: f32, y: f32, fine: bool) -> f64 {
+    let delta = if d.target is .Level(_) { d.y - y } else { x - d.x }
+    let step = if fine { 0.1f64 } else { 1.0f64 }
+    let raw = d.start + delta.to_f64() * d.range * step
+    raw.max(d.low).min(d.high)
+}
+
+priv fn mix_gesture(drag: Option<MixDrag>, target: session.ControlPoint, value: f64, saved: f64,
+        low: f64, high: f64, e: ui.InputEvent) -> Option<MixAction> {
+    if e.kind is .Down { button: .Left, clicks } {
+        if clicks == 2 { return .Some(.Change { target, value: saved, finish: true }) }
+        let pixels = if target is .Level(_) { std.f32.max(180.0, e.rect.h - 16.0) }
+            else { std.f32.max(150.0, e.rect.w - 12.0) }
+        let range = (high - low) / pixels.to_f64()
+        return .Some(.Begin(MixDrag { target, start: value, x: e.x, y: e.y, range, low, high }))
+    }
+    let .Some(d) = drag else { return .None }
+    if target != d.target { return .None }
+    if e.kind is .Cancel { return .Some(.Change { target, value: d.start, finish: true }) }
+    if e.kind is .Move | .Up { button: .Left } {
+        let next = mix_move(d, e.x, e.y, e.mods.shift)
+        let finish = e.kind is .Up { .. }
+        if next != value || finish { return .Some(.Change { target, value: next, finish }) }
+    }
+    .None
+}

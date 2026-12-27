@@ -1,0 +1,123 @@
+namespace desk
+
+// A warm is an explicit run of the snapshot command, never a side effect of
+// opening the score, moving the playhead or reading the cache inventory.
+priv fn choir_allowed(s: Studio, index: u64) -> bool {
+    if !s.trust || index >= s.live.voices.len() || !s.library.pending.is_empty() { return false }
+    let voice = s.live.voices[index]
+    voice.external && !voice.input.is_empty() && !voice.phrases.is_empty() &&
+        session.captured(s.live, voice.track, false).is_none() && !s.live.unsaved
+}
+
+priv fn choir_launch(mut s: Studio, fresh: bool) needs { relay.Os } {
+    let index = s.choir.voice
+    if choir_active(s) || !choir_allowed(s, index) { return }
+    let voice = s.live.voices[index]
+    let name = s.live.tracks[voice.track].name
+    let job = ChoirJob { generation: s.library.generation, project: s.live.project.clone(),
+        revision: s.live.revision.clone(), voice: index, name: name.clone(), input: voice.input.clone() }
+    let req = session.Request { job: .Vocals, path: job.project.clone(), track: name.clone(), warm: true,
+        trust: s.trust, fresh_vocals: fresh, expected: voice.input.clone(), daemon: s.live.daemon.clone() }
+    let err = relay.start(mut job.task, job.project, s.live.daemon, session.snapshot_job(s.live, move req))
+    if !err.is_empty() { s.live.status = "Cannot start the voice job · live take unchanged"; return }
+    s.choir.job = .Some(move job)
+    s.live.status = "Preparing voice · X in Voices cancels"
+}
+
+priv fn choir_close(mut s: Studio) needs { relay.Os } {
+    let .Some(job) = s.choir.job.take() else { return }
+    if job.ticket == 0 { relay.cancel(mut job.task) }
+    else if job.ticket == s.library.generation { cancel_open(mut s) }
+}
+
+// Keep command output, including paths and possible worker diagnostics, out
+// of Desk status text. A successful exit by itself is not a take receipt.
+priv fn choir_receipt(job: ChoirJob) -> str {
+    if job.task.code != 0 { return "" }
+    let reply = std.json.decode<session.Reply>(job.task.reply) ?? return ""
+    if reply.exit != 0 { return "" }
+    let doc = std.json.Cursor.new(reply.json)
+    let revision = doc.field("revision") ?? return ""
+    if (revision.as_str() ?? "") != job.revision { return "" }
+    let rows = doc.field("tracks") ?? return ""
+    let row = rows.index(0) ?? return ""
+    let id = row.field("track") ?? return ""
+    let input = row.field("input_key") ?? return ""
+    if (id.as_str() ?? "") != job.name || (input.as_str() ?? "") != job.input { return "" }
+    let key = row.field("key") ?? return ""
+    (key.as_str() ?? "").clone()
+}
+
+priv fn choir_same(live: session.Desk, job: ChoirJob) -> bool {
+    if !live.playable || live.revision != job.revision || job.voice >= live.voices.len() { return false }
+    let voice = live.voices[job.voice]
+    voice.input == job.input && live.tracks[voice.track].name == job.name &&
+        session.captured(live, voice.track, false).is_none()
+}
+
+priv fn choir_safe(s: Studio, job: ChoirJob) -> bool {
+    s.page == .Choir && s.live.project == job.project && choir_same(s.live, job) &&
+        !s.pad.dirty && s.pinned.len() == 0 && session.choir_can_replace(s.live)
+}
+
+priv fn choir_tick(mut s: Studio, now: u64) -> bool
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    let moved = s.page == .Choir && s.choir.follow && s.live.playing
+    if moved { choir_locate(mut s) }
+    let .Some(job) = s.choir.job.take() else { return moved }
+    if job.ticket != 0 {
+        if s.library.generation != job.ticket || s.library.pending.is_empty() { return true }
+        s.choir.job = .Some(move job)
+        return moved
+    }
+    if s.library.generation != job.generation || s.live.project != job.project || !choir_same(s.live, job) {
+        relay.cancel(mut job.task)
+        if s.live.project == job.project && s.library.pending.is_empty() {
+            s.live.status = "Voice job cancelled · score, input or freeze changed"
+        }
+        return true
+    }
+    let progress = job.task.progress
+    let elapsed = job.task.elapsed_ms / 1000
+    if !relay.poll(mut job.task) {
+        let changed = progress != job.task.progress || elapsed != job.task.elapsed_ms / 1000
+        s.choir.job = .Some(move job)
+        return changed || moved
+    }
+    job.take = choir_receipt(job)
+    job.task.reply = ""
+    if job.take.is_empty() {
+        s.live.status = "Voice job failed or inputs changed · live take unchanged"
+        return true
+    }
+    if !choir_safe(s, job) {
+        s.live.status = "Voice job finished · reopen when ready to load verified audio"
+        return true
+    }
+    request_open(mut s, job.project)
+    job.ticket = s.library.generation
+    s.live.status = "Checking voice take against current inputs…"
+    s.choir.job = .Some(move job)
+    true
+}
+
+// The loader may finish after another open, a save, a freeze, or a change
+// to dependencies outside the score. Compare both ends at the install point.
+priv fn choir_accept(mut s: Studio, ticket: u64, next: session.Desk) -> bool {
+    if !choir_awaiting(s, ticket) { return true }
+    let .Some(job) = s.choir.job else { return true }
+    if choir_safe(s, job) && choir_same(next, job) && next.voices[job.voice].take == job.take &&
+        session.choir_keeps_cuts(s.live, next) { return true }
+    s.choir.job = .None
+    cancel_open(mut s)
+    s.live.status = "Voice not installed · score, inputs, cache or session changed"
+    false
+}
+
+priv fn choir_installed(mut s: Studio, ticket: u64) -> bool needs { dsp.Math } {
+    if !choir_awaiting(s, ticket) { return false }
+    s.choir.job = .None
+    choir_enter(mut s)
+    if !s.live.worker_failed { s.live.status = "Verified voice loaded · saved score unchanged" }
+    true
+}

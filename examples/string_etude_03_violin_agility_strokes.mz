@@ -1,0 +1,61 @@
+// Benchmark Étude 3: Solo Violin — Agility Strokes & Bow Bounce
+// Exercises 2-DOF bow stick/hair compliance, off-string rebounds, wood contact, and tremolos:
+//   1. Accelerating *détaché*, bitten *martelé*, and pulsed *louré*
+//   2. Tempo-ramped *spiccato* transitioning into emergent *sautillé*
+//   3. 3-note and 4-note thrown *ricochet* rebounds across strings
+//   4. *Col legno battuto* (`@clb`), *col legno tratto* (`@clt`), measured -> unmeasured *tremolo*
+
+piece etude_03_violin_agility_strokes
+
+use "std/strings.mz" as strings
+
+tail 2.0s
+meter 4/4
+tempo 108bpm, spiccato_to_sautille#1: ramp(108bpm -> 136bpm), ricochet_study#1: 116bpm, col_legno_and_tremolo#1: 96bpm
+key A minor
+form detache_martele:4 spiccato_to_sautille:4 ricochet_study:4 col_legno_and_tremolo:4
+
+part vln in detache_martele : Poly {
+  score {
+    | a4:q@down@detache@mf b4:q@up@detache c5:q@down@detache d5:q@up@detache |
+    | e5:e@down@detache d5:e@up@detache c5:e@down@detache b4:e@up@detache a4:e@down@detache b4:e@up@detache c5:e@down@detache d5:e@up@detache |
+    | e5:q@down@martele@f r:q a5:q@up@martele@f r:q |
+    | (g5:q@down@loure@mf f5:q@loure e5:q@loure d5:q@loure) |
+  }
+}
+
+part vln in spiccato_to_sautille : Poly {
+  score {
+    | a4:e@down@spiccato@mp e5:e@up@spiccato a4:e@down@spiccato e5:e@up@spiccato b4:e@down@spiccato e5:e@up@spiccato c5:e@down@spiccato e5:e@up@spiccato |
+    | d5:e@down@spiccato@mf e5:e@up@spiccato f5:e@down@spiccato e5:e@up@spiccato e5:e@down@spiccato d5:e@up@spiccato c5:e@down@spiccato b4:e@up@spiccato |
+    | a4:s@sautille@mf e5:s@sautille a5:s@sautille e5:s@sautille a4:s@sautille e5:s@sautille a5:s@sautille e5:s@sautille b4:s@sautille e5:s@sautille g#5:s@sautille e5:s@sautille c5:s@sautille e5:s@sautille a5:s@sautille e5:s@sautille |
+    | d5:s@sautille@f f5:s@sautille a5:s@sautille f5:s@sautille c5:s@sautille e5:s@sautille a5:s@sautille e5:s@sautille b4:s@sautille d5:s@sautille g#5:s@sautille d5:s@sautille a4:q@down@staccato@f |
+  }
+}
+
+part vln in ricochet_study : Poly {
+  score {
+    | e5:q/3@down@ricochet(3)@mf e5:q/3 e5:q/3 a4:q@up@detache d5:q/3@down@ricochet(3) d5:q/3 d5:q/3 g4:q@up@detache |
+    | a5:q/3@down@ricochet(3)@f e5:q/3 a4:q/3 d5:q@up@detache g5:q/3@down@ricochet(3) d5:q/3 g4:q/3 c5:q@up@detache |
+    | e5:s@down@ricochet(4)@f e5:s e5:s e5:s a4:q@up@marcato f5:s@down@ricochet(4)@f f5:s f5:s f5:s b4:q@up@marcato |
+    | g4:s@down@ricochet(4)@f d5:s a5:s e6:s a5:q@up@marcato@ff r:h |
+  }
+}
+
+part vln in col_legno_and_tremolo : Poly {
+  score {
+    | a4:e@clb@p r:e e5:e@clb r:e a4:s@clb c5:s@clb e5:s@clb a5:s@clb e5:q@clb@mp |
+    | a4:h@down@clt@pp e5:h@up@clt@pp |
+    | a4:h@down@tremolo(16)@mp@< c5:h@up@tremolo(16)@f |
+    | e5:h@down@tremolo@f@< a5:h@up@tremolo@ff |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 1.75, room_size = 0.90)] -> master @ -14dB
+
+track vln_trk = vln -> strings.solo_violin(profile = strings.profiles.solo_virtuoso, tier = "standard")
+  -> [strings.scoring_stage("solo_violin", spot_mix = 0.68, tree_mix = 0.34, early_mix = 0.25)]
+  -> master @ -2.0dB, sends = { hall: -11dB }
+
+check vln_trk: range(G4..E6)
+check master: true_peak(< -1.0dBTP)

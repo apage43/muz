@@ -1,0 +1,97 @@
+namespace desk
+
+priv fn inspect_first(cursor: u64, count: u64, page: u64) -> u64 {
+    std.num.min(std.num.max(cursor, page / 2) - page / 2, std.num.max(count, page) - page)
+}
+
+priv fn inspect_list_height(zoom: i64) -> f32 { 31.0 + zoom.to_f32() * 2.0 }
+
+priv fn inspect_list_rows(height: f32, zoom: i64) -> u64 {
+    std.num.max(1u64, (std.f32.max(0.0, height - 32.0) / inspect_list_height(zoom)).to_u64())
+}
+
+priv fn inspect_knob_role(k: session.KnobView) -> str {
+    if k.fixed { return "Fixed · compile time" }
+    if k.automated { return "Automated" }
+    if k.changed { return "Audition" }
+    "Bound"
+}
+
+priv fn inspect_list(mut v: ui.View<Msg>, s: Studio, h: f32, side: bool) {
+    let d = s.live.devices[s.device]
+    let x = s.inspector
+    let page = inspect_list_rows(h, x.zoom)
+    let first = inspect_first(x.cursor, x.rows.len(), page)
+    let end = std.num.min(first + page, x.rows.len())
+    let opaque = inspect_opaque(d)
+    let row = inspect_list_height(x.zoom)
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    let inset = ui.Insets.xy(8.0, 0.0)
+    v.col("nodes", ui.Box { h: .Fixed(h), style }) { mut v =>
+        v.row("legend", ui.Box { h: .Fixed(32.0), align: .Center, gap: 7.0, pad: inset, style: surface(mut v, RAISED) }) { mut v =>
+            let range = "${first + 1}–$end / ${x.rows.len()}"
+            if side {
+                caption(mut v, "title", "NODES")
+                inspect_line(mut v, "count", range, 11.5, DIM, ui.FACE_MEDIUM)
+            } else {
+                v.spacer("inset", .Fixed(3.0), .Fixed(1.0))
+                inspect_cell(mut v, "index", "#", .Fixed(32.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                let title = if opaque { "PARAM" } else { "NODE" }
+                inspect_line(mut v, "title", "$title   $range", 11.5, DIM, ui.FACE_SEMIBOLD)
+                if opaque {
+                    inspect_cell(mut v, "value", "VALUE", .Fixed(111.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                    inspect_cell(mut v, "role", "SOURCE", .Fixed(82.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                } else {
+                    inspect_line(mut v, "op", "OPERATION", 11.5, DIM, ui.FACE_SEMIBOLD)
+                    inspect_line(mut v, "owner", "STATE / BINDING", 11.5, DIM, ui.FACE_SEMIBOLD)
+                    inspect_cell(mut v, "ports", "PORTS", .Fixed(104.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                }
+            }
+            if !opaque { inspect_cell(mut v, "reach", "OUT", .Fixed(33.0), 11.5, DIM, ui.FACE_SEMIBOLD) }
+        }
+        for k in first..end {
+            let i = x.rows[k]
+            let selected = s.node == i
+            let linked = !opaque && (consumes(d.graph.nodes[i], s.node) || consumes(d.graph.nodes[s.node], i))
+            let ink = if linked && !selected { BLUE } else { INK }
+            let fill = if selected { ACTIVE } else if linked || k % 2 == 0 { PLANE } else { PANEL }
+            let st = v.style(ui.Style {
+                bg: .Some(rgb(fill)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })),
+                pressed_bg: .Some(rgb(ACTIVE)), clip_children: true
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(row), gap: 7.0, align: .Center, style: st, pad: inset }) { mut v =>
+                v.on_click(.Inspect(.Select(i)))
+                v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(i)))
+                if selected || linked {
+                    v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: surface(mut v, if selected { ACCENT } else { BLUE }) })
+                } else { v.spacer("mark", .Fixed(3.0), .Fixed(1.0)) }
+                inspect_cell(mut v, "index", two(i + 1), .Fixed(32.0), 11.5, if selected { LIME } else { DIM }, ui.FACE_MONO)
+                if opaque {
+                    let control = d.controls[i]
+                    inspect_line(mut v, "id", control.id, 13.0, ink, ui.FACE_MONO)
+                    let role = if control.fixed { "Fixed" } else { inspect_knob_role(control) }
+                    inspect_cell(mut v, "value", inspect_value(control.value, control.unit), .Fixed(111.0), 12.5, INK, ui.FACE_MONO)
+                    inspect_cell(mut v, "role", role, .Fixed(82.0), 12.0, MINT, ui.FACE_MEDIUM)
+                } else {
+                    let n = d.graph.nodes[i]
+                    let vertex = x.index.vertices[i]
+                    let folded = vertex.members > 1 && x.expanded != i && x.query.trim().is_empty() && x.isolate == .All
+                    let title = if folded { "+ ${n.group}   ·   ${vertex.members}" } else { n.name.clone() }
+                    inspect_line(mut v, "name", title, 13.0 + x.zoom.to_f32() * 0.5, ink, ui.FACE_MONO)
+                    if !side {
+                        inspect_line(mut v, "op", n.op, 12.0, DIM, ui.FACE_MONO)
+                        inspect_line(mut v, "kind", inspect_owner(d.graph, n), 12.0, MINT, ui.FACE_MEDIUM)
+                        inspect_cell(mut v, "ports", "${vertex.inputs.len()} in   ${vertex.users.len()} out", .Fixed(104.0), 11.5, DIM, ui.FACE_MEDIUM)
+                    }
+                    inspect_cell(mut v, "ch", inspect_channel(vertex), .Fixed(33.0), 11.5, if selected { LIME } else if linked { BLUE } else { DIM }, ui.FACE_SEMIBOLD)
+                }
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.Inspect(.Step(if dy > 0.0 { 1 } else { -1 }))) }
+            _ => .Pass
+        }
+    }
+}

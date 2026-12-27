@@ -1,0 +1,112 @@
+namespace sound
+
+priv struct Feed { edge: u64, source: u64, key: bool }
+priv struct Selection {
+    active: Vec<bool>
+    through: Vec<Vec<Feed>>
+    outputs: Vec<u64> = []
+    frozen: Vec<u64>
+}
+
+priv fn require_route(p: Plan, id: str) -> u64 fails { roll.Error } {
+    let .Some(index) = route(p, id) else { fail issue(roll.Site {}, "E0320", "Unknown audio route `$id`") }
+    index
+}
+
+// A return needs all its inputs, but that does not make their other outputs
+// audible. Keep the upstream and downstream walks separate until the directed
+// edges are selected. Detectors are dependencies of the resulting mix only.
+priv fn solo_paths(r: wire.Routing, p: Plan, only: [str], mut through: Vec<Vec<Feed>>) -> Vec<bool> fails { roll.Error } {
+    let input = Vec.filled<bool>(p.routes.len(), false)
+    let mix = Vec.filled<bool>(p.routes.len(), false)
+    let aux = false
+    for id in only {
+        let i = require_route(p, id)?
+        input[i] = true
+        mix[i] = true
+        if p.routes[i].kind == "bus" && through[i].any({ f => r.edges[f.edge].kind == "send" && p.routes[f.source].output != id }) {
+            aux = true
+        }
+    }
+    let i = p.order.len()
+    while i > 0 {
+        i -= 1
+        let b = p.order[i]
+        if !input[b] { continue }
+        for f in through[b] {
+            if f.key { continue }
+            input[f.source] = true
+            if mix[b] && r.edges[f.edge].kind != "send" { mix[f.source] = true }
+        }
+    }
+    // A soloed track, pad or stem brings its returns along. Explicitly
+    // soloing a return closes sibling sends but keeps the path to master.
+    for b in p.order {
+        for f in through[b] {
+            if !f.key && mix[f.source] && (!aux || r.edges[f.edge].kind != "send") {
+                mix[b] = true
+                break
+            }
+        }
+        if mix[b] && !input[b] {
+            through[b].retain { f => f.key || (mix[f.source] && (!aux || r.edges[f.edge].kind != "send")) }
+        }
+    }
+    for b in p.order { if input[b] { mix[b] = true } }
+    mix
+}
+
+/// First find the ordinary signal paths, then take the dependency closure
+/// backwards. A sidechain-only source may feed its own subgraph, never a
+/// summing node already on the selected path. A frozen node cuts the walk.
+priv fn select(r: wire.Routing, p: Plan, opts: Options, cuts: [Cut]) -> Selection fails { roll.Error } {
+    let size = p.routes.len()
+    let s = Selection { active: Vec.filled<bool>(size, false), through: [], frozen: Vec.filled<u64>(size, std.u64.MAX) }
+    if size == 0 { return s }
+    for i in 0..size { s.through.push([]) }
+    for j in 0..cuts.len() { s.frozen[require_route(p, cuts[j].id)?] = j }
+    for i in 0..r.edges.len() {
+        let edge = r.edges[i]
+        let a = require_route(p, edge.from)?
+        let b = require_route(p, edge.to)?
+        s.through[b].push(Feed { edge: i, source: a, key: edge.kind == "sidechain" })
+    }
+    let main = if opts.only.is_empty() { Vec.new<bool>() } else { solo_paths(r, p, opts.only, mut s.through)? }
+    for id in opts.outputs {
+        let i = require_route(p, id)?
+        s.outputs.push(i)
+        s.active[i] = main.is_empty() || main[i]
+    }
+    let j = p.order.len()
+    while j > 0 {
+        j -= 1
+        let b = p.order[j]
+        if !s.active[b] { continue }
+        if s.frozen[b] != std.u64.MAX { s.through[b].clear(); continue }
+        for f in s.through[b] { s.active[f.source] = true }
+    }
+    s
+}
+
+pub fn active_routes(r: wire.Routing, p: Plan, opts: Options) -> Vec<bool> fails { roll.Error } {
+    let chosen = select(r, p, opts, [])?
+    move chosen.active
+}
+
+// With no solo, a muted group closes its members' post-fader sends too.
+// A soloed return can instead be fed directly across a muted dry bus.
+priv fn muted_channel(r: wire.Routing, opts: Options, route: Route) -> bool {
+    if opts.muted.is_empty() || opts.only.contains(route.id) { return false }
+    if opts.muted.contains(route.id) { return true }
+    if !opts.only.is_empty() { return false }
+    if route.kind == "pad" && opts.muted.contains(route.output) { return true }
+    let i = r.buses.len()
+    loop {
+        let output = if i < r.buses.len() { r.buses[i].output }
+            else if route.kind == "pad" { r.tracks[route.track].output }
+            else { route.output }
+        if output.is_empty() { return false }
+        if opts.muted.contains(output) { return true }
+        i = r.buses.find_index({ b => b.id == output }) ?? return false
+    }
+}

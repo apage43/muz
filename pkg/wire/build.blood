@@ -1,0 +1,324 @@
+namespace wire
+
+priv fn gain(v: muse.Value, site: roll.Site) -> f64 fails { roll.Error } {
+    if v.kind != "num" || (v.dim != "" && v.dim != "dB") || !v.n.is_finite() || v.n.abs() > 3.402823466e38 {
+        fail issue(site, "E0309", "Expected a finite level in dB.")
+    }
+    v.n
+}
+
+priv fn balance(v: muse.Value, site: roll.Site) -> f64 fails { roll.Error } {
+    if v.kind != "num" { fail issue(site, "E0327", "Pan must be a number or percentage.") }
+    if v.dim != "" && v.dim != "ratio" { fail issue(site, "E0346", "Pan expects a plain number or a percentage, not `${v.dim}`.") }
+    if !v.n.is_finite() || v.n.abs() > 1.0 { fail issue(site, "E0347", "Pan must be in -1..1 (-100%..100%).") }
+    v.n
+}
+
+priv fn either(v: muse.Value, key: str, alt: str) -> muse.Value {
+    if muse.has_field(v, key) { muse.field(v, key) } else { muse.field(v, alt) }
+}
+
+priv fn sends(v: muse.Value, site: roll.Site) -> Vec<Send> fails { roll.Error } {
+    let out = Vec.new<Send>()
+    if v.kind == "null" { return out }
+    if v.kind != "record" && v.kind != "list" { fail issue(site, "E0327", "Expected a send record or list of sends.") }
+    let destinations = Set.new<str>()
+    for i in 0..v.items.len() {
+        let x = v.items[i]
+        let bus = if v.kind == "record" { v.keys[i].clone() } else if x.kind == "send" { x.text.clone() } else { either(x, "bus", "bus_id").text }
+        if bus.is_empty() { fail issue(site, "E0320", "Each send needs a destination bus.") }
+        if !destinations.insert(bus.clone()) { fail issue(site, "E0324", "More than one send to `$bus` on this route.") }
+        let db = -12.0
+        let pre = false
+        if x.kind == "record" {
+            for key in x.keys {
+                if !(key is "gain" | "gain_db" | "pre" | "pre_fader") && !(v.kind == "list" && (key == "bus" || key == "bus_id")) {
+                    fail issue(site, "E0323", "Unknown send field `$key`.")
+                }
+            }
+            if (muse.has_field(x, "gain") && muse.has_field(x, "gain_db")) ||
+               (muse.has_field(x, "pre") && muse.has_field(x, "pre_fader")) ||
+               (muse.has_field(x, "bus") && muse.has_field(x, "bus_id")) {
+                fail issue(site, "E0324", "A send option for `$bus` was supplied twice.")
+            }
+            let g = either(x, "gain_db", "gain")
+            if g.kind != "null" { db = gain(g, site)? }
+            let p = either(x, "pre_fader", "pre")
+            if p.kind != "null" && p.kind != "bool" { fail issue(site, "E0327", "`pre_fader` must be boolean.") }
+            pre = p.n != 0.0
+        } else if x.kind == "send" { db = x.n }
+        else { db = gain(x, site)? }
+        out.push(Send { bus, db, pre, site })
+    }
+    if v.kind == "record" { out.sort_by { a, b => std.text.cmp(a.bus, b.bus) } }
+    out
+}
+
+priv fn short_id(d: muse.Value) -> str {
+    let id = muse.device_instance_name(d)
+    if !id.is_empty() { return move id }
+    if device.known(d.text) { return device.short_name(d.text) }
+    let names = std.text.split(d.text, ".")
+    names[names.len() - 1].clone()
+}
+
+priv fn as_device(mut env: muse.Env, move v: muse.Value, role: str, at: roll.Site) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+    if v.kind == "fn" && (v.dim == "Instrument" || v.dim == "Fx") { v = muse.invoke(mut env, v, [], at)? }
+    if v.kind != "device" || (v.dim != role && v.dim != "Device" && v.dim != "") {
+        let found = if v.kind == "device" { "${v.dim} `${v.text}`" } else { v.kind.clone() }
+        fail issue(at, "E0351", "Expected an $role stage, found $found.")
+    }
+    let id = muse.device_instance_name(v)
+    if !id.is_empty() && (v.id > 0 || !(v.text is "plugin" | "clap" | "vst3")) && !name(id) {
+        fail issue(at, "E0305", "`$id` is not a device identifier. Use a name without spaces, dots or punctuation.")
+    }
+    if v.dim == "Device" || v.dim.is_empty() { v.dim = role.clone() }
+    move v
+}
+
+priv fn call_site(v: muse.Value, fallback: roll.Site) -> roll.Site {
+    if v.site.end > v.site.start { v.site } else { fallback }
+}
+
+priv fn append_fx(mut env: muse.Env, move v: muse.Value, at: roll.Site, mut out: Vec<Stage>) needs { dsp.Math } fails { roll.Error } {
+    if v.kind == "null" { return }
+    if v.kind == "list" {
+        for item in move v.items {
+            append_fx(mut env, move item, at, mut out)?
+        }
+        return
+    }
+    let d = as_device(mut env, move v, "Fx", at)?
+    let site = call_site(d, at)
+    let id = short_id(d)
+    let args = arguments(env, site, d.keys)
+    let origin = muse.patch_site(env, d).unwrap_or(roll.Site {})
+    let stage = Stage { id, path: "", site, origin, args, device: move d }
+    if stage.device.text == "fx.rack" && stage.origin.end == 0 { lower_rack(mut env, mut stage)? }
+    out.push(move stage)
+}
+
+priv fn effects(mut env: muse.Env, owner: str, stages: [roll.Site]) -> Vec<Stage> needs { dsp.Math } fails { roll.Error } {
+    let result = Vec.new<Stage>()
+    for site in stages {
+        let value = muse.eval(mut env, site)?
+        append_fx(mut env, move value, site, mut result)?
+    }
+    address_fx(owner, mut result)
+    result
+}
+
+priv fn pads(mut env: muse.Env, owner: str, d: muse.Value, site: roll.Site) -> Vec<Pad> needs { dsp.Math } fails { roll.Error } {
+    let out = Vec.new<Pad>()
+    if d.text != "synth.kit" { return out }
+    let slot = d.keys.index_of("pads") ?? d.keys.len()
+    if slot == d.keys.len() { return out }
+    let rows: view muse.Value = d.items[slot]
+    for i in 0..rows.keys.len() {
+        let row = rows.items[i]
+        let id = "$owner.${rows.keys[i]}"
+        if !name(rows.keys[i]) { fail issue(site, "E0305", "Kit pad `${rows.keys[i]}` needs an identifier.") }
+        let midi_note = muse.field(row, "midi_note").n.to_u64()
+        let source = muse.field(row, "source")
+        let sample = source.kind == "str" || source.kind == "record"
+        if sample {
+            let zone = if source.kind == "str" {
+                let z = muse.record()
+                muse.put(mut z, "path", move source)
+                muse.put(mut z, "root_midi", muse.num(midi_note.to_f64()))
+                z
+            } else { move source }
+            source = muse.Value { kind: "device", dim: "Instrument", text: "sampler.zones", site, keys: ["zones"], items: [muse.list([move zone])] }
+        } else { source = as_device(mut env, move source, "Instrument", site)? }
+        let source_site = call_site(source, site)
+        let origin = muse.patch_site(env, source).unwrap_or(roll.Site {})
+        let fx = Vec.new<Stage>()
+        append_fx(mut env, muse.field(row, "fx"), site, mut fx)?
+        address_fx(id, mut fx)
+        let db = either(row, "gain_db", "gain")
+        let pan = muse.field(row, "pan")
+        out.push(Pad {
+            id, source, sample, site: source_site, origin, effects: move fx, sends: sends(muse.field(row, "sends"), site)?,
+            midi_note, choke_group: muse.field(row, "choke_group").n.to_u64(),
+            db: if db.kind == "null" { 0.0 } else { gain(db, site)? },
+            pan: if pan.kind == "null" { 0.0 } else { balance(pan, site)? },
+        })
+    }
+    out
+}
+
+priv fn assumed(env: muse.Env, key: str, kind: str) -> bool {
+    for s in env.sources {
+        if !s.active { continue }
+        if kind == "part" && s.assumed_parts.contains(key) { return true }
+        if kind == "bus" && s.assumed_buses.contains(key) { return true }
+        if kind == "track" && s.assumed_tracks.contains(key) { return true }
+    }
+    false
+}
+
+priv fn assumed_route(env: muse.Env, key: str) -> bool {
+    if assumed(env, key, "bus") || assumed(env, key, "track") { return true }
+    let path = std.text.split(key, ".")
+    path.len() > 1 && assumed(env, path[0], "track")
+}
+
+priv fn role_of(value: muse.Value) -> str { if value.dim == "" { "Poly" } else { value.dim.clone() } }
+
+priv fn inherited(env: muse.Env, site: roll.Site) -> str {
+    let w = words(env, site)
+    let role = ""
+    for i in 0..w.marks.len() {
+        if (i > 0 && token(w, i - 1) == ".") || token(w, i + 1) is "=" | ":" { continue }
+        if env.parts.get_view(token(w, i)) is .Some(v) {
+            let mode = role_of(v)
+            if !role.is_empty() && mode != role { return "Poly" }
+            role = mode
+        }
+    }
+    if role.is_empty() { "Poly" } else { role }
+}
+
+priv struct Source {
+    part: str = ""
+    role: str = "Poly"
+    assumed: bool = false
+    site: roll.Site = roll.Site {}
+    device_site: roll.Site
+    instrument: muse.Value
+    next: u64
+}
+
+priv fn source(mut env: muse.Env, id: str, stages: [roll.Site]) -> Source needs { dsp.Math } fails { roll.Error } {
+    let first = stages[0]
+    let key = text_at(env, first).to_owned()
+    let named = stages.len() > 1 && name(key) && !(stages.len() == 2 && text_at(env, stages[1]).starts_with("["))
+    let part = ""
+    let role = "Poly"
+    let external = false
+    let first_value = muse.Value {}
+    if named {
+        part = key.clone()
+        if env.parts.get_view(key) is .Some(value) { role = role_of(value) }
+        else if assumed(env, key, "part") { external = true }
+        else {
+            let candidates = std.text.join(env.parts.keys(), "`, `")
+            fail issue(first, "E0362", "Unknown part `$key`. Bind a pattern to a `part` before using its name as a track source. Available parts: `$candidates`.")
+        }
+    } else {
+        let synthetic = "$id.part"
+        if env.parts.get_view(synthetic) is .Some(value) {
+            part = synthetic.clone()
+            role = role_of(value)
+        } else {
+            first_value = evaluate_first(mut env, synthetic, first)?
+            if first_value.kind == "pattern" && stages.len() > 1 {
+                part = synthetic.clone()
+                let explicit = explicit_form(env)
+                place_inline(mut env, move first_value, part, first, explicit)?
+                first_value = muse.Value {}
+                if env.parts.get_view(part) is .Some(value) { role = role_of(value) }
+            }
+        }
+    }
+    let i = if part.is_empty() { 0u64 } else { 1u64 }
+    let at = stages[i]
+    let v = if i == 0 { move first_value } else { muse.eval(mut env, at)? }
+    let instrument = as_device(mut env, move v, "Instrument", at)?
+    let mode = muse.field(instrument, "voice_mode")
+    if mode.kind == "str" { role = move mode.text }
+    Source { part, role, assumed: external, site: if i == 1 { first } else { roll.Site {} }, device_site: at, instrument, next: i + 1 }
+}
+
+priv fn route(mut env: muse.Env, mut r: Routing, site: roll.Site, id: str, track: bool) needs { dsp.Math } fails { roll.Error } {
+    let p = pipeline(env, site, track)?
+    let db = if p.level.end > p.level.start { gain(muse.eval(mut env, p.level)?, p.level)? } else { 0.0 }
+    let (binding_name, definition) = binding(env, p.level)
+    let pan = if p.pan.end > p.pan.start { balance(muse.eval(mut env, p.pan)?, p.pan)? } else { 0.0 }
+    let aux = if p.sends.end > p.sends.start { sends(muse.eval(mut env, p.sends)?, p.sends)? } else { Vec.new<Send>() }
+    if track {
+        let src = source(mut env, id, p.stages)?
+        let fx = effects(mut env, id, p.stages[src.next..])?
+        let children = pads(mut env, id, src.instrument, src.device_site)?
+        let origin = muse.patch_site(env, src.instrument).unwrap_or(roll.Site {})
+        let args = arguments(env, call_site(src.instrument, src.device_site), src.instrument.keys)
+        r.tracks.push(Track {
+            id: id.clone(), part: move src.part, role: move src.role, site, source_site: src.site,
+            instrument: move src.instrument, device_site: src.device_site, origin, args,
+            effects: move fx, pads: move children, output: move p.output, output_site: p.output_site,
+            db, level: p.level, binding: binding_name, definition, pan, sends: move aux, assumed: src.assumed,
+        })
+    } else {
+        let fx = effects(mut env, id, p.stages)?
+        r.buses.push(Bus {
+            id: id.clone(), site, effects: move fx, output: move p.output, output_site: p.output_site,
+            db, level: p.level, binding: binding_name, definition, pan, sends: move aux,
+        })
+    }
+}
+
+pub fn build(mut env: muse.Env) -> Routing needs { dsp.Math } fails { roll.Error } {
+    let r = Routing {}
+    let names = Map.new<str, roll.Site>()
+    let autos = Vec.new<roll.Site>()
+    let cuts = Vec.new<roll.Site>()
+    for file in 0..env.sources.len() {
+        if !env.sources[file].active { continue }
+        for i in 0..env.sources[file].decls.len() {
+            let d = env.sources[file].decls[i]
+            let site = decl_site(file, d)
+            if d.kind == "automate" { autos.push(site); continue }
+            if d.kind == "mute" { cuts.push(site); continue }
+            if d.kind != "track" && d.kind != "bus" { continue }
+            let track = d.kind == "track"
+            let id = d.name.clone()
+            if names.lookup(id) is .Some(existing) {
+                let error = issue(site, "E0374", "Route `$id` is already declared.")
+                error.related.push(existing)
+                fail error
+            }
+            if track && id == "master" { fail issue(site, "E0374", "`master` is the master bus, not a track.") }
+            names.insert(id.clone(), site)
+            route(mut env, mut r, site, id, track)?
+        }
+    }
+    if !names.contains("master") { r.buses.push(Bus { id: "master" }) }
+    let ports = topology(env, mut r)?
+    route_links(mut env, r)
+    for site in autos { automate(mut env, ports, site, mut r)? }
+    for site in cuts { mute(mut env, ports, site, mut r.mutes)? }
+    merge_mutes(mut r.mutes)
+    mute_lanes(r.mutes, mut r.automation)
+    bind_pads(mut env, mut r)
+    part_lanes(env, ports, mut r)?
+    mute_ports(mut ports, r.mutes)?
+    order_automation(env, mut r.automation)?
+    unrouted(env, mut r)
+    r.ports = move ports.ports
+    r
+}
+
+/// Supply the render-only instrument graph for a score with no track declarations.
+/// Keep authored buses and their controls; no synthetic track enters the source index.
+pub fn auto_route(env: muse.Env, mut r: Routing) fails { roll.Error } {
+    if !r.tracks.is_empty() || env.parts.is_empty() { return }
+    let names = env.parts.keys_view()
+    let order = Vec.with_capacity<u64>(names.len())
+    for i in 0..names.len() { order.push(i) }
+    order.sort_by { i, j => std.text.cmp(names[i], names[j]) }
+    for b in r.buses {
+        if env.parts.contains(b.id) {
+            fail issue(b.site, "E0374", "Cannot route part `${b.id}` automatically: a bus already has that name. Declare a track with a distinct name.")
+        }
+    }
+    for i in order {
+        let part = env.parts.values_view()[i]
+        let site = part.site
+        let instrument = muse.Value { kind: "device", dim: "Instrument", text: "synth.studio", site }
+        r.tracks.push(Track { id: names[i].clone(), part: names[i].clone(), role: role_of(part), site, source_site: site,
+            instrument, device_site: site, automatic: true, output: "master", output_site: site, db: -3.0 })
+    }
+    let ports = topology(env, mut r)?
+    mute_ports(mut ports, r.mutes)?
+    r.ports = move ports.ports
+}

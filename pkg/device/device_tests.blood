@@ -1,0 +1,132 @@
+namespace device
+
+priv fn qty(name: str, value: f64, unit: str) -> roll.Arg {
+    roll.Arg { name: name.clone(), value, unit: unit.clone() }
+}
+
+priv fn text_arg(name: str, text: str) -> roll.Arg {
+    roll.Arg { name: name.clone(), unit: "str", text: text.clone() }
+}
+
+priv fn refused(id: str, args: [roll.Arg]) -> str {
+    let site = roll.Site { file: 3, start: 103, end: 129 }
+    try { validate(id, args, site)?; "accepted" } catch { e => if e.site == site { e.code } else { "lost site" } }
+}
+
+test "native catalogue exposes every slot in order and every reset can be written back" {
+    let source_count = 0u64
+    let params = 0u64
+    let names = Set.new<str>()
+    for d in CATALOGUE {
+        assert names.insert(d.id.clone())
+        for alias in d.aliases {
+            assert names.insert(alias.clone())
+            assert canonical(alias) == d.id
+        }
+        if instrument(d.id) { source_count += 1 }
+        let defaults = bind(d.id, [], 120.0, roll.Site {})?
+        let args = Vec.new<roll.Arg>()
+        for p in d.params {
+            assert defaults.values[p.index] == p.default_value
+            args.push(qty(p.id, p.default_value, ""))
+            params += 1
+        }
+        let reset = bind(d.id, args, 120.0, roll.Site {})?
+        assert reset.values == defaults.values
+    }
+    assert source_count == 11 && params == 248
+    assert canonical("flanger") == "fx.chorus"
+    assert known("noise_gate") && !known("gate")
+    assert refused("fx.unregistered", []) == "E0340"
+}
+
+test "role and automation names distinguish a source, effect and repeated inserts" {
+    let s = roll.Site {}
+    assert (try require_role("bus.stereo", true, s)).is_err()
+    assert (try require_role("vocal.synth", false, s)).is_err()
+    let a = bind("filter.lp", [], 100.0, s)?
+    let b = bind("lp", [text_arg("id", "sweep")], 100.0, s)?
+    assert a.name == "lp" && b.name == "sweep"
+    assert resolve_name([a.name.clone(), b.name.clone()], "sweep", s)? == 1
+    assert (try resolve_name(["lp", "lp"], "lp", s)).is_err()
+    assert (try resolve_name(["hp"], "lp", s)).is_err()
+}
+
+test "dimensions, aliases and positional arguments resolve before checking duplicate slots" {
+    let s = roll.Site {}
+    let synth = bind("synth", [qty("", 2345.0, "Hz"), text_arg("waveform", "SINE")], 90.0, s)?
+    assert synth.values[0] == -12.0 && synth.values[1] == 2345.0 && synth.values[3] == 2.0
+    let c = convert("woodwind", "vibrato_depth", qty("", 0.2, "st"), 90.0, s)?
+    assert c == 20.0 && convert("woodwind", "vibrato_depth", qty("", 20.0, ""), 90.0, s)? == c
+    assert convert("comp", "attack", qty("", 0.005, "s"), 90.0, s)? == 5.0
+    assert convert("fx.eq", "freq", qty("", 2000.0, "Hz"), 90.0, s)? == 2000.0
+    assert refused("hp", [qty("", 1000.0, "Hz"), qty("cutoff", 400.0, "Hz")]) == "E0324"
+    assert refused("synth", [qty("gain", 1.0, ""), qty("gain_db", 2.0, "")]) == "E0324"
+    assert refused("fx.eq", [qty("freq", 5.0, "dB")]) == "E0346"
+    assert refused("fx.gain", [qty("gain", 25.0, "dB")]) == "E0347"
+    assert refused("fx.gain", [qty("invert", 0.25, "")]) == "E0348"
+    assert refused("fx.dynamic_eq", [text_arg("mode", "notch")]) == "E0348"
+    assert refused("synth", [qty("waveform", 1.5, "")]) == "E0348"
+    assert refused("synth", [qty("glow", 0.2, "")]) == "E0341"
+}
+
+test "transformed aliases reach the same storage slot from a constructor and automation" {
+    let s = roll.Site {}
+    let db = qty("drive_db", 20.0, "dB")
+    assert bind("drive", [db.clone()], 120.0, s)?.values[0] == 10.0
+    assert automate("drive", "drive_db", db, false, 120.0, s)? == 10.0
+    assert automate("morph_filter", "drive_db", db, false, 120.0, s)? == 20.0
+    assert automate("sampler.zones", "release_ms", qty("", 500.0, ""), false, 120.0, s)? == 0.5
+    let decay = automate("reverb", "decay_s", qty("", 1.0, "s"), false, 120.0, s)?
+    assert decay > 0.81 && decay < 0.82
+    let upward = bind("comp", [qty("up_ratio", 2.0, "")], 120.0, s)?
+    assert upward.values[5] == 1.0 && upward.values[7] == 2.0
+}
+
+test "drive dB keeps physical gain beyond the native knob range" {
+    let s = roll.Site {}
+    let high = qty("drive_db", 32.0, "dB")
+    let gain = bind("drive", [high.clone()], 120.0, s)?.values[0]
+    assert (gain - 39.810717).abs() < 0.000001
+    assert automate("drive", "drive_db", high, false, 120.0, s)? == gain
+    let higher = qty("drive_db", 40.0, "dB")
+    assert bind("drive", [higher.clone()], 120.0, s)?.values[0] == 100.0
+    assert automate("drive", "drive_db", higher, false, 120.0, s)? == 100.0
+
+    assert refused("drive", [qty("drive", 37.0, "")]) == "E0347"
+    assert refused("drive", [qty("drive", -0.1, "")]) == "E0347"
+    assert refused("drive", [qty("drive", 20.0, "dB")]) == "E0346"
+    assert refused("drive", [qty("drive_db", 0.5, "ratio")]) == "E0346"
+    assert refused("drive", [qty("drive_db", 800.0, "dB")]) == "E0347"
+    let wrong = try { automate("drive", "drive_db", qty("", 3.0, "Hz"), false, 120.0, s)?; "" } catch { e => e.code }
+    assert wrong == "E0346"
+    let overflow = try { automate("drive", "drive_db", qty("", 800.0, "dB"), false, 120.0, s)?; "" } catch { e => e.code }
+    assert overflow == "E0347"
+}
+
+test "a synced clock belongs to the instance and fixed knobs reject automation" {
+    let s = roll.Site {}
+    let beats = qty("time", 3.0, "beats")
+    let seconds = qty("time", 0.2, "s")
+    let echo = bind("delay", [beats.clone()], 120.0, s)?
+    assert echo.beats && echo.values[0] == 3.0
+    assert !(bind("delay", [seconds.clone()], 120.0, s)?.beats)
+    assert (try bind("delay", [beats.clone()], 60.0, s)).is_err()
+    assert (try automate("delay", "time", beats, false, 120.0, s)).is_err()
+    assert (try automate("delay", "time", seconds, true, 120.0, s)).is_err()
+    assert automate("delay", "time", beats, true, 120.0, s)? == 3.0
+    assert (try automate("sampler.sfz", "attack", seconds, false, 120.0, s)).is_err()
+    assert (try automate("woodwind", "profile", text_arg("", "oboe"), false, 120.0, s)).is_err()
+}
+
+test "structural constructor inputs do not consume numeric slots" {
+    let s = roll.Site {}
+    let wind = bind("woodwind", [text_arg("profile", "bass_clarinet")], 60.0, s)?
+    assert wind.voice_mode == "MonoLegato" && wind.values[1] == 3.0
+    assert refused("woodwind", [text_arg("voice_mode", "Poly")]) == "E0348"
+    assert refused("sampler.sfz", [text_arg("", "a.sfz"), text_arg("", "b.sfz")]) == "E0327"
+    assert refused("fx.hp", [text_arg("sidechain", "kick")]) == "E0341"
+    assert refused("vocal.synth", [qty("take", -1.0, "")]) == "E0327"
+    let convolver = bind("conv", [text_arg("", "room.wav"), qty("", 0.7, "ratio")], 100.0, s)?
+    assert convolver.values[0] == 0.7
+}

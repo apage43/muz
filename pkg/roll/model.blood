@@ -1,0 +1,172 @@
+namespace roll
+
+pub const PPQ: u64 = 960000
+
+/// Half-open UTF-8 byte range, relative to the indexed input. Never a musical ID.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Site { file: u64 = 0, start: u64 = 0, end: u64 = 0 }
+
+/// Placement matters even when two realizations point to the same source.
+@derive(Show, std.Json)
+pub struct PerformanceContext {
+    part: str
+    section: Option<str> = .None
+    previous_modifier: Option<Site> = .None
+    affected_notes: Option<u64> = .None
+}
+
+@derive(Show, std.Json)
+pub struct Error {
+    code: str
+    message: str
+    site: Site
+    related: Vec<Site> = []
+    path: str = ""
+    performance: Option<PerformanceContext> = .None
+    // A pure evaluation may name an as-yet-unloaded recording. The outer
+    // snapshot boundary supplies it only if this expression was reached.
+    recording: str = ""
+    mono: bool = false
+}
+
+pub fn problem(file: u64, at: u64, code: str, message: str) -> Error {
+    Error { code: code.clone(), message: message.clone(), site: Site { file, start: at, end: at } }
+}
+
+@derive(std.Json)
+pub struct Decl { kind: str, name: str = "", start: u64, end: u64 }
+
+@derive(std.Json)
+pub struct Import { file: u64, alias: str = "", site: Site }
+
+@derive(std.Json)
+pub struct Asset { name: str, path: str }
+
+@derive(std.Json)
+pub struct Source {
+    path: str
+    text: str
+    role: str = "entry"
+    active: bool = true
+    spine: u64 = std.u64.MAX
+    clock: bool = true
+    assets: Vec<Asset> = []
+    assumed_tracks: Vec<str> = []
+    assumed_parts: Vec<str> = []
+    assumed_buses: Vec<str> = []
+    decls: Vec<Decl> = []
+    imports: Vec<Import> = []
+}
+
+/// Beat-domain controls move with the notes, including on a pattern slice.
+@derive(Copy, std.Json)
+pub struct Point { at: u64, value: f64, hold: bool = false }
+
+@derive(std.Json)
+pub struct Lane {
+    name: str
+    points: Vec<Point> = []
+    shape: str = "linear"
+    unit: str = ""
+    site: Site = Site {}
+    declaration: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Control {
+    at: u64
+    kind: str
+    number: i32 = 0
+    value: f64 = 0.0
+    site: Site = Site {}
+}
+
+/// Values are normalized: seconds, beats, hertz, ratios (1 = 100%), semitones.
+@derive(std.Json)
+pub struct Arg {
+    name: str = ""
+    value: f64 = 0.0
+    unit: str = ""
+    text: str = ""
+    list: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct Modifier {
+    name: str
+    args: Vec<Arg> = []
+    site: Site = Site {}
+    start: u64 = 0
+    end: u64 = std.u64.MAX
+    scope: u64 = 0
+}
+
+/// Written time is never overwritten by a performance transformation. The
+/// three sites distinguish the written item, its pitch producer and its caller.
+@derive(std.Json)
+pub struct Note {
+    at: u64 = 0
+    dur: u64 = PPQ
+    pitch: i32 = 60
+    degree: i64 = 0
+    degree_octave: i64 = 4
+    accidental: i64 = 0
+    is_degree: bool = false
+    key_pitch: i32 = 0
+    detune: f64 = 0.0
+    voicing: str = ""
+    center: f64 = 60.0
+    low: f64 = -1.0
+    high: f64 = -1.0
+    velocity: f64 = 0.75
+    gate: f64 = 1.0
+    group: u64 = 0
+    step: u64 = 0
+    steps: u64 = 0
+    flam: bool = false
+    scopes: Vec<u64> = []
+    tags: Vec<str> = []
+    articulation: str = ""
+    lyric: str = ""
+    style: str = ""
+    singer: str = ""
+    section_singer: bool = false
+    vocal_depends: Vec<str> = []
+    prompt: str = ""
+    control: str = ""
+    seed: u64 = 0
+    take: u64 = 0
+    has_seed: bool = false
+    has_take: bool = false
+    glide_s: f64 = 0.0
+    slur: bool = false
+    tie: bool = false
+    grace: bool = false
+    muted: bool = false
+    express: Vec<Arg> = []
+    meta: str = "{}"
+    cc: Vec<Control> = []
+    bend: f64 = 0.0
+    has_bend: bool = false
+    ks: i32 = -1
+    written: Site = Site {}
+    pitch_site: Site = Site {}
+    call: Site = Site {}
+    placement: Site = Site {}
+    occurrence: u64 = 0
+    identity: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Pattern {
+    span: u64 = 0
+    notes: Vec<Note> = []
+    controls: Vec<Control> = []
+    lanes: Vec<Lane> = []
+    bars: Vec<u64> = []
+    music: Vec<u64> = []
+    drums: bool = false
+    detached: bool = false
+    modifiers: Vec<Modifier> = []
+    warnings: Vec<Error> = []
+}

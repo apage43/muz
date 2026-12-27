@@ -1,0 +1,13 @@
+Package {
+    name: "waves"
+    caps: [.Fs]
+    test_caps: [.Env, .Process]
+    deps: [Dep { name: "roll" }]
+    ffi: Ffi {
+        symbols: ["bmz_audio_*"]
+        linux: Link {
+            c_sources: ["native/wave.c"]
+            libs: ["wavpack"]
+        }
+    }
+}

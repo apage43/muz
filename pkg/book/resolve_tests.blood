@@ -1,0 +1,81 @@
+namespace book
+
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.join(root, path)
+    std.sys.Fs.make_dir_all(parent(file))?
+    std.sys.write_text(file, text)?
+}
+
+test "library roots override immutable fallback but project shadows are actionable" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("book") { root =>
+            let p = "$root/project"
+            let ctx = Search { root: p.clone(), data: ["$root/data"], bin: "$root/tools/bin", override_dir: "$root/edit" }
+            let entry = "$p/one.mz"
+            let site = roll.Site { file: 3, start: 1, end: 21 }
+            put(p, "one.mz", "")?
+            assert resolve_in(ctx, "std/mix", entry, site)? == "embedded:std/mix.mz"
+            assert resolve_in(ctx, "packs/plugins.mz", entry, site)? == "embedded:packs/plugins.mz"
+            put(root, "data/std/mix.mz", "let data = 1")?
+            assert resolve_in(ctx, "std/mix", entry, site)? == "$root/data/std/mix.mz"
+            put(root, "tools/std/mix.mz", "let tool = 2")?
+            assert resolve_in(ctx, "std/mix", entry, site)? == "$root/tools/std/mix.mz"
+            put(root, "edit/mix.mz", "let env = 3")?
+            assert resolve_in(ctx, "std/mix", entry, site)? == "$root/edit/mix.mz"
+            put(p, "std/mix.mz", "let project = 4")?
+            let refused = try { resolve_in(ctx, "std/mix", entry, site)?; false } catch {
+                e => e.code == "E0370" && e.site == site && e.message.contains("std/mix")
+            }
+            assert refused
+            assert resolve_in(ctx, "./std/mix", entry, site)? == "$p/std/mix.mz"
+            put(p, "std/only_here.mz", "let local = 5")?
+            assert resolve_in(ctx, "std/only_here", entry, site)? == "$p/std/only_here.mz"
+            let refused_escape = try { resolve_in(ctx, "std/../one.mz", entry, site)?; false } catch { e => e.code == "E0301" }
+            assert refused_escape
+        }?
+    }
+}
+
+test "assets prefer the piece then pack vault and root unresolved names" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("assets") { root =>
+            let project = "$root/score"
+            let data = ["$root/data"]
+            let raw = "kit/click.wav"
+            assert asset_in(project, raw, data, false) == "$project/$raw"
+            put(root, "data/packs/kit/click.wav", "vault")?
+            assert asset_in(project, raw, data, false) == "$root/data/packs/kit/click.wav"
+            put(project, raw, "local")?
+            assert asset_in(project, raw, data, false) == "$project/kit/click.wav"
+            assert asset_in(project, "", data, false) == ""
+        }?
+    }
+}
+
+test "recordings find the nearest exact file before the pack vault" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("recording-paths") { root =>
+            let raw = "assets/probe-pulse.wav"
+            let project = "$root/project"
+            let bench = "$project/bench"
+            let leaf = "$bench/revision"
+            let data = ["$root/data"]
+            std.sys.Fs.make_dir_all(leaf)?
+            put(root, "data/packs/assets/probe-pulse.wav", "vault")?
+            assert asset_in(leaf, raw, data, true) == "$root/data/packs/$raw"
+            put(project, raw, "grandparent")?
+            assert asset_in(leaf, raw, data, true) == "$project/$raw"
+            put(bench, raw, "parent")?
+            std.sys.Fs.make_dir_all("$leaf/$raw")?
+            assert asset_in(leaf, raw, data, true) == "$bench/$raw"
+            assert asset_in(leaf, raw, data, false) == "$leaf/$raw"
+            let local = "$leaf/assets/other.wav"
+            put(project, "assets/other.wav", "grandparent")?
+            put(leaf, "assets/other.wav", "local")?
+            assert asset_in(leaf, "assets/other.wav", data, true) == local
+            assert asset_in(leaf, "$leaf/missing.wav", data, true) == "$leaf/missing.wav"
+            assert asset_in(leaf, "assets/missing.wav", data, true) == "$leaf/assets/missing.wav"
+            assert asset_in(leaf, "../assets/other.wav", data, true) == std.path.join(leaf, "../assets/other.wav")
+        }?
+    }
+}

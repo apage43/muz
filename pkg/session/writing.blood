@@ -1,0 +1,403 @@
+namespace session
+
+/// A note owns an immutable proposal. It never points at the current contents
+/// of a mutable editor buffer; its anchor is in the base revision.
+@derive(std.Json)
+pub struct Draft {
+    base: str, target: str, path: str, part: str, track: str, section: str,
+    start: u64, end: u64, body: str
+    passage: Option<sketch.Passage> = .None
+}
+
+@derive(std.Json)
+priv struct NoteAttachment {
+    change: str, base: str, target: str, part: str, track: str, section: str,
+    start: u64, end: u64, message: str
+}
+
+priv fn projected(move p: Project, path: str, unsaved: bool) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let s = shell(path)
+    s.unsaved = unsaved
+    projection(mut s, p)?
+    s.voices = choir_voices(mut p)
+    s.saved = .Some(move p)
+    if s.playable && !s.unsaved { freeze_open(mut s); record_open(mut s) }
+    s
+}
+
+pub fn untitled(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if exists(path)? { fail conflict("$path already exists · open it or choose another name") }
+    resume_blank(path, source)?
+}
+
+// A parked draft still owns its in-memory score if someone else has created
+// the destination in the meantime. Journal creation still requires absence.
+pub fn resume_blank(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let dest = std.path.normalize(path)
+    let root = std.path.parent(dest) ?? "."
+    if !dest.ends_with(".mz") || (std.path.file_name(dest) ?? "") == "spine.mz" {
+        fail conflict("Choose a new standalone .mz file, not a project spine")
+    }
+    let decls = try { syntax.declarations(source, 0)? } catch { e => fail invalid(e) }
+    let file = roll.Source { path: dest.clone(), text: source.clone(), decls }
+    let snap = book.Snapshot { files: [file], entry: 0, root: if root.is_empty() { "." } else { root.clone() }, isolated: false }
+    let p = from_snapshot(move snap, 0, .None)?
+    let s = projected(move p, dest, true)?
+    s.status = "New · $dest · nothing written yet"
+    s
+}
+
+priv fn translate(from: conductor.Clock, to: conductor.Clock, frame: u64) -> u64 needs { dsp.Math } {
+    let tick = conductor.frame_tick(from, frame, RATE)
+    conductor.frame(to, std.num.min(tick, to.end), RATE)
+}
+
+// Build new PCM while the old program still owns the sink. A failed render
+// leaves that program live. A compatible swap never tears down the device.
+pub fn install(mut s: Desk, move next: Desk, compatible: bool) needs { std.sys.Fs, output.Linux, patch.Jit, host.Worker, relay.Os } fails { Error } {
+    activate(mut s, move next, compatible, "")?
+}
+
+priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str) needs { std.sys.Fs, output.Linux, patch.Jit, host.Worker, relay.Os } fails { Error } {
+    next.supervised = s.supervised
+    cancel_comparison(mut s)
+    if next.saved.is_none() { fail conflict(next.status) }
+    if !published.is_empty() {
+        let _ = configure(mut next, s.sink, s.midi_source, s.trust && s.project == next.project, s.daemon)
+    }
+    next.fast_seek = s.fast_seek
+    if s.review.active || s.comparing { stop(mut s) }
+    if !published.is_empty() { next.status = published.clone() }
+    if !s.playable || !next.playable || !compatible {
+        stop(mut s)
+        record_close(mut s)
+        s = move next
+        return
+    }
+    for i in 0..next.tracks.len() {
+        for j in 0..s.tracks.len() {
+            if next.tracks[i].name != s.tracks[j].name { continue }
+            next.tracks[i].mute = s.tracks[j].mute
+            next.tracks[i].solo = s.tracks[j].solo
+            next.strips[i].mute = s.tracks[j].mute
+            next.strips[i].solo = s.tracks[j].solo
+            if j == s.selected && !next.staged { next.selected = i; next.candidate_db = next.tracks[i].db }
+            break
+        }
+    }
+    next.section = std.num.min(s.section, next.sections.len() - 1)
+    next.loop_start = translate(s.clock, next.clock, s.loop_start)
+    next.loop_end = translate(s.clock, next.clock, s.loop_end)
+    if next.loop_end <= next.loop_start {
+        if published.is_empty() { fail conflict("The new clock cannot represent the current loop") }
+        stop(mut s)
+        next.loop_start = next.sections[next.section].start
+        next.loop_end = next.sections[next.section].end
+        next.status.push(" · playback paused: previous loop no longer fits")
+    }
+    let audio: Option<Audio> = .None
+    if !s.history_playing.is_empty() {
+        stop(mut s)
+        next.status.push(" · stopped historical playback, recording unchanged")
+    }
+    record_changed(mut next)
+    if !s.requested && updating(s) {
+        next.remix = .Some(Remix { glide: false, ready: 0 })
+    }
+    if s.requested {
+        try { audio = .Some(audition(next)?) } catch { e => {
+            if published.is_empty() { fail e }
+            stop(mut s)
+            next.status.push(" · playback paused: ${e.message}")
+        } }
+        if s.requested { refresh(mut s) }
+    }
+    next.frame = std.num.clamp(translate(s.clock, next.clock, s.frame), next.loop_start, next.loop_end - 1)
+    cancel_remix(mut s)
+    record_close(mut s)
+    next.player = std.mem.replace(mut s.player, output.idle())
+    next.active = s.active
+    next.worker_failed = s.worker_failed
+    next.sequence = s.sequence
+    next.consumed_mix = std.mem.take(mut s.consumed_mix)
+    next.consumed_revision = std.mem.take(mut s.consumed_revision)
+    next.consumed_frame = s.consumed_frame
+    next.confirmed_start = s.confirmed_start; next.confirmed_end = s.confirmed_end
+    next.confirmed_revision = std.mem.take(mut s.confirmed_revision)
+    next.telemetry = s.telemetry
+    if s.worker_failed { next.status.push(" · playback unavailable · R to restart") }
+    next.origin = s.origin
+    next.requested = s.requested
+    let same_length = next.loop_end - next.loop_start == s.loop_end - s.loop_start
+    s = move next
+    // Once ownership has moved, a device error is not an installation
+    // failure. Never tell a caller to restore the old graph or retry a save.
+    if s.requested && audio.take() is .Some(a) {
+        let installed = s.status.clone()
+        try { submit(mut s, a, false, false, same_length, false)? } catch { e => {
+            stop(mut s)
+            s.worker_failed = true
+            s.status = "$installed · playback stopped: ${e.message}"
+            return
+        } }
+        s.meters = std.mem.take(mut a.meters)
+    }
+}
+
+priv fn changed_lines(path: str, before: str, after: str) -> str {
+    let a = std.text.split_views(before, "\n")
+    let b = std.text.split_views(after, "\n")
+    let n = std.num.min(a.len(), b.len())
+    let lo = 0u64
+    while lo < n && a[lo] == b[lo] { lo += 1 }
+    let suffix = 0u64
+    while lo + suffix < n && a[a.len() - suffix - 1] == b[b.len() - suffix - 1] { suffix += 1 }
+    let diff = "--- $path\n+++ $path\n@@ -${lo + 1},${a.len() - lo - suffix} +${lo + 1},${b.len() - lo - suffix} @@"
+    for i in lo..a.len() - suffix { diff.push("\n- "); diff.push(a[i]) }
+    for i in lo..b.len() - suffix { diff.push("\n+ "); diff.push(b[i]) }
+    diff
+}
+
+priv fn rewrite_file(p: Project, draft: Draft) -> u64 fails { Error } {
+    if draft.base != p.revision { fail conflict("The pinned draft belongs to an earlier revision · not applied") }
+    for i in 0..p.music.env.sources.len() {
+        if relative(p.root, p.music.env.sources[i].path) == draft.path { return i }
+    }
+    fail conflict("The file targeted by this draft is no longer part of the piece")
+}
+
+priv fn candidate_score(p: Project, d: Draft) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let candidate = revise(p, rewrite_file(p, d)?, d.body)?
+    if d.target != candidate.revision { fail conflict("The projection changed · return to Sketch and review it again") }
+    candidate
+}
+
+priv fn show_draft(mut s: Desk, move draft: Draft, file: u64) {
+    s.diff = changed_lines(draft.path, s.files[file].text, draft.body)
+    s.change = digest(std.json.encode(draft))
+    s.summary = if draft.passage is .Some(saved) { rewrite_summary(draft, !saved.direct) } else { "Rewrite ${draft.part} · ${draft.section}" }
+    s.scope = "${draft.track} · ${draft.path} · ${draft.start}…${draft.end} ticks"
+    s.status = "Staged · review the rewrite before saving"
+    s.writing = .Some(move draft)
+}
+
+pub fn restore_draft(mut s: Desk, move d: Draft) {
+    if s.saved is .Some(p) {
+        let file = try { rewrite_file(p, d)? } catch { e => {
+            s.status = e.message.clone()
+            s.writing = .Some(move d)
+            return
+        } }
+        show_draft(mut s, move d, file)
+    }
+}
+
+pub fn stage_score(mut s: Desk, file: u64, body: str, part: str, track_name: str, occurrence: str, start: u64, end: u64, move passage: sketch.Passage)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if s.staged { fail conflict("Finish the staged decision first · Sketch retained") }
+    let current: Option<Project> = if s.unsaved { .None } else { .Some(fresh(s)?) }
+    let .Some(base) = s.saved else { fail conflict("No active score") }
+    let p = if current is .Some(opened) { opened } else { base }
+    let path = writable(p, file)?
+    if p.music.env.sources[file].text == body { fail conflict("No written changes in this passage") }
+    let next = revise(p, file, body)?
+    let _ = track(next.music, track_name)?
+    let draft = Draft {
+        base: p.revision.clone(), target: next.revision.clone(), path, part: part.clone(), track: track_name.clone(),
+        section: if occurrence.is_empty() { "whole form" } else { occurrence.clone() }, start, end, body: body.clone(), passage: .Some(move passage)
+    }
+    let id = if s.unsaved { "" } else { stage_override(p, draft)? }
+    show_draft(mut s, move draft, file)
+    if !id.is_empty() { s.change = move id }
+}
+
+pub fn discard_score(mut s: Desk) {
+    if s.writing.is_none() { return }
+    s.writing = .None; s.change = ""; s.diff = ""; s.summary = ""; s.scope = ""
+    s.status = "Unstaged · Sketch retained"
+}
+
+priv fn evidence_edit(root: str, name: str, body: str) -> journal.Edit needs { std.sys.Fs } fails { Error } {
+    if exists(std.path.join(root, name))? { journal.replace(name, body, body) } else { journal.create(name, body) }
+}
+
+priv fn record_note(root: str, d: Draft, message: str, mut edits: Vec<journal.Edit>) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.json.encode(d)
+    let id = digest(bytes)
+    let note = NoteAttachment {
+        change: id.clone(), base: d.base.clone(), target: d.target.clone(), part: d.part.clone(), track: d.track.clone(),
+        section: d.section.clone(), start: d.start, end: d.end, message: message.clone()
+    }
+    let body = std.json.encode(note)
+    edits.push(evidence_edit(root, ".bmz/write-$id.json", bytes)?)
+    edits.push(evidence_edit(root, ".bmz/note-${digest(body)}.json", body)?)
+}
+
+pub fn save_score(mut s: Desk, message: str)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let .Some(base) = s.saved else { fail conflict("No score to save") }
+    let edits: Vec<journal.Edit> = []
+    let generation = if s.unsaved { recover(base.root)? } else { base.generation }
+    let path = s.project.clone()
+    if s.unsaved && s.writing is .Some(d) && !message.trim().is_empty() { record_note(base.root, d, message.trim(), mut edits)? }
+    let candidate: Option<Project> = .None
+    let committed = 0u64
+    if s.unsaved {
+        if s.writing is .Some(d) { candidate = .Some(candidate_score(base, d)?) }
+        let after = if candidate is .Some(p) { p } else { base }
+        edits.push(journal.create(base.file, after.source))
+        committed = try { journal.publish(base.root, "create:$generation:${after.revision}", generation, edits)? }
+        catch { e => fail conflict("${e.path}: ${e.reason} · score retained") }
+    } else {
+        let .Some(d) = s.writing else { fail conflict("Stage the passage in Sketch before saving") }
+        let p = fresh(s)?
+        let next = candidate_score(p, d)?
+        if !message.trim().is_empty() {
+            let note = NoteRecord { sequence: p.generation + 1, base_revision: d.base.clone(), target_file: d.path.clone(),
+                section: present(d.section), part_id: present(d.part), attached_changes: [s.change.clone()], body: message.trim(),
+                span: .Some(ReviewSpan { start: d.start.to_i64(), end: d.end.to_i64(), unit: "ticks" }) }
+            note.ulid = digest(std.json.encode(note))
+            edits.push(journal.create(".bmz/note-${note.ulid}.json", std.json.encode(note)))
+        }
+        committed = apply_override(p, d, s.change, mut edits, next)?
+        candidate = .Some(move next)
+    }
+    // The journal has committed. If a second writer wins the reopen race,
+    // retain our compiled publication, not a proposal that can be saved twice.
+    let saved = candidate.take() ?? (s.saved.take() ?? fail conflict("No published score"))
+    saved.generation = committed
+    let label = "Saved and reopened · $path"
+    match try project(path) {
+        .Ok(disk) => {
+            if disk.revision == saved.revision { saved = move disk }
+            else { label = "Saved · disk changed again · reopen before editing" }
+        }
+        .Err(e) => label = "Saved · could not reopen $path: ${e.message}"
+    }
+    let next = projected(move saved, path, false)?
+    review_open(mut next)
+    activate(mut s, move next, true, label)?
+}
+
+// Splitting changes file ids and offsets but must not change any of the
+// performance: compare every tone, controller, voicing, syllable and player.
+priv fn performance(plan: perform.Plan) -> str {
+    let music = plan.clone()
+    for tone in mut music.tones {
+        tone.written = roll.Site {}; tone.pitch_site = roll.Site {}; tone.call = roll.Site {}; tone.placement = roll.Site {}
+        tone.modifiers.clear()
+    }
+    for c in mut music.controls { c.site = roll.Site {} }
+    for syllable in mut music.syllables { syllable.site = roll.Site {} }
+    music.warnings.clear()
+    std.json.encode(music)
+}
+
+priv fn device_sound(env: muse.Env, device: muse.Value) -> str {
+    let sound = muse.json(env, device)
+    if muse.patch_site(env, device) is .Some(site) {
+        sound.push(digest(env.sources[site.file].text[site.start..site.end]))
+    }
+    sound
+}
+
+priv fn insert_sounds(mut result: Vec<str>, env: muse.Env, path: str, inserts: [wire.Stage], sends: [wire.Send]) {
+    for i in 0..inserts.len() { result.push("fx:$path:$i:${device_sound(env, inserts[i].device)}") }
+    for send in sends { result.push("send:$path:${send.bus}:${send.db}:${send.pre}") }
+}
+
+// File order and byte offsets change on split; channel identity, insert
+// order and the values the renderer reads during rests must not.
+priv fn mix_inputs(s: score.Score) -> Vec<str> {
+    let r = s.routing
+    let rows: Vec<str> = []
+    for t in r.tracks {
+        rows.push("track:${t.id}:${t.output}:${t.db}:${t.pan}:${device_sound(s.env, t.instrument)}")
+        insert_sounds(mut rows, s.env, t.id, t.effects, t.sends)
+        for p in t.pads {
+            let path = "${t.id}.${p.id}"
+            rows.push("pad:$path:${p.midi_note}:${p.choke_group}:${p.db}:${p.pan}:${device_sound(s.env, p.source)}")
+            insert_sounds(mut rows, s.env, path, p.effects, p.sends)
+        }
+    }
+    for bus in r.buses {
+        rows.push("bus:${bus.id}:${bus.output}:${bus.db}:${bus.pan}")
+        insert_sounds(mut rows, s.env, bus.id, bus.effects, bus.sends)
+    }
+    for edge in r.edges { rows.push("route:${edge.from}:${edge.to}:${edge.kind}:${edge.stage}:${edge.db}:${edge.pre}") }
+    for a in r.automation { rows.push("lane:${a.name}:${a.shape}:${a.unit}:${std.json.encode(a.points)}") }
+    for m in r.mutes { rows.push("mute:${m.target}:${m.start}:${m.end}:${m.ramp}:${m.floor_db}:${m.silent}") }
+    for t in s.env.clock.tempo {
+        rows.push("tempo:${t.start}:${t.end}:${t.bpm}:${t.last}:${std.json.encode(t.step_at_end)}")
+    }
+    rows.sort()
+    rows
+}
+
+priv fn equivalent(a: Project, b: Project) needs { dsp.Math } fails { Error } {
+    let old = a.music
+    let next = b.music
+    if old.parts.len() != next.parts.len() || old.tracks.len() != next.tracks.len() || old.env.clock.end != next.env.clock.end ||
+            std.json.encode(ranges(old)) != std.json.encode(ranges(next)) {
+        fail conflict("Split changed the form, parts or tracks")
+    }
+    if old.env.clock.tail != next.env.clock.tail || mix_inputs(old) != mix_inputs(next) {
+        fail conflict("Split changed the resolved clock, instruments, processing, automation or mutes")
+    }
+    for part in old.parts {
+        let .Some(i) = next.parts.find_index({ x => x.part == part.part }) else { fail conflict("Split lost ${part.part}") }
+        if performance(part) != performance(next.parts[i]) { fail conflict("Split changed the performance of ${part.part}") }
+    }
+    for i in 0..old.tracks.len() {
+        let t = old.routing.tracks[i]
+        let j = track(next, t.id)?
+        if performance(old.tracks[i]) != performance(next.tracks[j]) {
+            fail conflict("Split changed the performance of ${t.id}")
+        }
+    }
+}
+
+priv fn publish_split(p: Project, dest: str, files: [roll.Source])
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    let parent = std.path.parent(dest) ?? "."
+    let root = if parent.is_empty() { "." } else { parent.clone() }
+    let leaf = std.path.file_name(dest) ?? ""
+    if leaf.ends_with(".muz") { fail conflict("Choose a project directory without the retired .muz suffix") }
+    if leaf.is_empty() || leaf == "." || leaf == ".." || exists(dest)? { fail conflict("Choose a new directory · destination must not exist") }
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let tmp = ".bmz-split-$pid-$seed"
+    let scratch = std.path.join(root, tmp)
+    try { std.sys.Fs.create_dir_mode(scratch, 448u32)? } catch { e => fail io_error(e) }
+    let installed = false
+    defer { if !installed { try { std.sys.Fs.remove_tree(scratch)? } catch { _ => {} } } }
+    let edits: Vec<journal.Edit> = []
+    for file in files { edits.push(journal.create(file.path, file.text)) }
+    try { let _ = journal.publish(scratch, "split:${p.revision}", 0, edits)? }
+    catch { e => fail conflict("${e.path}: ${e.reason}") }
+    let check = project(scratch)?
+    equivalent(p, check)?
+    let fd = journal.Os.lock(root)
+    if fd < 0 { fail conflict("Cannot lock $root · errno ${-fd}") }
+    defer journal.Os.close(fd)
+    let rc = journal.Os.rename(fd, tmp, leaf, 0)
+    if rc < 0 { fail conflict("Cannot publish $dest without replacing an existing entry · errno ${-rc}") }
+    installed = true
+}
+
+pub fn split_score(mut s: Desk, path: str, files: [roll.Source])
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if s.writing.is_some() || s.staged { fail conflict("Finish the pending change before splitting") }
+    let p = fresh(s)?
+    let dest = std.path.normalize(path)
+    publish_split(p, dest, files)?
+    let next = try {
+        let reopened = project(dest)?
+        equivalent(p, reopened)?
+        projected(move reopened, dest, false)?
+    } catch { e => fail conflict("Published $dest, but verification failed · original still open: ${e.message}") }
+    // A split publishes a different root. Never transfer the old player or
+    // authorize an audition before taking a lease for that destination.
+    stop(mut s)
+    review_open(mut next)
+    activate(mut s, move next, true, "Split and reopened · identical performance · original retained")?
+}

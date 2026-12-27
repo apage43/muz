@@ -1,0 +1,259 @@
+namespace sketch
+
+/// Bind only when a new draft is opened against a compiled source snapshot.
+/// Preview and staging never advance this precondition, even on success.
+pub fn bind(mut s: Sketch, source: str) { s.base = .Some(std.hash.blake3(source)) }
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+priv struct Patch { start: u64, end: u64, text: str }
+
+priv fn significant(source: str, d: roll.Decl) -> Vec<Span> {
+    let result = Vec.new<Span>()
+    for token in syntax.lex(source[d.start..d.end]) {
+        if token.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+        result.push(Span { start: d.start + token.start, end: d.start + token.end })
+    }
+    result
+}
+
+priv fn word(source: str, item: Span) -> view str { source[item.start..item.end] }
+
+priv fn identifier(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && (i == 0 || !std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn newline(source: str) -> str { if source.contains("\r\n") { "\r\n" } else { "\n" } }
+
+priv fn notation(bars: Vec<str>, nl: str) -> str {
+    let result = "| "
+    for i in 0..bars.len() {
+        if i > 0 { result.push(" |$nl    | ") }
+        result.push(bars[i])
+    }
+    result.push(" |")
+    result
+}
+
+// Retain original gaps (in particular comments, indentation and CRLFs)
+// between score atoms. When a repeat expands, all original comments still
+// have exactly one home. A no-op re-projection leaves the buffer unchanged.
+priv fn replace_music(source: str, old: [Span], replacement: str, mut patches: Vec<Patch>) {
+    let words = std.text.split_views(replacement, " ")
+    let first = old[0].start
+    let end = old[old.len() - 1].end
+    let out = ""
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() {
+        let start = old[i].start
+        if i != 0 {
+            let gap = source[old[i - 1].end..start]
+            if j < words.len() || gap.contains("/") { out.push(gap) }
+        }
+        while i + 1 < old.len() && old[i].end == old[i + 1].start { i += 1 }
+        if j < words.len() { out.push(words[j]); j += 1 }
+        i += 1
+    }
+    while j < words.len() { out.push(" "); out.push(words[j]); j += 1 }
+    if source[first..end] != out { patches.push(Patch { start: first, end, text: move out }) }
+}
+
+priv fn score_body(source: str, tokens: [Span], bars: Vec<str>, file: u64, mut patches: Vec<Patch>) fails { roll.Error } {
+    let depth: u64 = 0
+    let score = tokens.len()
+    let close = tokens.len()
+    let outer = tokens.len()
+    let expression = false
+    for i in 2..tokens.len() {
+        let t = word(source, tokens[i])
+        if t == "=" && depth == 0 && i + 2 < tokens.len() && word(source, tokens[i + 1]) == "score" {
+            expression = true
+        }
+        if t == "score" && i + 1 < tokens.len() && word(source, tokens[i + 1]) == "{" && (depth == 1 || (depth == 0 && expression)) {
+            if score != tokens.len() { fail roll.problem(file, tokens[i].start, "E0364", "More than one candidate score block") }
+            score = i + 1
+        }
+        if t == "drums" && depth == 1 && i + 1 < tokens.len() && word(source, tokens[i + 1]) == "{" {
+            fail roll.problem(file, tokens[i].start, "E0373", "A drum grid cannot be replaced with chromatic notation")
+        }
+        if t == "{" || t == "#{" {
+            if depth == 0 && t == "{" && !expression { outer = i }
+            depth += 1
+        } else if t == "}" {
+            depth -= 1
+            if score < i && close == tokens.len() && depth == (if expression { 0u64 } else { 1u64 }) { close = i }
+        }
+    }
+    let nl = newline(source)
+    if score == tokens.len() || close == tokens.len() {
+        if outer != tokens.len() && outer + 2 == tokens.len() && word(source, tokens[outer + 1]) == "}" {
+            let at = tokens[outer].end
+            patches.push(Patch { start: at, end: at, text: "${nl}  score { ${notation(bars, nl)} }$nl" })
+            return
+        }
+        fail roll.problem(file, tokens[0].start, "E0373", "Use a scoped override instead of rewriting a computed pattern")
+    }
+    if expression && close != tokens.len() - 1 {
+        fail roll.problem(file, tokens[score].start, "E0373", "Cannot invert a transformed score; choose an occurrence")
+    }
+    let old = tokens[score + 1..close]
+    if old.is_empty() {
+        let at = tokens[close].start
+        patches.push(Patch { start: at, end: at, text: " ${notation(bars, nl)} " })
+        return
+    }
+    let spans = Vec.new<Span>()
+    let start: u64 = 0
+    let simple = true
+    for i in 0..old.len() {
+        let t = word(source, old[i])
+        if t == "#{" { fail roll.problem(file, old[i].start, "E0373", "Use an occurrence override for generated material") }
+        if t == "*" { simple = false }
+        if t == "|" {
+            if i > start { spans.push(Span { start, end: i }) }
+            start = i + 1
+        }
+    }
+    if start < old.len() { spans.push(Span { start, end: old.len() }) }
+    if simple && spans.len() == bars.len() {
+        for i in 0..bars.len() {
+            replace_music(source, old[spans[i].start..spans[i].end], bars[i], mut patches)
+        }
+    } else {
+        replace_music(source, old, notation(bars, nl), mut patches)
+    }
+}
+
+priv fn number(source: str, span: Span, file: u64) -> u64 fails { roll.Error } {
+    std.num.parse_u64(word(source, span)) ?? fail roll.problem(file, span.start, "E0363", "Invalid override bar number")
+}
+
+// Return true for exactly this window. A wider or narrower overlapping
+// exception is a conflict, not permission to rewrite the intersection.
+priv fn matching(s: Sketch, source: str, tokens: [Span], file: u64, mut patches: Vec<Patch>) -> bool fails { roll.Error } {
+    let h = exception(source, tokens, file)?
+    if h.section != s.scope.occurrence || !overlaps(s.scope, h) { return false }
+    if h.past == 0 {
+        if !s.scope.whole { fail roll.problem(file, tokens[0].start, "E0364", "This occurrence already has a whole-section override") }
+    } else if h.first != s.scope.first || h.past != s.scope.first + s.scope.bars.len() - 1 {
+        fail roll.problem(file, tokens[0].start, "E0364", "An existing override overlaps this passage; edit its exact range")
+    }
+    if h.policy is .Some(policy) {
+        if s.boundary != "protect" && word(source, policy) != s.boundary {
+            patches.push(Patch { start: policy.start, end: policy.end, text: s.boundary.clone() })
+        }
+    } else if s.boundary == "clip" {
+        let at = tokens[h.insert].start
+        patches.push(Patch { start: at, end: at, text: if h.bracket { ", incoming = clip" } else { "[incoming = clip] " } })
+    }
+    true
+}
+
+priv fn append_override(s: Sketch, source: str, bars: Vec<str>) -> str {
+    let nl = newline(source)
+    let out = source.clone()
+    if !source.ends_with("\n") { out.push(nl) }
+    if !source.ends_with("$nl$nl") { out.push(nl) }
+    let last = s.scope.first + bars.len()
+    let policy = if s.boundary == "clip" { ", incoming = clip" } else { "" }
+    out.push("override ${s.scope.occurrence} / ${s.scope.part} [bars ${s.scope.first}..$last$policy] {$nl")
+    out.push("  score {$nl    ${notation(bars, nl)}$nl  }$nl}$nl")
+    out
+}
+
+priv fn project(s: Sketch, source: str, file: u64, bars: Vec<str>) -> str fails { roll.Error } {
+    let decls = syntax.declarations(source, file)?
+    let patches = Vec.new<Patch>()
+    let found = false
+    let part = false
+    let best = 0u64
+    let owners = 0u64
+    let section = std.text.split_views(s.scope.occurrence, "#")
+    if !identifier(s.scope.part) { fail roll.problem(file, 0, "E0362", "Choose a named part") }
+    if !s.scope.direct {
+        if section.len() != 2 || !identifier(section[0]) || (std.num.parse_u64(section[1]) ?? 0u64) == 0 {
+            fail roll.problem(file, 0, "E0361", "Choose one named section occurrence, such as verse#2")
+        }
+    }
+    for d in decls {
+        if d.kind == "form" {
+            let form = significant(source, d)
+            if s.scope.direct {
+                if form.len() != 4 || number(source, form[3], file)? != bars.len() {
+                    fail roll.problem(file, d.start, "E0364", "Limit direct writing to the entire unshared part; choose one occurrence instead")
+                }
+            } else {
+                let count: u64 = 0
+                let matched = false
+                let i: u64 = 1
+                while i + 2 < form.len() {
+                    if word(source, form[i]) == section[0] {
+                        count += 1
+                        if "${section[0]}#$count" == s.scope.occurrence {
+                            let total = number(source, form[i + 2], file)?
+                            if s.scope.first > total || bars.len() > total + 1 - s.scope.first {
+                                fail roll.problem(file, form[i].start, "E0363", "The selected bars are outside ${s.scope.occurrence}")
+                            }
+                            matched = true
+                            break
+                        }
+                    }
+                    i += 3
+                    if i < form.len() && word(source, form[i]) == "," { i += 1 }
+                }
+                if !matched && s.scope.occurrence != "pickup#1" {
+                    fail roll.problem(file, d.start, "E0361", "Unknown occurrence ${s.scope.occurrence}")
+                }
+            }
+        }
+        if d.name != s.scope.part { continue }
+        if d.kind == "part" {
+            part = true
+            if !s.scope.direct {
+                let priority = rank(source, significant(source, d), s.scope.occurrence, section[0])
+                if priority > best { best = priority; owners = 0 }
+                if priority != 0 && priority == best { owners += 1 }
+                continue
+            }
+        } else if d.kind == "override" {
+            if s.scope.direct { fail roll.problem(file, d.start, "E0364", "Direct notation would be shadowed by an existing override") }
+        } else { continue }
+        let tokens = significant(source, d)
+        if d.kind == "override" && !matching(s, source, tokens, file, mut patches)? { continue }
+        if found { fail roll.problem(file, d.start, "E0364", "The target has multiple candidate declarations") }
+        score_body(source, tokens, bars, file, mut patches)?
+        found = true
+    }
+    if owners > 1 { fail roll.problem(file, 0, "E0364", "More than one part declaration plays in ${s.scope.occurrence}") }
+    if !found {
+        if !part || s.scope.direct { fail roll.problem(file, 0, "E0362", "No declaration for part ${s.scope.part} in this source") }
+        return append_override(s, source, bars)
+    }
+    let result = ""
+    let cursor: u64 = 0
+    for patch in patches {
+        result.push(source[cursor..patch.start])
+        result.push(patch.text)
+        cursor = patch.end
+    }
+    result.push(source[cursor..])
+    result
+}
+
+/// Preview returns the complete candidate source, without publishing or mutating
+/// this draft. The same bytes are the input to compilation and review.
+pub fn rewrite(s: Sketch, source: str, file: u64) -> str fails { roll.Error } {
+    if s.base is .Some(expected) {
+        if std.hash.blake3(source) != expected { fail roll.problem(file, 0, "E0364", "The source changed; keep this draft and review its target again") }
+    }
+    let bars = render_bars(s, file)?
+    let result = project(s, source, file, bars)?
+    let _ = syntax.declarations(result, file)?
+    result
+}

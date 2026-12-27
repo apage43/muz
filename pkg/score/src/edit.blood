@@ -1,0 +1,37 @@
+namespace score
+
+priv fn find_track(s: Score, id: str) -> view wire.Track from { s } fails { roll.Error } {
+    for t in s.routing.tracks {
+        if t.id == id { return t }
+    }
+    fail roll.problem(s.entry, 0, "E0320", "unknown track '$id'")
+}
+
+/// Return channel IDs in source order, including the target. Equal-valued
+/// literals and other bindings don't share this definition site.
+pub fn impact(s: Score, id: str) -> Vec<str> fails { roll.Error } {
+    let target = find_track(s, id)?
+    if target.binding.is_empty() { return [id.clone()] }
+    let ids = Vec.new<str>()
+    for t in s.routing.tracks {
+        if !t.binding.is_empty() && t.definition == target.definition { ids.push(t.id.clone()) }
+    }
+    ids
+}
+
+/// Edit exactly the reviewed source range. The caller recompiles the snapshot
+/// and checks membership and every resulting level before publication.
+pub fn edit(s: Score, id: str, db: f64, linked: bool, reviewed: [str]) -> (u64, str) fails { roll.Error } {
+    let target = find_track(s, id)?
+    if linked {
+        if target.binding.is_empty() { fail issue(target.site, "E0347", "'$id' has no shared binding") }
+        let current = impact(s, id)?
+        if current[..] != reviewed {
+            fail issue(target.site, "E0347", "linked impact needs review: ${std.text.join(current, ", ")}")
+        }
+    }
+    let rows = controls(s)?
+    let i = knob(rows, id, "gain_db", 0)?
+    let result = splice(s, rows[i], db, linked)?
+    (result.file, move result.source)
+}

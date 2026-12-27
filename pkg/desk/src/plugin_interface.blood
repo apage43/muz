@@ -1,0 +1,73 @@
+namespace desk
+
+// Only mount the visible slice; a vendor table can contain thousands of
+// automation targets. Use the same page boundaries for keys and buttons.
+priv fn plugin_rows(height: f32) -> u64 {
+    std.num.max(1u64, (std.f32.max(0.0, height - 230.0) / 42.0).to_u64())
+}
+
+priv fn plugin_first(first: u64, count: u64, page: u64) -> u64 {
+    std.num.min(first / page, count.saturating_sub(1) / page) * page
+}
+
+priv fn plugin_count(s: Studio) -> u64 {
+    let .Some(info) = s.plugin.editor.descriptor else { return 0 }
+    if s.plugin.tab == .Ports { info.ports.len() } else { info.params.len() }
+}
+
+priv fn plugin_tabs(mut v: ui.View<Msg>, s: Studio, height: f32) {
+    let .Some(info) = s.plugin.editor.descriptor else { return }
+    let tab = s.plugin.tab
+    v.row("tabs", ui.Box { h: .Fixed(38.0), pad: ui.Insets.xy(10.0, 0.0), gap: 6.0, align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        plugin_button(mut v, "source", "Details  I", tab == .Source, .Tab(.Source))
+        plugin_button(mut v, "ports", "Ports  P · ${info.ports.len()}", tab == .Ports, .Tab(.Ports))
+        plugin_button(mut v, "params", "Parameters  A · ${info.params.len()}", tab == .Controls, .Tab(.Controls))
+        if tab != .Source {
+            let count = plugin_count(s)
+            let page = plugin_rows(height)
+            let first = plugin_first(s.plugin.first, count, page)
+            v.space()
+            if first > 0 { plugin_button(mut v, "prev", "‹  PgUp", false, .Page(first - page)) }
+            if count > 0 { caption(mut v, "position", "${first + 1}–${std.num.min(first + page, count)}  /  $count") }
+            if first + page < count { plugin_button(mut v, "next", "PgDn  ›", false, .Page(first + page)) }
+        }
+    }
+}
+
+priv fn plugin_interface(mut v: ui.View<Msg>, s: Studio, height: f32) {
+    let .Some(info) = s.plugin.editor.descriptor else { return }
+    let page = plugin_rows(height)
+    let count = plugin_count(s)
+    let first = plugin_first(s.plugin.first, count, page)
+    let ports = s.plugin.tab == .Ports
+    v.col("interface", ui.Box { h: .Fill, style: surface(mut v, PLANE) }) { mut v =>
+        if count == 0 { inspect_line(mut v, "empty", if ports { "No audio ports reported" } else { "No exposed parameters" }, 13.0, DIM, ui.FACE_MEDIUM) }
+        for i in first..std.num.min(first + page, count) {
+            let fill = if i % 2 == 0 { BASE } else { PLANE }
+            v.row_ix(i, ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 10.0, style: surface(mut v, fill) }) { mut v =>
+                if ports {
+                    let port = info.ports[i]
+                    let kind = if port.main { "MAIN" } else if port.input { "SIDECHAIN" } else { "AUX" }
+                    let flow = if port.input { "IN" } else { "OUT" }
+                    label(mut v, "kind", "$flow   /   $kind", 12.5, MINT, ui.FACE_SEMIBOLD)
+                    inspect_line(mut v, "name", port.name, 13.5, INK, ui.FACE_MEDIUM)
+                    label(mut v, "channels", "${port.channels} ch", 12.5, BLUE, ui.FACE_MONO)
+                } else {
+                    let p = info.params[i]
+                    let name = if p.module.is_empty() { p.name.clone() } else { "${p.module} / ${p.name}" }
+                    let access = if !p.writable { "Read only" } else if p.automatable { "Automatable" } else { "Manual" }
+                    let step = if p.is_stepped { " · stepped" } else { "" }
+                    let scope = if p.per_voice { " · per voice" } else { "" }
+                    v.col("name", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                        inspect_line(mut v, "id", "${p.id}   $name", 13.0, INK, ui.FACE_MEDIUM)
+                        inspect_line(mut v, "access", "$access$step$scope", 12.0, MINT, ui.FACE_MEDIUM)
+                    }
+                    v.col("domain", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                        inspect_line(mut v, "value", "At load  ${inspect_number(p.value)}    /    Default  ${inspect_number(p.r#default)}", 12.0, BLUE, ui.FACE_MONO)
+                        inspect_line(mut v, "bounds", "Range  ${inspect_number(p.min)} … ${inspect_number(p.max)}", 12.0, DIM, ui.FACE_MONO)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,234 @@
+namespace desk
+
+priv fn load_now(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    request_open(mut s, path)
+    match s.load.take() {
+        .Some(.Piece { ticket, path: file }) => adopt(mut s, ticket, session.open(file))
+        _ => {}
+    }
+}
+
+priv fn draw_pitch(mut s: Studio, step: u64, midi: u64) {
+    let start = s.pad.scope.start + step * roll.PPQ
+    let id = sketch.draw(mut s.pad, sketch.Note { start, end: start + roll.PPQ, midi }, true)
+    assert id != 0
+}
+
+test "saving an older review never clears newer notes; a late reopen cannot undo publication" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-score-save")?
+        defer d.close_quiet()
+        let path = d.join("song.mz")?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        request_new(mut s, path, 2, 4, 4, 137, "lead")
+        draw_pitch(mut s, 0, 60)
+        stage_pad(mut s)?
+        s.annotation = "Keep these two notes"
+        s.page = .Sketch
+        draw_pitch(mut s, 1, 64)
+        request_save(mut s)
+        assert s.live.unsaved && !std.sys.Fs.exists(path)? && s.pad.dirty && s.pad.notes.len() == 2
+        assert s.annotation == "Keep these two notes" && s.live.status.contains("stage")
+        stage_pad(mut s)?
+        request_save(mut s)
+        assert !s.live.unsaved && !s.pad.dirty && s.live.tracks[0].events.len() == 2
+        let first = std.sys.Fs.read_text(path)?
+        assert first.contains("c4:q") && first.contains("e4:q") && !first.contains("override")
+        let notes = 0u64
+        for file in std.sys.Fs.list(d.join(".bmz")?)? {
+            if file.name.starts_with("note-") {
+                let body = std.sys.Fs.read_text(d.join(".bmz/${file.name}")?)?
+                assert body.contains("Keep these two notes") && body.contains("main#1")
+                notes += 1
+            }
+        }
+        assert notes == 1
+        request_open(mut s, path)
+        let ticket = s.library.generation
+        let stale = session.open(path)
+        draw_pitch(mut s, 2, 67)
+        stage_pad(mut s)?
+        request_save(mut s)
+        adopt(mut s, ticket, move stale)
+        assert s.live.tracks[0].events.len() == 3 && s.live.tracks[0].events[2].key == 67
+        assert s.load.is_none() && s.library.pending.is_empty() && std.sys.Fs.read_text(path)?.contains("g4:q")
+        let split = d.join("parts")?
+        request_split(mut s, split)
+        assert s.live.project == split && s.live.tracks[0].events.len() == 3 && std.sys.Fs.exists("$split/spine.mz")?
+        assert std.sys.Fs.read_text(path)?.contains("g4:q")
+    }
+}
+
+test "saving the parked proposal keeps the active track's independent draft editable" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-two-parts")?
+        defer d.close_quiet()
+        let path = d.join("duet.mz")?
+        let song = catalog.new_piece(1, 4, 4, 120, "first")?
+        std.sys.write_text(path, "$song\npart second in main : Poly { score { | r:w | } }\ntrack second_track = second -> synth.studio() -> master\n")?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        draw_pitch(mut s, 0, 60)
+        stage_pad(mut s)?
+        session.act(mut s.live, .Select(1)); seek_selection(mut s)
+        let parts = d.join("parts")?
+        request_split(mut s, parts)
+        assert !std.sys.Fs.exists(parts)? && s.live.writing.is_some()
+        draw_pitch(mut s, 1, 67)
+        s.page = .Review
+        request_save(mut s)
+        assert std.sys.Fs.read_text(path)?.contains("c4:q") && !std.sys.Fs.read_text(path)?.contains("g4:q")
+        assert s.pad.dirty && s.pad.scope.part == "second" && s.pad.notes[0].midi == 67
+        stage_pad(mut s)?
+        request_save(mut s)
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("c4:q") && saved.contains("g4:q") && !s.pad.dirty
+    }
+}
+
+test "broken, source-only and reordered spines cannot consume or misplace a parked draft" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-version")?
+        defer d.close_quiet()
+        let root = d.path()
+        let form = "piece test\nmeter 4/4\ntempo 137bpm\nform a:1 b:1\n"
+        let part = "part melody : Poly { score { | r:w | * 2 } }\n"
+        let playable = "${part}track solo = melody -> synth.studio() -> master\n"
+        std.sys.write_text("$root/spine.mz", form)?
+        std.sys.write_text("$root/melody.mz", playable)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        load_now(mut s, root)
+        assert s.live.playable && s.pad.scope.occurrence == "a#1"
+        draw_pitch(mut s, 0, 62)
+        stage_pad(mut s)?
+        s.annotation = "in a only"
+        s.keys.captured.push(keys.Capture { id: 11, pitch: 71, start: 10, end: 240000 })
+        let broken = "part melody : Poly { score { | [d4 e4:q | }\n"
+        std.sys.write_text("$root/melody.mz", broken)?
+        load_now(mut s, root)
+        assert s.live.playable && s.live.evidence_path == "$root/melody.mz" && s.live.evidence_text == broken
+        assert s.pad.dirty && s.live.writing.is_some() && s.page == .Source
+        assert (try stage_pad(mut s)).is_err() && s.pad.notes[0].midi == 62
+        std.sys.write_text("$root/melody.mz", part)?
+        load_now(mut s, root)
+        assert s.live.playable && s.live.tracks[0].name == "melody" && s.keys.captured.is_empty()
+        std.sys.write_text("$root/melody.mz", "let motif = note(C4)\n")?
+        load_now(mut s, root)
+        assert !s.live.playable && !s.live.files.is_empty() && s.keys.captured.is_empty()
+        std.sys.write_text("$root/melody.mz", playable)?
+        std.sys.write_text("$root/spine.mz", form.replace("a:1 b:1", "b:1 a:1"))?
+        load_now(mut s, root)
+        assert s.live.playable && s.pad.scope.occurrence == "b#1" && !s.pad.dirty
+        assert s.live.writing.is_none() && s.keys.captured.is_empty() && s.annotation.is_empty()
+        std.sys.write_text("$root/spine.mz", form)?
+        load_now(mut s, root)
+        assert s.pad.scope.occurrence == "a#1" && s.pad.dirty && s.pad.notes[0].midi == 62
+        assert s.live.writing.is_some() && s.annotation == "in a only" && s.keys.captured[0].pitch == 71
+    }
+}
+
+test "a file link remains read-only and a parked blank reserves its path even across split" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-owners")?
+        defer d.close_quiet()
+        let root = d.path()
+        let blank = "$root/draft.mz"
+        let saved = "$root/original.mz"
+        let link = "$root/other/link.mz"
+        let src = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(saved, src)?
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.Fs.symlink(saved, link)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        request_new(mut s, blank, 1, 4, 4, 120, "draft")
+        draw_pitch(mut s, 0, 61)
+        load_now(mut s, saved)
+        request_split(mut s, blank)
+        assert !std.sys.Fs.exists(blank)? && s.shelf.error.contains("owns")
+        request_split(mut s, "$root/retired.muz")
+        assert !std.sys.Fs.exists("$root/retired.muz")? && s.live.project == saved
+        load_now(mut s, link)
+        assert s.live.project == link && s.live.playable
+        draw_pitch(mut s, 0, 67)
+        sketch_stage(mut s)
+        assert s.live.writing.is_none() && s.live.status.contains("read-only") && s.pad.dirty
+        assert std.sys.Fs.read_text(saved)? == src
+        std.sys.write_text(blank, "// someone else's file\n")?
+        load_now(mut s, blank)
+        assert s.live.unsaved && s.pad.notes[0].midi == 61
+        stage_pad(mut s)?
+        request_save(mut s)
+        assert s.pad.dirty && s.live.unsaved && std.sys.Fs.read_text(blank)? == "// someone else's file\n"
+    }
+}
+
+test "an overlong sibling rejected before install leaves the existing graph and history current" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-activate")?
+        defer d.close_quiet()
+        let root = d.path()
+        let first = "$root/one.mz"
+        let second = "$root/two.mz"
+        std.sys.write_text(first, catalog.new_piece(8, 4, 4, 120, "lead")?)?
+        std.sys.write_text(second, catalog.new_piece(8, 4, 4, 5, "lead")?)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        let index = catalog.Index {}
+        for path in [first.clone(), second.clone()] {
+            index.nodes.push(catalog.Node { path: path.clone(), label: path.clone(), search: path.clone(), project: root.clone(), kind: "playable" })
+        }
+        s.library = catalog.browse(move index)
+        load_now(mut s, first)
+        draw_pitch(mut s, 0, 72)
+        s.live.requested = true
+        load_now(mut s, second)
+        assert s.live.project == first && s.library.active == first && s.library.previous.is_empty()
+        assert s.live.requested && s.live.status.contains("still on") && s.pad.notes[0].midi == 72
+        assert s.library.failures.contains(second)
+    }
+}
+
+test "recreating the same score and repeating a reviewed edit after revert use new journal operations" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-operation")?
+        defer d.close_quiet()
+        let path = d.join("repeat.mz")?
+        for round in 0..2 {
+            if round != 0 { std.sys.Fs.remove(path)? }
+            let s = studio(session.open(""), false)
+            defer relay.close(mut s.client)
+            request_new(mut s, path, 1, 4, 4, 120, "lead")
+            request_save(mut s)
+            assert !s.live.unsaved && std.sys.Fs.exists(path)?
+            draw_pitch(mut s, 0, 72)
+            stage_pad(mut s)?
+            s.annotation = "same musical change"
+            request_save(mut s)
+            assert !s.pad.dirty && std.sys.Fs.read_text(path)?.contains("c5:q")
+        }
+    }
+}
+
+test "a split must compare automation and mute windows even when all performed notes match" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let d = std.r#test.TempDir.with_prefix("bmz-split-mix")?
+        defer d.close_quiet()
+        let path = d.join("mix.mz")?
+        let dest = d.join("split")?
+        let src = catalog.new_piece(2, 4, 4, 120, "lead")?
+        let body = "${src}automate lead_track.pan: -1 -> 0.5\nmute lead_track during window(2beats, 3beats, ramp = 0beats, silent = true)\n"
+        std.sys.write_text(path, body)?
+        let live = session.open(path)
+        assert live.playable
+        for change in [body.replace("0.5", "0.75"), body.replace("3beats", "4beats")] {
+            let files = catalog.split(change)?
+            let rejected = try { session.split_score(mut live, dest, files)?; false } catch { e => e.message.contains("automation") }
+            assert rejected && !std.sys.Fs.exists(dest)? && live.project == path
+        }
+        session.split_score(mut live, dest, catalog.split(body)?)?
+        assert live.project == dest && std.sys.Fs.read_text(path)? == body
+    }
+}

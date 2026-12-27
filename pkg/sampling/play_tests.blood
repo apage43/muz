@@ -1,0 +1,762 @@
+namespace sampling
+
+priv fn player_note(pitch: f64, id: u64) -> perform.Tone {
+    let site = roll.Site {}
+    perform.Tone { id, voice: id, group: id, index: 0, at: 0, dur: roll.PPQ, onset: 0.0, release: 1.0,
+        pitch, velocity: 1.0, written: site, pitch_site: site, call: site, placement: site }
+}
+
+priv fn player_zone(path: str) -> muse.Value {
+    let v = muse.record()
+    muse.put(mut v, "path", muse.string(path))
+    v
+}
+
+priv fn player_zones(move zones: Vec<muse.Value>) -> muse.Value {
+    let d = muse.Value { kind: "device", text: "sampler.zones" }
+    muse.put(mut d, "zones", muse.list(move zones))
+    d
+}
+
+priv fn player_program(id: str, path: str) -> muse.Value {
+    let d = muse.Value { kind: "device", text: id.clone() }
+    muse.put(mut d, "path", muse.string(path))
+    d
+}
+
+priv fn player_wave(path: str, rate: u64, pcm: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); b.push_u32_le(36 + 4 * pcm.len().to_u32()); b.push_str("WAVEfmt ")
+    b.push_u32_le(16); b.push_u16_le(3); b.push_u16_le(1); b.push_u32_le(rate.to_u32())
+    b.push_u32_le(rate.to_u32() * 4); b.push_u16_le(4); b.push_u16_le(32)
+    b.push_str("data"); b.push_u32_le(pcm.len().to_u32() * 4)
+    for x in pcm { b.push_u32_le(x.to_bits()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn player_sine(rate: u64, frames: u64, hz: f64) -> Vec<f32> {
+    let x = Vec.with_capacity<f32>(frames)
+    for i in 0..frames { x.push((0.5 * (std.f64.TAU * hz * i.to_f64() / rate.to_f64()).sin()).to_f32()) }
+    x
+}
+
+priv fn player_level(b: Bank, pitch: f64, hz: f64) -> f64 needs { dsp.Math } {
+    let p = start(b, 48000)
+    attack(mut p, b, player_note(pitch, 1))
+    let x = 0.0
+    let y = 0.0
+    for i in 0..16384 {
+        let (left, _) = tick(mut p, b, [])
+        if i >= 2048 {
+            let phase = std.f64.TAU * hz * i.to_f64() / 48000.0
+            x += left.to_f64() * phase.cos()
+            y += left.to_f64() * phase.sin()
+        }
+    }
+    (x * x + y * y).sqrt() / 7168.0
+}
+
+test "octave-up SFZ and zones reject the 15 kHz fold to 18 kHz by over 60 dB" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-fold")?
+        defer dir.close_quiet()
+        let path = dir.join("tone.wav")?
+        std.sys.write_text(dir.join("tone.sfz")?, "<region> sample=tone.wav pitch_keycenter=60")?
+        for mode in 0..4 {
+            let z = player_zone("tone.wav")
+            if mode == 2 { muse.put(mut z, "reverse", muse.boolean(true)) }
+            let dev = if mode == 0 || mode == 3 { player_program("sampler.sfz", "tone.sfz") } else { player_zones([move z]) }
+            let rate = if mode == 3 { 96000u64 } else { 48000u64 }
+            let pitch = if mode == 3 { 60.0 } else { 72.0 }
+            player_wave(path, rate, player_sine(rate, 34000, rate.to_f64() * 5.0 / 48.0))?
+            let lo = load(dir.path(), dev, roll.Site {})?
+            let pass = player_level(lo, pitch, 10000.0)
+            player_wave(path, rate, player_sine(rate, 34000, rate.to_f64() * 15.0 / 48.0))?
+            let hi = load(dir.path(), dev, roll.Site {})?
+            let alias = player_level(hi, pitch, 18000.0)
+            assert hi.digest != lo.digest
+            assert pass > 0.1 && alias / pass < 0.001
+        }
+    }
+}
+
+test "unity, fractional roots, cubic downward interpolation, velocity bounds and note expression" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-unity")?
+        defer dir.close_quiet()
+        let x: [f32; 8] = [0.0, 0.25, 0.5, -0.25, -0.5, 0.0, 0.0, 0.0]
+        player_wave(dir.join("x.wav")?, 48000, x)?
+        let z = player_zone("x.wav")
+        muse.put(mut z, "root_midi", muse.num(60.25))
+        muse.put(mut z, "keys", muse.list([muse.string("C3"), muse.string("C4")]))
+        muse.put(mut z, "lovel", muse.num(96.0))
+        let b = load(dir.path(), player_zones([move z]), roll.Site {})?
+        let p = start(b, 48000)
+        let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+        let t = player_note(60.25, 1)
+        t.velocity = 95.0 / 127.0
+        attack(mut p, b, t)
+        for _ in 0..4 { let (l, _) = tick(mut p, b, params); assert l == 0.0 }
+        assert p.unanswered == 1
+        t.velocity = 1.0
+        attack(mut p, b, t)
+        for expected in x { let (l, r) = tick(mut p, b, params); assert l == expected && r == expected }
+        t.pitch = 48.25
+        attack(mut p, b, t)
+        for _ in 0..3 { let _ = tick(mut p, b, params) }
+        let (a, _) = tick(mut p, b, params)
+        assert a == 0.4375
+        control(mut p, b, perform.Control { kind: "expression", lane: "volume", at: 0.0, value: 0.25, tone: 1, site: roll.Site {} })
+        control(mut p, b, perform.Control { kind: "expression", lane: "pan", at: 0.0, value: -1.0, tone: 1, site: roll.Site {} })
+        let (left, right) = tick(mut p, b, params)
+        assert (left.to_f64() - 0.125 * 2.0f64.sqrt()).abs() < 1.0e-7 && right == 0.0
+        release(mut p, b, t)
+        let (stop, _) = tick(mut p, b, params)
+        assert stop == 0.0
+    }
+}
+
+test "zone readers wrap offsets, respect gate and speed, and never substitute missing or empty slices" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-loop")?
+        defer dir.close_quiet()
+        let site = roll.Site { start: 41 }
+        let z = player_zone("click.wav")
+        let missing = try load(dir.path(), muse.list([z.clone()]), site)
+        let .Err(err) = missing else { assert false; return }
+        assert err.site.start == 41 && err.message.contains("click.wav")
+        player_wave(dir.join("click.wav")?, 8000, [0.0, 0.125, 0.25, 0.5, 0.75, 1.0])?
+        muse.put(mut z, "offset_s", muse.num(1.0 / 8000.0))
+        muse.put(mut z, "loop", muse.list([muse.num(2.0 / 8000.0), muse.num(4.0 / 8000.0)]))
+        let b = load(dir.path(), muse.list([z.clone()]), site)?
+        let r = Reader {}
+        for sample in [0.125f64, 0.25, 0.5, 0.25, 0.5] {
+            assert read_zone(mut r, b, 8000.0, 60.0, 1.0, 1.0, true, 1) == sample
+        }
+        let saved = r
+        assert read_zone(mut r, b, 8000.0, 60.0, 1.0, 0.0, false, 2) == 0.75
+        assert same_reader(saved, r)
+        assert read_zone(mut r, b, 8000.0, 60.0, 1.0, 1.0, false, 0) == 0.75
+        assert !same_reader(saved, r)
+        muse.put(mut z, "end", muse.num(1.0 / 8000.0))
+        assert (try load(dir.path(), muse.list([move z]), site)).is_err()
+        player_wave(dir.join("silent.wav")?, 8000, [0.0, 0.0, 0.0, 0.0])?
+        let silent = load(dir.path(), muse.string("silent.wav"), site)?
+        let p = start(silent, 8000)
+        attack(mut p, silent, player_note(36.0, 1))
+        for _ in 0..8 { let (l, y) = tick(mut p, silent, []); assert l == 0.0 && y == 0.0 }
+        assert p.unanswered == 0
+    }
+}
+
+test "SFZ articulation, scope round robin, layered attacks, release_key and pedal-up release" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-art")?
+        defer dir.close_quiet()
+        player_wave(dir.join("a.wav")?, 48000, Vec.filled<f32>(100, 0.25))?
+        player_wave(dir.join("b.wav")?, 48000, Vec.filled<f32>(100, -0.5))?
+        std.sys.write_text(dir.join("art.sfz")?, r#"<control> set_cc7=127
+<global> key=60 ampeg_release=0
+<group> sw_last=24 locc1=96 seq_length=2
+<region> sample=a.wav seq_position=1
+<region> sample=a.wav seq_position=1
+<region> sample=b.wav seq_position=2
+<group> sw_last=24
+<region> sample=b.wav trigger=release_key end=0
+<region> sample=a.wav trigger=release end=0
+"#)?
+        let dev = player_program("sampler.sfz", "art.sfz")
+        let art = muse.record()
+        muse.put(mut art, "key", muse.num(24.0))
+        muse.put(mut art, "cc", muse.list([muse.list([muse.num(1.0), muse.num(100.0)])]))
+        let mapping = muse.record()
+        muse.put(mut mapping, "short", move art)
+        muse.put(mut dev, "articulations", move mapping)
+        let b = load(dir.path(), dev, roll.Site {})?
+        let p = start(b, 48000)
+        let t = player_note(60.0, 1)
+        attack(mut p, b, t)
+        let (none, _) = tick(mut p, b, [])
+        assert none == 0.0
+        t.articulation = "short"
+        attack(mut p, b, t)
+        let (first, _) = tick(mut p, b, [])
+        assert first == 0.5
+        control(mut p, b, perform.Control { kind: "cc", number: 64, at: 0.0, value: 1.0, site: roll.Site {} })
+        release(mut p, b, t)
+        let (key_up, _) = tick(mut p, b, [])
+        let (held, _) = tick(mut p, b, [])
+        assert key_up == 0.0 && held == 0.5
+        control(mut p, b, perform.Control { kind: "cc", number: 64, at: 0.0, value: 0.0, site: roll.Site {} })
+        let (pedal_up, _) = tick(mut p, b, [])
+        assert pedal_up == 0.25
+        attack(mut p, b, t)
+        let (second, _) = tick(mut p, b, [])
+        assert second == -0.5
+    }
+}
+
+test "cloned SFZ checkpoint restores an evolving filtered loop and an in-flight pressure ramp bit for bit" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-mod")?
+        defer dir.close_quiet()
+        player_wave(dir.join("tone.wav")?, 48000, player_sine(48000, 480, 1000.0))?
+        std.sys.write_text(dir.join("mod.sfz")?, r#"<control> set_cc7=127
+<region> sample=tone.wav key=60 loop_mode=loop_continuous cutoff=450 fil_type=lpf_2p cutoff_oncc74=4800 volume_oncc129=-12 pitchlfo_freq=9 pitchlfo_depth=85 ampeg_attack=0.005 ampeg_release=0.01"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "mod.sfz"), roll.Site {})?
+        let p = start(b, 48000)
+        let t = player_note(60.0, 1)
+        attack(mut p, b, t)
+        control(mut p, b, perform.Control { kind: "expression", lane: "pressure", tone: 1, at: 0.0, value: 0.0, site: roll.Site {} })
+        control(mut p, b, perform.Control { kind: "expression", lane: "pressure", tone: 1, at: 0.0, value: 1.0, duration: 0.05, site: roll.Site {} })
+        for _ in 0..713 { let _ = tick(mut p, b, []) }
+        let saved = p.clone()
+        let bright = perform.Control { kind: "expression", lane: "brightness", tone: 1, at: 0.0, value: 1.0, site: roll.Site {} }
+        control(mut p, b, bright)
+        let expected = Vec.new<f32>()
+        let power = 0.0
+        for i in 0..1217 {
+            if i == 700 { release(mut p, b, t) }
+            let (x, _) = tick(mut p, b, [])
+            expected.push(x)
+            power += x.to_f64() * x.to_f64()
+        }
+        let dark = saved.clone()
+        let dark_power = 0.0
+        for _ in 0..700 { let (x, _) = tick(mut dark, b, []); dark_power += x.to_f64() * x.to_f64() }
+        assert power > 1.0 && power > dark_power * 4.0 && expected[1216] == 0.0
+        let restored = move saved
+        control(mut restored, b, bright)
+        for i in 0..expected.len() {
+            if i == 700 { release(mut restored, b, t) }
+            let (x, _) = tick(mut restored, b, [])
+            assert x.to_bits() == expected[i].to_bits()
+        }
+    }
+}
+
+test "grid and onset slicing play the two transients in score order from one decoded asset" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-slice")?
+        defer dir.close_quiet()
+        let path = dir.join("beats.wav")?
+        let x = Vec.filled<f32>(9600, 0.0)
+        for i in 0..1200 { x[i] = 0.5; x[4800 + i] = -0.25 }
+        player_wave(path, 48000, x)?
+        let entry = dir.join("slices.mz")?
+        std.sys.write_text(entry, "use \"std/slicer.mz\" as slicer\n")?
+        let snap = book.load(entry)?
+        let initial = muse.Env {}
+        let env = muse.initialize(std.mem.take(mut snap.files), move initial.clock)?
+        let audio = samples.read(path, true)?
+        audio.path = "beats.wav"
+        env.audio.push(move audio)
+        for expr in [r#"slicer.slice_grid("beats.wav", 2)"#, r#"slicer.slice_by_onsets("beats.wav")"#] {
+            let d = muse.probe(mut env, snap.entry, expr)?
+            let b = load(dir.path(), d, roll.Site {})?
+            assert b.program.clips.len() == 1
+            let p = start(b, 48000)
+            for j in 0..2 {
+                attack(mut p, b, player_note(36.0 + j.to_f64(), j + 1))
+                for _ in 0..600 { let _ = tick(mut p, b, []) }
+                let (l, _) = tick(mut p, b, [])
+                assert l == (if j == 0 { 0.5 } else { -0.25 })
+            }
+        }
+    }
+}
+
+test "round robin directory, choke groups, kit paths and voice stealing have audible outcomes" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-rr")?
+        defer dir.close_quiet()
+        player_wave(dir.join("a_C4.wav")?, 48000, Vec.filled<f32>(4000, 0.25))?
+        player_wave(dir.join("b_C4.wav")?, 48000, Vec.filled<f32>(4000, -0.5))?
+        let a = player_zone("a_C4.wav")
+        let b = player_zone("b_C4.wav")
+        let dev = player_zones([a.clone(), b.clone()])
+        muse.put(mut dev, "max_voices", muse.num(1.0))
+        let d = player_program("sampler.dir", dir.path())
+        for instrument in [move dev, move d] {
+            let bank = load(dir.path(), instrument, roll.Site {})?
+            let p = start(bank, 48000)
+            for i in 0..3 {
+                attack(mut p, bank, player_note(60.0, i + 1))
+                for _ in 0..100 { let _ = tick(mut p, bank, []) }
+                let (left, _) = tick(mut p, bank, [])
+                assert left == (if i == 1 { -0.5 } else { 0.25 })
+                if instrument.text == "sampler.dir" { silence(mut p) }
+            }
+        }
+        muse.put(mut a, "key", muse.num(60.0))
+        muse.put(mut b, "key", muse.num(61.0))
+        muse.put(mut a, "choke_group", muse.num(2.0))
+        muse.put(mut b, "choke_group", muse.num(2.0))
+        let kit = load(dir.path(), player_zones([move a, move b]), roll.Site {})?
+        let p = start(kit, 48000)
+        attack(mut p, kit, player_note(60.0, 1))
+        for _ in 0..100 { let _ = tick(mut p, kit, []) }
+        attack(mut p, kit, player_note(61.0, 2))
+        for _ in 0..300 { let _ = tick(mut p, kit, []) }
+        let (choked, _) = tick(mut p, kit, [])
+        assert choked == -0.5
+        let shot = player_zone("a_C4.wav")
+        muse.put(mut shot, "one_shot", muse.boolean(true))
+        let pad = load(dir.path(), shot, roll.Site {})?
+        let one = start(pad, 48000)
+        let note = player_note(36.0, 1)
+        attack(mut one, pad, note)
+        release(mut one, pad, note)
+        for _ in 0..100 { let _ = tick(mut one, pad, []) }
+        let (playing, _) = tick(mut one, pad, [])
+        assert playing == 0.25
+        silence(mut one)
+        let (stopped, _) = tick(mut one, pad, [])
+        assert stopped == 0.0
+    }
+}
+
+test "pitch-preserving beat and spectral warps double duration without dropping an octave" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-warp")?
+        defer dir.close_quiet()
+        player_wave(dir.join("tone.wav")?, 48000, player_sine(48000, 9600, 1000.0))?
+        for mode in ["beats", "spectral"] {
+            let z = player_zone("tone.wav")
+            muse.put(mut z, "warp", muse.string(mode))
+            muse.put(mut z, "stretch", muse.num(2.0))
+            let bank = load(dir.path(), player_zones([move z]), roll.Site {})?
+            assert player_level(bank, 60.0, 1000.0) > 0.3
+            assert player_level(bank, 60.0, 500.0) < 0.02
+        }
+    }
+}
+
+test "SFZ group limits fade older notes, a CC-only trigger waits for a changed controller" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-limit")?
+        defer dir.close_quiet()
+        player_wave(dir.join("tap.wav")?, 48000, Vec.filled<f32>(1200, 0.125))?
+        std.sys.write_text(dir.join("group.sfz")?, r#"<control> set_cc7=127
+<global> sample=tap.wav
+<region> key=60 group=2
+<region> key=61 group=2 polyphony=1
+<region> on_locc16=64 on_hicc16=127 delay=0.001
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "group.sfz"), roll.Site {})?
+        let p = start(b, 48000)
+        attack(mut p, b, player_note(60.0, 1))
+        attack(mut p, b, player_note(60.0, 2))
+        let (both, _) = tick(mut p, b, [])
+        assert both == 0.25
+        attack(mut p, b, player_note(61.0, 3))
+        for _ in 0..300 { let _ = tick(mut p, b, []) }
+        let (solo, _) = tick(mut p, b, [])
+        assert solo == 0.125
+        let on = perform.Control { kind: "cc", at: 0.0, number: 16, value: 1.0, site: roll.Site {} }
+        control(mut p, b, on)
+        control(mut p, b, on)
+        for _ in 0..48 { let (before, _) = tick(mut p, b, []); assert before == solo }
+        let (after, _) = tick(mut p, b, [])
+        assert after == 0.25
+    }
+}
+
+test "asset-backed clean strat runs the studio envelope and filter, and refuses a second oscillator" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-strat")?
+        defer dir.close_quiet()
+        player_wave(dir.join("strat.wav")?, 48000, player_sine(48000, 2048, 3000.0))?
+        std.sys.write_text(dir.join("strat.sfz")?, "<region> sample=strat.wav key=60 ampeg_release=1")?
+        let d = player_program("sampler.clean_strat", "strat.sfz")
+        let b = load(dir.path(), d, roll.Site {})?
+        let t = player_note(60.0, 1)
+        let energy = 0.0
+        for cutoff in [10000.0f64, 100.0] {
+            let p = start(b, 48000)
+            let params = device.bind(d.text, [], 120.0, roll.Site {})?.values
+            params[1] = cutoff
+            params[7] = 0.001
+            attack(mut p, b, t)
+            let power = 0.0
+            for _ in 0..512 {
+                let (l, _) = tick(mut p, b, params)
+                power += l.to_f64() * l.to_f64()
+            }
+            if cutoff > 200.0 { energy = power } else { assert energy > 0.1 && power < energy * 0.001 }
+            release(mut p, b, t)
+            for _ in 0..50 { let _ = tick(mut p, b, params) }
+            let (end, _) = tick(mut p, b, params)
+            assert end == 0.0
+        }
+        muse.put(mut d, "waveform", muse.string("sine"))
+        assert (try load(dir.path(), d, roll.Site {})).is_err()
+    }
+}
+
+test "stereo WavPack playback follows bends, ignores a stale slur release and aligns timeline starts" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-stereo")?
+        defer dir.close_quiet()
+        let path = dir.join("stereo.wv")?
+        let w = waves.begin(path, 48000, 32, true)?
+        defer waves.cancel(mut w)
+        let pcm = Vec.new<f32>()
+        for i in 0..128 { pcm.push((i + 1).to_f32() / 128.0); pcm.push(-(i + 1).to_f32() / 256.0) }
+        waves.append(mut w, pcm)?
+        let _ = waves.finish(mut w)?
+        let row = player_zone("stereo.wv")
+        let b = load(dir.path(), player_zones([row.clone()]), roll.Site {})?
+        let p = start(b, 48000)
+        let first = player_note(60.0, 1)
+        let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+        attack(mut p, b, first)
+        for _ in 0..8 { let _ = tick(mut p, b, params) }
+        control(mut p, b, perform.Control { kind: "bend", at: 0.0, tone: 1, value: -12.0, site: roll.Site {} })
+        for _ in 0..8 { let _ = tick(mut p, b, params) }
+        let next = player_note(60.0, 2)
+        next.voice = first.voice
+        next.legato = true
+        next.tie_from = first.id
+        attack(mut p, b, next)
+        release(mut p, b, first)
+        control(mut p, b, perform.Control { kind: "bend", at: 0.0, tone: 1, value: 0.0, site: roll.Site {} })
+        for i in 12..30 {
+            let (l, r) = tick(mut p, b, params)
+            assert l == pcm[i * 2] && r == pcm[i * 2 + 1]
+        }
+        muse.put(mut row, "song_seconds", muse.qty(3.0 / 48000.0, "s"))
+        let timeline = load(dir.path(), player_zones([move row]), roll.Site {})?
+        let transport = start(timeline, 48000)
+        attack(mut transport, timeline, first)
+        for _ in 0..3 { let (l, r) = tick(mut transport, timeline, params); assert l == 0.0 && r == 0.0 }
+        let (l, r) = tick(mut transport, timeline, params)
+        assert l == pcm[0] && r == pcm[1]
+    }
+}
+
+test "a mono sampler restores held expression across canonical slots, retriggering only for Mono" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-mono")?
+        defer dir.close_quiet()
+        player_wave(dir.join("line.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
+        std.sys.write_text(dir.join("line.sfz")?, "<control> set_cc7=127 <region> sample=line.wav key=60 ampeg_release=0")?
+        let zones = player_zones([player_zone("line.wav")])
+        let sfz_dev = player_program("sampler.sfz", "line.sfz")
+        for dev in [move zones, move sfz_dev] {
+            let b = load(dir.path(), dev, roll.Site {})?
+            let p = start(b, 8000)
+            let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+            let a = player_note(60.0, 7)
+            let z = player_note(60.0, 15)
+            attack_mono(mut p, b, a, 0, 0.0, false)
+            let (first, _) = tick(mut p, b, params)
+            assert first == 0.125
+            attack_mono(mut p, b, z, a.id, 0.03, false)
+            release(mut p, b, a)
+            let lanes: [f64; 8] = [0.5, 0.0, 0.5, -12.0, 0.5, std.f64.NAN, std.f64.NAN, std.f64.NAN]
+            restore(mut p, b, z.id, lanes)
+            let (held, _) = tick(mut p, b, params)
+            let (tuned, _) = tick(mut p, b, params)
+            assert held == 0.03125 && tuned == 0.0390625
+            attack_mono(mut p, b, a, z.id, 0.03, true)
+            release(mut p, b, z)
+            let (again, _) = tick(mut p, b, params)
+            assert again == first
+            release(mut p, b, a)
+            let (end, _) = tick(mut p, b, params)
+            assert end == 0.0
+        }
+    }
+}
+
+test "unmapped mono attacks leave the sounding zone and its release intact" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-mono-miss")?
+        defer dir.close_quiet()
+        player_wave(dir.join("held.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
+        let z = player_zone("held.wav")
+        muse.put(mut z, "key", muse.num(60.0))
+        muse.put(mut z, "lovel", muse.num(64.0))
+        let b = load(dir.path(), player_zones([move z]), roll.Site {})?
+        let p = start(b, 8000)
+        let params: [f64; 5] = [0.0, 0.0, 0.0005, 1.0, 0.0]
+        let first = player_note(60.0, 1)
+        let quiet = player_note(60.0, 2)
+        quiet.velocity = 0.25
+        let high = player_note(72.0, 3)
+        attack_mono(mut p, b, first, 0, 0.0, false)
+        let (start_l, _) = tick(mut p, b, params)
+        attack_mono(mut p, b, quiet, first.id, 0.03, true)
+        let (held_l, _) = tick(mut p, b, params)
+        assert start_l == 0.125 && held_l == 0.25
+        release(mut p, b, quiet)
+        release(mut p, b, first)
+        attack_mono(mut p, b, high, 0, 0.0, false)
+        let (tail_l, _) = tick(mut p, b, params)
+        assert p.unanswered == 2 && tail_l == 0.375 * 0.75
+        release(mut p, b, high)
+        attack_mono(mut p, b, first, 0, 0.0, false)
+        let (again, _) = tick(mut p, b, params)
+        assert again == start_l
+    }
+}
+
+test "a routed sample pad ignores source key bounds and transposition, and chokes over eight milliseconds" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-pad")?
+        defer dir.close_quiet()
+        let pcm = Vec.filled<f32>(100, 0.5)
+        pcm[0] = -0.5
+        player_wave(dir.join("hit.wav")?, 8000, pcm)?
+        let z = player_zone("hit.wav")
+        muse.put(mut z, "key", muse.num(60.0))
+        muse.put(mut z, "root", muse.num(72.0))
+        let b = load(dir.path(), player_zones([move z]), roll.Site {})?
+        let p = start(b, 8000)
+        p.pad = true
+        let note = player_note(36.0, 1)
+        note.velocity = 0.5
+        attack(mut p, b, note)
+        let (start_l, _) = tick(mut p, b, [])
+        let (body, _) = tick(mut p, b, [])
+        assert start_l == -0.25 && body == 0.25
+        choke(mut p)
+        for _ in 0..32 { let _ = tick(mut p, b, []) }
+        let (middle, _) = tick(mut p, b, [])
+        assert middle == 0.125
+        for _ in 0..31 { let _ = tick(mut p, b, []) }
+        let (end, _) = tick(mut p, b, [])
+        assert end == 0.0
+    }
+}
+
+test "SFZ CC receipts rotate on duplicates but only changes trigger and note velocity remains distinct from CC131" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-receipts")?
+        defer dir.close_quiet()
+        player_wave(dir.join("a.wav")?, 8000, [0.5])?
+        player_wave(dir.join("b.wav")?, 8000, [-0.5])?
+        std.sys.write_text(dir.join("cc.sfz")?, r#"<control> set_cc7=127
+<group> on_locc2=20 seq_length=2
+<region> sample=a.wav seq_position=1
+<region> sample=b.wav seq_position=2
+<group> key=60 lovel=64 hivel=64
+<region> sample=a.wav amplitude_oncc131=100
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "cc.sfz"), roll.Site {})?
+        let p = start(b, 8000)
+        for value in [0.4f64, 0.4, 0.5, 0.6] {
+            control(mut p, b, perform.Control { kind: "cc", at: 0.0, number: 2, value, site: roll.Site {} })
+            let (x, _) = tick(mut p, b, [])
+            if p.frame == 2 { assert x == 0.0 }
+            else if p.frame == 4 { assert x == -0.5 }
+            else { assert x == 0.5 }
+        }
+        let t = player_note(60.0, 1)
+        t.velocity = 0.5
+        attack(mut p, b, t)
+        let (note, _) = tick(mut p, b, [])
+        let vel = 64.0f64 / 127.0
+        assert (note.to_f64() - 0.25 * vel * vel).abs() < 1.0e-7
+    }
+}
+
+test "SFZ pressure changes playback step on the event frame; glides retain trigger-key and velocity modulation" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-pressure")?
+        defer dir.close_quiet()
+        player_wave(dir.join("line.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
+        std.sys.write_text(dir.join("line.sfz")?, r#"<control> set_cc7=127
+<region> sample=line.wav pitch_keytrack=0 pitch_oncc129=-1200 amp_keytrack=-6 amp_keycenter=60 amplitude_oncc131=100
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "line.sfz"), roll.Site {})?
+        let p = start(b, 8000)
+        let t = player_note(60.0, 1)
+        attack(mut p, b, t)
+        control(mut p, b, perform.Control { kind: "expression", lane: "pressure", tone: t.id, value: 1.0, at: 0.0, site: roll.Site {} })
+        for _ in 0..2 { let _ = tick(mut p, b, []) }
+        let next = player_note(72.0, 2)
+        next.voice = t.voice
+        next.tie_from = t.id
+        next.legato = true
+        next.velocity = 0.25
+        attack(mut p, b, next)
+        let (x, _) = tick(mut p, b, [])
+        let (y, _) = tick(mut p, b, [])
+        assert x == 0.25 && y == 0.375
+    }
+}
+
+test "SFZ timed off-by freezes the attack level, does not restart on key-up and finishes its quiet tail" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-time")?
+        defer dir.close_quiet()
+        player_wave(dir.join("loop.wav")?, 8000, [0.5, 0.5, 0.5, 0.5])?
+        std.sys.write_text(dir.join("time.sfz")?, r#"<control> set_cc7=127
+<region> sample=loop.wav key=60 loop_mode=loop_continuous off_by=7 off_mode=time off_time=0.01 ampeg_attack=0.001 ampeg_release=0
+<region> sample=*silence key=61 group=7
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "time.sfz"), roll.Site {})?
+        let p = start(b, 8000)
+        let t = player_note(60.0, 1)
+        attack(mut p, b, t)
+        for _ in 0..4 { let _ = tick(mut p, b, []) }
+        attack(mut p, b, player_note(61.0, 2))
+        release(mut p, b, t)
+        let (first, _) = tick(mut p, b, [])
+        assert (first.to_f64() - 0.25 * (-9.0f64 / 80.0).exp()).abs() < 1.0e-7
+        for _ in 0..100 { let _ = tick(mut p, b, []) }
+        let (quiet, _) = tick(mut p, b, [])
+        assert quiet > 0.0 && quiet < 0.0001
+        for _ in 0..400 { let _ = tick(mut p, b, []) }
+        let (end, _) = tick(mut p, b, [])
+        assert end == 0.0
+    }
+}
+
+test "zone slurs keep their recording across a velocity hole and CC123 releases even one-shot loops" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-hole")?
+        defer dir.close_quiet()
+        player_wave(dir.join("loop.wav")?, 8000, [0.5, 0.5, 0.5, 0.5])?
+        let a = player_zone("loop.wav")
+        muse.put(mut a, "key", muse.num(60.0))
+        muse.put(mut a, "one_shot", muse.boolean(true))
+        muse.put(mut a, "loop", muse.list([muse.num(0.0), muse.num(4.0 / 8000.0)]))
+        let other = player_zone("loop.wav")
+        muse.put(mut other, "key", muse.num(61.0))
+        muse.put(mut other, "hivel", muse.num(64.0))
+        let b = load(dir.path(), player_zones([move a, move other]), roll.Site {})?
+        let p = start(b, 8000)
+        let params: [f64; 5] = [0.0, 0.0, 0.0005, 1.0, 0.0]
+        let t = player_note(60.0, 1)
+        attack(mut p, b, t)
+        let _ = tick(mut p, b, params)
+        let next = player_note(61.0, 2)
+        next.voice = t.voice
+        next.legato = true
+        next.tie_from = t.id
+        attack(mut p, b, next)
+        release(mut p, b, next)
+        for _ in 0..64 { let (x, _) = tick(mut p, b, params); assert x == 0.5 }
+        control(mut p, b, perform.Control { kind: "cc", at: 0.0, number: 123, value: 0.0, site: roll.Site {} })
+        for expected in [0.375f32, 0.25, 0.125, 0.0] {
+            let (x, _) = tick(mut p, b, params)
+            assert x == expected
+        }
+    }
+}
+
+test "PolyLegato preserves chord siblings and transfers the nearest sounding layer to the new slot" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-poly")?
+        defer dir.close_quiet()
+        player_wave(dir.join("low.wav")?, 8000, [0.125, 0.25, 0.375])?
+        player_wave(dir.join("high.wav")?, 8000, [0.5, 0.625, 0.75])?
+        std.sys.write_text(dir.join("poly.sfz")?, r#"<control> set_cc7=127
+<global> ampeg_release=0
+<region> sample=low.wav key=60
+<region> sample=high.wav key=72
+"#)?
+        let low = player_zone("low.wav")
+        muse.put(mut low, "key", muse.num(60.0))
+        let high = player_zone("high.wav")
+        muse.put(mut high, "key", muse.num(72.0))
+        muse.put(mut high, "root", muse.num(72.0))
+        let zones = player_zones([move low, move high])
+        let program = player_program("sampler.sfz", "poly.sfz")
+        let params: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0]
+        for dev in [move zones, move program] {
+            let b = load(dir.path(), dev, roll.Site {})?
+            let p = start(b, 8000)
+            p.poly_legato = true
+            let a = player_note(60.0, 1)
+            let z = player_note(72.0, 2)
+            z.group = a.group
+            attack(mut p, b, a)
+            attack(mut p, b, z)
+            let (chord, _) = tick(mut p, b, params)
+            assert chord == 0.625
+            let next = player_note(71.0, 3)
+            attack(mut p, b, next)
+            release(mut p, b, a)
+            release(mut p, b, z)
+            let (joined, _) = tick(mut p, b, params)
+            assert joined == 0.625
+            release(mut p, b, next)
+            let (end, _) = tick(mut p, b, params)
+            assert end == 0.0
+        }
+    }
+}
+
+test "directory layers use raw linear velocity and rotate independently on either side of the midpoint" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-dir")?
+        defer dir.close_quiet()
+        player_wave(dir.join("a_C4.wav")?, 8000, [0.25])?
+        player_wave(dir.join("b_C4.wav")?, 8000, [-0.5])?
+        player_wave(dir.join("c_F4.wav")?, 8000, [0.75])?
+        let b = load(dir.path(), player_program("sampler.dir", dir.path()), roll.Site {})?
+        let p = start(b, 8000)
+        let keys: [f64; 3] = [62.0, 63.0, 60.0]
+        let expected: [f32; 3] = [0.125, 0.375, -0.25]
+        for i in 0..3 {
+            let t = player_note(keys[i], i + 1)
+            t.velocity = 0.5
+            attack(mut p, b, t)
+            let (x, y) = tick(mut p, b, [])
+            assert x == expected[i] && x == y
+            let _ = tick(mut p, b, [])
+        }
+    }
+}
+
+test "SFZ composes key tracking, coarse and fine tuning, then exits the inclusive sustain loop on release" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-sustain")?
+        defer dir.close_quiet()
+        player_wave(dir.join("line.wav")?, 8000, [0.0, 0.125, 0.25, 0.375, 0.5, 0.625])?
+        std.sys.write_text(dir.join("line.sfz")?, r#"<control> set_cc7=127
+<global> global_tune=50
+<region> sample=line.wav key=62 pitch_keycenter=60 pitch_keytrack=50 transpose=-2 tune=75 pitch=-25 amplitude_oncc1=100 offset=1 end=4 loop_mode=loop_sustain loop_start=2 loop_end=3 ampeg_release=0.0005 ampeg_release_shape=0
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "line.sfz"), roll.Site {})?
+        let p = start(b, 8000)
+        let t = player_note(62.0, 1)
+        control(mut p, b, perform.Control { kind: "cc", at: 0.0, number: 1, value: 64.0, site: roll.Site {} })
+        attack(mut p, b, t)
+        for expected in [0.125f32, 0.25, 0.375, 0.25, 0.375] {
+            let (x, _) = tick(mut p, b, [])
+            assert x == expected
+        }
+        release(mut p, b, t)
+        let (tail, _) = tick(mut p, b, [])
+        let (end, _) = tick(mut p, b, [])
+        assert tail == 0.375 && end == 0.0
+    }
+}
+
+test "upward sampler reads blend out the Nyquist component and confine ringing to eight sinc lobes" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("sample-bandlimit")?
+        defer dir.close_quiet()
+        let wave = Vec.filled<f32>(96, 0.0)
+        wave[20] = 0.5
+        for i in 40..96 { wave[i] = if i % 2 == 0 { 0.5 } else { -0.5 } }
+        player_wave(dir.join("probe.wav")?, 48000, wave)?
+        std.sys.write_text(dir.join("probe.sfz")?, "<control> set_cc7=127 <region> sample=probe.wav key=60 transpose=12")?
+        let b = load(dir.path(), player_program("sampler.sfz", "probe.sfz"), roll.Site {})?
+        let p = start(b, 48000)
+        attack(mut p, b, player_note(60.0, 1))
+        let _ = tick(mut p, b, [])
+        let (outside, _) = tick(mut p, b, [])
+        let (inside, _) = tick(mut p, b, [])
+        assert outside == 0.0 && inside < 0.0
+        let (native, _) = read_frame(b, 0, 64.0, 1.0, false, false)
+        let (half, _) = read_frame(b, 0, 64.0, 1.125, false, false)
+        let (filtered, _) = read_frame(b, 0, 64.0, 1.25, false, false)
+        assert native == 0.5 && half > 0.24 && half < 0.27 && filtered.abs() < 0.001
+    }
+}

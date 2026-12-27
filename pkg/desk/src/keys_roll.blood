@@ -1,0 +1,160 @@
+namespace desk
+
+priv fn keys_roll_grid(mut g: ui.canvas.Ctx, r: KeysRange, w: f32, h: f32, drag: Option<KeysDrag>, empty: bool) {
+    let row = h / (r.high - r.low + 1).to_f32()
+    if !empty {
+        for p in r.low..r.high + 1 {
+            let y = (r.high + 1 - p).to_f32() * row
+            if row >= 5.0 && sk_black(p) { line(mut g, 0.0, y - 0.5 * row, w, y - 0.5 * row, row, BASE) }
+            if p % 12 == 0 { line(mut g, 0.0, y, w, y, 1.0, EDGE) }
+        }
+    }
+    let step = roll.PPQ
+    while r.span / step > 48 { step *= 2 }
+    let offset = (step - r.left % step) % step
+    while offset < r.span {
+        let x = w * offset.to_f32() / r.span.to_f32()
+        let major = (r.left + offset) / step % 4 == 0
+        line(mut g, x, 0.0, x, h, 1.0, if empty { 0x1b222c } else if major { EDGE } else { HAIRLINE })
+        offset += step
+    }
+    line(mut g, 0.0, 0.5, w, 0.5, 1.0, HAIRLINE)
+    line(mut g, 0.0, h - 0.5, w, h - 0.5, 1.0, HAIRLINE)
+    if drag is .Some(d) {
+        let x = d.x.clamp(0.0, w)
+        let to = d.to.clamp(0.0, w)
+        if (to - x).abs() >= 3.0 {
+            g.set_alpha(0.13)
+            line(mut g, x.min(to), h / 2.0, x.max(to), h / 2.0, h, ACCENT)
+            g.set_alpha(1.0)
+            line(mut g, x, 0.0, x, h, 1.5, ACCENT)
+            line(mut g, to, 0.0, to, h, 1.5, ACCENT)
+        }
+    }
+}
+
+priv fn keys_roll_note(mut g: ui.canvas.Ctx, r: KeysRange, w: f32, h: f32, n: keys.Capture, live: bool, focus: bool) {
+    let .Some(m) = keys_mark(r, w, h, n) else { return }
+    let ink = if live { MINT } else if n.selected { LIME } else { BLUE }
+    g.set_alpha(if live || n.selected { 1.0 } else { 0.45 + 0.55 * n.velocity.to_f32() / 127.0 })
+    line(mut g, m.x, m.y, m.end, m.y, m.h, ink)
+    g.set_alpha(1.0)
+    let half = m.h * 0.5 + (if focus { 3.0f32 } else { 0.0f32 })
+    line(mut g, m.x + 1.0, (m.y - half).max(0.0), m.x + 1.0, (m.y + half).min(h), if focus { 3.0 } else { 1.5 }, if focus { INK } else { ink })
+}
+
+priv fn keys_roll(mut v: ui.View<Msg>, k: Keyboard, notes: Vec<keys.Capture>, held: Vec<keys.Capture>, w: f32, h: f32, armed: bool) {
+    let r = keys_range(k, notes, held)
+    let size = ui.Size { w, h }
+    let count = notes.len() + held.len()
+    v.stack("capture", ui.Box { w: .Fixed(w), h: .Fixed(h), style: surface(mut v, PANEL) }) { mut v =>
+        v.canvas_static("grid", size) { mut g => keys_roll_grid(mut g, r, w, h, k.drag, count == 0) }
+        // Two strokes per attack. A single canvas holds 256 strokes; keep the
+        // rolling buffer, active keys and grid in separate paint batches.
+        for batch in 0..(count + 127) / 128 {
+            v.stack_ix(batch, ui.Box.fixed(w, h)) { mut v =>
+                v.canvas_static("notes", size) { mut g =>
+                    g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+                    for i in batch * 128..std.num.min(count, (batch + 1) * 128) {
+                        if i < notes.len() {
+                            keys_roll_note(mut g, r, w, h, notes[i], false, notes[i].id == k.cursor)
+                        } else { keys_roll_note(mut g, r, w, h, held[i - notes.len()], true, false) }
+                    }
+                }
+            }
+        }
+        if k.replay is .Some(fraction) {
+            v.canvas_static("replay-progress", size) { mut g =>
+                line(mut g, 0.0, 1.5, w * fraction.clamp(0.0, 1.0), 1.5, 3.0, PLAYHEAD)
+            }
+        }
+        if count == 0 {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                let hint = if armed { "Play the letter keys or click below. Release to keep a note." }
+                    else { "Click the keyboard below, or arm keys to play with letters." }
+                label(mut v, "invite", "Play a phrase", 16.0, INK, ui.FACE_SEMIBOLD)
+                label(mut v, "hint", hint, 13.0, DIM, ui.FACE_REGULAR)
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match keys_roll_input(k, notes, r, e) {
+            .Some(action) => .Send(.Keys(action))
+            .None => .Pass
+        }
+    }
+}
+
+priv fn keys_beats(ticks: u64) -> str {
+    std.text.fmt_f64_fixed(ticks.to_f64() / roll.PPQ.to_f64(), 2)
+}
+
+priv fn keys_phrase_info(state: keys.State, cursor: u64) -> str {
+    let first = std.u64.MAX
+    let last = 0u64
+    let all = keys.selected(state) == 0
+    for n in state.captured {
+        if n.id == cursor { return "${keys.note_name(n.pitch)}  ·  ${keys_beats(n.end - n.start)} q  ·  vel ${n.velocity}" }
+        if all || n.selected {
+            first = std.num.min(first, n.start)
+            last = std.num.max(last, n.end)
+        }
+    }
+    if last <= first { return "Live notes only" }
+    "${keys_beats(last - first)} quarters"
+}
+
+priv fn keys_capture_bar(mut v: ui.View<Msg>, s: Studio, width: f32, selected: u64) {
+    let count = s.keys.captured.len()
+    let picked = selected > 0
+    let enough = count > 0
+    let zoomed = s.keyboard.span != 0
+    v.row("capture-tools", ui.Box { h: .Fixed(42.0), gap: 5.0, align: .Center }) { mut v =>
+        label(mut v, "title", if picked { "Capture   $selected / $count" } else { "Capture   $count" }, 13.0, if picked { LIME } else { INK }, ui.FACE_SEMIBOLD)
+        if enough && width >= 1050.0 { label(mut v, "length", keys_phrase_info(s.keys, s.keyboard.cursor), 12.5, DIM, ui.FACE_MEDIUM) }
+        v.space()
+        if enough && width >= 1400.0 { caption(mut v, "select", "Click notes or drag over attacks") }
+        if zoomed { keys_control(mut v, "back", "<", false, true, .Scroll(false)) }
+        keys_control(mut v, "fit", if zoomed { "Fit" } else { "Last 8 q" }, zoomed, enough, .Zoom(if zoomed { 0 } else { 8 * roll.PPQ }))
+        if zoomed { keys_control(mut v, "forward", ">", false, true, .Scroll(true)) }
+        keys_control(mut v, "select-all", if picked { "None" } else { "All" }, false, enough, .All(!picked))
+        keys_control(mut v, "trim", "Trim", false, picked && selected < count, .Edit(.Trim))
+        keys_control(mut v, "delete", "Delete", false, picked, .Edit(.Delete))
+        keys_control(mut v, "drop", "Drop last", false, enough, .Edit(.Drop))
+        keys_control(mut v, "undo", "Undo", false, !s.keyboard.undo.is_empty(), .History(false))
+        keys_control(mut v, "redo", "Redo", false, !s.keyboard.redo.is_empty(), .History(true))
+        let playing = s.keyboard.replay is .Some(_)
+        keys_control(mut v, "play", if playing { "Stop replay" } else { "Replay" }, playing, enough || playing, .Replay)
+    }
+}
+
+priv fn keys_edit_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let enough = !s.keys.captured.is_empty()
+    let scope = s.pad.scope
+    let plan = keys.summary(s.keys.captured, scope.start, scope.end)
+    let clip = plan.clipped != 0
+    let skipped = plan.skipped != 0
+    v.row("edit-capture", ui.Box { h: .Fixed(42.0), gap: 5.0, align: .Center }) { mut v =>
+        keys_control(mut v, "grid", "Grid  ${keys_grid(s.keyboard.grid)}", false, true, .Grid)
+        keys_control(mut v, "quantize", "Quantize", false, enough, .Edit(.Quantize))
+        keys_control(mut v, "down", "−1 st", false, enough, .Edit(.Transpose(-1)))
+        keys_control(mut v, "up", "+1 st", false, enough, .Edit(.Transpose(1)))
+        if width >= 1010.0 {
+            keys_control(mut v, "octave-down", "−12 st", false, enough, .Edit(.Transpose(-12)))
+            keys_control(mut v, "octave-up", "+12 st", false, enough, .Edit(.Transpose(12)))
+        }
+        v.space()
+        if enough {
+            if width >= 1160.0 {
+                v.col("part", ui.Box { w: .Fixed(180.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    text_block(mut v, "target", scope.part, 12.5, DIM, ui.FACE_MEDIUM)
+                }
+            }
+            let landing = if scope.end <= scope.start { "No Sketch range" } else { "Bar ${scope.global_first} · ${plan.count} notes" }
+            label(mut v, "landing", landing, 12.5, DIM, ui.FACE_MEDIUM)
+            if clip { label(mut v, "clip", "${plan.clipped} clip", 12.5, ROSE, ui.FACE_SEMIBOLD) }
+            if skipped { label(mut v, "stay", "${plan.skipped} stay", 12.5, ROSE, ui.FACE_SEMIBOLD) }
+        } else { caption(mut v, "hint", "Capture works even when stopped") }
+        keys_control(mut v, "transfer", if clip { "Clip to Sketch" } else { "To Sketch" }, enough && !clip, plan.count > 0, .Move(clip))
+    }
+}

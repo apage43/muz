@@ -1,0 +1,252 @@
+namespace voices
+
+priv fn basic_note(pitch: f64) -> perform.Tone {
+    perform.Tone { index: 0, id: 1, group: 0, at: 0, dur: 960000, pitch, velocity: 0.8,
+        onset: 0.0, release: 0.5, written: roll.Site {}, pitch_site: roll.Site {},
+        call: roll.Site {}, placement: roll.Site {} }
+}
+
+test "Studio score voice matches a live attack through gate-off for each oscillator and filter" {
+    provide { dsp.Math } {
+        let id = "synth.studio"
+        let bank = device.bind(id, [], 120.0, roll.Site {})?
+        let t = basic_note(63.5)
+        let p = dsp.Studio { values: [0.0; 12] }
+        for i in 0..12 { p.values[i] = bank.values[i] }
+        p.values[7] = 0.002
+        for wave in 0..5 {
+            p.values[3] = wave.to_f64()
+            for mode in 0..3 {
+                p.values[9] = mode.to_f64()
+                let v = basic_new(id, 48000, p.values)
+                basic_attack(mut v, t, 0, p.values, 0)
+                let monitor = dsp.studio_voice()
+                dsp.attack(mut monitor, p, 48000.0, t.pitch, t.velocity.to_f32())
+                let l = [0.0f32; 513]
+                let r = [0.0f32; 513]
+                dsp.studio_block(mut monitor, mut l[..400], mut r[..400], 1.0, 1.0)
+                dsp.release(mut monitor)
+                dsp.studio_block(mut monitor, mut l[400..], mut r[400..], 1.0, 1.0)
+                let energy = 0.0f32
+                for i in 0..l.len() {
+                    if i == 400 { basic_off(mut v) }
+                    let x = basic_sample(mut v, p.values) * dsp.studio_gain(p.values[0])
+                    assert x == l[i] && x == r[i]
+                    if i >= 400 { energy += x.abs() }
+                }
+                assert energy > 0.001 && !basic_active(v)
+            }
+        }
+    }
+}
+
+test "Studio glide steps before sampling, preserving phase and filter across an interrupted slide" {
+    provide { dsp.Math } {
+        let bank = device.bind("synth.studio", [], 120.0, roll.Site {})?
+        let t = basic_note(60.0)
+        let v = basic_new("synth.studio", 44100, bank.values)
+        basic_attack(mut v, t, 0, bank.values, 0)
+        for i in 0..100 { let _ = basic_sample(mut v, bank.values) }
+        let stepped = v
+        let fresh = v
+        basic_attack(mut fresh, t, 100, bank.values, 0)
+        t.legato = true
+        t.pitch = 72.0
+        basic_attack(mut v, t, 100, bank.values, 12)
+        for i in 0..24 {
+            if i == 6 {
+                t.pitch = 54.0
+                basic_attack(mut v, t, 106, bank.values, 6)
+            }
+            t.pitch = if i < 6 { 61.0 + i.to_f64() } else if i < 12 { 64.0 - 2.0 * (i - 6).to_f64() } else { 54.0 }
+            basic_attack(mut stepped, t, 100 + i, bank.values, 0)
+            let x = basic_sample(mut v, bank.values)
+            assert x == basic_sample(mut stepped, bank.values)
+            if i == 0 { assert (x - basic_sample(mut fresh, bank.values)).abs() > 0.001 }
+        }
+    }
+}
+
+test "Studio timbre and envelope automate on held notes; volume replaces velocity without ending a quiet note" {
+    provide { dsp.Math } {
+        let id = "synth.studio"
+        let bank = device.bind(id, [], 120.0, roll.Site {})?
+        let t = basic_note(69.0)
+        let v = basic_new(id, 44100, bank.values)
+        basic_attack(mut v, t, 0, bank.values, 0)
+        for i in 0..100 { let _ = basic_sample(mut v, bank.values) }
+        let changed = [-3.0f64, 700.0, 3.0, 2.0, 0.06, 0.01, 0.0, 0.001, 2.0, 1.0, 14.0, 1.0]
+        for slot in 0..12 {
+            let a = v
+            let b = v
+            let p = bank.values.clone()
+            p[slot] = changed[slot]
+            if slot == 7 { basic_off(mut a); basic_off(mut b) }
+            let diff = 0.0f32
+            for i in 0..700 {
+                let x = basic_sample(mut a, bank.values) * dsp.studio_gain(bank.values[0])
+                let y = basic_sample(mut b, p) * dsp.studio_gain(p[0])
+                diff += (y - x).abs()
+            }
+            assert diff > 0.001
+            if slot == 7 { assert basic_active(a) && !basic_active(b) }
+        }
+        let quiet = v
+        basic_volume(mut v, 2.0)
+        basic_volume(mut quiet, 0.25)
+        let x = basic_sample(mut v, bank.values)
+        assert x.abs() > 0.001 && basic_sample(mut quiet, bank.values) == x * 0.25
+        basic_volume(mut quiet, 0.0)
+        assert basic_sample(mut quiet, bank.values) == 0.0 && basic_active(quiet)
+        basic_volume(mut quiet, 1.0)
+        let _ = basic_sample(mut v, bank.values)
+        assert basic_sample(mut quiet, bank.values) == basic_sample(mut v, bank.values)
+    }
+}
+
+test "Studio fractional release duration, legato re-entry and a zero attack preserve the gate edge" {
+    provide { dsp.Math } {
+        let bank = device.bind("synth.studio", [], 120.0, roll.Site {})?
+        bank.values[4] = 0.0
+        bank.values[6] = 1.0
+        bank.values[7] = 2.25 / 8000.0
+        let t = basic_note(69.0)
+        let v = basic_new("synth.studio", 8000, bank.values)
+        basic_attack(mut v, t, 0, bank.values, 0)
+        let _ = basic_sample(mut v, bank.values)
+        basic_off(mut v)
+        for i in 0..2 {
+            assert basic_sample(mut v, bank.values) != 0.0 && basic_active(v)
+        }
+        let tie = v
+        assert basic_sample(mut v, bank.values) == 0.0 && !basic_active(v)
+        t.legato = true
+        basic_attack(mut tie, t, 3, bank.values, 0)
+        assert basic_sample(mut tie, bank.values) != 0.0 && basic_active(tie)
+    }
+}
+
+test "Drums latch note-on velocity and use the delivered frame, not the slot, tone ID or score onset" {
+    provide { dsp.Math } {
+        let id = "synth.drums"
+        let bank = device.bind(id, [], 120.0, roll.Site {})?
+        let signatures = Vec.new<f64>()
+        for key in [35u64, 36, 38, 40, 39, 42, 46, 49, 41, 48] {
+            let t = basic_note(key.to_f64())
+            let v = basic_new(id, 8000, bank.values)
+            basic_attack(mut v, t, 0, bank.values, 0)
+            let copy = v
+            let late = v
+            t.id = 47; t.voice = 3; t.onset = 0.125
+            basic_attack(mut copy, t, 0, bank.values, 0)
+            basic_attack(mut late, t, 1000, bank.values, 0)
+            basic_off(mut copy)
+            basic_volume(mut copy, 0.0)
+            let energy = 0.0f64
+            let diff = 0.0f64
+            for i in 0..512 {
+                if i == 64 {
+                    t.legato = true; t.pitch += 1.0
+                    basic_attack(mut copy, t, 64, bank.values, 32)
+                }
+                let a = basic_sample(mut v, bank.values)
+                let c = basic_sample(mut copy, bank.values)
+                let d = basic_sample(mut late, bank.values)
+                assert a == c
+                energy += (a * a).to_f64()
+                diff += (a - d).abs().to_f64()
+            }
+            assert energy > 0.01 && diff > 0.01
+            for x in signatures { assert (x - energy).abs() > 0.000001 }
+            signatures.push(energy)
+            for i in 512..1800 { let _ = basic_sample(mut v, bank.values) }
+            assert basic_active(v) == (key != 42)
+            if key == 42 { assert basic_sample(mut v, bank.values) == 0.0 }
+        }
+    }
+}
+
+test "Asset-free clean_strat plucks then settles to a quiet sustain without losing its release" {
+    provide { dsp.Math } {
+        let id = "sampler.clean_strat"
+        let bank = device.bind(id, [], 120.0, roll.Site {})?
+        let t = basic_note(64.0)
+        let v = basic_new(id, 8000, bank.values)
+        basic_attack(mut v, t, 0, bank.values, 0)
+        let attack = 0.0f32
+        let sustain = 0.0f32
+        let tail = 0.0f32
+        for i in 0..5000 {
+            if i == 3500 { basic_off(mut v) }
+            let x = basic_sample(mut v, bank.values) * dsp.studio_gain(bank.values[0])
+            if i < 500 { attack += x.abs() }
+            if i >= 3000 && i < 3500 { sustain += x.abs() }
+            if i >= 3500 { tail += x.abs() }
+        }
+        assert attack > 10.0 && sustain > 0.1 && sustain < attack * 0.05
+        assert tail > 0.1 && !basic_active(v)
+    }
+}
+
+test "Kick and key-tracked tom pitches settle after their attack sweeps" {
+    provide { dsp.Math } {
+        let id = "synth.drums"
+        let bank = device.bind(id, [], 120.0, roll.Site {})?
+        for key in [36u64, 41, 53] {
+            let t = basic_note(key.to_f64())
+            let v = basic_new(id, 8000, bank.values)
+            basic_attack(mut v, t, 0, bank.values, 0)
+            let previous = 0.0f32
+            let cycles = 0u64
+            for i in 0..3200 {
+                let x = basic_sample(mut v, bank.values)
+                if i >= 1200 && previous < 0.0 && x >= 0.0 { cycles += 1 }
+                previous = x
+            }
+            let expected: f64 = match key { 36 => 48.0, 41 => 75.0, _ => 150.0 }
+            assert (cycles.to_f64() * 4.0 - expected).abs() <= 4.0
+        }
+    }
+}
+
+test "Snare head settles above the toms even under its fixed wire noise" {
+    provide { dsp.Math } {
+        let bank = device.bind("synth.drums", [], 120.0, roll.Site {})?
+        let v = basic_new("synth.drums", 48000, bank.values)
+        basic_attack(mut v, basic_note(38.0), 0, bank.values, 0)
+        // The wire layer is part of the voicing, not a brightness control. Look
+        // for the sustained head in quadrature instead of counting zero crossings.
+        let re = [0.0f64; 3]
+        let im = [0.0f64; 3]
+        for i in 0..9600 {
+            let x = basic_sample(mut v, bank.values).to_f64()
+            if i < 4800 { continue }
+            for j in 0..3 {
+                let phase = std.f64.TAU * (155.0 + j.to_f64() * 20.0) * i.to_f64() / 48000.0
+                re[j] += x * phase.cos()
+                im[j] += x * phase.sin()
+            }
+        }
+        let head = re[1] * re[1] + im[1] * im[1]
+        assert head > 4.0 * (re[0] * re[0] + im[0] * im[0])
+        assert head > 4.0 * (re[2] * re[2] + im[2] * im[2])
+    }
+}
+
+test "only a closed hat attack chokes every open slot, including a released hit" {
+    provide { dsp.Math } {
+        let p = [0.0f64]
+        let slots = [basic_new("synth.drums", 48000, p); 4]
+        for i in 0..2 { basic_trigger(mut slots, i, basic_note(46.0), i, p, 0) }
+        basic_off(mut slots[0])
+        basic_trigger(mut slots, 2, basic_note(49.0), 2, p, 0)
+        let closed = basic_note(42.0)
+        closed.legato = true
+        basic_trigger(mut slots, 3, closed, 3, p, 5)
+        assert basic_active(slots[0]) && basic_active(slots[1]) && !basic_active(slots[3])
+        closed.legato = false
+        basic_trigger(mut slots, 3, closed, 4, p, 0)
+        assert basic_sample(mut slots[0], p) == 0.0 && basic_sample(mut slots[1], p) == 0.0
+        assert basic_active(slots[2]) && basic_active(slots[3])
+    }
+}

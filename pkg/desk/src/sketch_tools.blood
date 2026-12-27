@@ -1,0 +1,360 @@
+namespace desk
+
+// The ruler and the keybed are part of the same captured input region as the
+// notes. Coordinates stay in logical points, even when dragging off the roll.
+priv const SK_KEYS: f32 = 66.0
+priv const SK_RULER: f32 = 26.0
+
+@derive(Copy)
+priv struct SketchPoint {
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    mods: ui.Mods = ui.Mods {}
+}
+
+@derive(Copy)
+priv enum SketchTool {
+    Draw
+    Box
+    Move { note: sketch.Note }
+    Edge { note: sketch.Note }
+    Pan
+    Piano
+}
+
+@derive(Copy)
+priv struct SketchStroke {
+    tool: SketchTool
+    from: SketchPoint
+    to: SketchPoint
+    view: sketch.View
+}
+
+priv struct Pencil {
+    mode: u64 = 1
+    stroke: Option<SketchStroke> = .None
+    hover: Option<SketchPoint> = .None
+    listen: bool = true
+    ink: Map<u64, SketchInk> = Map.new<u64, SketchInk>()
+    joined: Vec<session.ContourPoint> = []
+}
+
+@derive(Copy)
+priv struct SketchInk { start: u64, end: u64, pitch: f32, joined: bool = false }
+
+// A reviewed edit in another pinned passage can reorder the written rows.
+// Never interpret the older draft's indices against that new projection.
+priv fn sk_scope_ink(mut s: Studio) {
+    if s.pad.scope.revision != s.live.revision {
+        s.pencil.ink = Map.new<u64, SketchInk>()
+        s.pencil.joined.clear()
+        return
+    }
+    let i = s.live.selected
+    sk_bind_ink(mut s.pencil, s.live.tracks[i], s.live.notes[i], s.pad)
+}
+
+priv fn sk_weight(velocity: f64) -> f32 { 0.38 + 0.36 * velocity.to_f32() }
+
+// Fold only the editor identity. Preserve each performed segment in its
+// written share of the tie, including jumps at shared endpoints.
+priv fn sk_join_ink(mut pencil: Pencil, ink: [session.ContourPoint], notes: [roll.Note],
+        head: u64, rows: [u64], sounded: [bool]) {
+    let separate = false
+    let shaped = pencil.ink.contains(head)
+    for i in rows {
+        if sounded[i] { separate = true }
+        if pencil.ink.contains(i) { shaped = true }
+    }
+    // A single performed sustain already covers the entire written tie.
+    if !separate || !shaped { return }
+    let root = notes[head]
+    let last = notes[rows[rows.len() - 1]]
+    let span = (last.at + last.dur - root.at).to_f64()
+    let first = pencil.joined.len()
+    let row = head
+    for k in 0..=rows.len() {
+        let part = notes[row]
+        let left = (part.at - root.at).to_f64()
+        let end = if k == rows.len() { span } else { (notes[rows[k]].at - root.at).to_f64() }
+        let level = sk_weight(part.velocity) / sk_weight(root.velocity)
+        if pencil.ink.lookup(row) is .Some(link) {
+            for p in ink[link.start..link.end] {
+                let phase = ((left + p.phase.to_f64() * (end - left)) / span).to_f32()
+                pencil.joined.push(session.ContourPoint { phase, level: level * p.level, ..p })
+            }
+        } else {
+            let pitch = part.pitch.to_f32()
+            pencil.joined.push(session.ContourPoint { phase: (left / span).to_f32(), pitch, level })
+            pencil.joined.push(session.ContourPoint { phase: (end / span).to_f32(), pitch, level })
+        }
+        if k < rows.len() { row = rows[k] }
+    }
+    pencil.ink.insert(head, SketchInk { start: first, end: pencil.joined.len(), pitch: root.pitch.to_f32(), joined: true })
+}
+
+// Performed attacks are sorted by onset, not by written row. Bind once per
+// scope; only composite ties need new points. Ordinary notes borrow the lane.
+priv fn sk_bind_ink(mut pencil: Pencil, lane: session.Lane, notes: [roll.Note], pad: sketch.Sketch) {
+    pencil.ink = Map.new<u64, SketchInk>()
+    pencil.joined.clear()
+    if lane.ink.is_empty() || notes.is_empty() { return }
+    let sounded = Vec.filled<bool>(if pad.ties.len() == 0 { 0u64 } else { notes.len() }, false)
+    for e in lane.events {
+        if e.generated { continue }
+        if !sounded.is_empty() { sounded[e.note] = true }
+        if e.ink_start == e.ink_end || pencil.ink.contains(e.note) { continue }
+        pencil.ink.insert(e.note, SketchInk { start: e.ink_start, end: e.ink_end, pitch: notes[e.note].pitch.to_f32() })
+    }
+    if sounded.is_empty() { return }
+    for i in 0..notes.len() {
+        if notes[i].tie && pad.ties.get_view(i) is .Some(rows) {
+            sk_join_ink(mut pencil, lane.ink, notes, i, rows[0..rows.len()], sounded)
+        }
+    }
+}
+
+priv fn sk_points(pencil: Pencil, ink: [session.ContourPoint], link: SketchInk) -> [session.ContourPoint] {
+    if link.joined { pencil.joined[link.start..link.end] } else { ink[link.start..link.end] }
+}
+
+priv fn sk_contour(pencil: Pencil, n: sketch.Note) -> Option<SketchInk> {
+    if n.source == std.u64.MAX || pencil.ink.len() == 0 { return .None }
+    pencil.ink.lookup(n.source)
+}
+
+priv fn sk_unclipped_x(view: sketch.View, w: f32, tick: u64) -> f32 {
+    let delta = if tick >= view.start { (tick - view.start).to_f32() } else { -(view.start - tick).to_f32() }
+    delta / (view.end - view.start).to_f32() * w
+}
+
+priv fn sk_ribbon(view: sketch.View, size: ui.Size, n: sketch.Note, ref_pitch: f32, incoming: bool, ghost: bool) -> Ribbon {
+    let rise = sk_row(view, size.h)
+    let y = (view.high.to_f32() - n.midi.to_f32() + 0.5) * rise
+    let weight = (rise * sk_weight(n.velocity)).clamp(1.25, 25.0)
+    Ribbon { left: sk_unclipped_x(view, size.w, n.start), right: sk_unclipped_x(view, size.w, n.end),
+        pitch: ref_pitch, y, rise, width: size.w, height: size.h, weight,
+        color: if ghost { INK } else if incoming || n.held { 0xa499c6 } else { BLUE },
+        selected: n.selected && !ghost }
+}
+
+priv fn sketch_reset(mut p: Pencil, mode: u64) {
+    p.mode = mode
+    p.stroke = .None
+    p.hover = .None
+}
+
+@derive(Copy)
+priv enum SketchAction {
+    Scope { mode: u64 }
+    Grid
+    Guide
+    Draw
+    All
+    Clear
+    Delete
+    Undo
+    Redo
+    Quantize
+    Level { delta: f64 }
+    Listen
+    Preview
+    Mute
+    Boundary
+    Stage
+    Fit
+    Zoom { inward: bool }
+    Pan { horizontal: i64, pitches: i64 }
+    Press { point: SketchPoint, button: ui.Button }
+    Motion { point: SketchPoint, finish: bool }
+    Scroll { point: SketchPoint, dx: f32, dy: f32 }
+    Leave
+    Cancel
+}
+
+priv fn sk_grid_name(step: u64, next: bool) -> str {
+    let labels = ["Free", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/4T", "1/8T", "1/16T"]
+    for i in 0..labels.len() {
+        if sketch.grid(labels[i]) == step {
+            return labels[if next { (i + 1) % labels.len() } else { i }].clone()
+        }
+    }
+    "Free"
+}
+
+priv fn sk_x(view: sketch.View, width: f32, at: u64) -> f32 {
+    let tick = std.num.clamp(at, view.start, view.end)
+    (tick - view.start).to_f32() / (view.end - view.start).to_f32() * width
+}
+
+priv fn sk_row(view: sketch.View, height: f32) -> f32 {
+    height / (view.high - view.low + 1).to_f32()
+}
+
+priv fn sk_tick(view: sketch.View, pt: SketchPoint) -> u64 {
+    // Multiply first so a point exactly on an integral attack does not
+    // round down one tick and hit its predecessor.
+    let x = pt.x.clamp(0.0, pt.width).to_f64()
+    view.start + (x * (view.end - view.start).to_f64() / pt.width.to_f64()).to_u64()
+}
+
+priv fn sk_midi(view: sketch.View, pt: SketchPoint) -> u64 {
+    let index = (std.f32.max(pt.y, 0.0) / sk_row(view, pt.height)).to_u64()
+    view.high - std.num.min(index, view.high - view.low)
+}
+
+priv fn sk_pitch_zoom(mut pad: sketch.Sketch, anchor: u64, inward: bool) {
+    let view = pad.view
+    let span = view.high - view.low
+    let step = std.num.max(1u64, span / 4)
+    let height = if inward { std.num.max(5u64, span - step) } else { std.num.min(127u64, span + step) }
+    let below = ((anchor - view.low) * height + span / 2) / span
+    let low = std.num.min(127 - height, anchor.saturating_sub(below))
+    pad.view = sketch.View { low, high: low + height, ..view }
+}
+
+priv fn sk_zoom(mut pad: sketch.Sketch, anchor: u64, inward: bool) {
+    let span = pad.view.end - pad.view.start
+    let step = std.num.max(1u64, span / 4)
+    let width = if inward { span.saturating_sub(step) } else { span.saturating_add(step) }
+    sketch.zoom(mut pad, anchor, std.num.max(width, 1u64))
+}
+
+priv fn sk_pan(mut pad: sketch.Sketch, view: sketch.View, ticks: i64, pitches: i64) {
+    let start = std.num.max(0i64, view.start.to_i64() + ticks).to_u64()
+    let low = std.num.max(0i64, view.low.to_i64() + pitches).to_u64()
+    sketch.pan(mut pad, start, low)
+}
+
+priv fn sk_scroll(mut pad: sketch.Sketch, pt: SketchPoint, dx: f32, dy: f32) {
+    let view = pad.view
+    if pt.mods.shift || dx.abs() > dy.abs() {
+        let direction = if dx.abs() > dy.abs() { dx } else { dy }
+        let step = std.num.max(1u64, (view.end - view.start) / 8).to_i64()
+        sk_pan(mut pad, view, if direction > 0.0 { step } else { -step }, 0)
+    } else if pt.mods.cmd || pt.mods.ctrl {
+        sk_pitch_zoom(mut pad, sk_midi(view, pt), dy < 0.0)
+    } else if pt.x < 0.0 {
+        sk_pan(mut pad, view, 0, if dy > 0.0 { -2 } else { 2 })
+    } else { sk_zoom(mut pad, sk_tick(view, pt), dy < 0.0) }
+}
+
+priv fn sk_moved(stroke: SketchStroke) -> bool {
+    (stroke.to.x - stroke.from.x).abs() >= 2.0 || (stroke.to.y - stroke.from.y).abs() >= 2.0
+}
+
+priv fn sk_area(stroke: SketchStroke) -> sketch.View {
+    let a = sk_tick(stroke.view, stroke.from)
+    let b = sk_tick(stroke.view, stroke.to)
+    let p = sk_midi(stroke.view, stroke.from)
+    let q = sk_midi(stroke.view, stroke.to)
+    sketch.View { start: std.num.min(a, b), end: std.num.max(std.num.min(a, b) + 1, std.num.max(a, b)),
+        low: std.num.min(p, q), high: std.num.max(p, q) }
+}
+
+priv fn sk_free(stroke: SketchStroke) -> bool { stroke.from.mods.opt || stroke.to.mods.opt }
+
+priv fn sk_new_note(pad: sketch.Sketch, stroke: SketchStroke) -> sketch.Note {
+    let area = sk_area(stroke)
+    let step = if pad.grid == 0 { roll.PPQ / 4 } else { pad.grid }
+    let start = std.num.min(area.start, pad.scope.end - 1)
+    if pad.grid > 0 && !sk_free(stroke) && sketch.snap(start, pad.scope.start, step) >= pad.scope.end {
+        start = pad.scope.start + (pad.scope.end - 1 - pad.scope.start) / step * step
+    }
+    let end = if sk_moved(stroke) && (stroke.to.x - stroke.from.x).abs() >= 2.0 { area.end } else { start + step }
+    sketch.Note { start, end: std.num.min(pad.scope.end, end), midi: sk_midi(stroke.view, stroke.from) }
+}
+
+// Keep the original grab offset. A press on the middle of a long note must
+// not move its attack to the pointer, even on a panned or zoomed camera.
+priv fn sk_shift(stroke: SketchStroke, at: u64) -> u64 {
+    let delta = sk_tick(stroke.view, stroke.to).to_i64() - sk_tick(stroke.view, stroke.from).to_i64()
+    if stroke.to.mods.shift { delta /= 4 }
+    std.num.max(0i64, at.to_i64() + delta).to_u64()
+}
+
+// A bent note can be grabbed several rows away from its written pitch.
+// Moving horizontally there must not transpose it to the performed pitch.
+priv fn sk_drag_pitch(stroke: SketchStroke, n: sketch.Note) -> u64 {
+    let dy = sk_midi(stroke.view, stroke.to).to_i64() - sk_midi(stroke.view, stroke.from).to_i64()
+    std.num.clamp(n.midi.to_i64() + dy, 0, 127).to_u64()
+}
+
+priv fn sk_resize_zone(view: sketch.View, pt: SketchPoint, n: sketch.Note) -> bool {
+    if n.end > view.end { return false }
+    let right = sk_x(view, pt.width, n.end)
+    let left = sk_x(view, pt.width, n.start)
+    pt.x >= right - std.f32.min(8.0, (right - left) * 0.3)
+}
+
+priv fn sk_pan_stroke(mut pad: sketch.Sketch, stroke: SketchStroke) {
+    let view = stroke.view
+    let dx = (stroke.from.x - stroke.to.x).to_f64() / stroke.from.width.to_f64()
+    let dy = (stroke.to.y - stroke.from.y) / sk_row(view, stroke.from.height)
+    let ticks = (dx * (view.end - view.start).to_f64()).round().to_i64()
+    sk_pan(mut pad, view, ticks, if stroke.from.y < 0.0 { 0 } else { dy.round().to_i64() })
+}
+
+priv fn sk_ghost(pad: sketch.Sketch, stroke: SketchStroke) -> Vec<sketch.Note> {
+    let free = sk_free(stroke)
+    match stroke.tool {
+        .Draw => {
+            if sketch.draw_preview(pad, sk_new_note(pad, stroke), free) is .Some(note) { return [note] }
+        }
+        .Edge(n) if sk_moved(stroke) => {
+            if sketch.resize_preview(pad, n.id, sk_shift(stroke, n.end), free) is .Some(note) { return [note] }
+        }
+        .Move(n) if sk_moved(stroke) => {
+            return sketch.drag_preview(pad, n.id, sk_shift(stroke, n.start), sk_drag_pitch(stroke, n), free)
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn sk_box_select(mut pad: sketch.Sketch, stroke: SketchStroke, pencil: Pencil, ink: [session.ContourPoint], extend: bool) {
+    let area = sk_area(stroke)
+    if pencil.ink.len() == 0 { sketch.marquee(mut pad, area, extend); return }
+    let view = stroke.view
+    let size = ui.Size { w: stroke.from.width, h: stroke.from.height }
+    let row = sk_row(view, size.h)
+    let left = sk_x(view, size.w, area.start)
+    let right = sk_x(view, size.w, area.end)
+    let top = (view.high - area.high).to_f32() * row
+    let bottom = (view.high - area.low + 1).to_f32() * row
+    for n in mut pad.notes {
+        if n.held || (extend && n.selected) { continue }
+        if n.start >= area.end || n.end <= area.start { n.selected = false; continue }
+        if sk_contour(pencil, n) is .Some(link) {
+            let r = sk_ribbon(view, size, n, link.pitch, false, false)
+            n.selected = ink_intersects(r, sk_points(pencil, ink, link), left, right, top, bottom)
+        } else { n.selected = n.midi >= area.low && n.midi <= area.high }
+    }
+}
+
+// Returns the edited attack for audition. All pointer movement before this
+// point is a preview; even a group drag is exactly one undoable edit.
+priv fn sk_release(mut pad: sketch.Sketch, stroke: SketchStroke, pencil: Pencil, ink: [session.ContourPoint]) -> u64 {
+    let free = sk_free(stroke)
+    match stroke.tool {
+        .Draw => {
+            let n = sk_new_note(pad, stroke)
+            return sketch.draw(mut pad, n, free)
+        }
+        .Box => {
+            let extend = stroke.from.mods.shift || stroke.from.mods.cmd || stroke.from.mods.ctrl
+            if sk_moved(stroke) { sk_box_select(mut pad, stroke, pencil, ink, extend) }
+            else if !extend { sketch.clear(mut pad) }
+        }
+        .Move(n) if sk_moved(stroke) => {
+            if sketch.drag(mut pad, n.id, sk_shift(stroke, n.start), sk_drag_pitch(stroke, n), free) { return n.id }
+        }
+        .Edge(n) if sk_moved(stroke) => {
+            if sketch.resize(mut pad, n.id, sk_shift(stroke, n.end), free) { return n.id }
+        }
+        _ => {}
+    }
+    0
+}

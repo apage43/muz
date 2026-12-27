@@ -1,0 +1,121 @@
+namespace conductor
+
+@derive(Copy)
+priv struct Hold { start: u64, end: u64, factor: f64, site: roll.Site }
+
+priv fn hold_factor(articulation: str, site: roll.Site) -> f64 fails { roll.Error } {
+    let factor: f64 = 1.0
+    let pos: u64 = 0
+    while pos < articulation.len() {
+        let n = articulation.find_from("+", pos) ?? articulation.len()
+        let mark = articulation[pos..n]
+        if mark == "fermata" {
+            if factor < 2.0 { factor = 2.0 }
+        } else if mark.starts_with("fermata(") && mark.ends_with(")") {
+            let value = std.num.parse_f64(mark[8..mark.len() - 1]) ?? fail issue(site, "E0376", "fermata needs a numeric hold factor")
+            if !value.is_finite() || value < 1.0 { fail issue(site, "E0376", "fermata factor must be at least one") }
+            if factor < value { factor = value }
+        }
+        pos = n + 1
+    }
+    factor
+}
+
+// Positive finite floating-point factors have the same order as their raw
+// unsigned bits. The heap stores only priorities and indices; expired entries
+// can be dropped lazily as soon as they would otherwise win.
+@derive(Copy, Eq, Ord)
+priv struct Active { priority: u64, index: u64 }
+
+priv fn level(seg: Tempo, at: u64) -> f64 {
+    if at == seg.end { return seg.last }
+    if seg.line is .Some(line) {
+        return line.bpm + line.delta * (at - line.start).to_f64() / line.width.to_f64()
+    }
+    seg.bpm + (seg.last - seg.bpm) * (at - seg.start).to_f64() / (seg.end - seg.start).to_f64()
+}
+
+/// Apply all parts together: overlapping fermatas choose the largest factor.
+/// Keep a cut at each hold boundary, including weaker overlapping holds.
+/// A changing factor terminates an incoming ramp one tick before its step.
+pub fn holds(mut clock: Clock, notes: [roll.Note]) needs { dsp.Math } fails { roll.Error } {
+    if notes.is_empty() || clock.tempo.is_empty() { return }
+    let spans = Vec.new<Hold>()
+    for note in notes {
+        if note.dur == 0 || note.at >= clock.end || !note.articulation.contains("fermata") { continue }
+        let factor = hold_factor(note.articulation, note.written)?
+        if factor > 1.0 {
+            let end = note.at + std.num.min(note.dur, clock.end - note.at)
+            spans.push(Hold { start: note.at, end, factor, site: note.written })
+        }
+    }
+    if spans.is_empty() { return }
+    spans.sort_unstable_by { a, b => a.start.cmp(b.start) }
+    let stops = Vec.with_capacity<u64>(spans.len())
+    for h in spans { stops.push(h.end) }
+    stops.sort()
+    let stop = 0u64
+    let section = 0u64
+    let active = std.BinaryHeap.new<Active>()
+    let next: u64 = 0
+    let out = Vec.with_capacity<Tempo>(clock.tempo.len() + spans.len())
+    for seg in clock.tempo {
+        while section < clock.sections.len() && clock.sections[section].end <= seg.start { section += 1 }
+        let section_end = if section < clock.sections.len() { clock.sections[section].end } else { clock.end }
+        let smooth = seg.bpm != seg.last || seg.line.is_some()
+        let at = seg.start
+        let from = at
+        let previous = 1.0
+        let origin = seg.site
+        loop {
+            while next < spans.len() && spans[next].start <= at {
+                active.push(Active { priority: spans[next].factor.to_bits(), index: next })
+                next += 1
+            }
+            let factor: f64 = 1.0
+            let site = seg.site
+            while active.peek_cloned() is .Some(top) {
+                let h = spans[top.index]
+                if h.end > at {
+                    site = h.site
+                    factor = h.factor
+                    break
+                }
+                let _ = active.pop()
+            }
+            if at == section_end { factor = 1.0 }
+            if at > from {
+                let first = level(seg, from) / previous
+                let bpm = if at == seg.end { following(seg) } else { level(seg, at) }
+                let after = bpm / factor
+                if smooth && previous != factor && at - from > 1 {
+                    let before = bpm / previous
+                    segment(mut out, from, at - 1, first, before, origin)?
+                    segment(mut out, at - 1, at, before, before, origin)?
+                } else {
+                    let last = if smooth { after } else { first }
+                    segment(mut out, from, at, first, last, origin)?
+                }
+                let i = out.len() - 1
+                if out[i].last != after { out[i].step_at_end = .Some(after) }
+                if from == seg.start && at == seg.end && previous == 1.0 && factor == 1.0 {
+                    out[i].line = seg.line
+                }
+            }
+            if at == seg.end { break }
+            from = at
+            previous = factor
+            origin = site
+            while stop < stops.len() && stops[stop] <= at { stop += 1 }
+            at = seg.end
+            if next < spans.len() { at = std.num.min(at, spans[next].start) }
+            if stop < stops.len() { at = std.num.min(at, stops[stop]) }
+        }
+    }
+    clock.tempo = move out
+    for i in 0..clock.sections.len() {
+        let start = clock.sections[i].start
+        let initial = bpm(clock, start)
+        clock.sections[i].bpm = initial
+    }
+}

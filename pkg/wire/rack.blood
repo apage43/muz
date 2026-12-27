@@ -1,0 +1,114 @@
+namespace wire
+
+// Muse validates the modulation vocabulary and dimensions. Keep target indices
+// local to this rack and canonicalize units once, before any runtime binding.
+priv fn mod_amount(v: muse.Value, unit: str, fallback: f64) -> f64 {
+    if v.kind == "null" { return fallback }
+    if unit == "ms" && v.dim == "s" { return v.n * 1000.0 }
+    if unit == "c" && v.dim == "st" { return v.n * 100.0 }
+    v.n
+}
+
+priv fn modulation(m: muse.Value, branches: [Branch], site: roll.Site) -> Modulation fails { roll.Error } {
+    let target = muse.field(m, "target")
+    let branch = 0u64
+    let index = 0u64
+    let param = ""
+    if target.kind == "str" {
+        let path = std.text.split(target.text, ".")
+        branch = std.text.parse_u64(path[0]) ?? 0
+        index = std.text.parse_u64(path[1]) ?? 0
+        param = path[2].clone()
+    } else {
+        branch = muse.field(target, "branch").n.to_u64()
+        index = muse.field(target, "device").n.to_u64()
+        param = muse.field(target, "param").text
+    }
+    let unit = ""
+    if index != 65535 {
+        let fx = branches[branch].effects[index]
+        if fx.origin.end == 0 && device.param(fx.device.text, param) is .Some(p) {
+            unit = move p.unit
+            param = move p.id
+        }
+    }
+    let wave = std.text.ascii_lower_str(muse.field(m, "source").text)
+    let source = match wave {
+        "lfo_sine" | "sine" | "" => "sine",
+        "lfo_triangle" | "triangle" | "tri" => "triangle",
+        "lfo_saw" | "saw" => "saw",
+        "lfo_square" | "square" => "square",
+        "env" | "follower" | "envelope_follower" => "follower",
+        _ => fail issue(site, "E0348", "Unknown rack modulation source `$wave`."),
+    }
+    Modulation {
+        branch, device: index, param, source,
+        base: mod_amount(either(m, "base", "base_value"), unit, 0.0),
+        depth: mod_amount(muse.field(m, "depth"), unit, 0.5),
+        rate_hz: mod_amount(either(m, "rate_hz", "rate"), "Hz", 1.0),
+        phase: mod_amount(muse.field(m, "phase"), "", 0.0),
+        attack_ms: mod_amount(either(m, "attack_ms", "attack"), "ms", 10.0),
+        release_ms: mod_amount(either(m, "release_ms", "release"), "ms", 80.0),
+    }
+}
+
+priv fn lower_rack(mut env: muse.Env, mut stage: Stage) needs { dsp.Math } fails { roll.Error } {
+    for i in 0..stage.device.keys.len() {
+        if stage.device.keys[i] != "chains" { continue }
+        for row in stage.device.items[i].items {
+            let branch = Branch { db: gain(muse.field(row, "gain_db"), stage.site)?, pan: balance(muse.field(row, "pan"), stage.site)? }
+            append_fx(mut env, muse.field(row, "chain"), stage.site, mut branch.effects)?
+            stage.branches.push(move branch)
+        }
+    }
+    for i in 0..stage.device.keys.len() {
+        if stage.device.keys[i] != "mods" { continue }
+        let targets = Set.new<str>()
+        for m in stage.device.items[i].items {
+            let mod = modulation(m, stage.branches, stage.site)?
+            let key = "${mod.branch}.${mod.device}.${mod.param}"
+            if !targets.insert(key.clone()) { fail issue(stage.site, "E0324", "Two rack modulations drive `$key`.") }
+            stage.mods.push(move mod)
+        }
+    }
+}
+
+// Branches share a naming scope, but sibling racks have independent scopes.
+// Duplicate names are harmless until targeted. Generate the parent address
+// before its children so taps and lane keys use identical ancestry.
+@derive(Copy)
+priv struct Occurrences { total: u64 = 0, used: u64 = 0 }
+
+priv fn count_fx(fx: [Stage], mut names: Map<str, Occurrences>) {
+    for stage in fx {
+        let count = names.lookup(stage.id).unwrap_or(Occurrences {})
+        count.total += 1
+        names.insert(stage.id.clone(), count)
+    }
+}
+
+priv fn name_children(parent: str, mut branches: Vec<Branch>) {
+    let names = Map.new<str, Occurrences>()
+    for branch in branches { count_fx(branch.effects, mut names) }
+    for branch in mut branches { name_fx(parent, mut branch.effects, mut names) }
+}
+
+priv fn name_fx(parent: str, mut chain: Vec<Stage>, mut names: Map<str, Occurrences>) {
+    for stage in mut chain {
+        let count = names.lookup(stage.id).unwrap_or(Occurrences {})
+        let path = if count.total > 1 {
+            count.used += 1
+            names.insert(stage.id.clone(), count)
+            "$parent.${stage.id}#${count.used}"
+        } else { "$parent.${stage.id}" }
+        if !stage.branches.is_empty() { name_children(path, mut stage.branches) }
+        stage.path = move path
+    }
+}
+
+priv fn address_fx(owner: str, mut chain: Vec<Stage>) {
+    if chain.is_empty() { return }
+    let names = Map.new<str, Occurrences>()
+    count_fx(chain, mut names)
+    name_fx(owner, mut chain, mut names)
+}

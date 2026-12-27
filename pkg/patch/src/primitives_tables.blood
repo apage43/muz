@@ -1,0 +1,226 @@
+namespace patch
+
+priv struct Assets { tables: Vec<OpAssets> = [] }
+@derive(Copy)
+priv struct WaveLevel { offset: u64, len: u64 }
+priv struct OpAssets {
+    areas: Vec<f64> = []
+    // Nineteen adjacent levels per morph frame. Duplicate levels share
+    // the very same run of interpolants, not another vector indirection.
+    levels: Vec<WaveLevel> = []
+    cycles: Vec<[f32; 4]> = []
+    frames: u64 = 0
+    // At or below this scaled step all frames resolve to their first
+    // cycle, including the adjacent level if there is a fractional blend.
+    full_band: f32 = std.f32.MAX
+}
+
+priv fn prepare_assets(p: Program) -> Assets needs { dsp.Math } fails { roll.Error } {
+    let a = Assets { tables: Vec.filled<OpAssets>(p.tables.len(), OpAssets {}) }
+    for n in 0..p.code.len() {
+        let i = p.code[n]
+        if i.op != .Shape && i.op != .Wavetable { continue }
+        let table = p.tables[i.index]
+        if table.rows.is_empty() { fail op_error(p, n, "empty transfer or wave table") }
+        if i.op == .Shape {
+            if !a.tables[i.index].areas.is_empty() { continue }
+            let area = 0.0
+            a.tables[i.index].areas.push(0.0)
+            for j in 1..table.rows.len() {
+                let x = table.rows[j][0] - table.rows[j - 1][0]
+                if x <= 0.0 { fail op_error(p, n, "shape points must have increasing coordinates") }
+                area += x * 0.5 * (table.rows[j][1] + table.rows[j - 1][1])
+                a.tables[i.index].areas.push(area)
+            }
+        } else if a.tables[i.index].frames == 0 {
+            a.tables[i.index].frames = table.rows.len()
+            a.tables[i.index].levels = Vec.with_capacity<WaveLevel>(19 * table.rows.len())
+            for row in table.rows {
+                if row.is_empty() { fail op_error(p, n, "empty wavetable frame") }
+                op_make_wave(mut a.tables[i.index], row)
+            }
+        }
+    }
+    a
+}
+
+// Piecewise-linear transfer function and its continuous primitive. Constant
+// extrapolation outside the knots keeps ADAA correct across both end stops.
+priv fn op_transfer(table: Table, a: OpAssets, x: f64) -> (f64, f64) {
+    let lo = 0u64
+    let hi = table.rows.len()
+    while lo < hi {
+        let mid = (hi + lo) / 2
+        if table.rows[mid][0] <= x { lo = mid + 1 } else { hi = mid }
+    }
+    let k = if lo == 0 { 0u64 } else { lo - 1 }
+    let dx = x - table.rows[k][0]
+    let start = table.rows[k][1]
+    let y = if k + 1 < table.rows.len() && dx > 0.0 {
+        start + (table.rows[k + 1][1] - start) * dx / (table.rows[k + 1][0] - table.rows[k][0])
+    } else { start }
+    (y, a.areas[k] + 0.5 * (start + y) * dx)
+}
+
+priv fn op_shape(mut s: OpSlot, table: Table, a: OpAssets, sample: f32, aa: bool) -> f32 {
+    let x = sample.to_f64()
+    let (value, area) = op_transfer(table, a, x)
+    if !aa { return value.to_f32() }
+    let prev = s.v[0].to_f64()
+    let prev_area = s.precise
+    s.v[0] = sample
+    s.precise = area
+    if s.v[2] == 0.0 {
+        s.v[2] = 1.0
+        return value.to_f32()
+    }
+    if x == prev { return value.to_f32() }
+    if (x - prev).abs() < 0.00001 { return op_transfer(table, a, 0.5 * (x + prev)).0.to_f32() }
+    ((area - prev_area) / (x - prev)).to_f32()
+}
+
+priv fn op_pow2(n: u64) -> u64 {
+    let m = 1u64
+    while m < n { m *= 2 }
+    m
+}
+
+// Bluestein convolution preserves the exact cycle length of arbitrary lists;
+// padding the source cycle itself would add a discontinuity at loopback.
+priv fn op_transform(mut bins: [dsp.Complex32], roots: [dsp.Complex32], inverse: bool) needs { dsp.Math } {
+    let n = bins.len()
+    if (n & (n - 1)) == 0 { dsp.fft(mut bins, roots, inverse); return }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let len = op_pow2(2 * n - 1)
+    let a = Vec.filled<dsp.Complex32>(len, dsp.Complex32 {})
+    let b = Vec.filled<dsp.Complex32>(len, dsp.Complex32 {})
+    for k in 0..n {
+        let theta = sign * std.f64.PI * ((k * k) % (2 * n)).to_f64() / n.to_f64()
+        let m = dsp.Complex32 { re: theta.cos().to_f32(), im: theta.sin().to_f32() }
+        a[k] = dsp.complex_product(bins[k], m)
+        bins[k] = m
+        b[k] = dsp.Complex32 { re: m.re, im: -m.im }
+        if k > 0 { b[len - k] = b[k] }
+    }
+    dsp.fft(mut a, roots, false)
+    dsp.fft(mut b, roots, false)
+    for k in 0..len { a[k] = dsp.complex_product(a[k], b[k]) }
+    dsp.fft(mut a, roots, true)
+    for k in 0..n {
+        let z = dsp.complex_product(a[k], bins[k])
+        bins[k] = dsp.Complex32 { re: z.re / len.to_f32(), im: z.im / len.to_f32() }
+    }
+}
+
+priv const OP_HARMONICS: [u64; 19] = [1023, 724, 512, 362, 256, 181, 128, 90, 64, 45, 32, 22, 16, 11, 8, 5, 4, 2, 1]
+
+priv fn op_make_wave(mut a: OpAssets, row: [f64]) needs { dsp.Math } {
+    let n = std.num.max(row.len(), 2)
+    let roots = dsp.fft_roots(if (n & (n - 1)) == 0 { n } else { op_pow2(2 * n - 1) })
+    let spectrum = Vec.filled<dsp.Complex32>(n, dsp.Complex32 {})
+    for k in 0..row.len() { spectrum[k].re = op_finite(row[k].to_f32()) }
+    op_transform(mut spectrum, roots, false)
+    let level = WaveLevel { offset: 0, len: 0 }
+    let previous = 0u64
+    for j in 0..19 {
+        let keep = std.num.min(n / 2, OP_HARMONICS[j])
+        if keep != previous {
+            if previous != 0 && previous == std.num.min(n / 2, OP_HARMONICS[0]) {
+                // At j-1 the first blend into a different cycle begins.
+                // Round the cutoff down to a power of two so log2 is exact
+                // on the boundary. Level zero remains clamped below 0.5.
+                let cutoff = if j == 1 { 0.5f32 } else { (1u64 << ((j - 2) / 2)).to_f32() }
+                a.full_band = a.full_band.min(cutoff)
+            }
+            let len = std.num.min(n, std.num.max(64u64, op_pow2(4 * keep)))
+            let band = Vec.filled<dsp.Complex32>(len, dsp.Complex32 {})
+            band[0] = spectrum[0]
+            for k in 1..keep + 1 {
+                band[k] = spectrum[k]
+                band[len - k] = spectrum[n - k]
+            }
+            op_transform(mut band, roots, true)
+            // Prepare polynomial coefficients off-thread, not four source
+            // taps per voice tick. The scale is the original frame length.
+            level = WaveLevel { offset: a.cycles.len(), len }
+            let prev = band[len - 1].re / n.to_f32()
+            let b = band[0].re / n.to_f32()
+            let c = band[1].re / n.to_f32()
+            for k in 0..len {
+                let d = band[(k + 2) % len].re / n.to_f32()
+                a.cycles.push([b, c - prev, 2.0 * prev - 5.0 * b + 4.0 * c - d, 3.0 * (b - c) + d - prev])
+                prev = b; b = c; c = d
+            }
+            previous = keep
+        }
+        a.levels.push(level)
+    }
+}
+
+priv fn op_wave_sample(cycle: [[f32; 4]], level: WaveLevel, phase: f32) -> f32 {
+    let n = level.len
+    let pos = phase.to_f64() * n.to_f64()
+    let j = pos.to_u64()
+    let k = if j >= n { 0u64 } else { j }
+    let t = (pos - j.to_f64()).to_f32()
+    let c = cycle[level.offset + k]
+    c[0] + 0.5 * t * (c[1] + t * (c[2] + t * c[3]))
+}
+
+priv fn op_band(a: OpAssets, index: u64, phase: f32, mix: f32) -> f32 {
+    let first = a.levels[index]
+    let x = op_wave_sample(a.cycles, first, phase)
+    if mix == 0.0 { return x }
+    let second = a.levels[index + 1]
+    if first.offset == second.offset { return x }
+    let b = op_wave_sample(a.cycles, second, phase)
+    x + mix * (b - x)
+}
+
+priv fn op_warp(p: f32, mode: f64, warp: f32) -> (f32, f32) {
+    let w = warp.clamp(-1.0, 1.0)
+    if mode == 1.0 {
+        let b = (1.0 + 0.85 * w) / (1.0 - 0.85 * w)
+        let u = 2.0 * p - 1.0
+        return (op_cycle(0.5 * (1.0 + b * u / (1.0 + (b - 1.0) * u.abs()))), b.max(1.0 / b).min(4.0))
+    }
+    if mode == 2.0 {
+        let ratio = warp.clamp(1.0, 16.0)
+        return (op_cycle(p * ratio), ratio)
+    }
+    if mode == 3.0 {
+        let x = if w >= 0.0 { p * (1.0 + w) } else { (1.0 - p) * (1.0 - w) }
+        let folded = 1.0 - (1.0 - x).abs()
+        return (op_cycle(if w >= 0.0 { folded } else { 1.0 - folded }), 1.0 + w.abs())
+    }
+    if mode == 4.0 {
+        let split = 0.5 + 0.45 * w
+        let u = if p < split { 0.5 * p / split } else { 0.5 + 0.5 * (p - split) / (1.0 - split) }
+        return (op_cycle(u), (0.5 / split).max(0.5 / (1.0 - split)))
+    }
+    (p, 1.0)
+}
+
+priv fn op_wave(mut s: OpSlot, a: OpAssets, i: Instruction, r: [f32], rate: f32) -> f32 needs { Jit } {
+    let step = (op_finite(r[i.args[0]]) / rate).clamp(0.0, 0.45)
+    let (phase, stretch) = if i.constants[0] == 0.0 { (s.v[0], 1.0f32) }
+                           else { op_warp(s.v[0], i.constants[0], op_finite(r[i.args[2]])) }
+    s.v[0] = advance_phase(s.v[0], step)
+    let dt = (stretch * step).min(0.45)
+    if s.v[1] != dt {
+        s.v[1] = dt
+        let scaled = dt * (1024.0f32 / 0.48)
+        let level = if scaled <= a.full_band { 0.0f32 } else { (2.0 * dsp.Math.log2(scaled) + 1.0).clamp(0.0, 18.0) }
+        s.cursor = level.to_u64()
+        s.v[2] = level - s.cursor.to_f32()
+    }
+    if a.frames == 1 { return op_band(a, s.cursor, phase, s.v[2]) }
+    let pos = op_finite(r[i.args[1]]).clamp(0.0, 1.0) * (a.frames - 1).to_f32()
+    let row = pos.to_u64()
+    let mix = pos - row.to_f32()
+    let index = 19 * row + s.cursor
+    let x = op_band(a, index, phase, s.v[2])
+    if mix == 0.0 { return x }
+    let y = op_band(a, index + 19, phase, s.v[2])
+    x + mix * (y - x)
+}

@@ -1,0 +1,262 @@
+namespace voices
+
+priv fn str_value(n: StringNote, index: u64, fallback: f32) -> f32 {
+    if n.lanes[index].set { n.lanes[index].value } else { fallback }
+}
+
+priv fn str_dynamic(n: StringNote) -> f64 {
+    let expression = str_value(n, STR_EXPRESSION, 1.0).max(0.0).to_f64()
+    (n.gesture.velocity.to_f32().to_f64() / 0.8).clamp(0.15, 1.35) * expression * n.gesture.expression.max(0.0)
+}
+
+priv fn str_ringing_pluck(s: StringSeat) -> bool {
+    if !str_plucked(s.stroke) { return false }
+    for h in s.player.hands { if h.pluck_phase != 0 || (h.own > 0 && h.own != std.u64.MAX) { return true } }
+    false
+}
+
+// A shared bow has one driving note, but each string has its own vibrato
+// lanes. The primary stop, not the most recently addressed tone, drives it.
+priv fn str_sync(mut v: StringVoice, seat: u64, frames: u64) {
+    let bit = 1u64 << seat
+    let primary = if v.seats[seat].bowing { v.seats[seat].player.performer.note_string } else { 5u64 }
+    let driving = 32u64
+    let contact = -1.0f32
+    for i in 0..v.end {
+        if (v.lines[i].started & bit) == 0 { continue }
+        let string = v.lines[i].poses[seat].string
+        let n = v.lines[i].note
+        if !str_plucked(n.stroke) && contact < 0.0 { contact = n.contact.to_f32() }
+        let depth = n.lanes[3].value
+        let vibrato = str_value(n, STR_VIBRATO, n.gesture.vibrato.to_f32())
+        if depth < 0.0 && (n.lanes[STR_VIBRATO].set || vibrato >= 0.0) { depth = 60.0 * vibrato.clamp(0.0, 2.0) }
+        v.seats[seat].depths[string] = depth
+        v.seats[seat].rates[string] = n.lanes[4].value
+        v.seats[seat].scales[string] = n.vib_scale.to_f32()
+        // Per-tone lanes advance at audio rate, independently of the
+        // 64-frame refresh of player intent. Update both stops of a chord.
+        let (cents, speed) = str_vibrato(v.seats[seat], string, v.depth, v.vib_rate)
+        str_player_set_string_vibrato(mut v.seats[seat].player, string, cents, speed)
+        if primary == string || driving == 32 || (primary == 5 && n.stroke != .LeftPluck) { driving = i }
+    }
+    if driving == 32 {
+        v.seats[seat].dynamic = -1.0
+        v.seats[seat].color = -1.0
+        v.seats[seat].contact = -1.0
+        str_ramp(mut v.seats[seat].shade, 1.0, 0)
+        if !str_ringing_pluck(v.seats[seat]) {
+            v.seats[seat].gain = [1.0; 2]
+            v.seats[seat].mute = -1.0
+            v.seats[seat].sordino = false
+            str_update_mute(mut v.seats[seat], v.mute, v.family)
+        }
+        return
+    }
+    let n = v.lines[driving].note
+    let color = n.lanes[1].value
+    if color < 0.0 && n.flautando { color = 0.15 }
+    let pressure = str_value(n, STR_PRESSURE, n.gesture.pressure.to_f32())
+    if color < 0.0 && (n.lanes[STR_PRESSURE].set || pressure >= 0.0) {
+        let pressed = n.stroke is .Marcato | .Martele
+        let scale = if pressed { 0.35f32 } else { 0.5f32 }
+        color = (v.color.to_f32() + scale * (pressure - 0.5)).clamp(0.0, if pressed { 0.68 } else { 1.0 })
+    }
+    if n.lanes[2].value >= 0.0 { contact = n.lanes[2].value }
+    if contact < 0.0 && (n.lanes[STR_BRIGHTNESS].set || n.gesture.brightness >= 0.0) {
+        contact = str_value(n, STR_BRIGHTNESS, n.gesture.brightness.to_f32()).clamp(0.0, 1.0)
+    }
+    let ramp = if frames == std.u64.MAX { v.seats[seat].shade.left } else { frames }
+    str_ramp(mut v.seats[seat].shade, str_dynamic(n), ramp)
+    v.seats[seat].dynamic = n.lanes[0].value
+    v.seats[seat].color = color
+    v.seats[seat].contact = contact
+    let volume = str_value(n, STR_VOLUME, 1.0).max(0.0) * str_value(n, STR_LEVEL, 1.0).max(0.0)
+    let pan = str_value(n, STR_PAN, 0.0).clamp(-1.0, 1.0)
+    v.seats[seat].gain = [volume * (1.0 - pan).sqrt(), volume * (1.0 + pan).sqrt()]
+    // An explicit senza sordino (zero) wins even over a grams lane.
+    let mute = if n.mute != 0.0 && n.lanes[5].value >= 0.0 { n.lanes[5].value.to_f64() } else { n.mute.to_f32().to_f64() }
+    if mute != v.seats[seat].mute || n.sordino != v.seats[seat].sordino {
+        v.seats[seat].mute = mute
+        v.seats[seat].sordino = n.sordino
+        str_update_mute(mut v.seats[seat], v.mute, v.family)
+    }
+}
+
+priv fn str_vibrato(s: StringSeat, i: u64, depth: f64, rate: f64) -> (f64, f64) {
+    if !s.owned { return (depth, rate) }
+    let amount = if s.depths[i] < 0.0 { depth.to_f32() } else { s.depths[i] }
+    ((amount * s.scales[i]).to_f64(), if s.rates[i] < 0.0 { rate } else { s.rates[i].to_f64() })
+}
+
+priv fn str_intent(mut s: StringSeat, string: u64, dynamic: f64, color: f64, contact: f64, depth: f64, rate: f64) {
+    let (cents, speed) = str_vibrato(s, string, depth, rate)
+    let base = if s.dynamic < 0.0 { dynamic } else { s.dynamic.to_f64() }
+    s.player.performer.dynamic = (base * s.shade.value).to_f32().clamp(0.0, 1.0).to_f64()
+    s.player.performer.color = if s.color < 0.0 { color } else { s.color.to_f64() }
+    s.player.performer.contact = if s.contact < 0.0 { contact } else { s.contact.to_f64() }
+    s.player.performer.technique = s.technique
+    s.player.performer.vibrato_cents = cents
+    s.player.performer.vibrato_rate = speed
+    if s.player.performer.other_string == std.u64.MAX {
+        let current = s.player.performer.note_string
+        str_player_set_string_vibrato(mut s.player, current, cents, speed)
+    }
+}
+
+priv fn str_look(mut s: StringSeat, dynamic: f64, color: f64, contact: f64, depth: f64, rate: f64) {
+    let current = s.player.performer.note_string
+    str_intent(mut s, current, dynamic, color, contact, depth, rate)
+    if s.owned {
+        for i in 0..s.player.strings.len() {
+            let (cents, speed) = str_vibrato(s, i, depth, rate)
+            str_player_set_string_vibrato(mut s.player, i, cents, speed)
+        }
+    }
+}
+
+priv fn str_schedule(mut s: StringSeat, n: StringNote, rate: f64, players: u64) {
+    s.next = std.u64.MAX
+    s.stroke = n.stroke
+    s.technique = str_technique(s.stroke, s.technique)
+    let delay = 0.0f64
+    if s.stroke == .Staccato { delay = 0.09 }
+    else if s.stroke == .Ricochet && n.bounces > 1 { s.bounces = n.bounces; s.remaining = n.bounces - 2; delay = 0.11 }
+    else if s.stroke == .Tremolo { delay = 1.0 / 14.0 }
+    else if s.stroke == .Legato && players >= 4 && s.auto_bow { delay = 1.8 + (3.2 - 1.8) * string_unit(mut s.rng) }
+    if delay > 0.0 { s.next = s.player.performer.ticks + std.num.max(1u64, (delay * rate).to_u64()) }
+}
+
+priv fn str_act(mut s: StringSeat, now: u64, rate: f64) needs { dsp.Math } {
+    s.next = std.u64.MAX
+    if s.stroke == .Staccato {
+        s.bowing = false
+        let string = s.player.performer.note_string
+        str_player_leave_pose(mut s.player, string)
+    } else if s.stroke == .Ricochet {
+        if s.remaining > 0 {
+            let wait = 0.11 * str_powi(0.85, s.bounces - s.remaining - 1)
+            s.next = now + (wait * rate).to_u64()
+            s.remaining -= 1
+        }
+        let pose = str_player_bowed_pose(s.player)
+        str_player_bow_pose(mut s.player, pose)
+    } else if s.stroke == .Tremolo {
+        let uneven = 1.0 + 0.25 * string_draw(mut s.rng)
+        s.next = now + std.num.max(1u64, (uneven * rate / 14.0).to_u64())
+        str_player_rebow(mut s.player)
+    } else if s.bowing && s.auto_bow && s.stroke == .Legato {
+        let wait = 1.8 + (3.2 - 1.8) * string_unit(mut s.rng)
+        s.next = now + std.num.max(1u64, (wait * rate).to_u64())
+        str_player_rebow(mut s.player)
+    }
+}
+
+priv fn str_turn(mut s: StringSeat, direction: u64) {
+    s.auto_bow = direction == 0
+    if direction != 0 { str_player_turn_bow_to(mut s.player, direction != 2) }
+}
+
+priv fn str_begin(mut v: StringVoice, j: u64, n: StringNote, pose: ResolvedPose) needs { dsp.Math } {
+    let was_bowing = v.seats[j].bowing
+    if was_bowing && v.seats[j].stroke == .Tratto { v.seats[j].player.performer.manual = 0 }
+    str_schedule(mut v.seats[j], n, v.rate, v.players)
+    v.seats[j].owned = true
+    str_intent(mut v.seats[j], pose.string, v.dynamic, v.color, v.contact, v.depth, v.vib_rate)
+    let dynamic = v.seats[j].player.performer.dynamic
+    if str_plucked(n.stroke) {
+        if was_bowing {
+            let i = v.seats[j].player.performer.note_string
+            str_player_leave_pose(mut v.seats[j].player, i)
+        }
+        v.seats[j].bowing = false
+        str_player_pluck_pose(mut v.seats[j].player, pose, n.stroke == .Snap, dynamic)
+        return
+    }
+    v.seats[j].bowing = true
+    if n.stroke == .Tratto { str_wood(mut v.seats[j].player, pose, dynamic) }
+    else { str_player_bow_pose(mut v.seats[j].player, pose) }
+    let (depth, speed) = str_vibrato(v.seats[j], pose.string, v.depth, v.vib_rate)
+    str_player_set_string_vibrato(mut v.seats[j].player, pose.string, depth, speed)
+}
+
+priv fn str_wood(mut p: PlayerInstrument, pose: ResolvedPose, dynamic: f64) needs { dsp.Math } {
+    str_player_stop_wood_pose(mut p, pose)
+    let spec = p.calibration.strings[pose.string]
+    let newton = 0.001 * spec.tension_n / (0.1 * 0.9 * spec.length_m)
+    let force = newton * (0.4 + (1.6 - 0.4) * dynamic)
+    p.performer.manual = 1
+    p.performer.other_string = std.u64.MAX
+    p.performer.stroke = 0
+    p.performer.speed = 0.08 + (0.35 - 0.08) * dynamic
+    p.performer.force = force
+    p.performer.beta = 0.11
+    p.performer.tilt = 0.0
+    p.performer.bow_point = 0.3
+    p.performer.string_angle = pose.string.to_f64()
+    p.performer.wood = 1
+    p.performer.grip = 1.0
+    str_player_place_stick(mut p, force)
+}
+
+priv fn str_clear_vibrato(mut s: StringSeat, i: u64) {
+    s.depths[i] = -1.0
+    s.rates[i] = -1.0
+    s.scales[i] = 1.0
+}
+
+priv fn str_off(mut s: StringSeat, string: u64, stroke: StringStroke) -> bool needs { dsp.Math } {
+    str_clear_vibrato(mut s, string)
+    if str_plucked(stroke) { str_player_clear_touch(mut s.player, string); return false }
+    let shared = s.player.performer.other_string != std.u64.MAX
+    let primary = s.player.performer.note_string == string
+    if primary { s.next = std.u64.MAX }
+    if !shared {
+        s.bowing = false
+        if s.stroke == .Tratto { s.player.performer.manual = 0 }
+    }
+    str_player_leave_pose(mut s.player, string)
+    shared && primary
+}
+
+@overflow(wrap)
+priv fn str_delay(v: StringVoice, seat: u64, onset: u64) -> u64 {
+    if seat == 0 { return 0 }
+    let stream = string_stream(v.seed ^ (onset * 0x9e3779b97f4a7c15), 41 + seat)
+    let late = (v.seats[seat].late * (1.0 + 0.25 * string_draw(mut stream))).clamp(0.0, 1.25)
+    (late * (0.001 * v.timing * v.rate)).to_u64()
+}
+
+@overflow(wrap)
+priv fn str_start(mut v: StringVoice, i: u64) needs { dsp.Math } {
+    let waiting = v.lines[i].mask ^ v.lines[i].started
+    if waiting == 0 { return }
+    let n = v.lines[i].note
+    for j in 0..v.players {
+        let bit = 1u64 << j
+        if (waiting & bit) == 0 { continue }
+        if v.frame < n.frame + str_delay(v, j, n.frame) { v.waiting = true; continue }
+        let pose = v.lines[i].poses[j]
+        // A late player can enter after the whole tuning curve has run.
+        // The pose reserved at note-on still carries its starting pitch.
+        if n.tuning_ramped && n.frame != v.frame {
+            let detune = v.detune * v.seats[j].sharp
+            if str_player_resolve(v.seats[j].player, pose.string, n.pitch, n.tuning, detune, n.partial, n.natural) is .Some(current) { pose = current }
+        }
+        if n.stroke != .LeftPluck && !v.seats[j].bowing {
+            let seed = string_onset(n.pitch, n.frame) ^ (j * 0x9e3779b97f4a7c15)
+            str_player_mix_onset_seed(mut v.seats[j].player, seed)
+            v.seats[j].rng = string_stream(v.seats[j].rng ^ seed, 9)
+        }
+        v.lines[i].started = v.lines[i].started | bit
+        str_sync(mut v, j, 0)
+        v.seats[j].auto_bow = n.direction == 0
+        if !str_plucked(n.stroke) { str_turn(mut v.seats[j], n.direction) }
+        if n.stroke == .LeftPluck {
+            let amount = 0.6f32.to_f64() * (str_dynamic(n) * v.dynamic).clamp(0.0, 1.0)
+            str_player_pluck_pose(mut v.seats[j].player, pose, false, amount)
+        } else if !str_plucked(n.stroke) && v.seats[j].bowing {
+            str_player_join_pose(mut v.seats[j].player, pose)
+        } else { str_begin(mut v, j, n, pose) }
+        if n.tuning_left != 0 && !str_plucked(n.stroke) { str_retune_seat(mut v, j, n, pose.string) }
+    }
+}

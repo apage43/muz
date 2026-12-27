@@ -1,0 +1,177 @@
+namespace voices
+
+// A bowed note locks several partials to one period. Solve for their
+// weighted phase compromise, including the actual loaded bridge and the
+// reflection phase of the finger or nut stencil.
+priv fn str_bowed_phase(string: PhysicalString, bridge: CoupledBridge, i: u64, cells: f64, stopped: bool, theta: f64) -> f64 needs { dsp.Math } {
+    let alpha = (cells / str_wave_nut_cells(string)).min(1.0)
+    let pressure = if stopped { 1.0f64 } else { 0.0f64 }
+    let sum = 0.0f64
+    let total = 0.0f64
+    for k in 1..11 {
+        let at = k.to_f64() * theta
+        if at > 2.5 { break }
+        let weight = 1.0 / k.to_f64()
+        let gain = str_wave_loop_gain(string, cells, pressure, at, str_bridge_reflection(bridge, i, alpha, at))
+        sum += weight * sc_arg(gain) / k.to_f64()
+        total += weight
+    }
+    sum / total
+}
+
+priv fn str_player_stop_ratio(v: PlayerInstrument, i: u64, hz: f64) -> f64 needs { dsp.Math } {
+    let string = v.strings[i]
+    let theta = STRING_TAU * hz / v.loop_rate
+    let nut = str_wave_nut_cells(string)
+    let (low, _) = str_wave_stop_range(string)
+    let cells = (nut * v.calibration.strings[i].f0_hz / hz).max(low)
+    for k in 0..16 {
+        let error = str_bowed_phase(string, v.bridge, i, cells, cells < nut, theta)
+        cells = (cells + error / (2.0 * theta)).clamp(low, nut)
+    }
+    cells / nut
+}
+
+priv fn str_player_round_trip(v: PlayerInstrument, i: u64, cells: f64, theta: f64) -> Complex64 needs { dsp.Math } {
+    let string = v.strings[i]
+    let alpha = (cells / str_wave_nut_cells(string)).min(1.0)
+    let reflection = str_bridge_reflection(v.bridge, i, alpha, theta)
+    str_wave_loop_gain(string, cells, if alpha < 1.0 { 1.0 } else { 0.0 }, theta, reflection)
+}
+
+priv fn str_player_pose_loss(v: PlayerInstrument, pose: ResolvedPose) -> f64 needs { dsp.Math } {
+    let theta = STRING_TAU * pose.hz / v.loop_rate
+    let cells = pose.ratio * str_wave_nut_cells(v.strings[pose.string])
+    (1.0 - sc_abs(str_player_round_trip(v, pose.string, cells, theta))).clamp(0.0001, 0.5)
+}
+
+priv fn str_player_aim(mut v: PlayerInstrument, pose: ResolvedPose) needs { dsp.Math } {
+    let loss = str_player_pose_loss(v, pose)
+    v.performer.note_string = pose.string
+    v.performer.note_hz = pose.hz
+    v.performer.note_ratio = pose.ratio
+    v.performer.impedance = str_wave_impedance(v.strings[pose.string])
+    v.performer.loss = loss
+}
+
+// Natural harmonics leave the nut fixed. An artificial harmonic instead
+// fixes the requested frequency and moves both the stop and the touch.
+priv fn str_harmonic_pose(v: PlayerInstrument, i: u64, fundamental: f64, partial: f64, share: f64, natural: bool) -> Option<ResolvedPose> needs { dsp.Math } {
+    let string = v.strings[i]
+    let nut = str_wave_nut_cells(string)
+    let theta = STRING_TAU * partial * fundamental / v.loop_rate
+    let cells = nut
+    if natural {
+        let radius = 0.25 * STRING_TAU / nut
+        let low = theta - radius
+        let high = theta + radius
+        for k in 0..16 {
+            let phase = sc_arg(str_player_round_trip(v, i, nut, theta))
+            if phase.abs() < 0.0000001 { break }
+            theta = (theta + phase / (2.0 * nut)).clamp(low, high)
+        }
+    } else {
+        let (low, top) = str_wave_stop_range(string)
+        let high = top - 0.000001
+        cells = (nut * v.calibration.strings[i].f0_hz / fundamental).clamp(low, high)
+        for k in 0..16 {
+            let phase = sc_arg(str_player_round_trip(v, i, cells, theta))
+            if phase.abs() < 0.0000001 { break }
+            cells = (cells + phase / (2.0 * theta)).clamp(low, high)
+        }
+    }
+    if sc_arg(str_player_round_trip(v, i, cells, theta)).abs() > 0.001 { return .None }
+    let ratio = cells / nut
+    let reflection = str_bridge_reflection(v.bridge, i, ratio, theta)
+    let node = str_wave_touch_node(string, cells, theta, reflection, share)
+    .Some(ResolvedPose { string: i, hz: theta * v.loop_rate / STRING_TAU, ratio, touch: node / cells,
+        node_share: share, node_mute_grams: v.performer.mute_grams, mode_share: 1.0 / partial })
+}
+
+priv fn str_player_resolve(v: PlayerInstrument, i: u64, pitch: f64, tuning: f64, cents: f64, partial: f64, natural: bool) -> Option<ResolvedPose> needs { dsp.Math } {
+    let fundamental = pitch - 12.0 * dsp.Math.log2_64(partial)
+    let open = v.calibration.strings[i].f0_hz
+    let hz = str_midi_hz(fundamental)
+    let is_open = (hz / open - 1.0).abs() < 0.000001
+    let offset = if is_open { tuning } else { tuning + 0.01 * cents }
+    let tuned = str_midi_hz(fundamental + offset)
+    if !natural && (!tuned.is_finite() || tuned < open * 0.999999) { return .None }
+    if partial > 1.0 {
+        let node = if natural { 1.0 / partial } else if partial == 7.0 { 5.0 / 7.0 } else { (partial - 1.0) / partial }
+        return str_harmonic_pose(v, i, if natural { open } else { tuned }, partial, node, natural)
+    }
+    if tuned <= open * 1.000001 { return .Some(ResolvedPose { string: i, hz: open, ratio: 1.0 }) }
+    .Some(ResolvedPose { string: i, hz: tuned, ratio: str_player_stop_ratio(v, i, tuned) })
+}
+
+priv fn str_player_new(config: PlayerConfig) -> PlayerInstrument needs { dsp.Math } {
+    let cal = str_calibration(config.family, config.tier, config.instrument_seed, config.low_extension)
+    let oversampling = str_oversampling(config.tier)
+    let rate = config.sample_rate.to_f64()
+    let loop_rate = rate * oversampling.to_f64()
+    let params = str_stick_params(config.family)
+    let bridge = str_bridge_new(cal, loop_rate)
+    let base = [0.0f64; 5]
+    let strings = Vec.with_capacity<PhysicalString>(cal.strings.len())
+    for i in 0..cal.strings.len() {
+        let spec = cal.strings[i]
+        let string = str_wave_new(spec, config.tier, loop_rate, params.hair_width_m, str_roughness_seed(config.player_seed, i))
+        let theta = STRING_TAU * spec.f0_hz / loop_rate
+        let cells = str_wave_nut_cells(string)
+        for k in 0..16 {
+            str_wave_set_nut_cells(mut string, cells)
+            cells += str_bowed_phase(string, bridge, i, cells, false, theta) / (2.0 * theta)
+        }
+        str_wave_set_nut_cells(mut string, cells)
+        base[i] = cells
+        strings.push(move string)
+    }
+    let vibrato_phase = 0.0f64
+    let vibrato_rate_bias = 0.0f64
+    let vibrato_delay_scale = 1.0f64
+    let seed = config.player_seed
+    if seed != 0 {
+        let stream = string_stream(seed, 5)
+        vibrato_phase = string_unit(mut stream) * STRING_TAU
+        vibrato_rate_bias = 0.04 * string_draw(mut stream)
+        vibrato_delay_scale = 0.6 + 0.9 * string_unit(mut stream)
+    }
+    let performer = Performer { rng: string_stream(seed, 1), drift_rng: string_stream(seed, 2), air_rng: string_stream(seed, 9),
+        intonation_drift_cents: if seed != 0 { 1.5 } else { 0.0 } }
+    let drives = [StringDrive {}; 5]
+    let hands = [Hand { coupling: cal.notch_coupling, vibrato_phase }; 5]
+    for i in 0..strings.len() {
+        str_bridge_set_coupling(mut bridge, i, cal.notch_coupling)
+        drives[i] = StringDrive { stop_cells: base[i], dispersion: str_wave_dispersion_for(strings[i], 1.0),
+            bow_cells: 0.1 * base[i], pluck_cells: 0.2 * base[i] }
+    }
+    let corpus = str_corpus_new(cal, rate)
+    let rosin = str_friction_rosin(cal.mu_static, cal.mu_dynamic)
+    let v = PlayerInstrument { config, calibration: move cal, oversampling, loop_rate, bowing: str_bowing(config.family),
+        stick_params: params, rosin, strings: move strings, bridge: move bridge, decimator: str_decimator_new(oversampling),
+        corpus: move corpus, performer: move performer, hands, drives, vibrato_rate_bias, vibrato_delay_scale,
+        base_nut_cells: base, interval: str_control_interval(config.tier), targets: drives,
+        air_attack: 1.0 - dsp.Math.exp64(-1.0 / (0.006 * rate)), air_release: 1.0 - dsp.Math.exp64(-1.0 / (0.022 * rate)),
+        air_decay: dsp.Math.exp64(-1.0 / (0.032 * rate)), air_hp: dsp.Math.exp64(-STRING_TAU * 4200.0 / rate),
+        air_lp: 1.0 - dsp.Math.exp64(-STRING_TAU * 11200.0 / rate) }
+    str_player_place_stick(mut v, -0.4)
+    move v
+}
+
+priv fn str_player_mute(mut v: PlayerInstrument, grams: f64) {
+    let target = grams.max(0.0)
+    v.performer.mute_target = target
+    if v.performer.ticks == 0 && str_player_stored_energy(v) < 1.0e-60 {
+        v.performer.mute_grams = target
+        str_bridge_set_mute(mut v.bridge, 0.001 * target)
+    }
+}
+
+priv fn str_player_detune(mut v: PlayerInstrument, cents: f64) needs { dsp.Math } {
+    if v.config.player_seed == 0 { return }
+    let offset = cents.clamp(-15.0, 15.0)
+    if (v.performer.open_detune_cents - offset).abs() <= 1.0e-12 { return }
+    v.performer.open_detune_cents = offset
+    let scale = dsp.Math.pow64(2.0, -offset / 1200.0)
+    for i in 0..v.strings.len() { str_wave_set_nut_cells(mut v.strings[i], v.base_nut_cells[i] * scale) }
+}

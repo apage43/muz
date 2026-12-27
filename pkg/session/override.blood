@@ -1,0 +1,126 @@
+namespace session
+
+@derive(std.Json)
+priv struct Rewrite {
+    draft: Draft
+    expected_semantic_hash: str
+    needs_generalize: bool
+}
+
+priv fn rewrite_summary(d: Draft, pinned: bool) -> str {
+    let scope = "${d.part} · ${d.section} · ${d.start}…${d.end} ticks"
+    if pinned { "Pinned override · needs generalization · $scope" } else { "Direct notation · $scope" }
+}
+
+priv fn validate_rewrite(c: Change) fails { Error } {
+    let .Some(r) = c.rewrite else { fail conflict("Missing pinned rewrite") }
+    let d = r.draft
+    let .Some(saved) = d.passage else { fail conflict("Missing passage in rewrite") }
+    if d.base != c.base || d.target != c.target || d.track != c.node || d.path != c.target_file || c.param != "rewrite" ||
+            r.needs_generalize == saved.direct || r.expected_semantic_hash.len() != 64 || !c.impact.contains(d.track) ||
+            c.summary != rewrite_summary(d, r.needs_generalize) || c.review != digest(std.json.encode(r)) {
+        fail conflict("Invalid or unreviewed Sketch projection")
+    }
+}
+
+priv fn rewrite_change(p: Project, move d: Draft, move projection: Projection) -> Change fails { Error } {
+    let .Some(saved) = d.passage else { fail conflict("Missing passage in rewrite") }
+    if d.base != p.revision || d.body != projection.body { fail conflict("Sketch projection changed · review the exact text again") }
+    let pinned = !saved.direct
+    let c = Change { version: 3, base: d.base.clone(), target: d.target.clone(), generation: p.generation,
+        primary_file: p.file.clone(), target_file: d.path.clone(), node: d.track.clone(), owner: d.track.clone(), param: "rewrite",
+        from_db: 0.0, to_db: 0.0, linked: projection.impact.len() > 1, impact: move projection.impact,
+        summary: rewrite_summary(d, pinned), diff: changed_lines(d.path, p.music.env.sources[projection.file].text, d.body) }
+    let r = Rewrite { draft: move d, expected_semantic_hash: move projection.precondition, needs_generalize: pinned }
+    c.review = digest(std.json.encode(r))
+    c.rewrite = .Some(move r)
+    c
+}
+
+// Re-project even on the original base. The embedded file is evidence of the
+// reviewed bytes, never an instruction to replace an arbitrary source file.
+priv fn project_override(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if !c.primary_file.is_empty() && c.primary_file != p.file { fail conflict("Rewrite belongs to ${c.primary_file}, not ${p.file}") }
+    let .Some(r) = c.rewrite.take() else { fail conflict("Missing pinned rewrite") }
+    let d = move r.draft
+    let projection = override_projection(p, d)?
+    if projection.precondition != r.expected_semantic_hash || projection.impact != c.impact {
+        fail conflict("${d.part} · pinned events, ties, meter, ownership or context changed · return to Sketch")
+    }
+    let next = revise(p, projection.file, projection.body)?
+    if p.revision == d.base && (d.body != projection.body || d.target != next.revision) {
+        fail conflict("The staged rewrite does not reproduce its reviewed text")
+    }
+    d.base = p.revision.clone(); d.target = next.revision.clone(); d.body = projection.body.clone()
+    c = rewrite_change(p, move d, move projection)?
+    next
+}
+
+priv fn same_passage(a: Draft, b: Draft) -> bool {
+    a.base == b.base && a.path == b.path && a.track == b.track && a.part == b.part &&
+        a.section == b.section && a.start == b.start && a.end == b.end
+}
+
+priv fn stage_override(p: Project, draft: Draft) -> str needs { std.sys.Fs, journal.Os } fails { Error } {
+    let projection = override_projection(p, draft)?
+    let c = rewrite_change(p, draft.clone(), move projection)?
+    let .Some(now) = c.rewrite else { fail conflict("Missing reviewed passage") }
+    let retired = Vec.new<str>()
+    let id = ""
+    for row in change_rows(p, false)? {
+        let .Some(r) = row.draft.rewrite else { continue }
+        if row.draft.primary_file != p.file || r.expected_semantic_hash != now.expected_semantic_hash ||
+            !same_passage(r.draft, draft) { continue }
+        if row.draft.review == c.review && id.is_empty() { id = row.id.clone() }
+        else { retired.push(row.id.clone()) }
+    }
+    let edits = Vec.new<journal.Edit>()
+    if id.is_empty() {
+        id = add_change(c, mut edits)
+        if edits[0].after.len() > MAX_TEXT { fail conflict("The Sketch decision is too large to reopen · choose a smaller passage") }
+    }
+    for prior in retired { retire(p, prior, id, mut edits)? }
+    if !edits.is_empty() { let _ = publish(p, "stage:${p.generation}:$id", mut edits, .None)? }
+    id
+}
+
+// A text save after explicit approval is not an audio audition. Mark the
+// same immutable decision applied, without inventing a listening receipt.
+@derive(std.Json)
+priv struct WrittenApproval { change: str, base: str, revision: str, decision: str = "save notation" }
+
+priv fn apply_override(p: Project, draft: Draft, id: str, mut edits: Vec<journal.Edit>, next: Project) -> u64
+        needs { std.sys.Fs, journal.Os } fails { Error } {
+    if !pending(p.root, id)? { fail conflict("This passage has already been applied, discarded or superseded") }
+    let c = load_change(p.root, id)?
+    let .Some(r) = c.rewrite else { fail conflict("Select a staged Sketch rewrite") }
+    if p.revision != c.base || next.revision != c.target || std.json.encode(draft) != std.json.encode(r.draft) {
+        fail conflict("The score or proposal changed · review again before saving")
+    }
+    let projection = override_projection(p, draft)?
+    if projection.precondition != r.expected_semantic_hash || projection.impact != c.impact ||
+            projection.body != draft.body || next.music.env.sources[projection.file].text != draft.body {
+        fail conflict("The reviewed rewrite no longer matches this score")
+    }
+    guard_change(p.root, id, mut edits)?
+    let approval = WrittenApproval { change: id.clone(), base: c.base.clone(), revision: c.target.clone() }
+    edits.push(journal.create(applied_path(id), std.json.encode(approval)))
+    publish(p, "write:${p.generation}:$id", mut edits, .Some(next))?
+}
+
+pub fn edit_rewrite(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if s.writing.is_some() && s.change != id { fail conflict("Finish the current Sketch decision first") }
+    let p = fresh(s)?
+    let _ = resolve(p, id)?
+    let c = load_change(p.root, id)?
+    let .Some(r) = c.rewrite.take() else { fail conflict("Select a single Sketch rewrite to resume") }
+    let file = rewrite_file(p, r.draft)?
+    let selected = track(p.music, r.draft.track)?
+    forget_comparison(mut s)
+    s.staged = false
+    s.selected = selected
+    s.candidate_db = s.tracks[selected].db
+    show_draft(mut s, move r.draft, file)
+    s.change = id.clone()
+    s.summary = move c.summary
+}

@@ -1,0 +1,162 @@
+namespace bmz
+
+priv fn words(args: Vec<str>) -> Vec<std.bytes.Bytes> {
+    let raw = Vec.with_capacity<std.bytes.Bytes>(args.len())
+    for arg in args { raw.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    raw
+}
+
+priv fn refused(args: Vec<str>) -> bool {
+    try {
+        let _ = parse(words(args))?
+        false
+    } catch { cli.Usage { code, message, .. } => code == 2 && !message.is_empty() }
+}
+
+test "stage parses both gain spellings, explicit scope and a file path" {
+    let a = parse(words(["stage", "my score.mz", "--node", "reed", "--param=gain_db", "--from=-12", "--to", "-9.5", "--local", "--summary", "Lift the reply", "--json"]))?
+    assert a is .Project(r) && r.job is .Stage && r.path == "my score.mz" && r.before == -12.0 && r.after == -9.5 && !r.linked && r.summary == "Lift the reply"
+    assert wants_json(words(["stage", "my score.mz", "--json"]))
+}
+
+test "stage distinguishes an unscoped preview from linked consent and validates numeric controls" {
+    let trial = parse(words(["stage", ".", "--node=reed", "--param=pan", "--from=0", "--to=-0.2", "--summary=Place"]))?
+    assert trial is .Project(p) && p.automatic && !p.linked && p.param == "pan"
+    let linked = parse(words(["stage", ".", "--node=reed", "--param=pan", "--param-idx=0", "--from=0", "--to=-0.2",
+        "--linked", "0123456789abcdef", "--summary=Place", "--acknowledge-bus=hall", "--op-id=move-1", "--daemon"]))?
+    assert linked is .Project(p) && p.linked && p.review_id == "0123456789abcdef" && p.index == 0 &&
+        p.ack_buses == ["hall"] && p.daemon == "required" && p.operation == "move-1"
+    let base: Vec<str> = ["stage", ".", "--node=reed", "--summary=Lift", "--from", "-12"]
+    let invalid: Vec<Vec<str>> = [
+        ["--param=gain_db", "--to=-9", "--local", "--linked"],
+        ["--param=pan", "--to=-9", "--local", "--review-id=123"],
+        ["--param=pan", "--to=-9", "--param-idx=65535"],
+        ["--param=pan", "--to=-9", "--daemon", "--no-daemon"],
+        ["--param=gain_db", "--to=NaN", "--local"],
+        ["--param=gain_db", "--to=1e999", "--linked"],
+        ["--param=gain_db", "--to=xyz", "--local"]
+    ]
+    for tail in invalid {
+        let args = base.clone()
+        for arg in tail { args.push(arg.clone()) }
+        assert refused(args)
+    }
+}
+
+test "saved and staged inputs remain distinct" {
+    let a = parse(words(["render", ".", "--section", "refrain#2", "--receipt", "-o", "saved.wav"]))?
+    assert a is .Project(r) && r.job is .Render && r.output == "saved.wav" && r.section == "refrain#2" && r.receipt && r.change.is_empty()
+    let b = parse(words(["render", ".", "--change=c1", "--output=trial.wav"]))?
+    assert b is .Project(r) && r.job is .Render && r.output == "trial.wav" && r.change == "c1"
+    let c = parse(words(["check", "score.mz", "--json"]))?
+    assert c is .Project(r) && r.job is .Check && !r.audio && r.change.is_empty()
+    assert wants_json(words(["check", "score.mz", "--json"]))
+    let d = parse(words(["check", ".", "--audio", "--change", "c1"]))?
+    assert d is .Project(r) && r.job is .Check && r.audio && r.change == "c1"
+    let e = parse(words(["eval", ".", "--change=c1", "--json"]))?
+    assert e is .Project(r) && r.job is .Eval && r.change == "c1"
+    assert wants_json(words(["eval", ".", "--change=c1", "--json"]))
+}
+
+test "event inspection is a JSON-only frame window, not an audio render or an expression" {
+    let q = parse(words(["eval", ".", "--json", "--events", "--sample-rate=44100", "--block-size=127", "--frames=98:311"]))?
+    assert q is .Project(r) && r.job is .Eval && r.action == "events" && r.rate == 44100 && r.block == 127 &&
+        r.span_start == 98 && r.span_end == 311 && !r.audio && !r.trust
+    assert refused(["eval", ".", "--events"])
+    assert refused(["eval", ".", "42", "--json", "--events"])
+    assert refused(["eval", ".", "--json", "--frames=0:1"])
+    assert refused(["eval", ".", "--json", "--events", "--frames=200:200"])
+    assert refused(["eval", ".", "--json", "--events", "--block-size=0"])
+    assert refused(["eval", ".", "--json", "--events", "--sample-rate=0"])
+}
+
+test "missing and repeated arguments never fall back to saved source" {
+    assert refused(["eval", ".", "--change=c1", "--change", "c2"])
+    assert refused(["render", ".", "--change", "--receipt", "-o", "out.wav"])
+    assert refused(["render", ".", "--output", "--json"])
+    assert refused(["eval", ".", "--change="])
+    assert refused(["check", ".", "--change", " "])
+    assert refused(["check", ".", "--audio", "--audio"])
+    assert refused(["check", ".", "--audoi"])
+    assert refused(["eval", ".", "first", "second"])
+    assert refused(["eval", "--json"])
+    assert refused(["eval", ".", "--audio"])
+    assert refused(["apply", "c1", "--path", "."])
+    assert refused(["apply", "c1", "--as-reviewed", "--unknown"])
+    assert refused(["apply", "c1", "--as-reviewed=trial.json", "--change=c2"])
+}
+
+test "review and blind request preserve all user input" {
+    let a = parse(words(["apply", "c1", "--path", "piece.mz", "--as-reviewed=trial.wav.receipt.json"]))?
+    assert a is .Project(r) && r.job is .Apply && r.path == "piece.mz" && r.change == "c1" && r.reviewed == "trial.wav.receipt.json"
+    let b = parse(words(["request", ".", "--blind", "--prompt=Which?", "--candidate", "A:One:foo bar.wav", "--candidate=B:Two:trial.wav"]))?
+    assert b is .Project(r) && r.job is .Request && r.blind && r.prompt == "Which?" && r.candidates == ["A:One:foo bar.wav", "B:Two:trial.wav"]
+    assert refused(["request", ".", "--blind", "--prompt=Which?", "--candidate=A:One:file.wav"])
+    let multi = parse(words(["request", ".", "--blind", "--prompt=Which?", "--candidate=A:One:a.wav", "--candidate=B:Two:b.wav", "--candidate=C:Three:c.wav"]))?
+    assert multi is .Project(r) && r.candidates[2] == "C:Three:c.wav"
+    assert refused(["request", "--answer=old"])
+    assert refused(["request", ".", "--pick=A", "--prompt=new"])
+    assert refused(["request", "--answer=old", "--comment=skip", "--blind"])
+    assert refused(["note", "--attach=orphan"])
+    assert refused(["check", ".", "--inventory", "--audio"])
+    assert refused(["vocals", ".", "--allow-vocal-fallback"])
+}
+
+test "trace uses a zero-based unsigned offset" {
+    let a = parse(words(["trace", ".", "--node=reed", "--section", "refrain#2", "--json"]))?
+    assert a is .Project(r) && r.job is .Trace && r.event == 0 && r.node == "reed" && r.section == "refrain#2"
+    let b = parse(words(["trace", ".", "--event", "2", "--node=reed", "--section=refrain#2"]))?
+    assert b is .Project(r) && r.job is .Trace && r.event == 2
+    assert refused(["trace", ".", "--event=-1", "--node=reed", "--section=refrain#2"])
+    assert refused(["trace", ".", "--event=18446744073709551616", "--node=reed", "--section=refrain#2"])
+}
+
+test "diagnostic format respects the option terminator; Desk owns its flags" {
+    assert wants_json(words(["unknown", "--bad", "--json"]))
+    assert !wants_json(words(["eval", "--", "--json"]))
+    assert parse(words(["desk", "--unknown", "--node", "x", "--help"]))? is .Desk
+}
+
+test "short output assignment does not include the equals sign" {
+    let r = parse(words(["render", ".", "-o=trial.wav"]))?
+    assert r is .Project(req) && req.job is .Render && req.output == "trial.wav"
+    let literal = parse(words(["render", ".", "-o", "=trial.wav"]))?
+    assert literal is .Project(req) && req.job is .Render && req.output == "=trial.wav"
+    assert refused(["render", ".", "-o="])
+    assert refused(["render", ".", "-o", "-o=other.wav"])
+}
+
+test "help and version are successful exits even without a project" {
+    let cases: Vec<Vec<str>> = [[], ["--help"], ["--version"], ["stage", "--help"]]
+    for args in cases {
+        let info = try {
+            let _ = parse(words(args))?
+            false
+        } catch { cli.Usage { code, message, .. } => code == 0 && message.contains("bmz") }
+        assert info
+    }
+}
+
+test "JSON diagnostics escape user text and return the failure class" {
+    provide { std.sys.Stdio.Capture } {
+        let message = "bad name: \"réponse\"\nline two"
+        assert diagnostic(true, 3, message) == 3
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let error = std.json.Cursor.new(text).field("error")?
+        assert error.field("message")?.as_str()? == message
+        assert error.field("code")?.as_u64()? == 3
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "human diagnostics use stderr and an early reader exit preserves the command result" {
+    provide { std.sys.Stdio.Capture } {
+        assert diagnostic(false, 1, "review refused") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("review refused")
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert output("receipt") == 0
+        assert diagnostic(true, 3, "invalid part") == 3
+    }
+}

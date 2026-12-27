@@ -1,0 +1,195 @@
+namespace muse
+
+priv fn pattern_fixture() -> Env fails { roll.Error } {
+    initialize([roll.Source { path: "fixture.mz", text: "" }], conductor.Clock {})?
+}
+
+test "pattern: metadata, vocal fields and partial callback results survive a note round trip" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"from_notes(notes(note(C4, tags = ["a", "b"], tag = "a", meta = { details: [1beats, true] }).map_notes(fn(n) => {take: 0, velocity: n.velocity * 50%, cc: [[11, 0.6]], ks: D2, bend: 15c, lyric: "la"})))"#)?
+        let n = env.patterns[v.id].notes[0]
+        assert n.tags[0] == "b" && n.tags[1] == "a"
+        assert n.velocity == (0.4f32).to_f64() && n.has_take && n.take == 0 && !n.has_seed
+        assert n.lyric == "la" && n.cc[0].number == 11 && n.ks == 38 && n.bend == 0.15
+        let data = field(pat_read_meta(n)?, "details")
+        assert data.items[0].dim == "beats" && data.items[1].kind == "bool"
+    }
+}
+
+test "pattern: filter thresholds see stored velocity and score time divides on the tick grid" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "stack(note(C4, vel=94%), note(G4, vel=95%)).filter_notes(fn(n) => n.velocity >= 0.94)")?
+        assert env.patterns[v.id].notes.len() == 1 && env.patterns[v.id].notes[0].pitch == 67
+        let tick = probe(mut env, 0, "floor(notes(note(C4).at(45018000ticks))[0].at / 1ticks)")?
+        assert tick.n == 45018000.0
+        assert probe(mut env, 0, "(3ticks / 2) / 1ticks")?.n == 1.5
+        assert probe(mut env, 0, "ticks(59ticks / 2)")?.n == 30.0
+        let release = probe(mut env, 0, "note(C4, 19ticks, gate=50%).at(8ticks).map_notes(fn(n) => { at: n.at + n.dur * n.gate })")?
+        assert env.patterns[release.id].notes[0].at == 18
+        assert probe(mut env, 0, "notes(note(C4, gate=70%))[0].gate < 0.70")?.n == 1.0
+        let scaled = probe(mut env, 0, "note(C4, vel=74%).scale_vel(105%).scale_vel(105%)")?
+        assert env.patterns[scaled.id].notes[0].velocity == (0.74f32 * 1.05f32 * 1.05f32).to_f64()
+        // The stored gate is just below 0.7, so 5 ticks release at 3, not 4.
+        assert probe(mut env, 0, "disjoint(note(C4, 5ticks, gate=70%), note(D4).at(3ticks))")?.n == 1.0
+    }
+}
+
+test "pattern: clipping intersects negative notes and separates inherited groups of unequal duration" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "from_notes([{at: -0.25beats, dur: 1beats, group: 7}, {at: 0beats, dur: 2beats, group: 7}, {at: 1beats}], 1beats, clip = true)")?
+        let p = env.patterns[v.id]
+        assert p.span == roll.PPQ && p.notes.len() == 2
+        assert p.notes[0].at == 0 && p.notes[0].dur == 720000 && p.notes[1].dur == 960000
+        assert p.notes[0].group != p.notes[1].group
+    }
+}
+
+test "pattern: scoped modifiers remain confined to their layer and chord order is stable" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "stack([chord([G4, C4]).with([gate(75%), strum(up 5ms)]), note(A3)]).with(swing(60%))")?
+        let p = env.patterns[v.id]
+        assert p.notes[0].pitch == 67 && p.notes[1].pitch == 60 && p.notes[2].pitch == 57
+        assert p.notes[0].group == p.notes[1].group && p.notes[0].group != p.notes[2].group
+        assert p.modifiers[2].scope == 0 && p.modifiers[0].scope != 0
+        assert p.notes[1].scopes.contains(p.modifiers[0].scope) && !p.notes[2].scopes.contains(p.modifiers[0].scope)
+    }
+}
+
+test "pattern: generated lane, control and fitted chord move together across silence" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"seq(rest(), stack(chord([G4, A4]), cc_event(1, 50%, 0.5beats), lane("air", curve([[0, 0], [1beats, 1]])))).repeat(2, span = 2beats).slice(0.625beats, 1beats)"#)?
+        let p = env.patterns[v.id]
+        assert p.notes.is_empty() && p.span == 360000
+        assert p.controls[0].at == 120000 && p.controls[0].value == 0.5
+        assert p.lanes[0].points[0].at == 0 && p.lanes[0].points[0].value == 0.25
+        assert p.lanes[0].points[1].at == p.span
+    }
+}
+
+test "pattern: closures update written fields without corrupting repeated reads" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "map([1, 2, 3], fn(i) => notes(memo(note(C4).repeat(2)).flat_map_notes(fn(n) => [{pitch: n.pitch + i}, {pitch: n.pitch + 12}]).filter_notes(fn(n) => n.pitch < C5))[1].pitch)")?
+        assert v.items[0].n == 61.0 && v.items[1].n == 62.0 && v.items[2].n == 63.0
+    }
+}
+
+test "pattern: wrong units, nonboolean predicates, unknown fields and collapsed intervals fail" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let cases = ["note(C4, 1s)", "note(C4).filter_notes(fn(n) => 1)", "note(C4).map_notes(fn(n) => {octvae: 3})",
+            "note(C4).repeat(2, span = 1ticks)", "note(\"h4\")", "note(C4, meta={sample:range(100)}).repeat(100000)"]
+        let codes = ["E0346", "E0327", "E0349", "E0347", "E0327", "E0357"]
+        for i in 0..cases.len() {
+            let code = try { let _ = probe(mut env, 0, cases[i])?; "" } catch { roll.Error { code, .. } => code }
+            assert code == codes[i]
+        }
+    }
+}
+
+test "pattern: note field lookup after memo eviction preserves independent patterns" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let patterns = probe(mut env, 0, "map(range(17), fn(i) => memo(note(48 + i)))")?
+        bind(mut env, 0, "choices", move patterns)
+        let result = probe(mut env, 0, "map(concat(range(17), [0, 16, 4]), fn(i) => choices[i].notes[0].pitch)")?
+        assert result.items[17].n == 48.0 && result.items[18].n == 64.0 && result.items[19].n == 52.0
+    }
+}
+
+test "pattern: drum step fitting, ghost tags and voice overrides" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"drums({hat: "o.g...X", kit: ["x", "."]}, span = 1beats, voices = {kit: C2})"#)?
+        let p = env.patterns[v.id]
+        assert p.notes[0].pitch == 46 && p.notes[1].pitch == 36
+        assert p.notes[2].tags.contains("ghost") && p.notes[2].at == 274286
+        assert p.notes[3].velocity == 0.96 && p.notes[3].at + p.notes[3].dur == p.span
+    }
+}
+
+test "pattern: negative shift clips smooth lanes without restarting the easing" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"rest(4).lane("air", curve([[0,0],[4,1]], "smooth")).shift(-1beats)"#)?
+        let p = env.patterns[v.id]
+        let lane = p.lanes[0]
+        assert p.span == 2880000 && lane.shape == "linear"
+        assert lane.points[0].at == 0 && lane.points[0].value == 0.15625
+        assert lane.points[8].at == roll.PPQ && lane.points[8].value == 0.5
+    }
+}
+
+test "pattern: shifted notation retains written bar diagnostics but fit fixes the clock" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let shifted = probe(mut env, 0, "score { | c4:w | d4:w | }.shift(0.5beats)")?
+        assert env.patterns[shifted.id].detached && env.patterns[shifted.id].bars[1] == 3840000
+        let fitted = probe(mut env, 0, "score { | c4:w | d4:w | }.repeat(2, span = 3beats)")?
+        assert env.patterns[fitted.id].bars.is_empty() && env.patterns[fitted.id].notes[3].at == 2160000
+        for expr in ["seq([score { | c4:w | }.shift(0.5beats), score { | e4:w | }])",
+                     "score { | c4:w | }.shift(0.5beats).repeat(2)",
+                     "stack([score { | c4:w | }.shift(0.5beats), score { | e4:w | }.shift(0.5beats)])"] {
+            let v = probe(mut env, 0, expr)?
+            let p = env.patterns[v.id]
+            assert p.bars.is_empty() && p.notes[0].at == roll.PPQ / 2 && p.notes.len() == 2
+        }
+    }
+}
+
+test "pattern: structural assertions use gated ends and half-open windows" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "disjoint(note(C4).gate(50%), note(E4).at(0.5)) && !no_notes_in(note(C4, gate=150%), 1, 1.25) && no_notes_in(note(C4, gate=150%), 1.5, 2)")?
+        assert v.kind == "bool" && v.n == 1.0
+    }
+}
+
+test "pattern: control records, expression curves and keyswitches follow a shifted pattern" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"stack(note(C4).express(pressure=[[0,0],[1,1]]).express({brightness:0.4}), cc_pattern([{cc:64,value:50%}, bend_event(-50c,0.25), ks_event("d2",0.5)])).at(2beats)"#)?
+        let p = env.patterns[v.id]
+        assert p.controls[0].at == 1920000 && p.controls[0].number == 64
+        assert p.controls[1].at == 2160000 && p.controls[1].value == -0.5
+        assert p.controls[2].at == 2400000 && p.controls[2].number == 38
+        let r = pat_record(p.notes[0])?
+        let lanes = field(r, "express")
+        assert field(lanes, "pressure").items[1].items[1].n == 1.0 && field(lanes, "brightness").n == 0.4f32.to_f64()
+    }
+}
+
+test "pattern: a free function transform and nested modifier preserve octaves and filter classes" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"transpose(chord([C2,E5]), 25c).in_range(C4,B4).with(exempt(gate(80%), ["ghost","mute"]), groove([0ms,3ms],[80%,100%]))"#)?
+        let p = env.patterns[v.id]
+        assert p.notes[0].pitch == 60 && p.notes[0].detune == 0.25 && p.notes[1].pitch == 64
+        assert p.modifiers[0].args[1].name == "except" && p.modifiers[0].args[1].text == "ghost,mute"
+        assert p.modifiers[1].args[0].unit == "s" && p.modifiers[1].args[0].list[1] == 0.003
+    }
+}
+
+test "pattern: part lyrics join hyphenated syllables and emit melismas once per chord" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, r#"part_lyrics(from_notes([{lyric:"ev-", group:1}, {lyric:"ev-",group:1}, {at:1,lyric:"-ery,"}, {at:2,slur:true}, {at:3,lyric:"day!"}]))"#)?
+        assert v.text == "every ~ day"
+    }
+}
+
+test "pattern: nested replacements carry inner modifiers before the outer one" {
+    provide { dsp.Math } {
+        let env = pattern_fixture()?
+        let v = probe(mut env, 0, "note(C4).with(gate(90%)).flat_map_notes(fn(n) => chord([n.pitch,G4]).with(fn(t) => {velocity:t.velocity * 0.5}))")?
+        let p = env.patterns[v.id]
+        assert p.modifiers[0].name.starts_with("fn:") && p.modifiers[1].name == "gate"
+        assert p.notes[0].scopes.contains(p.modifiers[0].scope) && p.notes[1].scopes.contains(p.modifiers[0].scope)
+        assert p.modifiers[1].scope == 0
+    }
+}

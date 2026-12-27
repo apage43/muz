@@ -1,0 +1,234 @@
+namespace session
+
+priv const MIGRATION_REPORT: str = ".bmz/migration.json"
+
+priv fn migration_check(rc: i32, path: str, action: str) fails { Error } {
+    if rc < 0 { fail conflict("$path: $action failed (errno ${-rc})") }
+}
+
+// Keep every user-supplied component for openat2: canonicalizing the whole
+// path first would silently follow a symlink (including one before `..`).
+priv fn migration_directory(path: str) -> i32 needs { std.sys.Fs, journal.Os } {
+    if std.path.is_abs(path) { return journal.Os.directory(-100, path) }
+    let cwd = std.sys.Fs.resolve(".") ?? ""
+    if cwd.is_empty() { return -2 }
+    journal.Os.directory(-100, "$cwd/$path")
+}
+
+priv fn migration_read_fd(fd: i32, path: str, limit: u64) -> Vec<u8> needs { journal.Os } fails { Error } {
+    let size = journal.Os.size(fd)
+    if size < 0 || size > limit.to_i64() { fail conflict("$path: invalid size or exceeds migration limit ($limit bytes)") }
+    let data = std.bytes.Bytes.zeroed(size.to_u64()).into_vec()
+    migration_check(journal.Os.read(fd, mut data), path, "read stable file")?
+    data
+}
+
+priv fn migration_read(root: i32, path: str) -> Vec<u8> needs { journal.Os } fails { Error } {
+    let fd = journal.Os.open(root, path)
+    migration_check(fd, path, "open regular file without aliases")?
+    defer journal.Os.close(fd)
+    let limit: u64 = if path.ends_with(".mz") || path.ends_with(".toml") || path.ends_with(".json") { 67108864 } else { 1073741824 }
+    migration_read_fd(fd, path, limit)?
+}
+
+priv fn migration_hash(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
+        needs { journal.Os, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let m = Migration { report: MigrationReport { source: root.clone(), destination: req.into.clone(), plan: req.plan,
+        files: migration_inventory(source)? } }
+    let sources = 0u64
+    for i in 0..m.report.files.len() {
+        let f = m.report.files[i]
+        m.members.insert(f.path.clone(), i)
+        if f.write.is_empty() { continue }
+        if f.kind == "source" { sources += 1 }
+        let data = migration_read(source, f.path)?
+        m.report.writes.push(f.write.clone())
+        m.report.files[i].sha256 = migration_hash(data)
+    }
+    if sources == 0 { fail conflict("$root: no .mz project sources") }
+    for i in 0..m.report.files.len() {
+        let kind = m.report.files[i].kind.clone()
+        if !(kind is "source" | "record" | "configuration") { continue }
+        let f = m.report.files[i].clone()
+        let data = migration_read(source, f.path)?
+        if migration_hash(data) != f.sha256 { fail conflict("${f.path}: changed while planning migration") }
+        let s = try { std.text.from_utf8(data)? } catch { _ => fail conflict("${f.path}: invalid UTF-8") }
+        if kind == "source" { migration_source(mut m, f.path, s) }
+        else if kind == "configuration" { migration_config_data(mut m, f.path, std.path.parent(f.path) ?? "", s) }
+        else {
+            try { mz_record(mut m, f, s)? } catch {
+                e => {
+                    m.report.files[i].status = "review"
+                    m.report.files[i].detail = "raw evidence only: ${e.message}"
+                }
+            }
+        }
+    }
+    for f in mut m.report.files {
+        if f.write.is_empty() || !f.sha256.is_empty() { continue }
+        f.sha256 = migration_hash(migration_read(source, f.path)?)
+        m.report.writes.push(f.write.clone())
+    }
+    migration_media_links(mut m.report)
+    mz_finish(mut m, source)?
+    for key in m.generated.keys_view() { m.report.writes.push(key.clone()) }
+    m.report.writes.push(MIGRATION_REPORT.clone())
+    m.report.writes.sort()
+    for i in 1..m.report.writes.len() {
+        if m.report.writes[i - 1] == m.report.writes[i] { fail conflict("ambiguous migration output ${m.report.writes[i]}") }
+    }
+    m
+}
+
+// All writes are relative to a pinned, exclusively created sibling. The
+// destination is not visible until its complete tree has been reopened.
+priv struct MigrationStage {
+    fd: i32, dirs: Vec<str> = [], files: Vec<str> = [], hashes: Vec<str> = []
+    made: Set<str> = Set.new<str>()
+}
+
+priv fn migration_write(mut stage: MigrationStage, path: str, data: [u8], hash: str) needs { journal.Os } fails { Error } {
+    let parts = path.split("/")
+    let dir = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { dir.push("/") }
+        dir.push(parts[i])
+        if !stage.made.insert(dir.clone()) { continue }
+        migration_check(journal.Os.mkdir_exclusive(stage.fd, dir), dir, "create private directory")?
+        stage.dirs.push(dir.clone())
+    }
+    migration_check(journal.Os.stage(stage.fd, path, data, ""), path, "write new file")?
+    stage.files.push(path.clone()); stage.hashes.push(hash.clone())
+}
+
+priv fn migration_rollback(stage: MigrationStage, parent: i32, name: str) needs { journal.Os } fails { Error } {
+    if journal.Os.same_dir(parent, name, stage.fd) != 1 { fail conflict("$name: staging directory moved; no cleanup attempted") }
+    for i in 0..stage.files.len() {
+        let path = stage.files[i]
+        let data = migration_read(stage.fd, path)?
+        if migration_hash(data) != stage.hashes[i] { fail conflict("$name/$path: external edits retained") }
+        migration_check(journal.Os.remove(stage.fd, path), path, "remove private stage")?
+    }
+    let i = stage.dirs.len()
+    while i > 0 {
+        i -= 1
+        migration_check(journal.Os.rmdir(stage.fd, stage.dirs[i]), stage.dirs[i], "remove empty staged directory")?
+    }
+    migration_check(journal.Os.rmdir(parent, name), name, "remove empty staging tree")?
+}
+
+priv fn migration_validate(m: Migration, stage: MigrationStage, source: i32) needs { journal.Os, std.sys.Fs } fails { Error } {
+    let files = migration_inventory(source)?
+    if files.len() != m.report.files.len() { fail conflict("source membership changed during migration") }
+    for i in 0..files.len() {
+        let f = m.report.files[i]
+        if files[i].path != f.path { fail conflict("${f.path}: source membership changed during migration") }
+        if f.write.is_empty() { continue }
+        let bytes = migration_read(source, f.path)?
+        if migration_hash(bytes) != f.sha256 { fail conflict("${f.path}: source changed during migration") }
+    }
+    for i in 0..stage.files.len() {
+        let path = stage.files[i]
+        let bytes = migration_read(stage.fd, path)?
+        if migration_hash(bytes) != stage.hashes[i] { fail conflict("$path: destination verification failed") }
+    }
+}
+
+priv fn migration_prepare(mut m: Migration, mut stage: MigrationStage, source: i32)
+        needs { journal.Os, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    for f in m.report.files {
+        if f.write.is_empty() { continue }
+        let data = migration_read(source, f.path)?
+        if migration_hash(data) != f.sha256 { fail conflict("${f.path}: changed since migration plan") }
+        migration_write(mut stage, f.write, data, f.sha256)?
+    }
+    for key in m.generated.keys_view() {
+        let .Some(value) = m.generated.get_view(key) else { fail conflict("$key: missing conversion") }
+        migration_write(mut stage, key, value, migration_hash(value))?
+    }
+    migration_relocate(mut m.report, stage.fd)?
+    m.report.verified = true
+    let report = std.json.encode(m.report)
+    migration_write(mut stage, MIGRATION_REPORT, report, migration_hash(report))?
+    migration_validate(m, stage, source)?
+}
+
+priv fn migration_publish(mut m: Migration, source: i32, desk: i32)
+        needs { journal.Os, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let dest = m.report.destination
+    let leaf = std.path.file_name(dest) ?? ""
+    if leaf.is_empty() || leaf == "." || leaf == ".." { fail conflict("$dest: expected a fresh destination") }
+    let dir = std.path.parent(dest) ?? "."
+    let parent = migration_directory(dir)
+    migration_check(parent, dir, "open destination parent without links")?
+    defer journal.Os.close(parent)
+    let base = try { std.sys.Fs.read_link("/proc/self/fd/$parent")? } catch { e => fail io_error(e) }
+    let destination = std.path.join(base, leaf)
+    if std.path.is_under_in(.Posix, destination, m.report.source) || journal.Os.same_dir(parent, ".", source) == 1 {
+        fail conflict("$dest: destination must be outside the source tree")
+    }
+    let entries = try { std.sys.Fs.list("/proc/self/fd/$parent")? } catch { e => fail io_error(e) }
+    for e in entries { if e.name == leaf { fail conflict("$dest: destination already exists") } }
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let name = ".bmz-migrate-$pid-$nonce"
+    migration_check(journal.Os.mkdir_exclusive(parent, name), name, "create new staging tree")?
+    let fd = journal.Os.directory(parent, name)
+    migration_check(fd, name, "pin staging tree")?
+    defer journal.Os.close(fd)
+    let stage = MigrationStage { fd }
+    try {
+        migration_prepare(mut m, mut stage, source)?
+        let current = journal.Os.same_dir(source, ".muzdesk", desk)
+        if (desk >= 0 && current != 1) || (desk == -2 && current != -2) { fail conflict("legacy store changed during migration") }
+        if journal.Os.same_dir(parent, name, fd) != 1 { fail conflict("$name: staging tree changed") }
+        let rc = journal.Os.rename(parent, name, leaf, 0)
+        if rc < 0 && journal.Os.same_dir(parent, leaf, fd) == 1 {
+            // rename succeeded but parent sync failed. Never roll an unrelated
+            // directory back over another name.
+            migration_check(journal.Os.rename(parent, leaf, name, 0), leaf, "withdraw unsynced publication")?
+        }
+        migration_check(rc, destination, "publish without replacement")?
+    } catch {
+        e => {
+            try { migration_rollback(stage, parent, name)? } catch {
+                rollback => fail conflict("${e.message}; rollback stopped safely: ${rollback.message}")
+            }
+            fail e
+        }
+    }
+}
+
+priv fn migration_reply(report: MigrationReport) -> Reply {
+    let title = if report.plan { "Migration plan (no writes)" } else { "Verified copy: ${report.destination}" }
+    let out = "$title\nOriginal: ${report.source}\n"
+    for f in report.files { out.push("${f.status} ${f.kind}: ${f.path} ${f.detail}\n") }
+    for link in report.links {
+        out.push("${link.status} ${link.kind}: ${link.source} → ${link.reference} ${link.resolved}")
+        if link.destination != "" && link.destination != link.resolved { out.push(" → ${link.destination}") }
+        out.push(" ${link.detail}\n")
+    }
+    for c in report.changes { out.push("${c.status} ${c.id}: ${c.base_check}, ${c.review} ${c.superseded_by}\n") }
+    for path in report.writes { out.push("write $path\n") }
+    out.push("${report.decision}\nRollback: ${report.rollback}")
+    Reply { text: move out, json: std.json.encode(report) }
+}
+
+priv fn migrate(req: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os } fails { Error } {
+    if req.plan != req.into.is_empty() { fail Error { code: 2, message: "migrate ROOT requires exactly one of --plan or --into NEW" } }
+    if req.path.is_empty() { fail Error { code: 2, message: "migrate requires a source directory" } }
+    let source = migration_directory(req.path)
+    migration_check(source, req.path, "open legacy project directory without links")?
+    defer journal.Os.close(source)
+    let root = try { std.sys.Fs.read_link("/proc/self/fd/$source")? } catch { e => fail io_error(e) }
+    // mz serializes its redo, state and immutable records under this flock.
+    // Never call project(), journal recovery or the legacy writer here.
+    let desk = journal.Os.lock("/proc/self/fd/$source/.muzdesk")
+    if desk != -2 { migration_check(desk, ".muzdesk", "lock legacy store without creating it")? }
+    defer { if desk >= 0 { journal.Os.close(desk) } }
+    let m = migration_plan(source, root, req)?
+    migration_user_configs(mut m)
+    if !req.plan { migration_publish(mut m, source, desk)? }
+    migration_reply(m.report)
+}

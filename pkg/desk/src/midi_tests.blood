@@ -1,0 +1,25 @@
+namespace desk
+
+test "a paused MIDI chord retains worker timing when the whole gesture arrives in one pulse" {
+    let c = keys.Clock {}
+    let now = 4_000_000_000u64
+    let first = midi_stamp(mut c, 42, false, 120.0, now, now - 300_000_000)
+    let second = midi_stamp(mut c, 42, false, 120.0, now, now - 300_000_000)
+    let off = midi_stamp(mut c, 42, false, 120.0, now, now - 50_000_000)
+    assert first == 42 && first == second && off - first == roll.PPQ / 2
+    assert keys.clock_tick(mut c, 42, false, 120.0, now) - off == roll.PPQ / 10
+}
+
+test "a failed worker finalizes a MIDI capture without cutting a pointer attack" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        let s = Studio { live: session.open("") }
+        s.live.worker_failed = true
+        keys.pointer(mut s.keys, .Some(0), 0)
+        let _ = keys.midi(mut s.keys, 7, 60, 89, 0)
+        midi_tick(mut s)
+        assert s.keys.captured.len() == 1 && s.keys.captured[0].target == 7
+        assert s.keys.captured[0].end > 0 && s.keys.captured[0].velocity == 89
+        let held = keys.held(s.keys, 12)
+        assert held.len() == 1 && held[0].target == 0
+    }
+}

@@ -1,0 +1,176 @@
+namespace desk
+
+priv fn choir_seconds(frame: u64) -> str { std.text.fmt_f64_fixed(frame.to_f64() / 48000.0, 3) }
+
+priv fn choir_header(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice, frozen: bool) {
+    let n = s.live.voices.len()
+    let index = s.choir.voice
+    let t = s.live.tracks[voice.track]
+    v.row("voices", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(14.0, 0.0), gap: 8.0,
+            align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        caption(mut v, "title", "VOICE   ${index + 1} / $n")
+        if n > 1 {
+            tl_button(mut v, "prev", "[  Prev", 62.0, 28.0, false, .Choir(.Voice(offset(index, -1, n))))
+            tl_button(mut v, "next", "]  Next", 62.0, 28.0, false, .Choir(.Voice(offset(index, 1, n))))
+        }
+        inspect_line(mut v, "track", "${t.name}   /   ${t.part}", 14.0, INK, ui.FACE_SEMIBOLD)
+        let title = if frozen { "Frozen take" } else if !voice.vocal { "Written lyrics" }
+            else if !voice.take.is_empty() { "Cached singing" }
+            else if voice.preview { "Formant preview  ·  ${voice.hits}/${voice.phrases.len()} cached" }
+            else { "Built-in formant" }
+        label(mut v, "source", title, 13.0, if voice.preview && !frozen { AMBER } else { MINT }, ui.FACE_SEMIBOLD)
+        tl_button(mut v, "mix", "3  Mix", 62.0, 28.0, false, .View(.Mix))
+    }
+}
+
+priv fn choir_toolbar(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice) {
+    let c = s.choir
+    let count = voice.phrases.len()
+    if c.phrase >= count { return }
+    let p = voice.phrases[c.phrase]
+    let n = p.words.len()
+    v.row("phrasing", ui.Box { h: .Fixed(42.0), pad: ui.Insets.xy(14.0, 0.0), gap: 6.0, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        label(mut v, "count", "Phrase ${c.phrase + 1}/$count", 13.0, INK, ui.FACE_SEMIBOLD)
+        tl_button(mut v, "prev", "Up", 36.0, 28.0, false, .Choir(.Phrase(offset(c.phrase, -1, count))))
+        tl_button(mut v, "next", "Down", 50.0, 28.0, false, .Choir(.Phrase(offset(c.phrase, 1, count))))
+        tl_button(mut v, "loop", "L  Loop", 72.0, 28.0, s.live.loop_start == p.start && s.live.loop_end == p.end, .Choir(.Loop))
+        v.space()
+        label(mut v, "word", "Syllable ${c.word + 1}/$n", 13.0, INK, ui.FACE_SEMIBOLD)
+        tl_button(mut v, "left", "‹", 32.0, 28.0, false, .Choir(.Word(offset(c.word, -1, n))))
+        tl_button(mut v, "right", "›", 32.0, 28.0, false, .Choir(.Word(offset(c.word, 1, n))))
+        tl_button(mut v, "follow", "F  Follow", 84.0, 28.0, c.follow, .Choir(.Follow))
+        tl_button(mut v, "source", "T  Source", 80.0, 28.0, false, .View(.Source))
+    }
+}
+
+priv fn choir_row(mut v: ui.View<Msg>, selected: bool, active: bool, i: u64) -> ui.StyleId {
+    let fill = if selected { ACTIVE } else if active { RAISED } else if i % 2 == 0 { PLANE } else { PANEL }
+    v.style(ui.Style { bg: .Some(rgb(fill)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })),
+        pressed_bg: .Some(rgb(ACTIVE)), clip_children: true })
+}
+
+priv fn choir_mark(mut v: ui.View<Msg>, selected: bool, active: bool) {
+    if selected || active {
+        v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: surface(mut v, if active { PLAYHEAD } else { ACCENT }) })
+    } else { v.spacer("mark", .Fixed(3.0), .Fixed(1.0)) }
+}
+
+priv fn choir_first(focus: u64, rows: u64, count: u64) -> u64 {
+    std.num.min(focus.saturating_sub(rows / 2), count.saturating_sub(rows))
+}
+
+priv fn choir_lists(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice, frozen: bool, width: f32, body: f32) {
+    let c = s.choir
+    let frame = s.live.frame
+    let parts = voice.phrases
+    let words = parts[c.phrase].words
+    let rows = std.num.clamp(((body - 166.0) / 34.0).to_u64(), 1u64, 64u64)
+    let first = choir_first(c.phrase, rows, parts.len())
+    let start = choir_first(c.word, rows, words.len())
+    let head = ui.Box { h: .Fixed(30.0), gap: 7.0, pad: ui.Insets.xy(9.0, 0.0), align: .Center, style: surface(mut v, RAISED) }
+    v.row("voicesBody", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.col("phrases", ui.Box { w: .Fixed(width * 0.39), h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+            v.row("heading", head) { mut v =>
+                choir_mark(mut v, false, false)
+                inspect_cell(mut v, "number", "#", .Fixed(33.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_line(mut v, "start", "START (s)", 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_cell(mut v, "group", "GROUP", .Fixed(51.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_cell(mut v, "state", "PLAYBACK", .Fixed(73.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+            }
+            for i in first..std.num.min(first + rows, parts.len()) {
+                let p = parts[i]
+                let active = frame >= p.start && frame < p.end
+                let selected = i == c.phrase
+                let status = if frozen { "Frozen" } else if !voice.vocal { "Written" } else if p.cached { "Cached" }
+                    else if voice.preview { "Preview" } else { "Formant" }
+                let color = if selected { LIME } else if active { MINT } else { DIM }
+                let style = choir_row(mut v, selected, active, i)
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), gap: head.gap, pad: head.pad, align: .Center, style }) { mut v =>
+                    v.on_click(.Choir(.Phrase(i)))
+                    choir_mark(mut v, selected, active)
+                    inspect_cell(mut v, "number", two(i + 1), .Fixed(33.0), 12.0, color, ui.FACE_MONO)
+                    inspect_line(mut v, "start", choir_seconds(p.start), 12.5, if active { PLAYHEAD } else { INK }, ui.FACE_MONO)
+                    inspect_cell(mut v, "group", "G${p.group + 1}", .Fixed(51.0), 12.0, color, ui.FACE_MONO)
+                    inspect_cell(mut v, "state", status, .Fixed(73.0), 12.0, if status == "Preview" { AMBER } else { color }, ui.FACE_MEDIUM)
+                }
+            }
+        }
+        v.col("syllables", ui.Box { h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+            v.row("heading", head) { mut v =>
+                choir_mark(mut v, false, false)
+                inspect_line(mut v, "word", "SYLLABLE · CLICK TO SEEK", 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_cell(mut v, "basis", "TIMING", .Fixed(72.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_cell(mut v, "start", "START (s)", .Fixed(84.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+                inspect_cell(mut v, "end", "END (s)", .Fixed(84.0), 11.5, DIM, ui.FACE_SEMIBOLD)
+            }
+            for i in start..std.num.min(start + rows, words.len()) {
+                let word = words[i]
+                let active = frame >= word.start && frame < word.end
+                let selected = i == c.word
+                let style = choir_row(mut v, selected, active, i)
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), gap: head.gap, pad: head.pad, align: .Center, style }) { mut v =>
+                    v.on_click(.Choir(.Word(i)))
+                    choir_mark(mut v, selected, active)
+                    let color = if selected { LIME } else if active { MINT } else { INK }
+                    inspect_line(mut v, "text", word.text, 13.5, color, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                    let basis = if !word.aligned { "Score" } else if frozen { "Live map" } else { "Aligned" }
+                    inspect_cell(mut v, "basis", basis, .Fixed(72.0), 12.0, if word.aligned { MINT } else { DIM }, ui.FACE_MEDIUM)
+                    inspect_cell(mut v, "start", choir_seconds(word.start), .Fixed(84.0), 12.5, if active { PLAYHEAD } else { color }, ui.FACE_MONO)
+                    inspect_cell(mut v, "end", choir_seconds(word.end), .Fixed(84.0), 12.5, color, ui.FACE_MONO)
+                }
+            }
+        }
+    }
+}
+
+priv fn choir_job_view(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice, frozen: bool) {
+    v.row("voiceJob", ui.Box { h: .Fixed(46.0), gap: 10.0, pad: ui.Insets.xy(14.0, 0.0),
+            align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        if s.choir.job is .Some(job) {
+            let stage = if job.ticket != 0 { "Verifying take" } else if job.task.progress == 0 { "Waiting for singer" } else { "Synthesizing" }
+            mix_label(mut v, "progress", "$stage   /   ${job.name}   /   ${job.task.elapsed_ms / 1000} s", INK)
+            v.canvas_static("bar", ui.Size { w: 160.0, h: 18.0 }) { mut g =>
+                line(mut g, 2.0, 9.0, 158.0, 9.0, 5.0, EDGE)
+                if job.task.progress > 0 { line(mut g, 2.0, 9.0, 2.0 + 1.56 * job.task.progress.to_f32(), 9.0, 5.0, MINT) }
+            }
+            label(mut v, "percent", "${job.task.progress}%", 12.0, MINT, ui.FACE_MONO)
+            button(mut v, "cancel", "X  Cancel", true, .Choir(.Cancel))
+        } else if choir_allowed(s, s.choir.voice) {
+            mix_label(mut v, "hint", "External singer   /   saved track only   /   fresh ignores cached audio", DIM)
+            button(mut v, "warm", "S  Synthesize", true, .Choir(.Sing(false)))
+            button(mut v, "fresh", "R  Fresh", false, .Choir(.Sing(true)))
+        } else {
+            let note = if frozen { "Frozen audio · timings show the live voice. Release the freeze in Mix to synthesize." }
+                else if !voice.vocal { "Written line only · this track does not use vocal.synth." }
+                else if s.live.unsaved { "Save this score before synthesizing." }
+                else if voice.phrases.is_empty() { "No vocal events on this track." }
+                else if voice.input.is_empty() { "Singer inputs unavailable · check the voice configuration and dependencies." }
+                else if !voice.external { "Built-in formant voice · no external singer configured." }
+                else if !s.trust { "External synthesis is off. Only open trusted projects with --trust-external to enable it." }
+                else { "Waiting for the next score to open…" }
+            mix_label(mut v, "hint", note, if frozen || (voice.external && !s.trust) { AMBER } else { DIM })
+        }
+    }
+}
+
+priv fn choir_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
+    if s.choir.voice >= s.live.voices.len() {
+        v.col("noVoices", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            label(mut v, "empty", "No vocal tracks or lyrics in this score", 17.0, INK, ui.FACE_SEMIBOLD)
+            label(mut v, "hint", "Route a sung part through vocal.synth() to inspect phrases and hear the built-in voice.", 13.0, DIM, ui.FACE_REGULAR)
+            button(mut v, "back", "1  Arrange", true, .View(.Arrange))
+        }
+        return
+    }
+    let voice = s.live.voices[s.choir.voice]
+    let frozen = session.captured(s.live, voice.track, false).is_some()
+    choir_header(mut v, s, voice, frozen)
+    choir_toolbar(mut v, s, voice)
+    if s.choir.phrase < voice.phrases.len() { choir_lists(mut v, s, voice, frozen, width, body) }
+    else {
+        v.col("empty", ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v =>
+            label(mut v, "message", "No phrases in this voice", 16.0, INK, ui.FACE_SEMIBOLD)
+        }
+    }
+    choir_job_view(mut v, s, voice, frozen)
+}

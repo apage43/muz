@@ -1,0 +1,89 @@
+namespace voices
+
+test "the coupled bridge transfers energy between notches without creating any" {
+    provide { dsp.Math } {
+        let cal = str_calibration(2, 1, 0, false)
+        for kg in [0.0f64, 0.0015] {
+            let b = str_bridge_new(cal, 192000.0)
+            str_bridge_set_mute(mut b, kg)
+            str_bridge_set_sounding(mut b, 1, 0.6)
+            str_bridge_set_coupling(mut b, 0, cal.notch_coupling)
+            let arriving: [[f64; 2]; 4] = [[0.0; 2]; 4]
+            let leaving: [[f64; 2]; 4] = [[0.0; 2]; 4]
+            let stream = string_stream(5, 0)
+            let taken = 0.0f64
+            let other = 0.0f64
+            let at_lift = 0.0f64
+            for n in 0..4096 {
+                arriving[1][0] = if n < 1024 { string_draw(mut stream) } else { 0.0 }
+                let _ = str_bridge_step(mut b, arriving, mut leaving)
+                for i in 0..4 {
+                    for pol in 0..2 {
+                        let x = arriving[i][pol]
+                        let y = leaving[i][pol]
+                        taken += cal.strings[i].z0 * b.dt * (x * x - y * y)
+                        if i != 1 { other += y * y }
+                    }
+                }
+                let stored = str_bridge_stored_energy(b)
+                assert stored <= taken * (1.0 + 1e-9) + 1e-18
+                if n == 1023 { at_lift = stored }
+            }
+            assert other > 0.0 && str_bridge_stored_energy(b) < at_lift
+            str_bridge_clear(mut b)
+            assert str_bridge_stored_energy(b) == 0.0
+        }
+    }
+}
+
+test "a stopped string sees the reflection predicted by the loaded muted bridge" {
+    provide { dsp.Math } {
+        let cal = str_calibration(2, 1, 0, false)
+        let b = str_bridge_new(cal, 48000.0)
+        for i in 0..4 {
+            if i != 2 { str_bridge_set_coupling(mut b, i, cal.notch_coupling) }
+        }
+        str_bridge_set_sounding(mut b, 1, 0.61)
+        str_bridge_set_sounding(mut b, 2, 0.74)
+        str_bridge_set_mute(mut b, 0.003)
+        let theta = STRING_TAU * 1200.0 / 48000.0
+        let wanted = str_bridge_reflection(b, 2, 0.74, theta)
+        // Evaluate the complex frequency response from the scattered impulse,
+        // independently of the analytic admittance and its notch projections.
+        let arriving: [[f64; 2]; 4] = [[0.0; 2]; 4]
+        let leaving: [[f64; 2]; 4] = [[0.0; 2]; 4]
+        arriving[2][0] = 1.0
+        let rotor = sc_polar(1.0, -theta)
+        let phase = Complex64 { re: 1.0 }
+        let got = Complex64 {}
+        for _ in 0..24576 {
+            let _ = str_bridge_step(mut b, arriving, mut leaving)
+            arriving[2][0] = 0.0
+            got = sc_add(got, sc_scale(phase, leaving[2][0]))
+            phase = sc_mul(phase, rotor)
+        }
+        assert sc_abs(wanted) <= 1.0 && sc_abs(sc_sub(got, wanted)) < 1e-5
+    }
+}
+
+priv fn str_bridge_hill(b: CoupledBridge) -> (f64, f64) needs { dsp.Math } {
+    let peak = 0.0f64
+    let height = 0.0f64
+    for i in 0..300 {
+        let hz = 800.0 + 3.0 * i.to_f64()
+        let level = sc_abs(str_bridge_mobility(b, 0.0, STRING_TAU * hz / 192000.0))
+        if level > height { peak = hz; height = level }
+    }
+    (peak, sc_abs(str_bridge_mobility(b, 0.0, STRING_TAU * 1900.0 / 192000.0)))
+}
+
+test "the clip lowers the bridge hill and attenuates the band above it" {
+    provide { dsp.Math } {
+        let cal = str_calibration(2, 1, 0, false)
+        let b = str_bridge_new(cal, 192000.0)
+        let (open, above) = str_bridge_hill(b)
+        str_bridge_set_mute(mut b, 0.005)
+        let (muted, muted_above) = str_bridge_hill(b)
+        assert muted < 0.97 * open && muted_above < 0.7 * above
+    }
+}

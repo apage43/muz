@@ -1,0 +1,257 @@
+namespace sampling
+
+// SFZ, explicit slices, drum pads and patch readers share decoded recordings
+// and half-open frame spans. No path lookup on a note event.
+@derive(Copy)
+priv struct Span {
+    start: f64 = 0.0
+    end: f64 = 0.0
+    lo: f64 = 0.0
+    hi: f64 = 0.0
+    rate: f64 = 0.0
+    stretch: f64 = 1.0
+    reverse: bool = false
+    once: bool = false
+    gain: f64 = 1.0
+    pan: f64 = 0.0
+    fade: f64 = 0.0
+    timeline: bool = false
+    seconds: f64 = 0.0
+    unpitched: bool = false
+}
+
+pub struct Bank {
+    digest: str = ""
+    program: Sfz = Sfz {}
+    priv spans: Vec<Span> = []
+    priv keys: Vec<Vec<u64>> = []
+    priv controllers: Vec<Vec<u64>> = []
+    priv timeline: Vec<u64> = []
+    priv kernel: Vec<f32> = []
+    priv zones: bool = false
+    priv kit: bool = false
+    priv reader: bool = false
+    priv studio: bool = false
+    priv defaults: Vec<f64> = []
+}
+
+priv fn sample_field(v: muse.Value, names: [str]) -> Option<view muse.Value> {
+    for name in names {
+        for i in 0..v.keys.len() {
+            if name == v.keys[i] && v.items[i].kind != "null" { return .Some(v.items[i]) }
+        }
+    }
+    .None
+}
+
+priv fn setting(v: muse.Value, names: [str], fallback: f64) -> f64 {
+    if sample_field(v, names) is .Some(x) { return x.n }
+    fallback
+}
+
+priv fn sample_error(site: roll.Site, why: str) -> roll.Error { muse.problem(site, "E0352", why) }
+
+priv fn sample_db(db: f64) -> f64 { (db * 0.16609640474436812).exp2() }
+
+priv fn zone_gain(db: f64) -> f32 needs { dsp.Math } {
+    if db == 0.0 { 1.0 } else { dsp.Math.pow(10.0, db.to_f32().clamp(-160.0, 60.0) * 0.05) }
+}
+
+priv fn sample_asset(root: str, raw: str, recording: bool, site: roll.Site) -> str needs { std.sys.Fs, std.sys.Env } fails { roll.Error } {
+    if raw.trim().is_empty() || raw.contains("\0") { fail sample_error(site, "Invalid sample path") }
+    if recording { book.recording(root, raw) } else { book.asset(root, raw) }
+}
+
+priv fn sample_range(v: muse.Value, pair: [str], low: str, high: str, site: roll.Site) -> (i32, i32) fails { roll.Error } {
+    let lo = 0.0
+    let hi = 127.0
+    if sample_field(v, pair) is .Some(bounds) {
+        if bounds.items.len() != 2 { fail sample_error(site, "Expected two zone bounds") }
+        lo = sfz_key(bounds.items[0], site)?
+        hi = sfz_key(bounds.items[1], site)?
+    }
+    if low == "lokey" {
+        if sample_field(v, ["key"]) is .Some(key) { lo = sfz_key(key, site)?; hi = lo }
+    }
+    for i in 0..v.keys.len() {
+        if v.items[i].kind == "null" { continue }
+        if v.keys[i] == low { lo = sfz_key(v.items[i], site)? }
+        if v.keys[i] == high { hi = sfz_key(v.items[i], site)? }
+    }
+    if !(lo >= 0.0 && lo <= hi && hi <= 127.0) { fail sample_error(site, "Invalid sample bounds: $low .. $high") }
+    (lo.round().to_i32(), hi.round().to_i32())
+}
+
+// Inline patch ranges narrow to an unsigned MIDI byte. Reversed ranges
+// match no notes; regular sampler zones retain their own validation.
+priv fn reader_range(v: muse.Value, move low: str, move high: str) -> (i32, i32) {
+    (setting(v, [low], 0.0).clamp(0.0, 127.0).to_i32(), setting(v, [high], 127.0).clamp(0.0, 127.0).to_i32())
+}
+
+priv fn sample_bounds(v: muse.Value, clip: waves.Clip, site: roll.Site, reader: bool) -> Span fails { roll.Error } {
+    let rate = clip.rate.to_f64()
+    let start = setting(v, ["offset_s", "offset_seconds", "offset"], 0.0) * rate
+    let final_frame = clip.frames.to_f64()
+    let end = setting(v, ["end_s", "end_seconds", "end"], final_frame / rate) * rate
+    if reader {
+        start = start.clamp(0.0, final_frame)
+        end = end.clamp(start, final_frame)
+    }
+    if !(start >= 0.0 && end > start && start < final_frame && end.round() <= final_frame) {
+        fail sample_error(site, "${clip.path}: empty or out-of-range sample slice")
+    }
+    let span = Span { start, end: end.min(final_frame), rate, reverse: setting(v, ["reverse"], 0.0) != 0.0,
+        once: setting(v, ["one_shot"], 0.0) != 0.0 }
+    if sample_field(v, ["loop_bounds_s", "loop_seconds", "loop"]) is .Some(bounds) {
+        if bounds.items.len() != 2 { fail sample_error(site, "Expected a pair of loop times") }
+        span.lo = bounds.items[0].n * rate
+        span.hi = bounds.items[1].n * rate
+        if reader {
+            span.lo = span.lo.clamp(start, span.end)
+            span.hi = span.hi.clamp(start, span.end)
+        } else if !(span.lo >= start && span.lo < span.end && span.hi > span.lo && span.hi.round() <= span.end.round()) {
+            fail sample_error(site, "${clip.path}: loop must lie within the sample slice")
+        }
+        span.hi = span.hi.min(span.end)
+    }
+    if sample_field(v, ["song_seconds"]) is .Some(t) {
+        if !t.n.is_finite() { fail sample_error(site, "Non-finite timeline position") }
+        span.timeline = true
+        span.seconds = t.n
+    }
+    span
+}
+
+priv fn add_zone(mut b: Bank, mut files: Map<str, u64>, root: str, v: muse.Value, pad: muse.Value, site: roll.Site)
+    needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+    let raw = if v.kind == "str" { v.text.clone() } else { muse.field(v, "path").text }
+    let root_value = sample_field(v, ["root_midi", "root"])
+    let root_key = if root_value is .Some(x) { muse.sample_root_midi(x, site)? } else { 60.0 }
+    let sample = if files.lookup(raw) is .Some(index) { index } else {
+        let index = b.program.clips.len()
+        let path = sample_asset(root, raw, true, site)?
+        let clip = waves.read(path)?
+        b.program.clips.push(move clip)
+        files.insert(raw.clone(), index)
+        index
+    }
+    let s = sample_bounds(v, b.program.clips[sample], site, b.reader)?
+    let (lokey, hikey) = if b.kit { (0i32, 127i32) }
+        else if b.reader { reader_range(v, "lokey", "hikey") }
+        else { sample_range(v, ["keys"], "lokey", "hikey", site)? }
+    let (lovel, hivel) = if b.reader { reader_range(v, "lovel", "hivel") }
+        else { sample_range(v, ["velocity", "vel"], "lovel", "hivel", site)? }
+    if b.kit { s.unpitched = true }
+    let db = setting(v, ["gain_db", "gain"], 0.0) + setting(pad, ["gain_db", "gain"], 0.0)
+    s.pan = setting(v, ["pan"], 0.0) + setting(pad, ["pan", "pan_bias"], 0.0)
+    let group = setting(pad, ["choke_group"], setting(v, ["choke_group"], 0.0))
+    let stretch = setting(v, ["stretch"], 1.0)
+    if !((b.reader || db.abs() <= 120.0) && s.pan.abs() <= 1.0 && (b.reader || (stretch >= 0.125 && stretch <= 8.0)) &&
+        group >= 0.0 && group <= 16.0 && group == group.round()) { fail sample_error(site, "$raw: invalid zone settings") }
+    s.gain = zone_gain(db).to_f64()
+    let r = Region { sample, root: root_key, lokey, hikey, lovel: lovel.to_u64(), hivel: hivel.to_u64(),
+        group: group.to_u64(), off_by: group.to_u64(), track: 1.0, sustain_cc: 64 }
+    if sample_field(pad, ["midi_note", "note"]) is .Some(key) { r.lokey = sfz_key(key, site)?.round().to_i32(); r.hikey = r.lokey }
+    let warp = std.text.ascii_lower_str(muse.field(v, "warp").text)
+    let beats = warp is "beats" | "wsola" | "beats_wsola"
+    if !beats && !(warp is "" | "none" | "spectral") { fail sample_error(site, "Unknown warp mode `$warp`") }
+    if b.reader {
+        s.timeline = false
+        s.stretch = stretch.max(0.001)
+    } else if stretch != 1.0 && (beats || warp == "spectral") {
+        let source = s.start.floor()
+        let frames = s.end.ceil() - source
+        if frames * stretch > 67108864.0 { fail sample_error(site, "$raw: warped slice too large") }
+        let warped = warp_sample(b.program.clips[sample], source.to_u64(), s.end.ceil().to_u64(), stretch, beats)
+        s.end = warped.frames.to_f64()
+        s.start = 0.0
+        if s.hi > s.lo {
+            s.lo = ((s.lo - source) * stretch).min(s.end)
+            s.hi = ((s.hi - source) * stretch).min(s.end)
+        }
+        r.sample = b.program.clips.len()
+        b.program.clips.push(move warped)
+    } else { s.rate /= stretch }
+    if s.reverse || beats || warp == "spectral" || sample_field(v, ["end_s", "end_seconds", "end"]).is_some() {
+        s.fade = (0.0015 * b.program.clips[sample].rate.to_f64()).min(0.25 * (s.end - s.start))
+    }
+    b.program.regions.push(move r)
+    b.spans.push(s)
+}
+
+priv fn zone_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+    let b = Bank { zones: true, reader, kit: dev.text == "synth.kit" || dev.kind == "str" || dev.kind == "record" }
+    b.program.max_voices = setting(dev, ["max_voices"], 32.0).clamp(1.0, 1024.0).to_u64()
+    let files = Map.new<str, u64>()
+    if dev.kind == "str" || dev.kind == "record" {
+        add_zone(mut b, mut files, root, dev, muse.Value {}, site)?
+    } else if dev.kind == "list" {
+        for v in dev.items { add_zone(mut b, mut files, root, v, muse.Value {}, site)? }
+    } else if sample_field(dev, ["pads", "zones"]) is .Some(list) {
+        for v in list.items {
+            if b.kit {
+                let .Some(source) = sample_field(v, ["source"]) else { fail sample_error(site, "Missing kit source") }
+                add_zone(mut b, mut files, root, source, v, site)?
+            } else { add_zone(mut b, mut files, root, v, muse.Value {}, site)? }
+        }
+    }
+    if b.spans.is_empty() { fail sample_error(site, "A sample bank must contain at least one zone") }
+    b
+}
+
+priv fn program_bank(root: str, dev: muse.Value, site: roll.Site) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let .Some(raw) = sample_field(dev, ["path", "asset", "sfz"]) else { fail sample_error(site, "Missing sample program path") }
+    let path = sample_asset(root, raw.text, false, site)?
+    let studio = dev.text == "sampler.clean_strat"
+    if studio && muse.has_field(dev, "waveform") { fail sample_error(site, "An asset replaces the clean_strat waveform") }
+    let b = Bank { program: sfz(path, dev)?, studio }
+    for r in b.program.regions {
+        let rate = if r.end == 0 { 0.0 } else { b.program.clips[r.sample].rate.to_f64() }
+        b.spans.push(Span { rate, end: r.end.to_f64(), lo: r.loop_start.to_f64(), hi: r.loop_end.to_f64(), once: r.mode is .Once })
+    }
+    b
+}
+
+priv fn digest_value(mut sha: std.crypto.Sha256, v: muse.Value) {
+    sha.update("${v.kind}:${v.n.to_bits()}:${v.dim}:${v.text.len()}:")
+    sha.update(v.text)
+    sha.update(":${v.keys.len()}:${v.items.len()}:")
+    for k in v.keys { sha.update("${k.len()}:"); sha.update(k) }
+    for x in v.items { digest_value(mut sha, x) }
+}
+
+pub fn load(root: str, dev: muse.Value, site: roll.Site) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+    load_bank(root, dev, site, false)?
+}
+
+/// Patch readers traverse the original PCM at a variable rate. They never
+/// destructively warp a slice, schedule a timeline entry or use the sinc bank.
+pub fn load_reader(root: str, zones: muse.Value, site: roll.Site) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+    load_bank(root, zones, site, true)?
+}
+
+priv fn load_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+    let b = try {
+        if dev.text is "sampler.sfz" | "sampler.dir" | "sampler.clean_strat" { program_bank(root, dev, site)? }
+        else { zone_bank(root, dev, site, reader)? }
+    } catch { roll.Error { code, message, path, .. } => fail roll.Error { code: move code, message: move message, path: move path, site } }
+    b.defaults = if dev.kind == "device" { device.bind(dev.text, muse.device_args(dev), 120.0, site)?.values }
+        else { device.bind("sampler.zones", [], 120.0, site)?.values }
+    let sha = std.crypto.Sha256.new()
+    digest_value(mut sha, dev)
+    sha.update(b.program.digest)
+    for c in b.program.clips { sha.update(c.digest) }
+    b.digest = std.enc.hex_32(sha.finish())
+    if !b.reader { b.kernel = resample_table() }
+    for _ in 0..128 { b.keys.push([]); b.controllers.push([]) }
+    for i in 0..b.program.regions.len() {
+        let r: view Region = b.program.regions[i]
+        if b.spans[i].timeline { b.timeline.push(i); continue }
+        if !r.on.is_empty() {
+            for g in r.on { b.controllers[g.cc].push(i) }
+        } else if r.lokey >= 0 && r.hikey >= r.lokey {
+            for k in r.lokey.to_u64()..r.hikey.to_u64() + 1 { b.keys[k].push(i) }
+        }
+    }
+    b
+}

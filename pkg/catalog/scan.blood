@@ -1,0 +1,213 @@
+namespace catalog
+
+priv fn archive(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "archive") || std.text.eq_ignore_ascii_case(name, "archives") ||
+        std.text.eq_ignore_ascii_case(name, "revisions")
+}
+
+priv fn skip(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "out" || name == "stems" || name == "vocals" ||
+        name == "node_modules" || name == "__pycache__"
+}
+
+priv fn revision_root(dir: str) -> str {
+    let base = dir.clone()
+    while base != "" {
+        let parent = std.path.parent(base) ?? ""
+        if archive(std.path.file_name(base) ?? "") { return parent }
+        base = move parent
+    }
+    ""
+}
+
+priv fn expand(path: str, home: str) -> str {
+    if home != "" {
+        if path == "~" { return home.clone() }
+        if path.starts_with("~/") { return std.path.join(home, path[2..path.len()].clone()) }
+    }
+    path.clone()
+}
+
+/// Append configured roots followed by BMZ_LIBRARY (or its legacy spelling).
+/// Supplying these inputs explicitly keeps background scans reproducible.
+pub fn roots(configured: [str], env: str, home: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for path in configured {
+        let dir = path.trim()
+        if dir != "" { result.push(expand(dir, home)) }
+    }
+    for path in std.text.split_views(env, ":") {
+        let dir = path.trim()
+        if dir != "" { result.push(expand(dir, home)) }
+    }
+    result
+}
+
+priv struct Walker {
+    cache: Cache = Cache {}
+    index: Index = Index {}
+    visited: Set<str> = Set.new()
+    remaining: u64 = 100000
+    max_depth: u64 = 64
+}
+
+priv struct Entry { path: str, id: u64 }
+
+priv fn node(path: str, depth: u64, parent: u64, archived: bool, folder: bool, project: str) -> Node {
+    Node {
+        path: path.clone(), label: std.path.file_name(path) ?? path.clone(), depth, parent, folder,
+        archived, expanded: folder && !archived, project: project.clone(), search: std.text.ascii_lower_str(path)
+    }
+}
+
+priv fn inspect_folder(mut w: Walker, dir: str, parent: u64, depth: u64, revision: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !w.visited.insert(dir.clone()) { return }
+    let children = try { std.sys.Fs.list(dir)? } catch {
+        _ => { w.index.warnings.push("Cannot list $dir"); return }
+    }
+    let folders: Vec<str> = []
+    let archives: Vec<str> = []
+    let files: Vec<Entry> = []
+    let links = Links { root: dir.clone() }
+    let spine: Option<u64> = .None
+    let marked = false
+    let headers: u64 = 0
+    let forms: u64 = 0
+    let newest: i64 = std.i64.MIN
+    for child in children {
+        if w.remaining == 0 { w.index.warnings.push("Library entry limit reached under $dir"); break }
+        w.remaining -= 1
+        if child.kind == .Dir {
+            if skip(child.name) { continue }
+            let path = std.path.join(dir, child.name)
+            if archive(child.name) { archives.push(move path) } else { folders.push(move path) }
+            continue
+        }
+        if (child.kind != .File && child.kind != .Symlink) || !child.name.ends_with(".mz") { continue }
+        // Follow only file links, never descend into linked directories. Keep the
+        // displayed link path so an isolated file inherits *this* folder's spine.
+        let path = std.path.join(dir, child.name)
+        let id = if child.kind == .Symlink {
+            let real = std.sys.Fs.resolve(path) ?? ""
+            if real == "" { w.index.warnings.push("Unresolvable source link: $path"); continue }
+            let target = load(mut w.cache, real)
+            links.origins.insert(target, path.clone())
+            target
+        } else { load(mut w.cache, path) }
+        if child.name == "spine.mz" { spine = .Some(id) }
+        if child.name == "spine.mz" || child.name == "piece.mz" || child.name == "song.mz" { marked = true }
+        if w.cache.files[id].piece { headers += 1 }
+        if w.cache.files[id].form { forms += 1 }
+        newest = std.num.max(newest, w.cache.files[id].modified)
+        files.push(Entry { path, id })
+    }
+    let archived = revision != ""
+    let project = if archived { revision.clone() } else if marked || !archives.is_empty() { dir.clone() } else { "" }
+    let folder = node(dir, depth, parent, archived, true, project)
+    let p = Probe {}
+    // Multiple independent pieces or clocks make a collection, not a combined
+    // score. A broken part in a structured project does not hide its siblings.
+    if !files.is_empty() && headers <= 1 && forms <= 1 && (marked || files.len() > 1) {
+        for f in files { visit(mut w.cache, mut links, mut p, f.id, true) }
+        if marked || (p.reason == "" && p.pieces <= 1 && p.forms == 1) {
+            classify(mut folder, p, false)
+            if folder.kind != "container" {
+                folder.modified = newest
+                if folder.project == "" { folder.project = dir.clone() }
+                if spine is .Some(s) { folder.spine = w.cache.files[s].path.clone() }
+            }
+        }
+    }
+    let i = w.index.nodes.len()
+    w.index.nodes.push(move folder)
+    for f in files {
+        let leaf = node(f.path, depth + 1, i, archived, false, project)
+        leaf.modified = w.cache.files[f.id].modified
+        probe_file(mut w.cache, mut links, mut leaf, f.id, spine)
+        if leaf.kind != "container" { w.index.nodes.push(move leaf) }
+    }
+    let direct_end = w.index.nodes.len()
+    if depth >= w.max_depth && (!folders.is_empty() || !archives.is_empty()) {
+        w.index.warnings.push("Library depth limit reached under $dir")
+    } else {
+        for child in folders {
+            if w.remaining == 0 { break }
+            inspect_folder(mut w, child, i, depth + 1, revision)
+        }
+        for child in archives {
+            if w.remaining == 0 { break }
+            let root = if archived { revision.clone() } else { dir.clone() }
+            inspect_folder(mut w, child, i, depth + 1, root)
+        }
+    }
+    // A standalone and its local helpers at the top of a mixed workspace do
+    // not make the whole workspace a piece. Prefer the latest real child.
+    if !marked && w.index.nodes.len() > direct_end && w.index.nodes[i].kind == "playable" {
+        for j in i + 1..direct_end {
+            if w.index.nodes[j].kind == "playable" {
+                w.index.nodes[i].kind = "container"
+                break
+            }
+        }
+    }
+    if w.index.nodes.len() == i + 1 && w.index.nodes[i].kind == "container" && !(marked && forms > 0) {
+        w.index.nodes.truncate(i)
+    }
+}
+
+priv fn preferred(a: Node, b: Node) -> bool {
+    if a.archived != b.archived { return !a.archived }
+    if a.modified != b.modified { return a.modified > b.modified }
+    if a.folder != b.folder { return a.folder }
+    std.text.cmp(a.path, b.path) == .Less
+}
+
+priv fn recent(nodes: [Node]) -> str {
+    let best = nodes.len()
+    for i in 0..nodes.len() {
+        if nodes[i].kind == "playable" && (best == nodes.len() || preferred(nodes[i], nodes[best])) { best = i }
+    }
+    if best == nodes.len() { "" } else { nodes[best].path.clone() }
+}
+
+priv fn visit_root(mut w: Walker, path: str, primary: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let meta = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        _ => { w.index.warnings.push("Cannot inspect Library path: $path"); return }
+    }
+    let file = meta.kind == .File && path.ends_with(".mz")
+    if !file && meta.kind != .Dir { w.index.warnings.push("Not a .mz file or directory: $path"); return }
+    let base = if file { std.path.parent(path) ?? "" } else { path.clone() }
+    let dir = std.sys.Fs.resolve(if base == "" { "." } else { base }) ?? ""
+    if dir == "" { w.index.warnings.push("Cannot resolve Library path: $path"); return }
+    if primary && file {
+        w.index.launch = std.path.join(dir, std.path.file_name(path) ?? path.clone())
+        w.max_depth = 10
+        w.remaining = 10000
+    }
+    let start = w.index.nodes.len()
+    inspect_folder(mut w, dir, std.u64.MAX, 0, revision_root(dir))
+    if primary && file { w.remaining = 100000; w.max_depth = 64 }
+    if !primary || file { return }
+    if start < w.index.nodes.len() && w.index.nodes[start].kind != "container" {
+        w.index.launch = dir
+    } else {
+        w.index.library = true
+        w.index.launch = recent(w.index.nodes)
+    }
+}
+
+/// Read-only worker entry point. The explicit file or directory wins. Extra
+/// roots enrich the picker without changing that choice. Missing/broken roots
+/// and bounded traversal are visible to the caller, not silently successful.
+pub fn scan(path: str, extras: [str]) -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let w = Walker {}
+    if path != "" { visit_root(mut w, path, true) }
+    for root in extras {
+        if root != "" { visit_root(mut w, root, false) }
+    }
+    if path == "" {
+        w.index.library = true
+        w.index.launch = recent(w.index.nodes)
+    }
+    w.index
+}

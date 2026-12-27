@@ -1,0 +1,107 @@
+namespace session
+
+priv fn test_preference() -> Review {
+    let row = RequestRecord { ulid: "song-1", base_revision: "one", target_file: "spine.mz", prompt: "Choose", blind: true,
+        candidates: [RequestCandidate { id: "reed", label: "A", audio_path: .Some("dry.wav") },
+            RequestCandidate { id: "third", label: "B" }, RequestCandidate { id: "wind", label: "C", audio_path: .Some("wet.wav") }] }
+    Review { requests: [row], owner: "song-1", ready: true, active: true, a: "reed", b: "wind", side: "B", hidden_b: true }
+}
+
+test "a preference follows slot identity through reordering; pending, paused, silent and staged output cannot qualify it" {
+    let r = test_preference()
+    r.requests[0].candidates.swap(0, 2)
+    let id = vote_id(r, "B")?
+    assert id == "wind"
+    review_choose(mut r, id)?
+    observe_review(mut r, output.Status { pending: true, playing: true, heard: true })
+    observe_review(mut r, output.Status { stale: true, playing: true, heard: true })
+    observe_review(mut r, output.Status { blending: true, playing: true, heard: true })
+    observe_review(mut r, output.Status { playing: false, heard: true })
+    observe_review(mut r, output.Status { playing: true, heard: false })
+    observe_review(mut r, output.Status { playing: true, heard: true, failed: true })
+    assert !r.heard_b && !confirm_review(mut r, "yes")?
+    assert !confirm_review(mut r, "changed comment")?
+    assert confirm_review(mut r, "changed comment")?
+    review_choose(mut r, "reed")?
+    assert !confirm_review(mut r, "changed comment")?
+    observe_review(mut r, output.Status { playing: true, heard: true, frame: 133 })
+    assert r.heard_b && !r.heard_a && r.frame == 133 && !already_played(r, "song-1", "third")
+    review_choose(mut r, "wind")?
+    assert confirm_review(mut r, "")?
+    r.staged = true; r.side = "A"
+    observe_review(mut r, output.Status { playing: true, heard: true })
+    assert !already_played(r, "song-1", "reed") && !already_played(r, "song-2", "wind")
+    let invalid: Option<str> = try vote_id(r, "B")
+    assert invalid.is_none()
+}
+
+test "X can be revealed or guessed locally but is never a preference or a played candidate" {
+    let r = test_preference()
+    r.side = "X"
+    let guess: Option<bool> = try { review_reveal(mut r, "A")?; true }
+    assert guess.is_none() && r.revealed.is_empty()
+    observe_review(mut r, output.Status { playing: true, heard: true })
+    assert r.heard_x && !r.heard_b && r.revealed.is_empty() && r.played.is_empty()
+    review_reveal(mut r, "A")?
+    assert r.guess == "A" && r.revealed == "B" && r.choice.is_empty() && r.answers.is_empty()
+    let invalid: Option<str> = try vote_id(r, "X")
+    assert invalid.is_none()
+    provide { std.sys.Host } { review_trial(mut r)? }
+    assert r.revealed.is_empty() && r.guess.is_empty() && !r.heard_x
+    review_reveal(mut r, "")?
+    assert (r.revealed is "A" | "B") && r.guess.is_empty() && r.answers.is_empty()
+}
+
+test "matched pair resamples without swapping channels, never boosts and rejects unequal durations" {
+    let a = review_audio(waves.Clip { rate: 24000, frames: 2, pcm: [0.0, 0.25, 0.5, 0.0] })?
+    let b = review_audio(waves.Clip { rate: 48000, frames: 4, pcm: [0.0, 0.5, 0.5, 0.25, 1.0, 0.0, 1.0, 0.0] })?
+    let _ = match_level(mut a, mut b)?
+    assert a.pcm == [0.0f32, 0.25f32, 0.25f32, 0.125f32, 0.5f32, 0.0f32, 0.5f32, 0.0f32] && a.pcm == b.pcm
+    let short = review_audio(waves.Clip { rate: 48000, frames: 2, pcm: [1.0, 0.0, 0.0, 1.0] })?
+    let bad: Option<f64> = try match_level(mut a, mut short)
+    assert bad.is_none()
+}
+
+test "a changed or withdrawn pending edit invalidates only its own ABX pair" {
+    let s = Desk { project: ".", review: test_preference(), change: "edit1", staged: true }
+    assert !review_stale(s)
+    s.review.staged = true; s.review.owner = "edit1"
+    assert !review_stale(s)
+    s.change = "edit2"
+    assert review_stale(s)
+    s.change = "edit1"; s.staged = false
+    assert review_stale(s)
+}
+
+test "Desk only opens the chosen attachments and records the confirmed slot after refresh" {
+    provide { std.sys.Host, patch.Jit, host.Worker, relay.Os, journal.Os, output.Linux, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-feedback")?
+        defer tmp.close_quiet()
+        let path = tmp.join("loop.mz")?
+        std.sys.write_text(path, "piece loop\nform a:1\npart pulse = note(C4)\ntrack main = pulse -> synth.studio() -> master\n")?
+        for name in ["left.wav", "right.wav"] {
+            let fd = std.sys.Fs.open(tmp.join(name)?, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let pcm: Vec<f32> = if name == "left.wav" { [0.25, 0.0, 0.0, 0.25] } else { [0.0, 0.5, 0.5, 0.0] }
+            std.sys.Fs.write_all(fd, wav(Audio { pcm, start: 0, end: 2, peak: 0.5, rms: 0.0 }))?
+        }
+        let s = open(path)
+        assert review(mut s, .New { prompt: "Which?", blind: true,
+            candidates: ["A:First:left.wav", "B:Missing:not-there.wav", "C:Third:right.wav"] })
+        assert !review(mut s, .Pair { a: 0, b: 1 }) && !s.review.ready
+        assert review(mut s, .Pair { a: 0, b: 2 }) && s.review.alignment.starts_with("Unverified")
+        assert !s.review.label_b.contains("Third") && s.review.pcm_a[0] == s.review.pcm_b[1]
+        s.review.requests[0].candidates.swap(0, 2)
+        assert review(mut s, .Vote("B")) && s.review.choice == "C"
+        assert !review(mut s, .Send("Keep it")) && s.review.confirm && s.review.answers.is_empty()
+        assert review(mut s, .Send("Keep it"))
+        let again = open(path)
+        assert again.review.answers.len() == 1 && again.review.answers[0].chosen_candidate_id is .Some(id) && id == "C"
+        assert again.review.answers[0].request_ulid == again.review.requests[0].ulid
+        let public = list_feedback(tmp.path(), false)?
+        let rows = std.json.decode<Inbox>(public.json)?
+        assert rows.requests[0].candidates[2].id == "3"
+        assert rows.answers[0].chosen_candidate_id is .Some(pick) && pick == "3"
+        assert !public.text.contains("Third") && !public.text.contains("] C ·") && !public.json.contains("\"C\"")
+    }
+}

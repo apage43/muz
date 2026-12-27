@@ -1,0 +1,320 @@
+namespace muse
+
+priv fn pat_quantity(v: Value, dim: str, field: str, site: roll.Site) -> f64 fails { roll.Error } {
+    if v.kind != "num" { fail problem(site, "E0327", "`$field` expects a number, got ${v.kind}") }
+    if v.dim != "" && v.dim != dim { fail problem(site, "E0346", "wrong unit `${v.dim}` for `$field`; expected `$dim`") }
+    if !v.n.is_finite() { fail problem(site, "E0347", "`$field` must be finite") }
+    v.n
+}
+
+priv fn pat_ratio(v: Value, key: str, low: f64, high: f64, clamp: bool, site: roll.Site) -> f64 fails { roll.Error } {
+    let x = pat_quantity(v, "ratio", key, site)?
+    if !clamp && (x < low || x > high) { fail problem(site, "E0347", "`$key` must be in $low..$high") }
+    x.clamp(low, high)
+}
+
+priv fn pat_whole(v: Value, key: str, max: f64, site: roll.Site) -> u64 fails { roll.Error } {
+    let x = pat_quantity(v, "", key, site)?
+    if x < 0.0 || x > max || x != x.trunc() { fail problem(site, "E0347", "`$key` must be a whole number in 0..$max") }
+    x.to_u64()
+}
+
+priv fn pat_offset(v: Value, key: str, site: roll.Site) -> i64 fails { roll.Error } {
+    let x = score_ticks(pat_quantity(v, "beats", key, site)?)
+    if x.abs() > PATTERN_LIMIT.to_f64() { fail pattern_time_error(site) }
+    x.round().to_i64()
+}
+
+priv fn pat_tick(v: Value, key: str, site: roll.Site) -> u64 fails { roll.Error } {
+    let ticks = pat_offset(v, key, site)?
+    if v.n < 0.0 { fail problem(site, "E0347", "`$key` must not be negative") }
+    ticks.to_u64()
+}
+
+priv fn pat_beats(tick: u64) -> Value { qty(tick.to_f64() / roll.PPQ.to_f64(), "beats") }
+
+priv fn pat_midi(v: Value, site: roll.Site) -> f64 fails { roll.Error } {
+    if v.kind == "str" {
+        let pitch = conductor.pitch(v.text, site) ?? fail problem(site, "E0327", "expected a scientific pitch such as C4, got `${v.text}`")
+        return pitch.to_f64()
+    }
+    if v.kind == "pitch" { return v.n }
+    pat_quantity(v, "", "pitch", site)?
+}
+
+priv fn pat_pitch(mut n: roll.Note, pitch: f64, site: roll.Site) fails { roll.Error } {
+    if !pitch.is_finite() || pitch.abs() > 2147483647.0 { fail problem(site, "E0347", "pitch out of range") }
+    n.pitch = pitch.round().to_i32()
+    n.detune = pitch - n.pitch.to_f64()
+}
+
+priv fn pat_text(v: Value, field: str, site: roll.Site) -> str fails { roll.Error } {
+    if v.kind != "str" { fail problem(site, "E0327", "`$field` expects a string") }
+    v.text.clone()
+}
+
+priv fn pat_bool(v: Value, field: str, site: roll.Site) -> bool fails { roll.Error } {
+    if v.kind != "bool" { fail problem(site, "E0327", "`$field` expects true or false") }
+    v.n != 0.0
+}
+
+priv fn pat_tag(mut n: roll.Note, tag: str) {
+    if tag == "" { return }
+    n.tags.retain { t => t != tag }
+    n.tags.push(tag.clone())
+}
+
+priv fn pat_metadata(v: Value, site: roll.Site) fails { roll.Error } {
+    match v.kind {
+        "null" | "str" | "bool" | "num" | "pitch" => {},
+        "record" | "list" => { for item in v.items { pat_metadata(item, site)? } },
+        _ => { fail problem(site, "E0327", "metadata must be data, not a ${v.kind}") },
+    }
+}
+
+priv fn pat_read_meta(n: roll.Note) -> Value fails { roll.Error } {
+    if n.meta == "{}" { return record() }
+    try { std.json.decode<Value>(n.meta)? } catch {
+        std.json.Bad { .. } => { fail problem(n.written, "E0327", "invalid note metadata") },
+    }
+}
+
+priv fn pat_meta(mut n: roll.Note, v: Value, merge: bool, site: roll.Site) fails { roll.Error } {
+    if v.kind != "record" { fail problem(site, "E0327", "`meta` expects a record") }
+    pat_metadata(v, site)?
+    if merge && n.meta != "{}" {
+        let existing = pat_read_meta(n)?
+        for i in 0..v.keys.len() { put(mut existing, v.keys[i], v.items[i].clone()) }
+        n.meta = std.json.encode(existing)
+    } else {
+        n.meta = if v.keys.is_empty() { "{}" } else { std.json.encode(v) }
+    }
+}
+
+priv fn pat_express(v: Value, site: roll.Site) -> Vec<roll.Arg> fails { roll.Error } {
+    if v.kind != "record" { fail problem(site, "E0327", "`express` expects a record of expression lanes") }
+    let out = Vec.with_capacity<roll.Arg>(v.keys.len())
+    for i in 0..v.keys.len() {
+        let x = v.items[i]
+        let lane = roll.Arg { name: v.keys[i].clone() }
+        if x.kind == "num" { lane.value = x.n.to_f32().to_f64() }
+        else if x.kind == "curve" || x.kind == "list" {
+            for point in x.items {
+                if point.kind != "list" || point.items.len() != 2 || point.items[0].kind != "num" || point.items[1].kind != "num" {
+                    fail problem(site, "E0327", "expression `${lane.name}` needs [phase, value] pairs")
+                }
+                // A later note callback reads the stored f32 curve.
+                lane.list.push(point.items[0].n.to_f32().to_f64())
+                lane.list.push(point.items[1].n.to_f32().to_f64())
+            }
+            if lane.list.is_empty() { continue }
+        } else { fail problem(site, "E0327", "expression `${lane.name}` needs a number, curve or pairs") }
+        out.push(move lane)
+    }
+    out
+}
+
+priv fn pat_expression(n: roll.Note) -> Value {
+    let r = record()
+    for lane in n.express {
+        if lane.list.is_empty() { put(mut r, lane.name, num(lane.value)) }
+        else {
+            let points = Vec.with_capacity<Value>(lane.list.len() / 2)
+            for i in 0..lane.list.len() / 2 { points.push(list([num(lane.list[i * 2]), num(lane.list[i * 2 + 1])])) }
+            put(mut r, lane.name, list(move points))
+        }
+    }
+    r
+}
+
+priv fn pat_optional(s: str) -> Value { if s == "" { Value {} } else { string(s) } }
+
+pub fn pat_record(n: roll.Note) -> Value fails { roll.Error } {
+    let r = record()
+    r.site = n.written
+    put(mut r, "at", pat_beats(n.at))
+    put(mut r, "dur", pat_beats(n.dur))
+    put(mut r, "pitch", Value { kind: "pitch", n: n.pitch.to_f64() + n.detune, site: if n.pitch_site.end > n.pitch_site.start { n.pitch_site } else { n.written } })
+    // .mz stores these note controls as f32. Filtering and release
+    // calculations in callbacks observe the stored controls.
+    put(mut r, "velocity", qty(n.velocity.to_f32().to_f64(), "ratio"))
+    put(mut r, "gate", qty(n.gate.to_f32().to_f64(), "ratio"))
+    put(mut r, "lyric", pat_optional(n.lyric))
+    put(mut r, "style", pat_optional(n.style))
+    put(mut r, "prompt", pat_optional(n.prompt))
+    put(mut r, "control", pat_optional(n.control))
+    put(mut r, "seed", if n.has_seed || n.seed != 0 { num(n.seed.to_f64()) } else { Value {} })
+    put(mut r, "take", if n.has_take || n.take != 0 { num(n.take.to_f64()) } else { Value {} })
+    let tags = Vec.with_capacity<Value>(n.tags.len())
+    for t in n.tags { tags.push(string(t)) }
+    put(mut r, "tags", list(move tags))
+    put(mut r, "articulation", string(n.articulation))
+    put(mut r, "glide_s", qty(n.glide_s, "s"))
+    put(mut r, "slur", boolean(n.slur))
+    put(mut r, "tie", boolean(n.tie))
+    put(mut r, "express", pat_expression(n))
+    put(mut r, "meta", pat_read_meta(n)?)
+    let controls = Vec.with_capacity<Value>(n.cc.len())
+    for c in n.cc { controls.push(list([num(c.number.to_f64()), num(c.value)])) }
+    put(mut r, "cc", list(move controls))
+    put(mut r, "bend", if n.bend == 0.0 { num(0.0) } else { qty(n.bend, "st") })
+    put(mut r, "ks", if n.ks < 0 { Value {} } else { num(n.ks.to_f64()) })
+    put(mut r, "group", num(n.group.to_f64()))
+    r
+}
+
+priv fn pat_note_field(mut n: roll.Note, key: str, v: Value, site: roll.Site) fails { roll.Error } {
+    let empty = v.kind == "null"
+    match key {
+        "dur" => { if !empty { n.dur = std.num.max(1i64, pat_offset(v, key, site)?).to_u64() } },
+        "pitch" => {
+            if !empty {
+                let midi = pat_midi(v, site)?
+                if n.pitch.to_f64() + n.detune != midi { n.is_degree = false; n.voicing = "" }
+                pat_pitch(mut n, midi, site)?
+                if v.site.end > v.site.start { n.pitch_site = v.site }
+            }
+        },
+        "velocity" | "vel" => { if !empty { n.velocity = pat_ratio(v, key, 0.0, 1.0, true, site)? } },
+        "gate" => { if !empty { n.gate = pat_ratio(v, key, 0.01, 2.0, true, site)? } },
+        "tag" => { if !empty { pat_tag(mut n, pat_text(v, key, site)?) } },
+        "tags" => {
+            if !empty {
+                if v.kind != "list" { fail problem(site, "E0327", "`tags` expects a list of strings") }
+                n.tags.clear()
+                for item in v.items { n.tags.push(pat_text(item, key, site)?) }
+            }
+        },
+        "articulation" => { if !empty { n.articulation = pat_text(v, key, site)? } },
+        "glide" | "glide_s" => { if !empty { n.glide_s = pat_quantity(v, "s", key, site)?.max(0.0) } },
+        "slur" => { if !empty { n.slur = pat_bool(v, key, site)? } },
+        "tie" => { if !empty { n.tie = pat_bool(v, key, site)? } },
+        "lyric" => { n.lyric = if empty { "" } else { pat_text(v, key, site)? } },
+        "style" => { n.style = if empty { "" } else { pat_text(v, key, site)? } },
+        "prompt" => { n.prompt = if empty { "" } else { pat_text(v, key, site)? } },
+        "control" => {
+            n.control = if empty { "" } else { pat_text(v, key, site)? }
+            if !empty && n.control != "score" && n.control != "melody" { fail problem(site, "E0347", "`control` must be score or melody") }
+        },
+        "seed" => { n.has_seed = !empty; n.seed = if empty { 0 } else { pat_whole(v, key, std.u64.MAX.to_f64(), site)? } },
+        "take" => { n.has_take = !empty; n.take = if empty { 0 } else { pat_whole(v, key, 4294967295.0, site)? } },
+        "express" => { if !empty { n.express = pat_express(v, site)? } },
+        "meta" => { if empty { n.meta = "{}" } else { pat_meta(mut n, v, false, site)? } },
+        "cc" => {
+            if !empty {
+                if v.kind != "list" { fail problem(site, "E0327", "`cc` expects a list of pairs") }
+                n.cc.clear()
+                for item in v.items {
+                    if item.kind != "list" || item.items.len() != 2 { fail problem(site, "E0327", "`cc` expects [controller, value] pairs") }
+                    let number = pat_whole(item.items[0], "cc", 127.0, site)?.to_i32()
+                    let value = pat_quantity(item.items[1], "ratio", "value", site)?
+                    n.cc.push(roll.Control { at: 0, kind: "cc", number, value, site })
+                }
+            }
+        },
+        "bend" => {
+            // A zero in a note dictionary clears the optional field. A
+            // written @bend(0st), by contrast, emits a pitch wheel reset.
+            if !empty {
+                let bend = pat_quantity(v, "st", key, site)?
+                n.has_bend = bend.abs() > 0.000001
+                n.bend = if n.has_bend { bend } else { 0.0 }
+            }
+        },
+        "ks" => { n.ks = if empty { -1 } else { pat_midi(v, site)?.round().clamp(0.0, 127.0).to_i32() } },
+        "group" => { if !empty { n.group = pat_whole(v, key, std.u64.MAX.to_f64(), site)? } },
+        _ => { fail problem(site, "E0349", "unknown note field `$key`") },
+    }
+}
+
+priv fn pat_patch(mut n: roll.Note, r: Value, clip: Option<u64>, site: roll.Site) -> bool fails { roll.Error } {
+    if r.kind != "record" { fail problem(site, "E0327", "expected a note record, got ${r.kind}") }
+    let at = n.at.to_i64()
+    for i in 0..r.keys.len() {
+        let key = r.keys[i]
+        if key == "tag" || key == "glide" || key == "vel" { continue }
+        if key == "at" {
+            if r.items[i].kind != "null" { at = pat_offset(r.items[i], key, site)? }
+        } else { pat_note_field(mut n, key, r.items[i], site)? }
+    }
+    // Input-only aliases always win, independent of record insertion order.
+    for i in 0..r.keys.len() {
+        let key = r.keys[i]
+        if key == "tag" || key == "glide" || key == "vel" { pat_note_field(mut n, key, r.items[i], site)? }
+    }
+    n.at = std.num.max(at, 0i64).to_u64()
+    if clip is .Some(limit) {
+        let end = at + n.dur.to_i64()
+        if n.at >= limit || end <= 0 { return false }
+        n.dur = std.num.min(end.to_u64(), limit) - n.at
+    }
+    true
+}
+
+priv fn pat_fresh(mut env: Env) -> u64 {
+    let id = env.next_group
+    env.next_group += 1
+    id
+}
+
+@derive(Eq, Hash)
+priv struct PatternGroup { id: u64, at: u64, dur: u64 }
+
+priv fn pat_from_notes(mut env: Env, xs: Value, minimum: Option<u64>, clip: bool, site: roll.Site) -> roll.Pattern fails { roll.Error } {
+    let p = roll.Pattern { span: minimum ?? 0 }
+    let groups = Map.new<PatternGroup, u64>()
+    let bound: Option<u64> = if clip { minimum } else { .None }
+    for r in xs.items {
+        let n = roll.Note { velocity: 0.8, gate: 0.92, written: if r.site.end > r.site.start { r.site } else { site }, call: site }
+        if !pat_patch(mut n, r, bound, site)? { continue }
+        if n.group == 0 { n.group = pat_fresh(mut env) }
+        else {
+            let key = PatternGroup { id: n.group, at: n.at, dur: n.dur }
+            if groups.lookup(key) is .Some(id) { n.group = id }
+            else { n.group = pat_fresh(mut env); groups.insert(move key, n.group) }
+        }
+        p.span = std.num.max(p.span, pat_add(n.at, n.dur, site)?)
+        p.notes.push(move n)
+    }
+    pat_sort(mut p)
+    p
+}
+
+pub fn pat_records(p: roll.Pattern) -> Value fails { roll.Error } {
+    let xs = Vec.with_capacity<Value>(p.notes.len())
+    for note in p.notes { xs.push(pat_record(note)?) }
+    list(move xs)
+}
+
+// A slot in this Env's append-only arena, not an address or a cache index,
+// identifies the music. Call-site provenance does not enter note records.
+priv fn pat_cached(mut env: Env, id: u64, site: roll.Site) -> Value fails { roll.Error } {
+    if env.note_cache.get_view(id) is .Some(hit) {
+        let cost = hit.cost
+        check_cost(mut env, cost, site)?
+    }
+    if env.note_cache.lookup(id) is .Some(hit) { return move hit.value }
+    let count = env.patterns[id].notes.len()
+    let base_cost = 23 * count
+    let budget = env.limit - env.steps
+    check_cost(mut env, base_cost, site)?
+    let xs = pat_records(env.patterns[id])?
+    let cost = copy_cost(xs, budget)
+    check_cost(mut env, cost - base_cost, site)?
+    // Retain a few useful projections, bounded by expanded size (including
+    // variable-size metadata), not just by the number of notes.
+    if cost <= 131072 {
+        if env.note_cache.len() == 3 {
+            let oldest = env.note_cache.keys_view()[0]
+            let _ = env.note_cache.shift_remove(oldest)
+        }
+        env.note_cache.insert(id, NoteProjection { value: xs.clone(), cost })
+    }
+    xs
+}
+
+pub fn pattern_field(mut env: Env, v: Value, key: str) -> Option<Value> fails { roll.Error } {
+    if key == "notes" { return .Some(pat_cached(mut env, v.id, v.site)?) }
+    if key == "span" { return .Some(pat_beats(env.patterns[v.id].span)) }
+    .None
+}

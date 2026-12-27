@@ -1,0 +1,259 @@
+namespace muse
+
+// Score quantities pass through a double in the evaluator. Keep a guard bit
+// for rounding to a tick and enough headroom for signed offsets and gates.
+priv const PATTERN_LIMIT: u64 = 4503599627370495
+priv const PATTERN_EVENTS: u64 = 1000000
+
+priv fn pattern_time_error(site: roll.Site) -> roll.Error {
+    roll.Error { site, code: "E0347", message: "pattern time exceeds the score grid" }
+}
+
+priv fn pat_add(a: u64, b: u64, site: roll.Site) -> u64 fails { roll.Error } {
+    if b > PATTERN_LIMIT || a > PATTERN_LIMIT - b { fail pattern_time_error(site) }
+    a + b
+}
+
+priv fn pat_events(p: roll.Pattern) -> u64 {
+    let n = p.notes.len() + p.controls.len() + p.bars.len() + p.modifiers.len()
+    // A single written note can itself own a large nested payload. Include
+    // that storage before allowing a repeat/stack to multiply it.
+    for note in p.notes {
+        n += note.cc.len() + note.tags.len() + note.scopes.len() + note.meta.len() / 64
+        n += (note.lyric.len() + note.prompt.len() + note.style.len() + note.articulation.len()) / 64
+        for tag in note.tags { n += tag.len() / 64 }
+        for x in note.express { n += 1 + x.list.len() / 2 }
+    }
+    for m in p.modifiers {
+        for arg in m.args { n += 1 + arg.text.len() / 64 + arg.list.len() / 8 }
+    }
+    for lane in p.lanes { n += lane.points.len() }
+    n
+}
+
+priv fn pat_budget(n: u64, site: roll.Site) fails { roll.Error } {
+    if n > PATTERN_EVENTS {
+        fail roll.Error { site, code: "E0357", message: "pattern expansion exceeds $PATTERN_EVENTS events" }
+    }
+}
+
+// Round a rational boundary once, including cases where the product of
+// two legal times exceeds 64 bits. The remainder always stays below 3*d.
+priv fn pat_boundary(x: u64, width: u64, d: u64, site: roll.Site) -> u64 fails { roll.Error } {
+    if x == 0 || width == 0 { return 0 }
+    if width == d { return x }
+    if x <= (std.u64.MAX - d / 2) / width {
+        let tick = (x * width + d / 2) / d
+        if tick > PATTERN_LIMIT { fail pattern_time_error(site) }
+        return tick
+    }
+    let q = width / d
+    let r = width % d
+    let out: u64 = 0
+    let rem: u64 = 0
+    let bit: u64 = 1
+    while bit <= x / 2 { bit *= 2 }
+    while bit > 0 {
+        out *= 2
+        rem *= 2
+        if x & bit != 0 { out += q; rem += r }
+        out += rem / d
+        rem %= d
+        if out > PATTERN_LIMIT { fail pattern_time_error(site) }
+        bit /= 2
+    }
+    if rem * 2 >= d { out = pat_add(out, 1, site)? }
+    out
+}
+
+priv fn pat_linear(a: roll.Point, b: roll.Point, at: u64, shape: str) -> f64 {
+    if at == b.at { return b.value }
+    if shape == "step" || shape == "smooth_step" || a.at == b.at { return a.value }
+    let t = (at - a.at).to_f64() / (b.at - a.at).to_f64()
+    if shape == "smooth" { t = t * t * (3.0 - 2.0 * t) }
+    a.value + (b.value - a.value) * t
+}
+
+// Unlike a discrete event, a lane needs the value at both cut edges. A
+// truncated smoothstep is no longer a smoothstep on the shorter interval.
+pub fn pat_cut_lane(lane: roll.Lane, start: u64, end: u64) -> roll.Lane {
+    let out = roll.Lane { name: lane.name.clone(), shape: lane.shape.clone(), unit: lane.unit.clone(), site: lane.site }
+    if lane.points.is_empty() { return out }
+    if lane.shape == "smooth" {
+        for i in 1..lane.points.len() {
+            let a = lane.points[i - 1]
+            let b = lane.points[i]
+            if a.value != b.value && ((a.at < start && start < b.at) || (a.at < end && end < b.at)) {
+                out.shape = "linear"
+                break
+            }
+        }
+    }
+    for i in 0..lane.points.len() {
+        let b = lane.points[i]
+        if i > 0 {
+            let a = lane.points[i - 1]
+            if a.at < start && start < b.at {
+                out.points.push(roll.Point { at: 0, value: pat_linear(a, b, start, lane.shape) })
+            }
+            if out.shape != lane.shape && b.at > start && a.at < end && a.value != b.value {
+                let pieces = std.num.min(32u64, b.at - a.at)
+                for k in 1..pieces {
+                    let at = a.at + (b.at - a.at) * k / pieces
+                    if at > start && at < end {
+                        out.points.push(roll.Point { at: at - start, value: pat_linear(a, b, at, lane.shape) })
+                    }
+                }
+            }
+            if a.at < end && end < b.at && (end != start || out.points.is_empty()) {
+                out.points.push(roll.Point { at: end - start, value: pat_linear(a, b, end, lane.shape) })
+            }
+        }
+        if b.at > end { break }
+        if b.at >= start { out.points.push(roll.Point { at: b.at - start, value: b.value }) }
+    }
+    out
+}
+
+priv fn pat_slice(p: roll.Pattern, start: u64, end: u64, site: roll.Site) -> roll.Pattern fails { roll.Error } {
+    if start > end { fail roll.Error { site, code: "E0347", message: "slice end is before its start" } }
+    let out = roll.Pattern { span: end - start, modifiers: p.modifiers.clone(), warnings: p.warnings.clone() }
+    for n in p.notes {
+        if n.at >= start && n.at < end {
+            let note = n.clone()
+            note.at -= start
+            note.dur = std.num.min(note.dur, end - n.at)
+            out.notes.push(move note)
+        }
+    }
+    for c in p.controls {
+        if c.at >= start && c.at < end {
+            let control = c.clone()
+            control.at -= start
+            out.controls.push(move control)
+        }
+    }
+    for lane in p.lanes {
+        let cut = pat_cut_lane(lane, start, end)
+        if !cut.points.is_empty() { out.lanes.push(move cut) }
+    }
+    out
+}
+
+priv fn pat_forget_bars(mut p: roll.Pattern) {
+    p.bars.clear()
+    p.music.clear()
+    p.drums = false
+    p.detached = false
+}
+
+priv fn pat_shift(mut p: roll.Pattern, delta: i64, site: roll.Site) fails { roll.Error } {
+    if delta == 0 { return }
+    p.detached = !p.bars.is_empty()
+    if delta < 0 {
+        let earlier = (-delta).to_u64()
+        p.span -= std.num.min(p.span, earlier)
+        for n in mut p.notes { n.at -= std.num.min(n.at, earlier) }
+        for c in mut p.controls { c.at -= std.num.min(c.at, earlier) }
+        for lane in mut p.lanes { lane = pat_cut_lane(lane, earlier, PATTERN_LIMIT) }
+        p.lanes.retain { lane => !lane.points.is_empty() }
+    } else {
+        let later = delta.to_u64()
+        p.span = pat_add(p.span, later, site)?
+        for n in mut p.notes { n.at = pat_add(n.at, later, site)? }
+        for c in mut p.controls { c.at = pat_add(c.at, later, site)? }
+        for lane in mut p.lanes {
+            for point in mut lane.points { point.at = pat_add(point.at, later, site)? }
+        }
+    }
+}
+
+priv fn pat_sort(mut p: roll.Pattern) {
+    p.notes.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+priv fn pat_repeat(p: roll.Pattern, count: u64, fitted: Option<u64>, site: roll.Site) -> roll.Pattern fails { roll.Error } {
+    if fitted.is_none() && count == 0 { return roll.Pattern {} }
+    let total: u64 = 0
+    if fitted is .Some(width) {
+        if count == 0 || width < count || p.span == 0 {
+            fail roll.Error { site, code: "E0347", message: "fit needs a nonempty pattern, a positive count and at least one tick per copy" }
+        }
+        total = width
+    } else {
+        if p.span > PATTERN_LIMIT / count { fail pattern_time_error(site) }
+        total = p.span * count
+    }
+    pat_budget(pat_events(p) * count, site)?
+    let intact = fitted.is_none() && !p.detached
+    let out = roll.Pattern {
+        span: total, notes: Vec.with_capacity<roll.Note>(p.notes.len() * count),
+        modifiers: p.modifiers.clone(), warnings: p.warnings.clone(),
+        drums: p.drums && intact
+    }
+    if p.notes.is_empty() && p.controls.is_empty() && p.lanes.is_empty() && p.bars.is_empty() { return out }
+    let start: u64 = 0
+    for i in 0..count {
+        let end = pat_boundary(i + 1, total, count, site)?
+        let width = end - start
+        // Copy indices offset source groups, not the evaluator's allocator.
+        let group_offset = i * 1000003
+        for note in p.notes {
+            let n = note.clone()
+            if fitted.is_some() {
+                let lo = pat_boundary(n.at, width, p.span, site)?
+                let hi = pat_boundary(pat_add(n.at, n.dur, site)?, width, p.span, site)?
+                if hi <= lo && !n.grace { fail roll.Error { site, code: "E0347", message: "fitting this pattern collapses a note to zero ticks" } }
+                n.at = lo
+                n.dur = hi - lo
+            }
+            n.at = pat_add(start, n.at, site)?
+            n.group = std.u64.wrapping_add(n.group, group_offset)
+            out.notes.push(move n)
+        }
+        for control in p.controls {
+            let c = control.clone()
+            if fitted.is_some() { c.at = pat_boundary(c.at, width, p.span, site)? }
+            c.at = pat_add(start, c.at, site)?
+            out.controls.push(move c)
+        }
+        for source in p.lanes {
+            let lane = source.clone()
+            let previous: u64 = 0
+            for k in 0..lane.points.len() {
+                let at = lane.points[k].at
+                if fitted.is_some() {
+                    at = pat_boundary(at, width, p.span, site)?
+                    if k > 0 && at <= previous { fail roll.Error { site, code: "E0347", message: "fitting this pattern merges lane breakpoints" } }
+                }
+                previous = at
+                lane.points[k].at = pat_add(start, at, site)?
+            }
+            out.lanes.push(move lane)
+        }
+        if intact {
+            for at in p.bars { out.bars.push(pat_add(start, at, site)?) }
+            out.music.append_cloned(p.music)
+        }
+        start = end
+    }
+    out
+}
+
+test "pattern: fitted copies round cumulative boundaries, note ends and gestures" {
+    let p = roll.Pattern { span: roll.PPQ, notes: [roll.Note { group: 1 }], controls: [roll.Control { kind: "cc", at: 480000 }], lanes: [roll.Lane { name: "air", points: [roll.Point { at: 0, value: 0.0 }, roll.Point { at: roll.PPQ, value: 1.0 }] }] }
+    let fitted = pat_repeat(p, 7, .Some(roll.PPQ), roll.Site {})?
+    let rounded = pat_repeat(roll.Pattern { span: 137143 }, 7, .None, roll.Site {})?
+    assert fitted.span == 960000 && rounded.span == 960001
+    assert fitted.notes[3].at == 411429 && fitted.notes[3].dur == 137142
+    assert fitted.controls[3].at == 480000
+    assert fitted.lanes[6].points[1].at == 960000
+    assert pat_boundary(4000000000001, 4000000000001, 4000000000000, roll.Site {})? == 4000000000002
+}
+
+test "pattern: a sliced lane interpolates both edges even through a rest" {
+    let p = roll.Pattern { span: 16, controls: [roll.Control { at: 12, kind: "bend" }], lanes: [roll.Lane { name: "air", points: [roll.Point { at: 0, value: 0.0 }, roll.Point { at: 16, value: 1.0 }] }] }
+    let cut = pat_slice(p, 4, 12, roll.Site {})?
+    assert cut.lanes[0].points[0].value == 0.25 && cut.lanes[0].points[1].value == 0.75
+    assert cut.lanes[0].points[1].at == 8 && cut.controls.is_empty()
+}

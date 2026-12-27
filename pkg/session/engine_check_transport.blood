@@ -1,0 +1,142 @@
+namespace session
+
+// The worker reports a lifetime song counter plus a loop-relative next frame.
+// Comparing both catches stale seeks and off-by-one wraps even when several
+// periods coalesce into one receipt. Pauses and Keys do not spend song credit.
+@derive(Copy)
+priv struct EngineLoop { start: u64, offset: u64, frames: u64 }
+
+priv fn engine_cursor(st: output.Status, span: EngineLoop) fails { Error } {
+    if st.consumed < span.start || st.frame != (st.consumed - span.start + span.offset) % span.frames {
+        fail engine_problem("consumed playhead disagrees with loop or seek")
+    }
+}
+
+priv fn engine_loop(mut player: output.Player, pcm: [f32], offset: u64, mut r: EngineReport) -> EngineLoop
+        needs { output.Linux } fails { Error } {
+    let before = output.poll(mut player)
+    let span = EngineLoop { start: before.consumed, offset, frames: pcm.len() / 2 }
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let sent = output.play(mut player, pcm, offset, true)
+    engine_send(mut player, sent)?
+    let peak = 0f32
+    loop {
+        let st = engine_wait(mut player, r, until)?
+        if st.pending || !st.playing { continue }
+        engine_cursor(st, span)?
+        peak = peak.max(st.left).max(st.right)
+        let progress = st.consumed - span.start
+        if progress >= span.frames * 2 && peak > 0.0 {
+            r.sink_peak = r.sink_peak.max(peak.to_f64())
+            r.loop_wraps += (progress + offset) / span.frames
+            r.seeks += 1
+            break
+        }
+    }
+    span
+}
+
+priv fn engine_mix(mut player: output.Player, span: EngineLoop, pcm: [f32], muted: bool, mut r: EngineReport)
+        needs { output.Linux } fails { Error } {
+    let sent = output.replace(mut player, pcm, true)
+    engine_send(mut player, sent)?
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let landed = 0u64
+    let peak = 0f32
+    loop {
+        let st = engine_wait(mut player, r, until)?
+        if st.pending || !st.playing { continue }
+        engine_cursor(st, span)?
+        if landed == 0 { landed = st.consumed }
+        // The previous mix glides for two producer blocks; discard the
+        // boundary block too, then sample an entire settled traversal.
+        if st.consumed < landed + 3 * ENGINE_PACKET { continue }
+        peak = peak.max(st.left).max(st.right)
+        if muted && peak != 0.0 { fail engine_problem("mute did not settle to silence") }
+        if st.consumed >= landed + 3 * ENGINE_PACKET + span.frames && (muted || peak > 0.0) {
+            r.mix_changes += 1
+            break
+        }
+    }
+}
+
+priv fn engine_pause(mut player: output.Player, span: EngineLoop, mut r: EngineReport) -> output.Status
+        needs { output.Linux } fails { Error } {
+    let sent = output.pause(mut player)
+    engine_send(mut player, sent)?
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let first = loop {
+        let st = engine_wait(mut player, r, until)?
+        if st.pending || st.playing { continue }
+        engine_cursor(st, span)?
+        break st
+    }
+    loop {
+        let st = engine_wait(mut player, r, until)?
+        if !st.paused || st.playing || st.consumed != first.consumed || st.frame != first.frame ||
+           st.missing != first.missing || st.underruns != first.underruns || st.left != 0.0 || st.right != 0.0 {
+            fail engine_problem("intentional pause moved, sounded or registered a dropout")
+        }
+        if st.periods >= first.periods + 3 {
+            r.paused_periods += st.periods - first.periods
+            return st
+        }
+    }
+}
+
+priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport)
+        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    perform_key(mut s, pitch, 110, false, false)
+    if !s.status.is_empty() { fail engine_problem(s.status) }
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let heard = loop {
+        let st = engine_wait(mut s.player, r, until)?
+        if !st.paused || st.playing || st.consumed != frozen.consumed || st.frame != frozen.frame {
+            fail engine_problem("paused key advanced the song")
+        }
+        let peak = st.left.max(st.right)
+        if peak > 0.0 { r.noodle_peak = peak.to_f64(); break st.periods }
+    }
+    perform_key(mut s, pitch, 0, false, false)
+    let sent = output.panic(mut s.player)
+    engine_send(mut s.player, sent)?
+    loop {
+        let st = engine_wait(mut s.player, r, until)?
+        if st.consumed != frozen.consumed { fail engine_problem("key release advanced the song") }
+        if st.periods >= heard + 3 && st.left == 0.0 && st.right == 0.0 { break }
+    }
+}
+
+priv fn engine_tally(mut player: output.Player, mut r: EngineReport) needs { output.Linux } fails { Error } {
+    let st = output.poll(mut player)
+    engine_status(st, r)?
+    if st.stale || st.periods == 0 { fail engine_problem("no current device telemetry") }
+    r.cpu_ns = st.cpu_ns
+    r.peak_ns = std.num.max(r.peak_ns, st.peak_ns)
+    r.periods += st.periods
+    r.sink_underruns += st.underruns
+    r.missing_frames += st.missing
+}
+
+priv fn engine_transport(mut s: Desk, sample: EngineSample, mut r: EngineReport)
+        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    let frames = sample.pcm.len() / 2
+    let first = engine_loop(mut s.player, sample.pcm, frames - 1, mut r)?
+    let mute = Vec.filled<f32>(sample.pcm.len(), 0.0)
+    engine_mix(mut s.player, first, mute, true, mut r)?
+    engine_mix(mut s.player, first, sample.pcm, false, mut r)?
+    let paused = engine_pause(mut s.player, first, mut r)?
+    engine_gesture(mut s, paused, sample.pitch, mut r)?
+    let shorter = std.num.min(frames - 1, 1021u64)
+    let second = engine_loop(mut s.player, sample.pcm[0..2 * shorter], shorter / 3, mut r)?
+    let _ = engine_pause(mut s.player, second, mut r)?
+    engine_tally(mut s.player, mut r)?
+
+    // Explicit teardown and re-open, not an implicit retry on worker loss.
+    let start = std.perf.now_ns()
+    output.stop(mut s.player)
+    let _ = engine_loop(mut s.player, sample.pcm, 0, mut r)?
+    r.recovery_ns = std.perf.now_ns() - start
+    if r.recovery_ns > ENGINE_TIMEOUT { fail engine_problem("restart exceeded two seconds") }
+    engine_tally(mut s.player, mut r)?
+}

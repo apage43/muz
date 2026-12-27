@@ -1,0 +1,27 @@
+namespace dsp
+
+// Each successful call returns 1, independently of the runtime's trap code.
+// Voice storage and all borrowed planes belong to the caller.
+@export("bmz_voice_prepare")
+pub fn c_prepare(mut v: Voice, rate: f64) -> i32 {
+    v = prepare(rate)
+    1
+}
+
+@export("bmz_voice_note")
+pub fn c_note(mut v: Voice, key: i32, velocity: f32, on: i32) -> i32 {
+    if on != 0 {
+        // Unlike MIDI 1, CLAP permits a silent note-on.
+        assert key >= 0 && key <= 127 && velocity >= 0.0 && velocity <= 1.0
+        start(mut v, key, velocity)
+    } else {
+        note(mut v, key, 0.0)
+    }
+    1
+}
+
+@export("bmz_voice_block")
+pub fn c_block(mut v: Voice, mut left: [f32], mut right: [f32], gain_l: f32, gain_r: f32) -> i32 {
+    block(mut v, mut left, mut right, gain_l, gain_r)
+    1
+}

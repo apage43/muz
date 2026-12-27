@@ -1,0 +1,38 @@
+namespace desk
+
+priv fn midi_release(mut s: Studio) needs { dsp.Math } {
+    if s.keys.midi.is_empty() { return }
+    let tick = keys_tick(mut s)
+    keys.midi_release(mut s.keys, tick)
+}
+
+// The MIDI worker stamps events before IPC. Project them onto the same
+// capture clock as the computer keys, not a GUI pulse or a wrapping cursor.
+priv fn midi_stamp(mut clock: keys.Clock, transport: u64, playing: bool, bpm: f64, now: u64, stamp: u64) -> u64 {
+    if !clock.started && !playing {
+        let _ = keys.clock_tick(mut clock, transport, false, bpm, std.num.min(stamp, now))
+    }
+    let tick = keys.clock_tick(mut clock, transport, playing, bpm, now)
+    let lag = now.saturating_sub(stamp).to_f64() * clock.bpm * roll.PPQ.to_f64() / 60000000000.0
+    tick.saturating_sub(lag.round().to_u64())
+}
+
+priv fn midi_tick(mut s: Studio) needs { output.Linux, patch.Jit, host.Worker } {
+    if !s.live.active || s.live.worker_failed {
+        midi_release(mut s)
+        return
+    }
+    // Bound dispatch even if a sender is continuously filling the socket.
+    // Note-offs are routed by ownership, even after a selection change.
+    for _ in 0..256 {
+        let .Some(event) = session.midi_next(mut s.live) else { break }
+        if event.velocity > 0 && (!s.live.playable || s.live.selected >= s.live.tracks.len()) { continue }
+        let t = studio_tick(s)
+        let bpm = if s.live.playable { conductor.bpm(s.live.clock, t) } else { 120.0 }
+        let tick = midi_stamp(mut s.capture_clock, t, s.live.playing, bpm, std.perf.now_ns(), event.time_ns)
+        let old = keys.midi(mut s.keys, s.live.selected, event.pitch, event.velocity, tick)
+        if old { session.midi_key(mut s.live, event.pitch, 0) }
+        if event.velocity > 0 { session.midi_key(mut s.live, event.pitch, event.velocity) }
+        if s.live.worker_failed { midi_release(mut s); break }
+    }
+}

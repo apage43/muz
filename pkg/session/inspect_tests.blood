@@ -1,0 +1,86 @@
+namespace session
+
+test "trace keeps written frames and the producing module for a displaced repeated note" {
+    provide { dsp.Math } {
+        let song = r#"piece provenance
+use "motif.mz" as lib
+meter 4/4
+tempo 120bpm
+form a:1 a:1
+part line in a : Poly {
+    score { | #{lib.hit} r:h. | }
+    with gate(50%), displace(10ms)
+}
+track solo = line -> synth.studio() -> master
+"#
+        let module = "// mélodie\nlet hit = note(D4, 1beats)\n"
+        let source = roll.Source { path: "song.mz", text: song.clone(), decls: syntax.declarations(song, 0)? }
+        let use_decl = source.decls[1]
+        source.imports.push(roll.Import { file: 1, alias: "lib", site: roll.Site { start: use_decl.start, end: use_decl.end } })
+        let other = roll.Source { path: "motif.mz", text: module.clone(), role: "import", active: false, clock: false,
+                                  decls: syntax.declarations(module, 1)? }
+        let music = score.compile([move source, move other], 0, false, [], .None)?
+        music.imported_by = [[], [0]]
+        let project = Project { root: ".", file: "song.mz", generation: 0, source: move song, revision: digest(module),
+                                music: move music, checks: gate.Report {} }
+        let report = trace(project, "solo", "a#2", 0)?
+        let event = std.json.Cursor.new(report.json)
+        assert event.field("start")?.as_u64()? == 96000
+        assert event.field("end")?.as_u64()? == 120000
+        assert (event.field("onset_s")?.as_f64()? - 2.01).abs() < 0.000001
+        assert event.field("release_s")?.as_f64()? < 2.5
+        assert event.field("source")?.as_str()? == "motif.mz"
+        let start = event.field("byte_start")?.as_u64()?
+        let end = event.field("byte_end")?.as_u64()?
+        assert module[start..end] == "note(D4, 1beats)"
+        let description = describe(project, "")?
+        let doc = std.json.Cursor.new(description.json)
+        let tables = doc.field("part_performance")?.field("line")?
+        let id = event.field("score_tone_id")?.as_u64()?
+        let pitch = tables.field("tone_pitch_sources")?.field("$id")?
+        assert pitch.field("file")?.as_str()? == "motif.mz"
+        let at = pitch.field("span")?.field("start")?.as_u64()?
+        assert module[at..at + 2] == "D4"
+        let placement = tables.field("tone_placements")?.field("$id")?
+        assert placement.field("file")?.as_str()? == "song.mz"
+    }
+}
+
+test "nested project probes and playback share the ancestor recording" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-ancestor-audio")?
+        defer dir.close_quiet()
+        let leaf = dir.join("benches/revision")?
+        std.sys.Fs.make_dir_all(leaf)?
+        std.sys.Fs.make_dir_all(dir.join("assets")?)?
+        let wav = waves.begin(dir.join("assets/probe-pulse.wav")?, 8000, 32, false)?
+        defer waves.cancel(mut wav)
+        let pcm = Vec.filled<f32>(1600, 0.0)
+        pcm[400] = 0.5
+        pcm[401] = 0.5
+        waves.append(mut wav, pcm)?
+        let _ = waves.finish(mut wav)?
+
+        let path = "$leaf/pulse.mz"
+        std.sys.write_text(path, r#"piece pulse
+form a:1
+let recording = "assets/probe-pulse.wav"
+let length = audio_info(recording).duration_s
+part line in a : Poly { score { | c4:q r:h. | } }
+track clicks = line -> sampler.zones([{path: recording, root_midi: 60, end_s: length}]) -> master
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let audio = collect(p, sound.Options { end: 2048 }, [])?
+        let peak = 0.0f32
+        for sample in audio.pcm { peak = peak.max(sample.abs()) }
+        assert peak > 0.01
+        let header = resolve_probe(mut p, "audio_info(recording).frames")?
+        assert std.json.Cursor.new(header.json).as_f64()? == 800.0
+        assert resolve_probe(mut p, "audio_onsets(recording)[0] == 16ms")?.json == "true"
+        let missing = try {
+            resolve_probe(mut p, r#"audio_info("assets/absent.wav")"#)?
+            false
+        } catch { e => e.path == "$leaf/assets/absent.wav" && e.message.contains("cannot read audio file") }
+        assert missing
+    }
+}

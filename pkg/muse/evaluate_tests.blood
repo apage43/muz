@@ -1,0 +1,332 @@
+namespace muse
+
+priv fn expression_source(text: str, file: u64) -> roll.Source fails { roll.Error } {
+    roll.Source { path: "source$file.mz", text: text.clone(), decls: syntax.declarations(text, file)? }
+}
+
+priv fn core_env(text: str) -> Env fails { roll.Error } {
+    initialize([expression_source(text, 0)?], conductor.Clock {})?
+}
+
+priv fn expression_error(mut env: Env, text: str) -> roll.Error needs { dsp.Math } {
+    let result = try probe(mut env, 0, text)
+    if move result is .Err(e) { return move e }
+    problem(roll.Site {}, "", "expected an error in `$text`")
+}
+
+test "muse lexical defaults and nested closures retain the defining module" {
+    provide { dsp.Math } {
+        let child = expression_source("let x = 2\nfn factory(a = x, b = a + 1) = fn(c) => fn(d) => a + b + c + d\n", 1)?
+        let entry = expression_source("let x = 8\nlet C4 = helper.factory(a = x)(3)\n", 0)?
+        entry.imports.push(roll.Import { file: 1, alias: "helper", site: roll.Site {} })
+        let env = initialize([move entry, move child], conductor.Clock {})?
+        let answer = probe(mut env, 0, "[C4(1), helper.factory()(2)(3), F4]")?
+        assert json(env, answer) == "[21,10,65]"
+        assert expression_error(mut env, "helper.factory(1, a=1)").code == "E0324"
+        assert expression_error(mut env, "helper.factory(count=1)").code == "E0323"
+        assert expression_error(mut env, "helper.factory(1,2,3)").code == "E0325"
+        assert expression_error(mut env, "C4()").code == "E0326"
+    }
+}
+
+test "muse bare builtin calls and module members coexist under the same name" {
+    provide { dsp.Math } {
+        let child = expression_source("fn str(n) = n + 4\nfn member() = str(5)\n", 1)?
+        let entry = expression_source("fn render(n) = str(round(n))\nfn choose(str) = str(6)\n", 0)?
+        entry.imports = [roll.Import { file: 1, alias: "str", site: roll.Site {} }]
+        let env = initialize([move entry, move child], conductor.Clock {})?
+        let answer = probe(mut env, 0, "[render(2.6), str.member(), choose(fn(n) => n * 2)]")?
+        assert json(env, answer) == "[\"3\",9,12]"
+        assert probe(mut env, 0, "str")?.kind == "module"
+        assert expression_error(mut env, "str()").code == "E0326"
+        assert expression_error(mut env, "str.missing()").code == "E0321"
+    }
+}
+
+test "muse inherited names do not re-export imports and ambiguity is use-sensitive" {
+    provide { dsp.Math } {
+        let a = expression_source("let key = 9\n", 2)?
+        let b = expression_source("let key = 10\n", 3)?
+        let spine = expression_source("fn root() = key\n", 1)?
+        spine.imports = [roll.Import { file: 2, site: roll.Site {} }]
+        let entry = expression_source("", 0)?
+        entry.spine = 1
+        let env = initialize([entry.clone(), spine.clone(), a.clone(), b.clone()], conductor.Clock {})?
+        assert probe(mut env, 0, "root()")?.n == 9.0
+        assert expression_error(mut env, "key").code == "E0320"
+        entry.imports = [roll.Import { file: 2, site: roll.Site {} }, roll.Import { file: 3, site: roll.Site {} }]
+        let ambiguous = initialize([move entry, move spine, move a, move b], conductor.Clock {})?
+        let error = expression_error(mut ambiguous, "key")
+        assert error.code == "E0368" && error.related.len() == 2
+    }
+}
+
+test "muse uncalled names are linked; lazy branches do not execute effects" {
+    provide { dsp.Math } {
+        let load = try core_env("fn typo(x) = if false { mystery(x) } else { x }\n")
+        assert load.is_err()
+        if move load is .Err(e) { assert e.code == "E0321" && e.site.start == 24 && e.site.end == 31 }
+        let env = core_env("fn choose(flag) { let v = 7; if flag { v } else { fail(\"wrong branch\") } }\n")?
+        assert probe(mut env, 0, "false && fail(\"stop\") || choose(true) == 7")?.n == 1.0
+        assert expression_error(mut env, "true && 1").code == "E0327"
+        assert expression_error(mut env, "choose(3)").code == "E0327"
+        assert expression_error(mut env, "choose(false)").code == "E0337"
+        assert probe(mut env, 0, "choose(true)")?.n == 7.0
+    }
+}
+
+test "muse dimensional arithmetic includes pitch intervals and nested comparisons" {
+    provide { dsp.Math } {
+        let env = core_env("fn get_hz(x): Freq = x\nfn typed(x: Time) = x\n")?
+        let a = probe(mut env, 0, "[1kHz * 2ms, 1 / 2Hz, 1/4beats + 240000ticks, C4 + 7st, 20c == 0.2st, -5 % 4]")?
+        assert display(env, a) == "[2, 0.5s, 0.5beats, 67, true, 3]"
+        assert expression_error(mut env, "1 / 4beats").code == "E0342"
+        assert expression_error(mut env, "0 + 1ms").code == "E0342"
+        assert expression_error(mut env, "[{x: 1ms}] == [{x: 1Hz}]").code == "E0342"
+        assert expression_error(mut env, "get_hz(1ms)").code == "E0350"
+        assert expression_error(mut env, "typed(30Hz)").code == "E0350"
+        assert expression_error(mut env, "42 / 0").code == "E0334"
+        assert expression_error(mut env, "1e200 * 1e200").code == "E0335"
+    }
+}
+
+test "muse slices are strict, including Unicode index and null record presence" {
+    provide { dsp.Math } {
+        let env = core_env("let xs = [0, 1, ...[2, 3]]\nlet combo = { ...{ x: -1, y:null }, x: xs[-1] }\n")?
+        let v = probe(mut env, 0, "[xs[1..3], combo.x, has(combo, \"y\"), \"É中\"[-1], get(xs, 12, 7)]")?
+        assert json(env, v) == "[[1,2],3,true,\"中\",7]"
+        assert expression_error(mut env, "xs[0..5]").code == "E0329"
+        assert expression_error(mut env, "xs[1..0]").code == "E0329"
+        assert expression_error(mut env, "xs[-1..2]").code == "E0329"
+        assert expression_error(mut env, "xs[0.5]").code == "E0330"
+        assert expression_error(mut env, "combo.z").code == "E0331"
+    }
+}
+
+test "muse binding and recursion errors unwind without corrupting later probes" {
+    provide { dsp.Math } {
+        let env = core_env("let a = b\nlet b = a\nfn looped(x) = looped(x + 1)\nlet ok = 1\n")?
+        assert expression_error(mut env, "a").code == "E0372"
+        assert expression_error(mut env, "looped(1)").code == "E0357"
+        assert probe(mut env, 0, "ok")?.n == 1.0
+    }
+}
+
+test "muse a memoized pattern and transformed copies retain their own notes" {
+    provide { dsp.Math } {
+        let env = core_env("let ids = map(range(14), fn(i) => memo(note(48+i, 1beats)))\n")?
+        let result = probe(mut env, 0, "map(ids, fn(p, i) => p.transpose(1).notes[0].pitch == 49+i && notes(p)[0].pitch == 48+i)")?
+        assert result.items.len() == 14
+        for v in result.items { assert v.kind == "bool" && v.n == 1.0 }
+    }
+}
+
+test "muse checks known dimensions in uncalled bodies and defers unknown argument dimensions" {
+    provide { dsp.Math } {
+        let bad = try core_env("fn invalid(freq: Freq) { let t = 1ms; freq + t }\n")
+        assert bad.is_err()
+        if move bad is .Err(e) { assert e.code == "E0201" }
+        let env = core_env("fn period(x) = 1 / x\n")?
+        let v = probe(mut env, 0, "period(5ms)")?
+        assert v.n == 200.0 && v.dim == "Hz"
+        assert expression_error(mut env, "period(5beats)").code == "E0342"
+        assert expression_error(mut env, "{1: 2}").code == "E0134"
+    }
+}
+
+test "muse dependency effects follow imported late-bound functions and preserve deferred audio requests" {
+    provide { dsp.Math } {
+        let helper = expression_source("fn find_it(path) = audio_onsets(path)\n", 1)?
+        let entry = expression_source("fn choice(on) = if on { q.find_it(\"trigger.wav\") } else { [rand(4)] }\n", 0)?
+        entry.imports = [roll.Import { file: 1, alias: "q", site: roll.Site {} }]
+        let env = initialize([move entry, move helper], conductor.Clock {})?
+        let eff = effects(env, 0, "choice")?
+        assert eff.uses_seed && eff.uses_asset
+        let seed = probe(mut env, 0, "choice(false)")?
+        assert seed.items.len() == 1
+        let e = expression_error(mut env, "choice(true)")
+        assert e.site.file == 1 && e.recording == "trigger.wav" && e.mono && e.related.len() == 2
+    }
+}
+
+test "muse route namespaces bypass same-name local values without confusing track and bus" {
+    provide { dsp.Math } {
+        let child = expression_source("let horn = 7\ntrack horn = p -> synth.studio() -> master\nbus wet = [] -> master\n", 1)?
+        let entry = expression_source("", 0)?
+        entry.imports = [roll.Import { file: 1, alias: "aux", site: roll.Site {} }]
+        let env = initialize([move entry, move child], conductor.Clock {})?
+        let v = probe(mut env, 0, "[aux.horn, tracks.horn, aux.tracks.horn.pad, aux.buses.wet]")?
+        assert json(env, v) == "[7,\"horn\",\"horn.pad\",\"wet\"]"
+        assert expression_error(mut env, "buses.horn").code == "E0331"
+    }
+}
+
+test "muse patch defaults, roles and declared units survive higher-order calls" {
+    provide { dsp.Math } {
+        let env = core_env("patch source(cut: Freq = 1kHz, depth: Ratio = 20%) : Instrument { out stereo(osc.saw(cut) * depth) }\nfn load(inst: Instrument) = inst\n")?
+        let d = probe(mut env, 0, "load(source(depth = 0.3))")?
+        assert d.dim == "Instrument" && field(d, "cut").n == 1000.0 && field(d, "depth").dim == "ratio"
+        assert expression_error(mut env, "load(fx.reverb())").code == "E0350"
+        assert expression_error(mut env, "source(cut = 2s)").code == "E0346"
+        assert expression_error(mut env, "source(depth = 130%)").code == "E0347"
+        let duplicate = expression_error(mut env, "source(1kHz, cut = 3kHz)")
+        assert duplicate.code == "E0324" && duplicate.site.start == 13
+        let a = probe(mut env, 0, "fx.pitch_shift(cents = 20c)")?
+        let b = probe(mut env, 0, "fx.pitch_shift(cents = 0.2st)")?
+        assert json(env, a) == json(env, b) && json(env, a).contains("\"cents\":20")
+        assert field(a, "cents").text == "c" && field(b, "cents").text == "st"
+    }
+}
+
+test "patch defaults see declarations while function defaults see call arguments" {
+    provide { dsp.Math } {
+        let env = core_env(r#"patch source(a: Float = 0.25, b: Float = a * 2, c: Float = b) : Instrument { out b + c }
+fn ordinary(a = 0.25, b = a * 2) = b
+fn construct(x) = source(x, b = 0.75)
+"#)?
+        let named = probe(mut env, 0, "source(a = 0.4)")?
+        assert field(named, "a").n == 0.4 && field(named, "b").n == 0.5 && field(named, "c").n == 0.5
+        let wrapped = probe(mut env, 0, "construct(0.4)")?
+        assert field(wrapped, "a").n == 0.4 && field(wrapped, "b").n == 0.75 && field(wrapped, "c").n == 0.5
+        assert probe(mut env, 0, "ordinary(0.4)")?.n == 0.8
+    }
+}
+
+test "muse nested list copies have a bounded expansion cost" {
+    provide { dsp.Math } {
+        let env = core_env("fn grow(x, count) = if count > 0 { grow([x,x], count - 1) } else { x }\n")?
+        env.limit = 2000
+        assert expression_error(mut env, "grow(0, 20)").code == "E0357"
+    }
+}
+
+test "muse reads projected captures without copying enclosing collections" {
+    provide { dsp.Math } {
+        let env = core_env("fn select_events() {\n let events = { rows: map(range(260), fn(i) => { at: i, payload: range(40) }) };\n map(range(260), fn(i) => { let n = events.rows[i]; n.payload[-1] + n.at })\n}\n")?
+        env.limit = 45000
+        let values = probe(mut env, 0, "select_events()")?
+        assert values.items.len() == 260
+        assert values.items[0].n == 39.0 && values.items[259].n == 298.0
+    }
+}
+
+test "muse nested filters borrow local inputs and callback arguments" {
+    provide { dsp.Math } {
+        let env = core_env("fn count_matches() {\n let rows = map(range(60), fn(i) => { at: i, payload: range(150) });\n len(filter(rows, fn(n) => len(filter(rows, fn(m) => m.at == n.at)) == 1 && n.at == 59))\n}\n")?
+        env.limit = 85000
+        assert probe(mut env, 0, "count_matches()")?.n == 1.0
+    }
+}
+
+test "muse nested counts scan a shared global without copying rows" {
+    provide { dsp.Math } {
+        let env = core_env("let rows = map(range(40), fn(i) => { bin: i % 4, data: range(60) })\nlet total = fold(rows, 0, fn(n, row) => n + len(filter(rows, fn(other) => other.bin == row.bin)))\n")?
+        env.limit = 12000
+        assert probe(mut env, 0, "total")?.n == 400.0
+        assert expression_error(mut env, "map(rows, fn(row) => rows)").code == "E0357"
+    }
+}
+
+test "muse global list loans preserve types and escaping captures" {
+    provide { dsp.Math } {
+        let env = core_env("let rows = [{v: 3}, {v: 7}]\nfn wrap(row: Record) = fn(n) => row.v + n\nfn apply(xs: List) = map(xs, fn(row) => wrap(row))\nlet readers = apply(rows)\n")?
+        let result = probe(mut env, 0, "[readers[0](9), readers[1](1), len(rows)]")?
+        assert json(env, result) == "[12,8,2]"
+        assert expression_error(mut env, "wrap(rows)").code == "E0350"
+    }
+}
+
+test "muse indexed list loans pass through named and positional calls" {
+    provide { dsp.Math } {
+        let env = core_env("fn gap(xs: List, i) = if i == 0 { 1 } else { xs[i].at - xs[i-1].at }\nfn starts(xs, i) = gap(i = i, xs = xs) > 1\nfn scan() { let xs = sort_by(map(range(40), fn(i) => { at: i * 2, data: range(50) }), fn(r) => r.at); filter(range(40), fn(i) => starts(xs, i)) }\n")?
+        env.limit = 12000
+        let result = probe(mut env, 0, "scan()")?
+        assert result.items.len() == 39 && result.items[0].n == 1.0 && result.items[38].n == 39.0
+    }
+}
+
+test "muse counts imported list matches without materializing filtered records" {
+    provide { dsp.Math } {
+        let helper = expression_source("let bins = map(range(32), fn(i) => { edge: i, data: range(64) })\n", 1)?
+        let entry = expression_source("fn rank(x) = len(filter(table.bins, fn(b) => b.edge <= x))\n", 0)?
+        entry.imports = [roll.Import { file: 1, alias: "table", site: roll.Site {} }]
+        let env = initialize([move entry, move helper], conductor.Clock {})?
+        env.limit = 6000
+        assert probe(mut env, 0, "sum(map(range(32), fn(i) => rank(i)))")?.n == 528.0
+        assert expression_error(mut env, "len(filter(table.bins, fn(b) => b.edge))").code == "E0327"
+    }
+}
+
+test "muse repeated note projections feed independent filters" {
+    provide { dsp.Math } {
+        let env = core_env("let phrase = note(C4, 1beats).repeat(640)\nfn counts() {\n let rows = notes(phrase);\n [len(filter(rows, fn(n) => n.at < 2beats)), len(filter(notes(phrase), fn(n) => n.at >= 638beats))]\n}\n")?
+        let counts = probe(mut env, 0, "counts()")?
+        assert json(env, counts) == "[2,2]"
+    }
+}
+
+test "muse resets expansion for independent roots but meters their allocations" {
+    provide { dsp.Math } {
+        let env = core_env("")?
+        env.limit = 150
+        assert probe(mut env, 0, "len(range(128))")?.n == 128.0
+        assert probe(mut env, 0, "len(range(128))")?.n == 128.0
+        assert expression_error(mut env, "len(range(128)) + len(range(128))").code == "E0357"
+        assert expression_error(mut env, "range(150)").code == "E0357"
+        assert probe(mut env, 0, "len(range(128))")?.n == 128.0
+    }
+}
+
+test "muse rejects malformed metadata without publishing a partial note projection" {
+    let env = core_env("")?
+    let at = roll.Site { start: 3, end: 9 }
+    let p = pattern(mut env, roll.Pattern { notes: [roll.Note { pitch: 60 }, roll.Note { written: at, meta: "{" }] })
+    for _ in 0..2 {
+        let r = try pat_cached(mut env, p.id, roll.Site {})
+        assert r.is_err()
+        if move r is .Err(e) { assert e.code == "E0327" && e.site == at }
+    }
+}
+
+test "muse flat operator chains evaluate through the documented depth boundary" {
+    provide { dsp.Math } {
+        let env = core_env("")?
+        let text = "1"
+        for _ in 0..1000 { text.push("+1") }
+        assert probe(mut env, 0, text)?.n == 1001.0
+        text.push("+1")
+        assert expression_error(mut env, text).code == "E0150"
+    }
+}
+
+test "muse notation inputs use lexical bindings and their own full source locations" {
+    provide { dsp.Math } {
+        let env = core_env("let v = 60%\nfn pair(x) = score { | c4:h@vel(v) #{[x, x + 4st]} | }\n")?
+        let answer = probe(mut env, 0, "pair(C5)")?
+        let p = env.patterns[answer.id]
+        assert p.notes.len() == 3 && p.notes[0].velocity == 0.6 && p.notes[2].at == 2 * roll.PPQ
+        assert p.notes[1].group == p.notes[2].group
+        let src = env.sources[0].text
+        let at = p.notes[0].written
+        assert src[at.start..at.end].starts_with("c4") && p.notes[2].call.end == 8
+        let bad = try core_env("fn error() = score { | c4:w@vel(typo) | }\n")
+        assert bad.is_err()
+        if move bad is .Err(e) { assert e.code == "E0320" && e.site.start == 32 }
+    }
+}
+
+test "muse returned closures survive subsequent probes and lower captured modifier values" {
+    provide { dsp.Math } {
+        let env = core_env("let scale = 0.5\nfn gate(x) = x\n")?
+        validate(mut env)?
+        let wrapped = probe(mut env, 0, "{fnc: (fn(x) => fn(n) => { velocity: n.velocity * scale * x })(0.75)}")?
+        let direct = probe(mut env, 0, "note(c4, 1beats).with(gate(65%))")?
+        assert env.patterns[direct.id].modifiers[0].name == "gate"
+        assert probe(mut env, 0, "gate(65%)")?.kind == "num"
+        let f = field(wrapped, "fnc")
+        let m = user_modifier(env, f, f.site)?
+        let p = pattern(mut env, roll.Pattern { notes: [roll.Note { velocity: 0.8, dur: roll.PPQ }], modifiers: [move m] })
+        let planned = perform.plan("line", "Poly", "", env.clock, env.patterns[p.id])?
+        assert (planned.tones[0].velocity - 0.3).abs() < 0.000001
+    }
+}

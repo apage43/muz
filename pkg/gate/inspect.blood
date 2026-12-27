@@ -1,0 +1,87 @@
+namespace gate
+
+priv fn track_index(routing: wire.Routing, name: str) -> u64 {
+    for i in 0..routing.tracks.len() { if routing.tracks[i].id == name { return i } }
+    routing.tracks.len()
+}
+
+priv fn check_plan(mut report: Report, env: muse.Env, rule: Rule, plan: perform.Plan) needs { dsp.Math } {
+    if rule.name == "range" { add(mut report, env.sources, pitch_range(rule, plan.tones)) }
+    else if rule.name == "monophonic" { add(mut report, env.sources, mono(rule, env.clock, plan.tones)) }
+    else { prosody(mut report, env.sources, rule, env.clock, plan) }
+}
+
+priv fn record_assertion(mut result: Report, sources: [roll.Source], site: roll.Site, index: u64) {
+    let a = result.assertions[index]
+    let file = std.path.file_name(a.file) ?? a.file.clone()
+    let m = Reading { gate_id: "assert", target: "$file:${a.line}", site, assertion: index,
+        severity: if a.passed { "Pass" } else { "Fail" }, value: if a.passed { 1.0 } else { 0.0 } }
+    if a.operands is .Some(ab) { m.value = ab[0]; m.threshold = .Some(ab[1]) }
+    add(mut result, sources, move m)
+}
+
+/// A track id wins a collision with a part id. Explicit tracks use the
+/// corresponding player; part-wide sample checks visit every routed layer.
+pub fn inspect(mut env: muse.Env, root: str, routing: wire.Routing, parts: [perform.Plan], tracks: [perform.Plan],
+               patches: Map<str, u64> = Map.new<str, u64>(), pads: Map<str, perform.Plan> = Map.new<str, perform.Plan>(),
+               entry: u64 = 0) -> Report needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let report = Report {}
+    let assertions: Vec<roll.Site> = []
+    for file in 0..env.sources.len() {
+        if !env.sources[file].active { continue }
+        for j in 0..env.sources[file].decls.len() {
+            let decl = env.sources[file].decls[j]
+            if decl.kind != "check" { continue }
+            let site = roll.Site { file, start: decl.start, end: decl.end }
+            lower(mut env, routing, parts, mut report, site)?
+            if assertions.len() < report.assertions.len() { assertions.push(site) }
+        }
+    }
+    let covered = Set.new<u64>()
+    if routing.tracks.is_empty() { automatic_coverage(mut env.warnings, parts, entry) }
+    let profiles = surveys(mut env.warnings, root, routing, tracks, report.rules, patches, pads)
+    let rules = std.mem.take(mut report.rules)
+    for r in rules {
+        if r.acoustic { continue }
+        let selected = track_index(routing, r.target)
+        let explicit = selected < routing.tracks.len()
+        if r.name is "overrun" | "sample_overrun" | "zone_coverage" {
+            if r.name == "zone_coverage" {
+                for i in 0..routing.tracks.len() {
+                    if (explicit && i == selected) || (!explicit && routing.tracks[i].part == r.target) { let _ = covered.insert(i) }
+                }
+            }
+            add(mut report, env.sources, sampler_rule(r, routing, selected, profiles))
+            continue
+        }
+        if explicit {
+            if selected < tracks.len() && !routing.tracks[selected].part.is_empty() && tracks[selected].part == routing.tracks[selected].part {
+                check_plan(mut report, env, r, tracks[selected])
+                continue
+            }
+        } else {
+            let found = false
+            for plan in parts {
+                if plan.part == r.target { check_plan(mut report, env, r, plan); found = true; break }
+            }
+            if found { continue }
+        }
+        let missing = unavailable(r, "target.unresolved", "NoBoundPart")
+        missing.severity = "Fail"
+        missing.value = 1.0
+        add(mut report, env.sources, move missing)
+    }
+    report.rules = move rules
+    for i in 0..routing.tracks.len() {
+        let t = routing.tracks[i]
+        if t.instrument.text != "sampler.zones" || covered.contains(i) || t.part.is_empty() { continue }
+        let implicit = Rule { name: "zone_coverage", target: t.id.clone(), site: t.device_site }
+        let m = sampler_rule(implicit, routing, i, profiles)
+        if m.value != 0.0 || !m.reason.is_empty() {
+            m.severity = "Warn"
+            add(mut report, env.sources, move m)
+        }
+    }
+    for i in 0..assertions.len() { record_assertion(mut report, env.sources, assertions[i], i) }
+    report
+}

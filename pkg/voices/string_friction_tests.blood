@@ -1,0 +1,192 @@
+namespace voices
+
+priv fn str_friction_test_input(v_free: f64, v_bow: f64, normal_force: f64) -> ContactInput {
+    ContactInput { v_free, v_bow, normal_force, admittance: 0.9, dt: 1.0 / 192000.0, roughness_seed: 7 }
+}
+
+test "a bowed string retains the sliding branch only in the current direction" {
+    let params = str_friction_rosin(0.8, 0.3)
+    let input = str_friction_test_input(0.65, 0.0, 1.0)
+    let diagnostics = Diagnostics {}
+    for previous in [0.0f64, -0.1, 0.1] {
+        let state = ContactState { sliding: if previous == 0.0 { 0u64 } else { 1 }, rel_velocity: previous }
+        let force = str_solve_contact(.Hyperbolic, params, mut state, input, mut diagnostics)
+        let rel = input.v_free + input.admittance * force - input.v_bow
+        if previous > 0.0 {
+            assert state.sliding == 1 && rel > 0.0
+            let mu = params.mu_dynamic + (params.mu_static - params.mu_dynamic) * params.hyperbolic_v0 / (params.hyperbolic_v0 + rel)
+            assert (force + mu * input.normal_force).abs() < 1e-14
+        } else {
+            assert state.sliding == 0 && rel.abs() < 1e-15
+        }
+    }
+}
+
+test "sliding backward traverses the preceding rosin grain without a seam" {
+    let params = str_friction_rosin(0.8, 0.3)
+    let step = params.roughness_length_m
+    // Seed zero puts the lowest possible lattice height at the origin.
+    let left = str_roughness_at(params, 0, -0.25 * step)
+    assert left < 0.0 && str_roughness_at(params, 0, 0.25 * step) > 0.0
+    assert (left - str_roughness_at(params, 0, -0.75 * step)).abs() < 1e-15
+    assert str_roughness_at(params, 0, -step) == 0.0
+    let seed = str_roughness_seed(11, 2)
+    let next = str_roughness_seed(11, 3)
+    assert str_roughness_at(params, seed, -1.5 * step) != str_roughness_at(params, next, -1.5 * step)
+}
+
+test "thermal rosin solves for slip at the previous temperature and cools on lift" {
+    let params = str_friction_rosin(0.8, 0.3)
+    params.roughness = 0.0
+    let state = ContactState {}
+    let diagnostics = Diagnostics {}
+    for speed in [1.5f64, 0.2, -0.7, -0.1, 0.0] {
+        let input = str_friction_test_input(speed, 0.2, 1.1)
+        let mu = params.mu_dynamic + (params.mu_static - params.mu_dynamic) / (1.0 + state.heat[0] + state.heat[1])
+        let force = str_solve_contact(.ThermalRateState, params, mut state, input, mut diagnostics)
+        let rel = input.v_free + input.admittance * force - input.v_bow
+        let grip = input.admittance * input.normal_force * mu
+        let d = speed - input.v_bow
+        let residual = rel + grip * rel / (rel * rel + params.viscous_speed * params.viscous_speed).sqrt() - d
+        assert residual.abs() <= 1e-9 * (d.abs() + grip + 1e-12) + 1e-14
+        assert force * rel <= 1e-14 && state.heat[0] > 0.0 && state.heat[1] > 0.0
+    }
+    let before = state
+    let off = str_friction_test_input(0.0, 0.2, 0.0)
+    let force = str_solve_contact(.ThermalRateState, params, mut state, off, mut diagnostics)
+    assert force == 0.0 && state.slide_m == before.slide_m
+    assert state.heat[0] < before.heat[0] && state.heat[1] < before.heat[1]
+    assert state.heat[0] / before.heat[0] < state.heat[1] / before.heat[1]
+    assert diagnostics.residual_violations == 0 && diagnostics.fallback_activations == 0
+}
+
+test "fully yielded bow hair stays on the friction plateau without a viscous tail" {
+    let diagnostics = Diagnostics {}
+    for damping in [0.0f64, 0.3, 1.0] {
+        let params = str_friction_rosin(0.8, 0.3)
+        params.roughness = 0.0
+        params.bristle_damping = damping
+        for rel in [-10.0f64, -2.0, -0.2, 0.2, 2.0, 10.0] {
+            let mu = params.mu_dynamic + (params.mu_static - params.mu_dynamic) / (1.0 + (rel.abs() / params.stribeck_speed).pow(1.5))
+            let c = if rel < 0.0 { -mu } else { mu }
+            let input = str_friction_test_input(0.0, 0.0, 1.5)
+            input.v_free = rel + input.admittance * input.normal_force * c
+            let z = c / params.bristle_stiffness
+            let state = ContactState { bristle: z, rel_velocity: rel }
+            let force = str_solve_contact(.ElastoPlastic, params, mut state, input, mut diagnostics)
+            let epsilon = 4e-9 * (input.v_free.abs() + input.admittance * input.normal_force * params.mu_static) / input.admittance
+            assert (force + input.normal_force * c).abs() <= epsilon
+            assert (state.bristle - z).abs() < 1e-12
+        }
+    }
+    assert diagnostics.residual_violations == 0 && diagnostics.fallback_activations == 0
+}
+
+test "bristle reversal returns stored energy but load changes and lifts cannot create it" {
+    let params = str_friction_rosin(0.8, 0.3)
+    let speeds = [0.04f64, -0.01, 10.0, 0.3, -10.0, 0.0, -0.2, 0.2]
+    let loads = [1.0f64, 1.0, 0.15, 3.0, 0.4, 0.0, 1.2, 0.05]
+    let steps = [32u64, 4, 32, 32, 32, 8, 32, 32]
+    for law in [FrictionLawKind.ElastoPlastic, FrictionLawKind.ElastoPlasticThermal] {
+        let diagnostics = Diagnostics {}
+        let state = ContactState {}
+        let previous = 0.0f64
+        let returned = false
+        for i in 0..8 {
+            let input = str_friction_test_input(speeds[i], 0.0, loads[i])
+            for _ in 0..steps[i] {
+                let before = state
+                let force = str_solve_contact(law, params, mut state, input, mut diagnostics)
+                let rel = input.v_free + input.admittance * force - input.v_bow
+                let n = input.normal_force
+                let s0 = params.bristle_stiffness
+                let e0 = 0.5 * previous * s0 * (before.bristle * before.bristle)
+                let e1 = 0.5 * n * s0 * (state.bristle * state.bristle)
+                let normal_work = 0.5 * (n - previous) * s0 * (before.bristle * before.bristle)
+                let work = -input.dt * force * rel
+                let roundoff = 128.0 * 2.220446049250313e-16 * (work.abs() + e0 + e1 + normal_work.abs())
+                if n == 0.0 {
+                    assert force == 0.0 && state.bristle == 0.0 && state.slide_m == before.slide_m
+                    assert (work + normal_work - (e1 - e0)).abs() <= roundoff
+                } else {
+                    let dz = state.bristle - before.bristle
+                    let zdot = dz / input.dt
+                    let coefficient = s0 * state.bristle + params.bristle_damping * zdot
+                    let a = n * input.admittance
+                    let residual = (rel - speeds[i]) + a * coefficient
+                    let scale = speeds[i].abs() + a * params.mu_static * (1.0 + 3.0 * params.roughness) + 1e-12
+                    let error = 32.0 * 2.220446049250313e-16 * (rel.abs() + (a * coefficient).abs() + speeds[i].abs())
+                    assert residual.abs() <= 1e-9 * scale + error
+                    roundoff += input.dt * rel.abs() / input.admittance * error
+                    let residual_work = input.dt * rel * residual / input.admittance
+                    let losses = n * (0.5 * s0 * dz * dz + input.dt * coefficient * (rel - zdot) + input.dt * params.bristle_damping * zdot * zdot)
+                    assert losses >= -roundoff
+                    assert (work + normal_work - (e1 - e0) - losses + residual_work).abs() <= roundoff
+                    assert work + normal_work - (e1 - e0) >= -roundoff - residual_work.abs()
+                }
+                if work < 0.0 { returned = true }
+                previous = n
+                assert state.heat[0].is_finite() && state.heat[0] >= 0.0 && state.heat[1].is_finite() && state.heat[1] >= 0.0
+            }
+        }
+        assert returned && state.bristle != 0.0
+        assert diagnostics.residual_violations == 0 && diagnostics.fallback_activations == 0
+    }
+}
+
+test "wrist compliance limits ribbon force without damping the bow rebound or wood" {
+    provide { dsp.Math } {
+        let params = str_stick_params(0)
+        let dt = 1.0 / 192000.0
+        let hair = str_stick_resting(params, 0.5, 0.6)
+        let limited = hair
+        let wood = hair
+        let raw = str_stick_step(mut hair, params, 0.5, 0.6, 1.0, false, .None, dt)
+        let capped = str_stick_step(mut limited, params, 0.5, 0.6, 1.0, false, .Some(0.4), dt)
+        let hard = str_stick_step(mut wood, params, 0.5, 0.6, 1.0, true, .Some(0.4), dt)
+        assert (raw - 0.6).abs() < 1e-14 && capped > 0.32 && capped < 0.4 && hard > 10.0 * raw
+        assert hair.velocity == limited.velocity && hair.position == limited.position
+        assert limited.flex_velocity < hair.flex_velocity
+        let rate = str_stick_bounce_hz(params, 0.6)
+        assert rate >= 9.0 && rate <= 18.0
+        let thrown = BowStickDynamics { position: -0.004, velocity: 0.6 }
+        let touched = false
+        let left = false
+        for _ in 0..9600 {
+            let pressure = str_stick_step(mut thrown, params, 0.6, 0.0, 0.0, false, .None, 1.0 / 48000.0)
+            if pressure > 0.0 { touched = true }
+            if touched && pressure == 0.0 && thrown.velocity < 0.0 { left = true; break }
+        }
+        assert left
+    }
+}
+
+test "tilted bow hair transfers the whole load to the active ribbon sites" {
+    provide { dsp.Math } {
+        for sites in 1..4 {
+            for tilt in [0.0f64, 0.3, 1.0] {
+                let shares = str_ribbon_shares(sites, tilt)
+                assert (shares[0] + shares[1] + shares[2] - 1.0).abs() < 1e-12
+                for i in sites..3 { assert shares[i] == 0.0 }
+                if tilt == 1.0 { assert shares[sites - 1] > 0.9 }
+            }
+        }
+    }
+}
+
+test "a loaded bristle relaxes without injecting force when a rosin grain loses all grip" {
+    let params = str_friction_rosin(0.8, 0.3)
+    // At cell zero the relief is at its minimum. Choose the depth so
+    // the descending slope immediately to its left exhausts the grip.
+    let slide = -0.5 * params.roughness_length_m
+    let slope = str_roughness_at(params, 0, slide)
+    params.roughness *= -2.0 / slope
+    let input = str_friction_test_input(10.0, 0.0, 1.0)
+    input.roughness_seed = 0
+    let state = ContactState { bristle: 37e-6, slide_m: slide }
+    let diagnostics = Diagnostics {}
+    let relaxed = state.bristle * params.bristle_damping / (input.dt * params.bristle_stiffness + params.bristle_damping)
+    let force = str_solve_contact(.ElastoPlastic, params, mut state, input, mut diagnostics)
+    assert force.abs() < 2e-8 && (state.bristle - relaxed).abs() < 1e-15
+    assert diagnostics.residual_violations == 0 && diagnostics.fallback_activations == 0
+}

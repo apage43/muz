@@ -1,0 +1,108 @@
+namespace gate
+
+priv fn admits(b: Bound, n: f64) -> bool {
+    match b.op {
+        "<" => n < b.low,
+        "<=" => n <= b.low,
+        ">" => n > b.low,
+        ">=" => n >= b.low,
+        _ => n >= b.low && n <= b.high,
+    }
+}
+
+priv fn analysis(a: Acoustics, m: Meter) -> Analysis {
+    Analysis { sample_rate: a.rate, start_frame: a.start, frames: m.frames, settings: .Standard }
+}
+
+priv fn null_reading(m: Meter, mut row: Reading, mut metadata: Analysis) {
+    for reference in m.nulls {
+        if reference.target != row.target { continue }
+        let frames = reference.pcm.len() / 2
+        if m.frames != frames {
+            row.severity = "Fail"
+            row.reason = "ReferenceLengthMismatch"
+            row.rendered_frames = m.frames
+            row.reference_frames = frames
+            return
+        }
+        metadata.settings = .StemNull { reference_sha256: reference.digest.clone() }
+        if m.invalid { row.value = std.f64.NAN }
+        else if !reference.power.is_finite() { row.value = std.f64.INFINITY }
+        else { row.value = 20.0 * (reference.power / (2.0 * m.frames.to_f64())).sqrt().max(1.0e-12).log10() }
+        return
+    }
+    row.reason = "NoReference"
+}
+
+priv fn verdict(a: Acoustics, req: Request, rule: Rule) -> Reading {
+    let m = a.inputs[req.signal]
+    if !req.error.is_empty() || (req.signal != 0 && m.frames == 0) {
+        let why = if req.error.is_empty() { "NotRendered" } else { req.error.clone() }
+        let row = unavailable(rule, "target.unresolved", why)
+        row.severity = "Fail"
+        row.value = 1.0
+        return row
+    }
+    let row = Reading { gate_id: rule.name.clone(), target: rule.target.clone(), site: rule.site }
+    let metadata = analysis(a, m)
+    let low = rule.band.low
+    let high = rule.band.high
+    match rule.name {
+        "lufs" => row.value = m.lufs,
+        "lra" => row.value = m.lra,
+        "true_peak" => row.value = m.dbtp,
+        "crest" => row.value = m.crest,
+        "ms_ratio" => row.value = m.ratio,
+        "ltas" => {
+            row.gate_id = "ltas.${decimal(low)}-${decimal(high)}"
+            metadata.settings = .Ltas { low_hz: low, high_hz: high }
+            row.value = band_db(m.spectrum, a.rate, low, high)
+        },
+        "sub_mono_corr" => {
+            metadata.settings = .SubMono { cutoff_hz: low }
+            row.value = correlation(m.filters, low)
+        },
+        _ => null_reading(m, mut row, mut metadata),
+    }
+    if !row.reason.is_empty() { return row }
+    row.analysis = .Some(move metadata)
+    let b = rule.bound
+    row.comparator = b.op.clone()
+    row.threshold = .Some(if row.value - b.low <= b.high - row.value { b.low } else { b.high })
+    if m.invalid { row.severity = "Fail"; row.reason = "InvalidAudio"; row.value = std.f64.NAN }
+    else if !row.value.is_finite() { row.severity = "Fail"; row.reason = "NotFinite" }
+    else if !admits(b, row.value) { row.severity = "Fail" }
+    row
+}
+
+pub fn non_finite(mut report: Report, target: str, section: str) {
+    report.audio = true
+    let scope: Option<str> = if section.is_empty() { .None } else { .Some(section.clone()) }
+    add(mut report, [], Reading { gate_id: "render.non_finite", target: target.clone(), section: move scope, severity: "Fail", site: roll.Site {}, reason: "InvalidAudio" })
+}
+
+/// Adds verdicts in declaration order, then the nine master observations.
+/// Undefined telemetry is informative; an undefined declared check fails.
+pub fn finish(mut a: Acoustics, mut report: Report, sources: [roll.Source]) {
+    report.audio = true
+    for i in 0..a.inputs.len() {
+        complete(mut a.inputs[i], a.rate)
+        if a.inputs[i].nonfinite { non_finite(mut report, a.signals[i], a.section.clone() ?? "") }
+    }
+    for req in a.requests {
+        let row = verdict(a, req, report.rules[req.rule])
+        row.section = a.section.clone()
+        add(mut report, sources, move row)
+    }
+    let master = a.inputs[0]
+    for (name, value) in [
+        ("lufs", master.lufs), ("lra", master.lra), ("true_peak_dbtp", master.dbtp), ("crest_db", master.crest),
+        ("ltas_2k_4k_db", band_db(master.spectrum, a.rate, 2000.0, 4000.0)),
+        ("ltas_4k_8k_db", band_db(master.spectrum, a.rate, 4000.0, 8000.0)),
+        ("ltas_8k_16k_db", band_db(master.spectrum, a.rate, 8000.0, 16000.0)),
+        ("mid_side_db", master.ratio), ("sub_150hz_corr", correlation(master.filters, 150.0)),
+    ] {
+        add(mut report, [], Reading { gate_id: "telemetry.$name", target: "master", severity: "Info", site: roll.Site {},
+            section: a.section.clone(), analysis: .Some(analysis(a, master)), value: if master.invalid { std.f64.NAN } else { value } })
+    }
+}

@@ -1,0 +1,90 @@
+namespace session
+
+// A file digest is too strict for a rebase; a list of MIDI pitches is too
+// loose. Keep the clock and the resolved input events, including ties, but
+// not diagnostic byte offsets or the compiler's placement counters.
+priv fn pinned_chords(mut h: std.hash.Blake3, chords: [conductor.Chord], a: sketch.Scope) {
+    for c in chords {
+        if c.end <= a.start || c.start >= a.end { continue }
+        h.update("chord:${c.start}:${c.end}:${c.root}:${c.bass}:${std.json.encode(c.intervals)}:")
+    }
+}
+
+priv fn pinned_clock(mut h: std.hash.Blake3, clock: conductor.Clock, a: sketch.Scope) {
+    for i in 0..a.bars.len() - 1 {
+        let b = conductor.bar(clock, "", a.bars[i])
+        let s = clock.sections[b.section]
+        h.update("bar:${s.id}:${s.start}:${s.end}:${s.key.root}:${s.key.mode}:${b.start}:${b.end}:${b.num}/${b.den};")
+    }
+    for t in clock.tempo {
+        if t.end <= a.start || t.start >= a.end { continue }
+        h.update("tempo:${t.start}:${t.end}:${t.bpm}:${t.last};")
+    }
+    pinned_chords(mut h, clock.harmony, a)
+    for local in clock.locals {
+        if local.part != a.part { continue }
+        pinned_chords(mut h, local.harmony, a)
+    }
+}
+
+priv fn pinned_events(mut h: std.hash.Blake3, pattern: roll.Pattern, pad: sketch.Sketch) {
+    let a = pad.scope
+    for n in pattern.notes {
+        if n.at >= a.end { continue }
+        if n.at < a.start && !pad.incoming.any({ prior => prior.start == n.at && prior.midi == n.pitch.to_u64() }) { continue }
+        let event = n.clone()
+        event.identity = 0; event.occurrence = 0; event.group = 0; event.scopes.clear()
+        event.written = roll.Site {}; event.pitch_site = roll.Site {}; event.call = roll.Site {}; event.placement = roll.Site {}
+        for cc in mut event.cc { cc.site = roll.Site {} }
+        h.update(std.json.encode(event))
+    }
+    for incoming in pad.incoming {
+        h.update("held:${incoming.start}:${incoming.end}:${incoming.midi}:${incoming.held};")
+    }
+    for m in pattern.modifiers {
+        if m.end <= a.start || m.start >= a.end { continue }
+        h.update("modifier:${m.name}:${m.start}:${m.end}:${std.json.encode(m.args)};")
+    }
+    for c in pattern.controls {
+        if c.at >= a.start && c.at < a.end { h.update("control:${c.kind}:${c.at}:${c.number}:${c.value};") }
+    }
+    for l in pattern.lanes {
+        if l.points.is_empty() || l.points[0].at >= a.end || l.points[l.points.len() - 1].at < a.start { continue }
+        h.update("lane:${l.name}:${l.unit}:${l.shape}:${std.json.encode(l.points)};")
+    }
+}
+
+priv struct Projection { file: u64, body: str, precondition: str, impact: Vec<str> }
+
+priv fn override_projection(p: Project, d: Draft) -> Projection fails { Error } {
+    let .Some(saved) = d.passage else { fail conflict("Missing Sketch gestures · stage the passage again") }
+    let env = p.music.env
+    let .Some(file) = env.sources.find_index({ src => relative(p.root, src.path) == d.path }) else {
+        fail conflict("The pinned source ${d.path} is no longer in this piece")
+    }
+    let _ = writable(p, file)?
+    let a = try { sketch.window(env.clock, d.part, d.start, d.end, saved.direct)? } catch { e => fail conflict(e.message) }
+    let occurrence = if a.occurrence.is_empty() { "whole form" } else { a.occurrence.clone() }
+    if occurrence != d.section || saved.direct && (a.start != 0 || a.end != env.clock.end) || !saved.direct && a.occurrence.is_empty() {
+        fail conflict("Choose the entire part or whole bars in exactly one occurrence")
+    }
+    let header = try { sketch.pin(a, env.sources, file)? } catch { e => fail conflict(e.message) }
+    let owners = Vec.new<str>()
+    let impact = Vec.new<str>()
+    for t in p.music.routing.tracks {
+        if t.part != d.part { continue }
+        owners.push("${t.id}:${t.role}:${t.instrument.text}:${t.output}")
+        impact.push(t.id.clone())
+    }
+    if !impact.contains(d.track) { fail conflict("${d.track} no longer plays ${d.part}") }
+    owners.sort(); impact.sort()
+    let pattern = score_pattern(p.music, d.part)?
+    let pad = sketch.resume(a, pattern.notes, saved)
+    let body = try { sketch.rewrite(pad, env.sources[file].text, file)? } catch { e => fail conflict("${e.code} · ${e.message}") }
+    if body == env.sources[file].text { fail conflict("No written changes remain in ${d.part}") }
+    let h = std.hash.Blake3.new()
+    h.update("$header:${a.first}:${a.start}:${a.end}:${std.json.encode(owners)};")
+    pinned_clock(mut h, env.clock, a)
+    pinned_events(mut h, pattern, pad)
+    Projection { file, body, precondition: std.enc.hex_32(h.finish()), impact }
+}

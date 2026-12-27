@@ -1,0 +1,9 @@
+Package {
+    name: "host"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["bmz_host_*"]
+        linux: Link { c_sources: ["native/client.c"] }
+    }
+}

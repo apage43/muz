@@ -1,0 +1,218 @@
+namespace fx
+
+@derive(Copy, Eq)
+priv enum ColorKind { Stereo, Rotary, Crunch, Drive, Tape, Crusher, Envelope, Morph }
+
+priv struct ColorStereo {
+    ring: Vec<TimePair> = []
+    head: u64 = 0
+    pan: [f32; 2] = [1.0; 2]
+    bass: f32 = 0.0
+    pole: f32 = 0.0
+    lag: f32 = 0.0
+}
+
+priv struct ColorLine {
+    data: Vec<TimePair> = []
+    cursor: u64 = 0
+}
+
+priv fn color_line(frames: u64) -> ColorLine {
+    ColorLine { data: Vec.filled<TimePair>(frames + 3, TimePair {}) }
+}
+
+priv fn color_flush(x: f64) -> f64 { if x.abs() < 1e-24 { 0.0 } else { x } }
+priv fn color_db(db: f64) -> f64 { 10.0f64.pow(db / 20.0) }
+
+priv fn color_mix(dry: [f64; 2], wet: [f64; 2], mix: f64) -> [f64; 2] {
+    if mix == 1.0 { return wet }
+    [dry[0] + mix * (wet[0] - dry[0]), dry[1] + mix * (wet[1] - dry[1])]
+}
+
+pub struct Color {
+    priv kind: ColorKind
+    priv rate: f64
+    priv latency: u64 = 0
+    priv tail: u64 = 0
+    priv line: ColorLine = ColorLine {}
+    priv dry: ColorLine = ColorLine {}
+    priv phase: [f64; 2] = [0.0; 2]
+    priv speed: [f32; 2] = [0.0; 2]
+    priv crossover: [f32; 2] = [0.0; 2]
+    priv stereo: ColorStereo = ColorStereo {}
+    priv norm: f32 = 1.0
+    priv noise: f32 = 0.0
+    priv rng: u64 = 0xdd1f4831
+    priv held: TimePair = TimePair {}
+    priv remaining: f64 = 0.0
+    priv period: f64 = 1.0
+    priv scale: f32 = 1.0
+    priv last: [f64; 8] = [std.f64.NAN; 8]
+    priv saturation: ColorSaturation = ColorSaturation {}
+    priv filter: ColorFilter = ColorFilter {}
+}
+
+// Approximate the audible decay (-120 dB), not a license to skip history.
+priv fn color_decay(rate: f64, hz: f64) -> u64 {
+    if hz <= 0.0 { return 0 }
+    (13.815510557964274 * rate / (std.f64.TAU * hz)).ceil().to_u64()
+}
+
+pub fn color_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: waves.Clip) -> Color needs { dsp.Math } fails { roll.Error } {
+    let kind: ColorKind = match id {
+        "fx.stereo" => .Stereo
+        "fx.rotary" => .Rotary
+        "fx.amp_crunch" => .Crunch
+        "fx.drive" => .Drive
+        "fx.tape" => .Tape
+        "fx.bitcrusher" => .Crusher
+        "fx.envelope_filter" => .Envelope
+        "fx.morph_filter" => .Morph
+        _ => fail roll.Error { site: dev.site, code: "E0341", message: "No color processor for `$id`." }
+    }
+    let r = rate.to_f64()
+    let s = Color { kind, rate: r }
+    match kind {
+        .Stereo => {
+            s.stereo.ring = Vec.filled<TimePair>((r * 0.06).ceil().to_u64() + 3, TimePair {})
+            let lag = values[1].to_f32().abs().min(60.0) * 0.001 * rate.to_f32()
+            s.tail = lag.ceil().to_u64() + color_decay(r, values[2])
+        }
+        .Rotary => {
+            s.stereo.ring = Vec.filled<TimePair>((0.016 * r).ceil().to_u64() + 3, TimePair {})
+            s.tail = (r * 0.0078).ceil().to_u64() + 2 * color_decay(r, 800.0)
+            s.phase[1] = 0.37
+            s.stereo.pole = fx_pole(800.0, rate.to_f32())
+        }
+        .Crunch | .Drive | .Tape => {
+            let stages = if kind == .Crunch { 2u64 } else if kind == .Tape { 1u64 }
+                else if values[6].to_f32().round() >= 4.0 { 2u64 } else if values[6].to_f32().round() >= 2.0 { 1u64 } else { 0u64 }
+            s.saturation.stages = Vec.filled<ColorHalf>(stages, ColorHalf {})
+            s.latency = if stages == 2 { 24 } else { 16 * stages }
+            s.tail = s.latency
+            if kind == .Tape {
+                s.line = color_line((r * 0.040).ceil().to_u64())
+                s.dry = color_line(16 + (r * 0.020).ceil().to_u64())
+                let center = color_tape_ms(values[2].to_f32().clamp(0.0, 10.0), values[4].to_f32().clamp(0.0, 5.0))
+                s.latency += (center.to_f64() * 0.001 * r).round().to_u64()
+                s.tail += ((values[2] + values[4]) * r * 0.001).ceil().to_u64() + color_decay(r, values[6])
+            } else if kind == .Drive {
+                if stages > 0 { s.dry = color_line(s.latency) }
+                s.saturation.dc_pole = dsp.Math.exp(-std.f32.TAU * 10.0 / rate.to_f32())
+                if values[3] != 0.0 { s.tail += color_decay(r, 10.0) }
+                if values[2] < 19500.0 { s.tail += color_decay(r, values[2]) }
+            } else { s.tail += color_decay(r, values[1]) }
+        }
+        .Crusher => s.tail = values[1].to_f32().clamp(1.0, 256.0).ceil().to_u64() - 1
+        .Envelope | .Morph => {
+            if kind == .Morph { s.filter.bank = [ColorBank { glide: -(-500.0 / r).expm1(), dc_pole: (-std.f64.TAU * 12.0 / r).exp() }] }
+            let q = if kind == .Morph { values[1] } else { values[2] }
+            s.tail = color_decay(r, values[0] / (2.0 * q.max(1.0)))
+            if kind == .Morph && values[5].round() < 6.0 { s.tail += color_decay(r, 12.0) }
+        }
+    }
+    s
+}
+
+pub fn color_latency(state: Color) -> u64 { state.latency }
+pub fn color_tail(state: Color) -> u64 { state.tail }
+
+priv fn color_stereo(mut s: ColorStereo, rate: f32, p: [f64], x: Frame, changed: bool) -> (f32, f32) {
+    if changed {
+        s.pole = -(-std.f32.TAU * (p[2].to_f32() / rate).clamp(0.0, 0.49)).expm1()
+        let pan = p[3].to_f32().clamp(-1.0, 1.0)
+        s.pan = [(1.0 - pan).sqrt(), (1.0 + pan).sqrt()]
+        s.lag = p[1].to_f32().abs().min(60.0) * 0.001 * rate
+    }
+    let dry = TimePair { l: time_safe(x.left), r: time_safe(x.right) }
+    let input = dry
+    let haas = p[1].to_f32()
+    if haas.abs() >= 0.001 {
+        let tap = time_read(s.ring, s.head, s.lag)
+        if haas >= 0.0 { input.r = tap.r } else { input.l = tap.l }
+    }
+    time_write(mut s.ring, mut s.head, dry)
+    let mid = 0.5 * (input.l + input.r)
+    let side = 0.5 * (input.l - input.r)
+    s.bass += s.pole * (side - s.bass)
+    if p[2].to_f32() > 0.0 { side -= s.bass }
+    side *= p[0].to_f32().clamp(0.0, 4.0)
+    (time_safe((mid + side) * s.pan[0]), time_safe((mid - side) * s.pan[1]))
+}
+
+priv fn color_rotary(mut s: Color, p: [f64], x: Frame, changed: bool) -> (f32, f32) needs { dsp.Math } {
+    let dry = TimePair { l: time_safe(x.left), r: time_safe(x.right) }
+    let rate = s.rate.to_f32()
+    let mono = 0.5 * (dry.l + dry.r)
+    let drive = p[3].to_f32().clamp(0.0, 32.0)
+    if drive > 0.001 {
+        if changed { s.norm = dsp.Math.tanh(drive) }
+        mono = dsp.Math.tanh(drive * mono) / s.norm
+    }
+    let low = fx_low(mut s.crossover[0], mono, s.stereo.pole)
+    low = fx_low(mut s.crossover[1], low, s.stereo.pole)
+    // Horn and drum are mono and share a write cursor. Each ear has its
+    // own Doppler read; the extra frame is relative to the advanced cursor.
+    time_write(mut s.stereo.ring, mut s.stereo.head, TimePair { l: mono - low, r: low })
+    let wet = [0.0f32; 2]
+    for i in 0..2 {
+        let horn = i == 0
+        let target = p[0].to_f32().clamp(0.0, 16.0) * (if horn { 1.0f32 } else { 0.79f32 })
+        let accel = (if horn { 7.0f32 } else { 3.5f32 }) / rate
+        s.speed[i] += (target - s.speed[i]).clamp(-accel, accel)
+        let phase = time_phase(mut s.phase[i], s.speed[i].to_f64() / s.rate).to_f32()
+        let depth = p[i + 1].to_f32().clamp(0.0, 1.0)
+        let sweep = if horn { 2.8f32 } else { 1.6f32 }
+        for ch in 0..2 {
+            let facing = dsp.Math.cos(std.f32.TAU * (phase + if ch == 0 { 0.16f32 } else { -0.16f32 }))
+            let back = 1.0 + (5.0 - facing * depth * sweep) * 0.001 * rate
+            let tap = time_read(s.stereo.ring, s.stereo.head, back)
+            wet[ch] += (if horn { tap.l } else { tap.r }) * (1.0 - 0.42 * depth * (1.0 - facing))
+        }
+    }
+    let y = time_blend(dry, TimePair { l: wet[0], r: wet[1] }, p[4].to_f32().clamp(0.0, 1.0))
+    (time_safe(y.l), time_safe(y.r))
+}
+
+priv fn color_crusher(mut s: Color, p: [f64], x: TimePair, changed: bool) -> TimePair needs { dsp.Math } {
+    if changed {
+        s.scale = dsp.Math.exp2(p[0].to_f32().clamp(1.0, 24.0) - 1.0)
+        // The control is binary32, but fractional sample debt is binary64.
+        let period = p[1].to_f32().clamp(1.0, 256.0).to_f64()
+        if period != s.period {
+            s.remaining *= period / s.period
+            s.period = period
+        }
+    }
+    if s.remaining <= 1e-9 { s.held = x; s.remaining += s.period }
+    s.remaining -= 1.0
+    let wet = TimePair { l: (s.held.l * s.scale).round() / s.scale, r: (s.held.r * s.scale).round() / s.scale }
+    time_blend(x, wet, p[2].to_f32().clamp(0.0, 1.0))
+}
+
+pub fn color_tick(mut state: Color, values: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    let changed = false
+    for i in 0..values.len() {
+        if state.last[i] != values[i] { state.last[i] = values[i]; changed = true }
+    }
+    match state.kind {
+        .Stereo => color_stereo(mut state.stereo, state.rate.to_f32(), values, x, changed)
+        .Rotary => color_rotary(mut state, values, x, changed)
+        .Crunch => {
+            let y = color_saturate(mut state, values, TimePair { l: x.left, r: x.right }, changed)
+            (y.l, y.r)
+        }
+        .Drive | .Tape | .Crusher => {
+            let dry = TimePair { l: time_safe(x.left), r: time_safe(x.right) }
+            let y = if state.kind == .Crusher { color_crusher(mut state, values, dry, changed) }
+                else { color_saturate(mut state, values, dry, changed) }
+            (time_safe(y.l), time_safe(y.r))
+        }
+        .Envelope | .Morph => {
+            let input = [x.left.to_f64(), x.right.to_f64()]
+            let y = if state.kind == .Envelope { color_envelope(mut state.filter, values, state.rate, input, changed) }
+                else { color_morph(mut state.filter, values, state.rate, input, changed) }
+            (y[0].to_f32(), y[1].to_f32())
+        }
+    }
+}

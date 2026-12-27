@@ -1,0 +1,192 @@
+namespace session
+
+priv fn score_pattern(m: score.Score, part: str) -> view roll.Pattern from { m } fails { Error } {
+    try { score.pattern(m, part)? } catch { e => fail invalid(e) }
+}
+
+priv fn membership_json(mut w: std.json.Writer, m: score.Score) {
+    w.key("files")
+    w.begin_array()
+    for i in 0..m.env.sources.len() {
+        let f = m.env.sources[i]
+        w.begin_object()
+        w.field_str("path", f.path)
+        w.field_str("role", f.role)
+        w.field_bool("active", f.active)
+        w.field_bool("clock", f.clock)
+        w.key("imported_by")
+        w.begin_array()
+        for j in m.imported_by[i] { w.str(m.env.sources[j].path) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field("assumed_buses", m.assumed_buses)
+    w.field("assumed_tracks", m.assumed_tracks)
+    w.field("assumed_parts", m.assumed_parts)
+}
+
+// The absolute location of a checkout is not evidence. Sort length-delimited
+// relative names and content hashes separately for the piece and its imports.
+priv fn group_hash(label: str, mut rows: Vec<str>) -> str {
+    rows.sort()
+    let sha = std.crypto.Sha256.new()
+    sha.update(label)
+    for row in rows { sha.update(row) }
+    std.enc.hex_32(sha.finish())
+}
+
+@derive(std.Json)
+priv struct RecordingIdentity {
+    source_sha256: str
+    imports_sha256: str
+    timeline_sha256: str
+    audio_build: str
+    dsp: str
+}
+
+priv fn recording_identity(p: Project) -> RecordingIdentity needs { dsp.Math } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let timeline = timeline_json(mut w, p.music, Map.new<str, u64>())
+    identities(p, timeline)
+}
+
+priv fn identities(p: Project, timeline: str) -> RecordingIdentity {
+    let sources = Vec.new<str>()
+    let imports = Vec.new<str>()
+    for f in p.music.env.sources {
+        let path = relative(p.root, f.path)
+        if path.starts_with("../") || path.starts_with("/") { path = std.path.file_name(f.path) ?? f.path.clone() }
+        let sha = std.enc.hex_32(std.crypto.sha256(f.text))
+        let row = "${path.len()}:$path:$sha"
+        if f.role is "import" | "library" | "external_spine" | "embedded_library" { imports.push(move row) }
+        else { sources.push(move row) }
+    }
+    RecordingIdentity {
+        source_sha256: group_hash("recording-source", mut sources),
+        imports_sha256: group_hash("recording-imports", mut imports),
+        timeline_sha256: timeline.clone(), audio_build: p.engine.clone(), dsp: "blood/0.0.23"
+    }
+}
+
+priv fn overview(p: Project, frames: u64, bpm: f64, versions: Map<str, Vec<str>>) -> str needs { dsp.Math } {
+    let m = p.music
+    let c = m.env.clock
+    let text = std.text.Builder.new()
+    let speed = ""
+    std.text.push_f64_trimmed(mut speed, bpm, 6)
+    text.push_line("${m.piece}: ${m.routing.tracks.len()} tracks · $speed bpm · $frames frames")
+    text.push_line("piece: ${m.piece} (${std.text.fmt_f64_fixed(conductor.seconds(c, c.end), 2)}s total)")
+    text.push_line("sources:")
+    for i in 0..m.env.sources.len() {
+        let file = m.env.sources[i]
+        text.push_str("  ${file.path} (${file.role})")
+        for j in m.imported_by[i] { text.push_str(" ← ${m.env.sources[j].path}") }
+        text.push_str("\n")
+    }
+    for name in m.assumed_tracks { text.push_line("  assumed track $name") }
+    for name in m.assumed_buses { text.push_line("  assumed bus $name (processing unavailable)") }
+    for name in m.assumed_parts { text.push_line("  assumed part $name") }
+    if c.key.root >= 0 { text.push_line("key: ${class_name(c.key.root)} ${c.key.mode}") }
+    text.push_line("sections:")
+    let chord = 0u64
+    for i in 0..c.sections.len() {
+        let s = c.sections[i]
+        let meter = c.bars[s.first]
+        let a = std.text.fmt_f64_fixed(conductor.seconds(c, s.start), 2)
+        let b = std.text.fmt_f64_fixed(conductor.seconds(c, s.end), 2)
+        text.push_str("  - ${s.id}  ${meter.num}/${meter.den}  ${a}s..${b}s  ${s.bars} bars")
+        while chord < c.harmony.len() && c.harmony[chord].section == i {
+            text.push_str(" ${c.harmony[chord].symbol}")
+            chord += 1
+        }
+        text.push_str("\n")
+    }
+    text.push_line(if c.tail_explicit { "tail: ${c.tail}s" } else { "tail: until silent (up to ${c.tail}s)" })
+    if !m.parts.is_empty() { text.push_line("parts:") }
+    for plan in m.parts {
+        text.push_str("  - ${plan.part} (${plan.mode})  ${plan.written_ids.len()} written, ${plan.tones.len()} performed, ${plan.syllables.len()} syllables")
+        if versions.get_view(plan.part) is .Some(names) {
+            if names.len() > 1 { text.push_str("  ambiguous: ${std.text.join(names, ", ")}") }
+        }
+        text.push_str("\n")
+    }
+    if !m.routing.tracks.is_empty() { text.push_line("tracks:") }
+    for i in 0..m.routing.tracks.len() {
+        let t = m.routing.tracks[i]
+        let target = m.tracks[i]
+        text.push_str("  - ${t.id} -> ${t.output} @ ${t.db}dB (${t.effects.len()} inserts)  ${t.instrument.text}")
+        if !t.part.is_empty() && !t.assumed {
+            text.push_str("  ${perform.realization_name(target)}: ${target.tones.len()} tones, ${target.stolen.len()} stolen voices")
+        }
+        text.push_str("\n")
+    }
+    if !m.routing.buses.is_empty() { text.push_line("buses:") }
+    for bus in m.routing.buses {
+        text.push_str("  - ${bus.id} @ ${bus.db}dB")
+        for effect in bus.effects { text.push_str(" -> ${effect.device.text}") }
+        if !bus.output.is_empty() { text.push_str(" -> ${bus.output}") }
+        text.push_str("\n")
+    }
+    if !m.routing.automation.is_empty() { text.push_line("automation:") }
+    for lane in m.routing.automation {
+        text.push_line("  - ${lane.name} (${lane.shape}, ${lane.points.len()} points)")
+    }
+    for e in m.env.warnings { text.push_line("warning[${e.code}]: ${e.message}") }
+    if p.checks.failed {
+        text.push_line("failing checks:")
+        text.push_str(gate.failing_human(p.checks))
+    }
+    if text.len() > 0 && text.byte(text.len() - 1) == '\n' { text.truncate(text.len() - 1) }
+    text.finish()
+}
+
+priv fn describe(p: Project, id: str) -> Reply needs { dsp.Math } fails { Error } {
+    let m = p.music
+    let (_, frames) = bounds(m, "")?
+    let bpm = conductor.bpm(m.env.clock, 0)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("revision", p.revision)
+    w.field_str("change", id)
+    w.field_str("piece", m.piece)
+    w.field_f64("bpm", bpm)
+    w.field_u64("frames", frames)
+    w.field("occurrences", ranges(m))
+    w.field_str("bus", m.bus)
+    w.field_str("patch_name", m.patch_name)
+    w.field_f64("tone_hz", m.tone_hz)
+    w.field_bool("isolated", m.isolated)
+    w.field_u64("entry", m.entry)
+    w.key("loaded_files")
+    w.begin_array()
+    for file in m.env.sources { w.str(file.path) }
+    w.end_array()
+    membership_json(mut w, m)
+    w.key("membership")
+    w.begin_object()
+    membership_json(mut w, m)
+    w.end_object()
+    w.key("dependencies")
+    w.begin_array()
+    for d in m.env.dependencies {
+        w.begin_object()
+        w.field("use_site", d.use_site)
+        w.field("declaration", d.declaration)
+        w.end_object()
+    }
+    w.end_array()
+    w.field("clock", m.env.clock)
+    let nodes = topology_json(mut w, p)?
+    let timeline = timeline_json(mut w, m, nodes)
+    w.field("recording_identity", identities(p, timeline))
+    let versions = performances_json(mut w, m)?
+    w.field("assertions", p.checks.assertions)
+    w.field("warnings", m.env.warnings)
+    try { w.field_raw("failing_checks", gate.failing_json(p.checks))? } catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid check report at byte $at", code: 3 }
+    }
+    w.end_object()
+    Reply { text: overview(p, frames, bpm, versions), json: w.finish() }
+}

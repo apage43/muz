@@ -1,0 +1,96 @@
+namespace session
+
+// This cache travels with a single loader request. The file list and directory
+// stamp are hints only: book.load remains the authority on project membership,
+// imports, symlinks and the sibling route index of an isolated part.
+pub struct SourceWatch {
+    key: str = ""
+    problem: str = ""
+    priv paths: Vec<str> = []
+    priv directory: str = ""
+    priv stamp: str = ""
+    priv unchanged: u64 = 0
+}
+
+pub fn empty_watch() -> SourceWatch { SourceWatch {} }
+
+priv fn watch_key(files: [roll.Source], members: Option<Vec<str>>, siblings: [book.Sibling]) -> str {
+    let hash = std.hash.Blake3.new()
+    for file in files {
+        if file.path.starts_with("embedded:") { continue }
+        hash.update("${file.path.len()}:${file.path}:${file.text.len()}:")
+        hash.update(file.text)
+    }
+    if members is .Some(names) {
+        for name in names { hash.update("member:${name.len()}:$name") }
+    }
+    for item in siblings {
+        hash.update("sibling:${item.path.len()}:${item.path}:${item.digest}")
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn installed_sources(s: Desk) -> str {
+    let .Some(p) = s.saved else { return "" }
+    watch_key(s.files, p.members, p.siblings)
+}
+
+priv fn watch_stats(mut hash: std.hash.Blake3, paths: [str]) needs { std.sys.Fs } {
+    for path in paths {
+        hash.update("${path.len()}:$path:")
+        let info = try { std.sys.Fs.stat(path)? } catch { _ => { hash.update("missing;"); continue } }
+        hash.update("${info.dev}:${info.inode}:${info.len}:${info.modified.ns};")
+    }
+}
+
+priv fn watch_stamp(w: SourceWatch) -> str needs { std.sys.Fs } {
+    let hash = std.hash.Blake3.new()
+    let members: Vec<str> = []
+    if !w.directory.is_empty() {
+        let entries = try { std.sys.Fs.list(w.directory)? } catch { _ => return "unreadable" }
+        for e in entries {
+            if e.name.ends_with(".mz") && (e.kind == .File || e.kind == .Symlink) {
+                members.push(std.path.join(w.directory, e.name))
+            }
+        }
+        members.sort()
+    }
+    watch_stats(mut hash, w.paths)
+    watch_stats(mut hash, members)
+    std.enc.hex_32(hash.finish())
+}
+
+// Only the loader calls this. No project recovery, recording inspection, sound
+// preparation or writes here. Periodic full discovery catches redirected imports
+// and same-size edits whose timestamps were restored by an external tool.
+pub fn rescan(path: str, move prior: SourceWatch, force: bool) -> SourceWatch
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !force && !prior.stamp.is_empty() && prior.unchanged < 20 && watch_stamp(prior) == prior.stamp {
+        prior.unchanged += 1
+        return move prior
+    }
+    let directory = if (try std.sys.Fs.stat(path)) is .Ok(info) { info.kind == .Dir } else { false }
+    let snap = try { book.load(path)? } catch { e => {
+        if !directory && prior.paths.is_empty() { prior.paths.push(path.clone()) }
+        if directory { prior.directory = path.clone() }
+        if !e.path.is_empty() && !prior.paths.contains(e.path) { prior.paths.push(e.path.clone()) }
+        prior.stamp = watch_stamp(prior)
+        prior.problem = "${e.code} · ${e.message}"
+        prior.key = "invalid:${prior.stamp}:${digest(prior.problem)}"
+        prior.unchanged = 0
+        return move prior
+    } }
+    let watch = SourceWatch { key: watch_key(snap.files, snap.members, snap.siblings) }
+    if directory || snap.isolated { watch.directory = snap.root.clone() }
+    if !directory {
+        watch.paths.push(path.clone())
+        watch.paths.push(std.path.join(snap.root, "spine.mz"))
+    }
+    for file in snap.files {
+        if file.path.starts_with("embedded:") || file.path == path { continue }
+        if !watch.directory.is_empty() && (std.path.parent(file.path) ?? "") == watch.directory && file.path.ends_with(".mz") { continue }
+        watch.paths.push(file.path.clone())
+    }
+    watch.stamp = watch_stamp(watch)
+    watch
+}

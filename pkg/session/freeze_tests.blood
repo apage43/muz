@@ -1,0 +1,42 @@
+namespace session
+
+test "Desk bus freeze survives reopening, preserves the live mix and never attaches across revisions" {
+    provide { std.sys.Host, journal.Os, patch.Jit, host.Worker, waves.Codec } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-freeze-desk")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let song = r#"piece cut
+form a:1
+part line in a : Poly { score { | c4:q r:h. | } }
+track lead = line -> synth.studio() -> group @ -7dB
+bus group = [fx.gain(-2dB)] -> master @ -4dB
+"#
+        std.sys.write_text(path, song)?
+        let s = open(path)
+        let .Some(bus) = s.strips.find_index({ t => t.id == "group" }) else { assert false; return }
+        let .Some(lead) = s.strips.find_index({ t => t.id == "lead" }) else { assert false; return }
+        freeze_change(mut s, bus, false)?
+        assert captured(s, bus, true).is_none() && captured(s, bus, false) == .Some(bus)
+        assert captured(s, lead, true) == .Some(bus)
+        let reopened = open(path)
+        assert reopened.strips[bus].frozen && reopened.cuts[0].pcm == s.cuts[0].pcm
+        let .Some(p) = reopened.saved else { assert false; return }
+        let live = collect(p, sound.Options { end: 4096 }, [])?
+        let frozen = collect(p, sound.Options { end: 4096 }, reopened.cuts)?
+        assert live.peak > 0.0001 && frozen.pcm == live.pcm
+        let level = sound.Options { end: 4096, changes: [sound.Change { path: "group.gain_db", value: -10.0 }] }
+        let quieter = collect(p, move level, reopened.cuts)?
+        assert (quieter.peak / frozen.peak - 0.50118723).abs() < 0.000001
+        let muted = collect(p, sound.Options { end: 4096, muted: ["group"] }, reopened.cuts)?
+        assert muted.peak == 0.0
+        freeze_change(mut s, bus, true)?
+        assert s.cuts.len() == 1 && s.cuts[0].pcm == reopened.cuts[0].pcm
+        assert std.sys.Fs.read_text(path)? == song
+        std.sys.write_text(path, "$song\n// new revision\n")?
+        let changed = open(path)
+        assert changed.playable && changed.cuts.is_empty() && !changed.strips[bus].frozen
+        std.sys.write_text(path, song)?
+        freeze_change(mut s, bus, false)?
+        assert captured(s, lead, false).is_none() && open(path).cuts.is_empty()
+    }
+}

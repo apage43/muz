@@ -1,0 +1,40 @@
+namespace session
+
+test "automatic instruments play every part through the authored master only when no track exists" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-default-tracks")?
+        defer dir.close_quiet()
+        let path = dir.join("default.mz")?
+        let source = r#"piece defaults
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+part zeta in a : Mono { score { | c4:q | } }
+part alpha in a : Poly { score { | e4:q | } }
+bus master = [fx.gain(-6dB)]
+"#
+        std.sys.write_text(path, source)?
+        let p = structural(book.load(path)?, 0, .None)?
+        assert p.music.routing.tracks.is_empty() && p.music.tracks.is_empty()
+        let opts = sound.Options { rate: 8000, end: 2048 }
+        prepare_audio(mut p, opts)?
+        assert p.music.tracks.len() == 2 && p.music.tracks[0].part == "alpha" && p.music.tracks[1].part == "zeta"
+        assert p.music.tracks[1].mode == "Mono" && p.rig.routes[0].db == -3.0
+        assert p.rig.devices[p.rig.routes[0].source].path == "alpha.inst"
+        assert p.rig.routes[p.rig.master].chain.len() == 1 && p.checks.warnings.any({ w => w.code == "AutoInstrumented" })
+        let implicit = collect(p, opts.clone(), [])?
+        assert implicit.pcm.any({ x => x.abs() > 0.001 })
+        let routed = source.clone()
+        routed.push("track first = alpha -> synth.studio() -> master @ -3dB\n")
+        std.sys.write_text(path, routed)?
+        let one = from_snapshot(book.load(path)?, 0, .None)?
+        assert one.music.tracks.len() == 1 && one.music.tracks[0].part == "alpha"
+        assert !one.checks.warnings.any({ w => w.code == "AutoInstrumented" })
+        routed.push("track second = zeta -> synth.studio() -> master @ -3dB\n")
+        std.sys.write_text(path, routed)?
+        let two = from_snapshot(book.load(path)?, 0, .None)?
+        let explicit = collect(two, opts, [])?
+        assert implicit.pcm == explicit.pcm
+    }
+}

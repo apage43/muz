@@ -1,0 +1,167 @@
+namespace session
+
+// The first ten axes are shared with ordinary notes. A string additionally
+// owns six note lanes, CC1 and the prepared instrument's automation bank.
+priv const INK_VIB: u64 = 10
+priv const INK_DYNAMIC: u64 = 11
+priv const INK_COLOR: u64 = 12
+priv const INK_CONTACT: u64 = 13
+priv const INK_DEPTH: u64 = 14
+priv const INK_RATE: u64 = 15
+priv const INK_MOD: u64 = 16
+priv const INK_BANK: u64 = 17
+priv const INK_GLIDE: u64 = 22
+
+priv fn ink_string_axis(name: str) -> u64 {
+    match name {
+        "dynamic" => INK_DYNAMIC, "color" => INK_COLOR, "contact" => INK_CONTACT,
+        "vibrato_depth" => INK_DEPTH, "vibrato_rate" => INK_RATE, _ => std.u64.MAX,
+    }
+}
+
+priv fn ink_target(axis: u64, value: f64) -> f32 {
+    let x = value.to_f32()
+    if axis == 0 { return x }
+    if axis == INK_VIB { return x.clamp(0.0, 2.0) }
+    if axis == INK_DEPTH { return x.clamp(0.0, 60.0) }
+    if axis == INK_RATE { return x.clamp(2.0, 9.0) }
+    if axis == INK_GLIDE { return x.clamp(0.0, 500.0) }
+    x.clamp(0.0, 1.0)
+}
+
+// Skip the oscillator entirely on silent depth spans, including a long
+// straight tone before the first entry of a delayed envelope.
+priv fn ink_has_depth(curves: [InkCurve], initial: [f32], start: u64, end: u64) -> bool {
+    let axis = if !curves[INK_DEPTH].knots.is_empty() { INK_DEPTH }
+        else if !curves[INK_VIB].knots.is_empty() { INK_VIB } else { INK_BANK + 3 }
+    let curve = curves[axis]
+    let (_, first) = ink_at(curve.knots, start, initial[axis])
+    if first > 0.0 { return true }
+    let (last, _) = ink_at(curve.knots, end, initial[axis])
+    if last > 0.0 { return true }
+    let a = ink_lower(curve.knots, start + 1)
+    let b = ink_lower(curve.knots, end)
+    a < b && curve.knots[ink_peaks(curve, a, b).high].value > 0.0
+}
+
+@derive(Copy)
+priv struct InkDial { at: u64, from: f32, to: f32, duration: u64 }
+
+// Use the same routed, unit-converted breakpoints as the sound bank. In
+// particular the raw pattern's 0.34 st is already 34 cents here. Do not
+// also read the raw copy, nor similarly named controls on an insert.
+priv fn ink_bank(mut curves: Vec<InkCurve>, lane: Lane, clock: conductor.Clock, initial: [f32]) needs { dsp.Math } {
+    let prefix = "${lane.name}.instrument."
+    let implicit = "${lane.name}.inst."
+    let dials = Vec.filled<Vec<InkDial>>(6, [])
+    for a in lane.automation {
+        let skip = if a.name.starts_with(prefix) { prefix.len() } else if a.name.starts_with(implicit) { implicit.len() } else { continue }
+        let key = a.name[skip..a.name.len()]
+        let axis = if key == "glide_ms" { INK_GLIDE } else { ink_string_axis(key) }
+        if axis == std.u64.MAX { continue }
+        let slot = if axis == INK_GLIDE { 5u64 } else { axis - INK_DYNAMIC }
+        let at = 0u64
+        for i in 0..a.points.len() {
+            let p = a.points[i]
+            if i == 0 { at = audio_frame(conductor.seconds(clock, p.at)) }
+            let more = i + 1 < a.points.len()
+            let next = if more { audio_frame(conductor.seconds(clock, a.points[i + 1].at)) } else { at }
+            let from = ink_target(axis, p.value)
+            if next > at && !p.hold && !(a.shape is "step" | "smooth_step") {
+                let to = ink_target(axis, a.points[i + 1].value)
+                // A small polyline suffices for the display, including a
+                // smooth ramp inside a note with no pitch motion at all.
+                let n = if a.shape == "smooth" && to != from { std.num.min(16u64, next - at) } else { 1u64 }
+                let last = at
+                let value = from
+                for j in 1..=n {
+                    let stop = at + (next - at) * j / n
+                    let u = (stop - at).to_f32() / (next - at).to_f32()
+                    let y = if j == n { to } else { from + (to - from) * (u * u * (3.0 - 2.0 * u)) }
+                    dials[slot].push(InkDial { at: last, from: value, to: y, duration: stop - last })
+                    last = stop
+                    value = y
+                }
+            } else if a.shape == "smooth_step" && !dials[slot].is_empty() {
+                let prior = dials[slot][dials[slot].len() - 1]
+                let limit = if more { next - at } else if i == 0 { RATE / 250 } else { at - prior.at }
+                let duration = if at == prior.at && i != 0 { 0u64 } else { std.num.min(limit, RATE / 250) }
+                dials[slot].push(InkDial { at, from: if duration == 0 { from } else { prior.to }, to: from, duration })
+            } else { dials[slot].push(InkDial { at, from, to: from, duration: 0 }) }
+            at = next
+        }
+    }
+    for slot in 0..dials.len() {
+        let axis = INK_BANK + slot
+        // Authored automation segments may overlap. Equal-time events keep
+        // declaration order, and a new command interrupts the old ramp.
+        dials[slot].sort_by { a, b => a.at.cmp(b.at) }
+        for d in dials[slot] {
+            ink_control(mut curves[axis].knots, d.at, d.from, 0, initial[axis])
+            if d.duration > 0 { ink_control(mut curves[axis].knots, d.at, d.to, d.duration, initial[axis]) }
+        }
+        ink_index(mut curves[axis])
+    }
+}
+
+// Integrate frequency, not frequency times note age. The area before a
+// knot belongs to its incoming rate even when it also carries a step.
+priv fn ink_integrals(mut rate: InkCurve) {
+    if rate.knots.is_empty() { return }
+    let cycles = 0.0f64
+    rate.cycles.push(cycles)
+    for i in 1..rate.knots.len() {
+        let a = rate.knots[i - 1]
+        let b = rate.knots[i]
+        cycles += (a.value.to_f64() + b.before.to_f64()) * 0.5 * (b.at - a.at).to_f64() / RATE.to_f64()
+        rate.cycles.push(cycles)
+    }
+}
+
+priv fn ink_turns(rate: InkCurve, at: u64, fallback: f64) -> f64 {
+    let knots = rate.knots
+    if knots.is_empty() { return fallback * at.to_f64() / RATE.to_f64() }
+    let i = ink_lower(knots, at)
+    if i == 0 { return -fallback * (knots[0].at - at).to_f64() / RATE.to_f64() }
+    let a = knots[i - 1]
+    let hz = if i == knots.len() { a.value } else { ink_interpolate(a, knots[i], at) }
+    rate.cycles[i - 1] + (a.value.to_f64() + hz.to_f64()) * 0.5 * (at - a.at).to_f64() / RATE.to_f64()
+}
+
+@derive(Copy)
+priv struct InkBow {
+    active: bool = false, scale: f64 = 0.0, shade: f32 = 1.0, contact: f32 = -1.0,
+    flautando: bool = false, pressed: bool = false, clock: u64 = 0, origin: f64 = 0.0, age: u64 = 0
+}
+
+priv fn ink_bow(f: perform.Fingering, velocity: f64) -> InkBow {
+    let contact: f32 = match f.contact { "pont" => 0.92, "tasto" => 0.12, "flautando" => 0.18, "ordinario" => 0.5, _ => -1.0 }
+    let scale: f64 = match f.vibrato { "non_vib" => 0.0, "molto_vib" => 1.6, _ => 1.0 }
+    InkBow { active: true, scale, shade: (velocity.to_f32() / 0.8).clamp(0.15, 1.35), contact,
+        flautando: f.contact == "flautando", pressed: f.stroke is "marcato" | "martele" }
+}
+
+priv fn ink_string_point(phase: f32, pitch: f64, axes: [f32], bow: InkBow, wave: f64) -> ContourPoint {
+    // Native, tone-addressed gestures win over note expression, which in
+    // turn wins over the instrument. A depth of zero is an override too.
+    let depth = if axes[INK_DEPTH] >= 0.0 { axes[INK_DEPTH] } else if axes[INK_VIB] >= 0.0 { 60.0f32 * axes[INK_VIB] } else { axes[INK_BANK + 3] }
+    let dynamic = if axes[INK_DYNAMIC] >= 0.0 { axes[INK_DYNAMIC] } else { axes[INK_BANK] }
+    let expression = if axes[2] >= 0.0 { axes[2] } else { 1.0f32 }
+    let modulation = if axes[INK_MOD] >= 0.0 { 0.3f32 + 0.9 * axes[INK_MOD] } else { 1.0f32 }
+    let volume = (dynamic * bow.shade * expression * modulation * axes[8]).clamp(0.0, 1.0)
+    if axes[1] >= 0.0 { volume *= axes[1] }
+    if axes[3] >= 0.0 { volume *= axes[3] }
+    let color = axes[INK_BANK + 1]
+    if axes[INK_COLOR] >= 0.0 { color = axes[INK_COLOR] }
+    else if bow.flautando { color = 0.15 }
+    else if axes[4] >= 0.0 {
+        let scale = if bow.pressed { 0.35f32 } else { 0.5f32 }
+        color = (color + scale * (axes[4] - 0.5)).clamp(0.0, if bow.pressed { 0.68 } else { 1.0 })
+    }
+    // Show the continuous contact trajectory even across discrete stroke
+    // labels. A neutral colour leaves its full dark-to-light range intact.
+    let contact = if axes[INK_CONTACT] >= 0.0 { axes[INK_CONTACT] } else if axes[INK_BANK + 2] >= 0.0 { axes[INK_BANK + 2] }
+        else if bow.contact >= 0.0 { bow.contact } else if axes[5] >= 0.0 { axes[5] } else { axes[9] }
+    ContourPoint { phase, pitch: (pitch + wave * bow.scale * depth.to_f64() / 100.0).to_f32(),
+        level: (0.35 + 1.3 * volume) * (0.35 + 0.65 * axes[7]), brightness: (contact + color - 0.5).clamp(0.0, 1.0) }
+}

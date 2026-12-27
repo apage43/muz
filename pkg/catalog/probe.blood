@@ -1,0 +1,156 @@
+namespace catalog
+
+// One parse per canonical file per scan. Keep only the header facts needed by
+// the tree, never source buffers, evaluated expressions or device instances.
+priv struct Summary {
+    path: str
+    modified: i64 = 0
+    reason: str = ""
+    piece: bool = false
+    form: bool = false
+    variant: bool = false
+    imports: Vec<str> = []
+    parts: Vec<str> = []
+    tracks: Vec<str> = []
+    sources: Vec<str> = []
+    buses: Vec<str> = []
+}
+
+priv struct Cache {
+    files: Vec<Summary> = []
+    ids: Map<str, u64> = Map.new()
+    budget: u64 = 134217728
+}
+
+priv fn summarize(mut summary: Summary, text: str) fails { roll.Error } {
+    for d in syntax.declarations(text, 0)? {
+        if d.kind == "piece" { summary.piece = true }
+        else if d.kind == "form" { summary.form = true }
+        else if d.kind == "use" { summary.imports.push(book.use_path(text, d)?) }
+        else if d.kind == "part" { summary.parts.push(d.name.clone()) }
+        else if d.kind == "track" {
+            summary.tracks.push(d.name.clone())
+            let name = track_part(text, d)
+            if name != "" { summary.sources.push(move name) }
+        } else if d.kind == "bus" { summary.buses.push(d.name.clone()); summary.variant = true }
+        else if d.kind == "mute" || d.kind == "override" || d.kind == "automate" { summary.variant = true }
+    }
+}
+
+priv fn inspect(mut result: Summary, mut budget: u64) needs { std.sys.Fs } fails { roll.Error } {
+    if !result.path.starts_with("embedded:") {
+        let info = try { std.sys.Fs.stat(result.path)? } catch {
+            _ => fail roll.problem(0, 0, "E0001", "Cannot inspect source file")
+        }
+        if info.kind != .File { fail roll.problem(0, 0, "E0001", "Not a regular source file") }
+        result.modified = info.modified.ns
+        if info.len > 8388608 || info.len > budget {
+            fail roll.problem(0, 0, "E0357", "Source exceeds the Library scan budget; open it directly")
+        }
+        budget -= info.len
+    }
+    let text = book.read_module(result.path)?
+    summarize(mut result, text)?
+}
+
+priv fn load(mut cache: Cache, path: str) -> u64 needs { std.sys.Fs } {
+    if cache.ids.lookup(path) is .Some(i) { return i }
+    let result = Summary { path: path.clone() }
+    try { inspect(mut result, mut cache.budget)? } catch {
+        e => { result.reason = "$path: ${e.code} ${e.message}" }
+    }
+    let i = cache.files.len()
+    cache.files.push(move result)
+    cache.ids.insert(path.clone(), i)
+    i
+}
+
+// A module's dependencies can differ under a different project root. Cache
+// these edges within the directory, not globally by the importing filename.
+priv struct Links {
+    root: str
+    origins: Map<u64, str> = Map.new()
+    targets: Map<u64, Vec<u64>> = Map.new()
+    errors: Map<u64, str> = Map.new()
+}
+
+priv fn resolve(mut cache: Cache, mut links: Links, id: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if links.targets.contains(id) { return }
+    let targets = Vec<u64>.new()
+    let importer = links.origins.get(id) ?? cache.files[id].path.clone()
+    for n in 0..cache.files[id].imports.len() {
+        let path = try { book.resolve(cache.files[id].imports[n], importer, links.root)? } catch {
+            e => { links.errors.insert(id, "${e.code} ${e.message}"); break }
+        }
+        targets.push(load(mut cache, path))
+    }
+    links.targets.insert(id, move targets)
+}
+
+priv struct Probe {
+    forms: u64 = 0
+    pieces: u64 = 0
+    music: bool = false
+    invalid: bool = false
+    reason: str = ""
+    parts: Set<str> = Set.new()
+    tracks: Set<str> = Set.new()
+    buses: Set<str> = Set.new()
+    sources: Vec<str> = []
+    done: Set<u64> = Set.new()
+    visiting: Set<u64> = Set.new()
+}
+
+priv fn include(mut p: Probe, file: Summary, explicit: bool) {
+    if file.form { p.forms += 1 }
+    if file.piece { p.pieces += 1 }
+    if explicit && (!file.parts.is_empty() || !file.tracks.is_empty()) { p.music = true }
+    for name in file.parts { let _ = p.parts.insert(name.clone()) }
+    for name in file.tracks { if !p.tracks.insert(name.clone()) { p.invalid = true } }
+    for name in file.buses { if !p.buses.insert(name.clone()) { p.invalid = true } }
+    for name in file.sources { p.sources.push(name.clone()) }
+}
+
+// Explicit entries first, then their implicit spine. This distinguishes a
+// helper that happens to be beside a musical spine from an actual variant.
+priv fn visit(mut cache: Cache, mut links: Links, mut p: Probe, id: u64, explicit: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if p.done.contains(id) || p.reason != "" { return }
+    if p.visiting.len() >= 128 { p.reason = "Import depth exceeds the Library limit"; return }
+    if !p.visiting.insert(id) { p.reason = "Import cycle through ${cache.files[id].path}"; return }
+    if cache.files[id].reason != "" { p.reason = cache.files[id].reason.clone(); return }
+    include(mut p, cache.files[id], explicit)
+    if !cache.files[id].imports.is_empty() {
+        resolve(mut cache, mut links, id)
+        if links.errors.get_view(id) is .Some(reason) { p.reason = reason.to_owned(); return }
+        let count = if links.targets.get_view(id) is .Some(ids) { ids.len() } else { 0 }
+        for n in 0..count {
+            let .Some(ids) = links.targets.get_view(id) else { break }
+            let dep = ids[n]
+            visit(mut cache, mut links, mut p, dep, explicit)
+        }
+    }
+    let _ = p.visiting.remove(id)
+    let _ = p.done.insert(id)
+}
+
+priv fn classify(mut node: Node, p: Probe, variant: bool) {
+    if p.reason != "" { node.kind = "broken"; node.reason = p.reason.clone(); return }
+    if p.invalid || p.forms == 0 || (!p.music && !variant) || (p.parts.len() == 0 && p.tracks.len() == 0) { return }
+    for name in p.sources { if !p.parts.contains(name) { return } }
+    node.kind = "playable"
+}
+
+priv fn probe_file(mut cache: Cache, mut links: Links, mut node: Node, id: u64, spine: Option<u64>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let variant = cache.files[id].variant
+    if !variant && cache.files[id].reason == "" && cache.files[id].imports.is_empty() &&
+        cache.files[id].parts.is_empty() && cache.files[id].tracks.is_empty() { return }
+    let p = Probe {}
+    visit(mut cache, mut links, mut p, id, true)
+    if spine is .Some(s) {
+        if s != id && !cache.files[id].piece && !cache.files[id].form {
+            node.spine = cache.files[s].path.clone()
+            visit(mut cache, mut links, mut p, s, false)
+        }
+    }
+    classify(mut node, p, variant)
+}

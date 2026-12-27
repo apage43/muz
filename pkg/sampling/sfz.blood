@@ -1,0 +1,306 @@
+namespace sampling
+
+@derive(Copy)
+pub enum Trigger { Attack, First, Legato, Release, ReleaseKey }
+@derive(Copy)
+pub enum Loop { None, Once, Sustain, Continuous }
+@derive(Copy)
+pub enum Off { Immediate, Normal, Fast, Time }
+
+@derive(Copy)
+pub struct CcGate { cc: u64, lo: f64 = 0.0, hi: f64 = 1.0 }
+@derive(Copy)
+pub struct CcValue { cc: u64, value: f64 }
+pub struct Articulation { key: i32 = -1, cc: Vec<CcValue> = [] }
+
+/// The player sees half-open frame intervals, semitone pitches, normalized
+/// controllers, and independent sequence scopes, never source opcodes.
+pub struct Region {
+    sample: u64 = 0
+    origin: samples.Origin = samples.Origin {}
+    root: f64 = 60.0
+    track: f64 = 1.0
+    transpose: f64 = 0.0
+    offset: u64 = 0
+    end: u64 = 0
+    loop_start: u64 = 0
+    loop_end: u64 = 0
+    mode: Loop = .None
+    trigger: Trigger = .Attack
+    lokey: i32 = 0
+    hikey: i32 = 127
+    lovel: u64 = 0
+    hivel: u64 = 127
+    lorand: f64 = 0.0
+    hirand: f64 = 1.0
+    scope: u64 = 0
+    seq_length: u64 = 1
+    seq_position: u64 = 1
+    group: u64 = 0
+    off_by: u64 = 0
+    off: Off = .Fast
+    off_time: f64 = 0.006
+    polyphony: u64 = 4294967295
+    note_polyphony: u64 = 4294967295
+    sustain_cc: u64 = 64
+    delay: f64 = 0.0
+    delay_random: f64 = 0.0
+    amp_random: f64 = 0.0
+    pitch_random: f64 = 0.0
+    offset_random: f64 = 0.0
+    switch: i32 = -1
+    previous: i32 = -1
+    up: i32 = -1
+    down: i32 = -1
+    gates: Vec<CcGate> = []
+    on: Vec<CcGate> = []
+    rt_decay: f64 = 0.0
+    bend_down: f64 = 1.0
+    bend_up: f64 = 1.0
+    priv dsp: SfzDsp = SfzDsp {}
+}
+
+pub struct Sfz {
+    regions: Vec<Region> = []
+    clips: Vec<waves.Clip> = []
+    cc: Vec<f64> = Vec.filled(128, 0.0)
+    switch_keys: Vec<bool> = Vec.filled(128, false)
+    default_switch: i32 = -1
+    labels: Map<u64, str> = Map.new()
+    switch_labels: Map<i32, str> = Map.new()
+    articulations: Map<str, Articulation> = Map.new()
+    scopes: u64 = 0
+    max_voices: u64 = 256
+    files: Vec<samples.SfzFile> = []
+    digest: str = ""
+}
+
+pub fn sfz_key(v: muse.Value, site: roll.Site) -> f64 fails { roll.Error } {
+    let n = if v.kind == "str" { samples.sfz_midi(v.text).to_f64() } else { v.n }
+    if !(v.kind is "str" | "num" | "pitch") || !n.is_finite() || n < 0.0 || n > 127.0 {
+        fail muse.problem(site, "E0347", "Expected a MIDI key in 0..127")
+    }
+    n
+}
+
+priv fn sfz_options(dev: muse.Value, name: str) -> Map<str, str> {
+    let values = Map.new<str, str>()
+    for j in 0..dev.keys.len() {
+        if dev.keys[j] != name { continue }
+        let record: view muse.Value = dev.items[j]
+        for i in 0..record.keys.len() {
+            let v: view muse.Value = record.items[i]
+            let text = if v.kind == "str" { v.text.clone() }
+                else if v.n.abs() < 9.0e15 && v.n.trunc() == v.n { "${v.n.to_i64()}" }
+                else { std.json.encode(v.n) }
+            values.insert(record.keys[i].clone(), move text)
+        }
+    }
+    values
+}
+
+priv fn sfz_articulations(mut bank: Sfz, dev: muse.Value) fails { roll.Error } {
+    let options = muse.field(dev, "articulations")
+    let active = muse.field(dev, "default_articulation").text
+    for i in 0..options.keys.len() {
+        let value: view muse.Value = options.items[i]
+        let a = Articulation {}
+        if value.kind != "record" { a.key = sfz_key(value, value.site)?.round().to_i32() }
+        else {
+            if muse.has_field(value, "key") { a.key = sfz_key(muse.field(value, "key"), value.site)?.round().to_i32() }
+            for pair in muse.field(value, "cc").items {
+                let cc = sfz_key(pair.items[0], value.site)?.round().to_u64()
+                let amount = sfz_key(pair.items[1], value.site)?.round() / 127.0
+                a.cc.push(CcValue { cc, value: amount })
+            }
+        }
+        if options.keys[i] == active {
+            if a.key >= 0 { bank.default_switch = a.key }
+            for entry in a.cc { bank.cc[entry.cc] = entry.value }
+        }
+        bank.articulations.insert(options.keys[i].clone(), move a)
+    }
+}
+
+priv fn sfz_error(source: samples.SfzRegion, why: str) -> roll.Error {
+    roll.problem(0, 0, "sfz", "${source.origin.path}:${source.origin.line}: $why")
+}
+
+priv fn sfz_bad(source: samples.SfzRegion, name: str) -> roll.Error {
+    let value = source.ops.get(name) ?? ""
+    sfz_error(source, "invalid value: $name=$value")
+}
+
+priv fn sfz_num(s: samples.SfzRegion, name: str, fallback: f64) -> f64 fails { roll.Error } {
+    let .Some(value) = s.ops.get_view(name) else { return fallback }
+    let n = std.num.parse_f64(value) ?? std.f64.INFINITY
+    if !n.to_f32().is_finite() { fail sfz_bad(s, name) }
+    n
+}
+
+priv fn sfz_uint(s: samples.SfzRegion, name: str, fallback: u64) -> u64 fails { roll.Error } {
+    let .Some(value) = s.ops.get_view(name) else { return fallback }
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n > 4294967295 { fail sfz_bad(s, name) }
+    n
+}
+
+priv fn sfz_pitch(s: samples.SfzRegion, name: str, fallback: i32) -> i32 fails { roll.Error } {
+    let .Some(value) = s.ops.get_view(name) else { return fallback }
+    if value == "-1" { return fallback }
+    let key = samples.sfz_midi(value)
+    if key < 0 { fail sfz_bad(s, name) }
+    key
+}
+
+priv fn sfz_gates(s: samples.SfzRegion, prefix: str) -> Vec<CcGate> fails { roll.Error } {
+    let out = Vec.new<CcGate>()
+    let low = "${prefix}locc"
+    let high = "${prefix}hicc"
+    for name in s.ops.keys_view() {
+        if !name.starts_with(low) && !name.starts_with(high) { continue }
+        let cc = std.num.parse_u64(name[low.len()..name.len()]) ?? 128
+        if cc >= 128 { fail sfz_bad(s, name) }
+        let index = out.len()
+        for i in 0..out.len() { if out[i].cc == cc { index = i; break } }
+        if index == out.len() { out.push(CcGate { cc }) }
+        let value = sfz_num(s, name, 0.0)? / 127.0
+        if value < 0.0 || value > 1.0 { fail sfz_bad(s, name) }
+        if name.starts_with(low) { out[index].lo = value } else { out[index].hi = value }
+    }
+    for gate in out {
+        if gate.lo > gate.hi { fail sfz_error(s, "invalid range: $low${gate.cc} > $high${gate.cc}") }
+    }
+    out
+}
+
+priv fn sfz_region(s: samples.SfzRegion, sample: u64, clip: waves.Clip, legacy: bool) -> Region fails { roll.Error } {
+    let r = Region { sample, origin: s.origin.clone(), lokey: s.keys.low, hikey: if s.keys.disabled { -1 } else { s.keys.high },
+        lovel: s.keys.soft, hivel: s.keys.loud }
+    let center = s.ops.get("pitch_keycenter") ?? ""
+    if center is "sample" | "-1" { r.root = if clip.root >= 0.0 { clip.root } else { 60.0 } }
+    else { r.root = sfz_pitch(s, "pitch_keycenter", sfz_pitch(s, "key", 60)?)?.to_f64() }
+    r.track = sfz_num(s, "pitch_keytrack", 100.0)? / 100.0
+    r.transpose = sfz_num(s, "transpose", 0.0)? + sfz_num(s, "tune", 0.0)? / 100.0
+    r.offset = sfz_uint(s, "offset", 0)?
+    r.end = if (s.ops.get("end") ?? "") == "-1" { 0 } else { std.num.min(clip.frames, sfz_uint(s, "end", 4294967295)? + 1) }
+    let embedded = clip.loop_end > clip.loop_start
+    r.loop_start = std.num.max(r.offset, sfz_uint(s, "loop_start", clip.loop_start)?)
+    let last = if embedded { clip.loop_end } else { r.end }
+    r.loop_end = std.num.min(r.end, sfz_uint(s, "loop_end", std.num.max(1u64, last) - 1)? + 1)
+    r.mode = match s.ops.get("loop_mode") ?? (if embedded { "loop_continuous" } else { "no_loop" }) {
+        "loop_continuous" => .Continuous, "loop_sustain" => .Sustain, "one_shot" => .Once, "no_loop" => .None,
+        _ => fail sfz_bad(s, "loop_mode"),
+    }
+    r.trigger = match s.ops.get("trigger") ?? "attack" {
+        "attack" => .Attack, "first" => .First, "legato" => .Legato, "release" => .Release, "release_key" => .ReleaseKey,
+        _ => fail sfz_bad(s, "trigger"),
+    }
+    r.off = match s.ops.get("off_mode") ?? "fast" {
+        "fast" if legacy && !s.ops.contains("off_time") && !s.ops.contains("off_mode") => .Immediate,
+        "fast" => .Fast, "normal" => .Normal, "time" => .Time, _ => fail sfz_bad(s, "off_mode"),
+    }
+    r.off_time = std.num.max(0.0, sfz_num(s, "off_time", 0.006)?)
+    r.seq_length = sfz_uint(s, "seq_length", 1)?
+    r.seq_position = sfz_uint(s, "seq_position", 1)?
+    if r.seq_length == 0 { fail sfz_bad(s, "seq_length") }
+    if r.seq_position == 0 { fail sfz_bad(s, "seq_position") }
+    r.group = sfz_uint(s, "group", 0)?
+    r.off_by = sfz_uint(s, "off_by", 0)?
+    r.polyphony = std.num.max(1u64, sfz_uint(s, "polyphony", 4294967295)?)
+    r.note_polyphony = std.num.max(1u64, sfz_uint(s, "note_polyphony", 4294967295)?)
+    r.sustain_cc = sfz_uint(s, "sustain_cc", 64)?
+    if r.sustain_cc >= 128 { fail sfz_bad(s, "sustain_cc") }
+    r.switch = sfz_pitch(s, "sw_last", -1)?
+    r.previous = sfz_pitch(s, "sw_previous", -1)?
+    r.up = sfz_pitch(s, "sw_up", -1)?
+    r.down = sfz_pitch(s, "sw_down", -1)?
+    r.gates = sfz_gates(s, "")?
+    r.on = sfz_gates(s, "on_")?
+    r.lorand = sfz_num(s, "lorand", 0.0)?
+    r.hirand = sfz_num(s, "hirand", 1.0)?
+    r.delay = sfz_num(s, "delay", 0.0)?
+    r.delay_random = sfz_num(s, "delay_random", 0.0)?
+    r.amp_random = sfz_num(s, "amp_random", 0.0)?
+    r.pitch_random = sfz_num(s, "pitch_random", 0.0)?
+    r.offset_random = sfz_num(s, "offset_random", 0.0)?
+    r.rt_decay = sfz_num(s, "rt_decay", 0.0)?
+    r.bend_down = -sfz_num(s, "bend_down", -200.0)? / 200.0
+    r.bend_up = sfz_num(s, "bend_up", 200.0)? / 200.0
+    r
+}
+
+priv fn sfz_audio(s: samples.SfzRegion, path: str) -> waves.Clip needs { std.sys.Fs, waves.Codec } fails { roll.Error } {
+    if path.is_empty() { return waves.Clip {} }
+    try { waves.read(path)? } catch {
+        e => {
+            e.message = "${s.origin.path}:${s.origin.line}: cannot read sample `$path`: ${e.message}"
+            fail move e
+        },
+    }
+}
+
+pub fn sfz(path: str, dev: muse.Value) -> Sfz needs { std.sys.Fs, waves.Codec } fails { roll.Error } {
+    let defs = sfz_options(dev, "defines")
+    let source = samples.sfz_program(path, defs, sfz_options(dev, "source_overlays"))?
+    let bank = Sfz { cc: std.mem.take(mut source.cc), labels: std.mem.replace(mut source.labels, Map.new<u64, str>()),
+        files: std.mem.take(mut source.files), regions: Vec.with_capacity(source.regions.len()) }
+    for i in 0..128 {
+        if bank.cc[i] < 0.0 { bank.cc[i] = match i { 7 if !source.directory => 100.0 / 127.0, 7 | 11 => 1.0, _ => 0.0 } }
+    }
+    if muse.has_field(dev, "max_voices") {
+        let limit = muse.field(dev, "max_voices").n.to_u64()
+        if limit > 0 { bank.max_voices = limit }
+    }
+    let attack = -1.0f64
+    let release = -1.0f64
+    if dev.text == "sampler.sfz" {
+        for arg in muse.device_args(dev) {
+            let .Some(p) = device.param(dev.text, arg.name) else { continue }
+            if p.id == "attack_ms" { attack = device.convert(dev.text, arg.name, arg, 120.0, dev.site)? / 1000.0 }
+            if p.id == "release_s" { release = device.convert(dev.text, arg.name, arg, 120.0, dev.site)? }
+        }
+    }
+    let paths = Map.new<str, u64>()
+    let scopes = Map.new<str, u64>()
+    let hash = std.crypto.Sha256.new()
+    hash.update("sfz-v1:")
+    let root = if source.directory { path.clone() } else { std.path.parent(path) ?? "." }
+    for file in bank.files {
+        let name = std.path.relative(root, file.path)
+        hash.update("${name.len()}:$name:${file.digest}")
+    }
+    for i in 0..defs.len() {
+        let name: view str = defs.keys_view()[i]
+        let value: view str = defs.values_view()[i]
+        hash.update("${name.len()}:$name:${value.len()}:$value")
+    }
+    for s in mut source.regions {
+        let sample = paths.get(s.path) ?? bank.clips.len()
+        if sample == bank.clips.len() {
+            let file = if s.path.is_empty() { "" } else { samples.sfz_sample_path(s.path) }
+            let clip = sfz_audio(s, file)?
+            let name = if file.is_empty() { "*silence" } else { std.path.relative(root, file) }
+            hash.update("${name.len()}:$name:${clip.digest}")
+            paths.insert(s.path.clone(), sample)
+            bank.clips.push(move clip)
+        }
+        if attack >= 0.0 { s.ops.insert("ampeg_attack", std.json.encode(attack)) }
+        if release >= 0.0 { s.ops.insert("ampeg_release", std.json.encode(release)) }
+        let r = sfz_region(s, sample, bank.clips[sample], source.directory)?
+        let id = "${s.group_id}:${r.seq_length}"
+        r.scope = scopes.get(id) ?? scopes.len()
+        if r.scope == scopes.len() { scopes.insert(move id, r.scope) }
+        if r.switch >= 0 && r.switch >= sfz_pitch(s, "sw_lokey", 0)? && r.switch <= sfz_pitch(s, "sw_hikey", 127)? {
+            bank.switch_keys[r.switch.to_u64()] = true
+            if !bank.switch_labels.contains(r.switch) && s.ops.get_view("sw_label") is .Some(label) { bank.switch_labels.insert(r.switch, label.to_owned()) }
+        }
+        bank.default_switch = sfz_pitch(s, "sw_default", bank.default_switch)?
+        r.dsp = sfz_compile(mut s, source.curves, source.directory)?
+        bank.regions.push(move r)
+    }
+    bank.scopes = scopes.len()
+    sfz_articulations(mut bank, dev)?
+    bank.digest = std.enc.hex_32(hash.finish())
+    bank
+}

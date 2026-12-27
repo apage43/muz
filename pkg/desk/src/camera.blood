@@ -1,0 +1,69 @@
+namespace desk
+
+// Half-open frame ranges. Dense mode stores the score implicitly: 48 x 2048
+// original timing marks, not a second audio or playback implementation.
+priv const LANES: u64 = 48
+priv const STEPS: u64 = 2048
+priv const TICK: u64 = 6000
+priv const DURATION: u64 = STEPS * TICK
+priv const STRIP: f32 = 164.0
+priv const FOOT: f32 = 42.0
+priv const LANE: f32 = 42.0
+priv const LABEL: f32 = 178.0
+
+@derive(Copy, Eq)
+priv struct Camera {
+    left: u64 = 0
+    span: u64 = 384000
+    track: u64 = 0
+    event: u64 = 0
+    top: u64 = 0
+}
+
+@derive(Copy)
+priv struct Mark { start: u64, end: u64, key: i32 }
+
+priv fn dense_mark(track: u64, event: u64) -> Mark {
+    let t = event * TICK
+    let phrase = (event / 8 + track * 5) % 9
+    let pitch = (event % 8 * (1 + track % 3) + phrase) % 13
+    let gate = if event + 1 == STEPS { TICK } else { TICK * (4 + (track * 3 + event * 11) % 6) / 10 }
+    Mark { start: t, end: t + gate, key: 54 + pitch.to_i32() }
+}
+
+priv fn rows(height: f32) -> u64 {
+    std.num.max(1u64, ((height - STRIP - FOOT) / LANE).to_u64())
+}
+
+priv fn first_row(c: Camera, count: u64, page: u64) -> u64 {
+    let stop = std.num.max(count, page) - page
+    let at = std.num.min(c.top, stop)
+    if c.track < at { c.track } else if c.track >= at + page { c.track + 1 - page } else { at }
+}
+
+priv fn frame_x(c: Camera, width: f32, frame: u64) -> f32 {
+    let bound = std.num.clamp(frame, c.left, c.left + c.span)
+    (bound - c.left).to_f32() / c.span.to_f32() * width
+}
+
+priv fn visible(c: Camera, mark: Mark) -> bool {
+    mark.start < c.left + c.span && mark.end > c.left
+}
+
+priv fn reveal(mut c: Camera, total: u64, mark: Mark) {
+    if mark.start < c.left || mark.end > c.left + c.span {
+        c.left = std.num.min(total - c.span, std.num.max(mark.start, c.span / 4) - c.span / 4)
+        if mark.end > c.left + c.span && mark.end - mark.start <= c.span { c.left = mark.end - c.span }
+    }
+}
+
+priv fn zoom(mut c: Camera, total: u64, minimum: u64, inward: bool) {
+    let center = c.left + c.span / 2
+    c.span = if inward { std.num.max(minimum, c.span / 2) } else { std.num.min(total, c.span * 2) }
+    c.left = std.num.min(total - c.span, std.num.max(center, c.span / 2) - c.span / 2)
+}
+
+priv fn pan(mut c: Camera, total: u64, forward: bool) {
+    let step = std.num.max(1u64, c.span / 2)
+    c.left = if forward { std.num.min(total - c.span, c.left + step) } else { std.num.max(c.left, step) - step }
+}

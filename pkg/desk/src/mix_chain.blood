@@ -1,0 +1,111 @@
+namespace desk
+
+priv fn mix_editable(t: session.StripView, k: session.KnobView) -> bool {
+    !t.frozen && t.captured.is_empty() && !k.fixed && !k.automated && k.max > k.min
+}
+
+priv fn mix_value(k: session.KnobView) -> str {
+    let digits = if k.max - k.min <= 0.1 { 5u64 } else if k.max - k.min <= 10.0 { 3u64 } else { 2u64 }
+    "${std.text.fmt_f64_fixed(k.value, digits)} ${k.unit}"
+}
+
+priv fn mix_knob(mut v: ui.View<Msg>, s: Studio, d: u64, i: u64, width: f32, active: bool) {
+    let t = s.live.strips[s.strip]
+    let k = s.live.devices[d].controls[i]
+    let allowed = mix_editable(t, k)
+    let note = if k.fixed { "Fixed" } else if k.automated { "Automated" } else if t.frozen || !t.captured.is_empty() { "Captured" }
+        else if k.changed { "Changed" } else if k.max <= k.min { "Read only" } else { "" }
+    let color = if !allowed { DIM } else if k.changed { MINT } else if active { ACCENT } else { BLUE }
+    let rail = width - 20.0
+    v.col_ix(i, ui.Box { h: .Fixed(44.0), pad: ui.Insets.xy(10.0, 1.0),
+            style: v.style(ui.Style { bg: .Some(rgb(if active { ACTIVE } else { PLANE })), radius: 3.0,
+                border_w: 1.0, border: .Some(rgb(if active { BLUE } else { HAIRLINE })), clip_children: true }) }) { mut v =>
+        v.row("pick", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+            v.on_click(.Console(.Control(i)))
+            mix_text(mut v, "name", k.id, 12.5, if active { INK } else { DIM }, ui.FACE_SEMIBOLD)
+            if !note.is_empty() { label(mut v, "origin", note, 11.5, if k.changed { MINT } else { DIM }, ui.FACE_MEDIUM) }
+            label(mut v, "value", mix_value(k), 12.5, if allowed { INK } else { DIM }, ui.FACE_SEMIBOLD)
+        }
+        v.canvas_static("knob", ui.Size { w: rail, h: 20.0 }) { mut g =>
+            let p = if k.max > k.min { ((k.value - k.min) / (k.max - k.min)).max(0.0).min(1.0) } else { 0.0f64 }
+            let x = 6.0 + (rail - 12.0) * p.to_f32()
+            line(mut g, 6.0, 10.0, rail - 6.0, 10.0, 6.0, BASE)
+            if p > 0.0 { line(mut g, 6.0, 10.0, x, 10.0, 4.0, color) }
+            if allowed {
+                line(mut g, x, 3.0, x, 17.0, 7.0, BASE)
+                line(mut g, x, 4.0, x, 16.0, 5.0, if active { INK } else { BLUE })
+            }
+        }
+        if allowed { mix_handle(mut v, s, .Knob { device: d, control: i }, k.value, k.saved, k.min, k.max) }
+    }
+}
+
+priv fn mix_chain(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32, page: u64) {
+    let t = s.live.strips[s.strip]
+    let d = mix_device(s)
+    let pos = t.devices.find_index { i => i == d } ?? 0
+    let count = t.devices.len()
+    let left = std.f32.min(410.0, width * 0.38)
+    let right = width - left - 6.0
+    v.row("slots", ui.Box { h: .Fixed(MIX_TOOLS), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.row("devices", ui.Box { w: .Fixed(left - 10.0), gap: 4.0, align: .Center }) { mut v =>
+            mix_text(mut v, "strip", t.id, 14.0, INK, ui.FACE_SEMIBOLD)
+            if count != 0 { mix_pager(mut v, pos, count, page) }
+        }
+        if count != 0 {
+            let controls = s.live.devices[d].controls
+            let k = mix_knob_index(s, d)
+            if !controls.is_empty() {
+                let knob = controls[k]
+                mix_label(mut v, "parameter", "${knob.id}   /   source ${std.text.fmt_f64_fixed(knob.saved, 3)} ${knob.unit}", DIM)
+                label(mut v, "index", "${k + 1} / ${controls.len()}", 12.0, DIM, ui.FACE_MEDIUM)
+                tl_button(mut v, "prev", "‹", 28.0, 26.0, false, .Console(.Control(offset(k, -1, controls.len()))))
+                tl_button(mut v, "next", "›", 28.0, 26.0, false, .Console(.Control(offset(k, 1, controls.len()))))
+                if mix_editable(t, knob) {
+                    tl_button(mut v, "reset", "Reset", 56.0, 26.0, false, .Knob { device: d, control: k, value: knob.saved })
+                }
+            } else { mix_label(mut v, "parameters", "No exposed controls", DIM) }
+        }
+    }
+    v.row("signal", ui.Box { h: .Fixed(body), gap: 6.0 }) { mut v =>
+        if count == 0 {
+            v.row("direct", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "message", "Pass through · no processors on this strip", 13.0, DIM, ui.FACE_MEDIUM)
+                button(mut v, "graph", "Show routing", false, .Console(.Tab(.Graph)))
+            }
+        } else {
+            let first = mix_first(pos, count, page)
+            v.col("processors", ui.Box { w: .Fixed(left), h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+                for j in first..std.num.min(count, first + page) {
+                    let index = t.devices[j]
+                    let dev = s.live.devices[index]
+                    let focus = j == pos
+                    v.row_ix(index, ui.Box { h: .Fixed(44.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(9.0, 2.0),
+                            style: v.style(ui.Style { bg: .Some(rgb(if focus { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(RAISED)),
+                                border: .Some(rgb(if focus { ACCENT } else { HAIRLINE })), border_w: 1.0, radius: 4.0, clip_children: true }) }) { mut v =>
+                        v.on_click(.Console(.Focus(index)))
+                        v.rect("signal", ui.Box { w: .Fixed(3.0), h: .Fixed(25.0), style: surface(mut v, if focus { ACCENT } else { EDGE }) })
+                        label(mut v, "index", two(j + 1), 12.0, DIM, ui.FACE_MEDIUM)
+                        v.col("device", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                            mix_text(mut v, "name", dev.id, 13.5, if focus { LIME } else { INK }, ui.FACE_SEMIBOLD)
+                            let cost = mix_cost(dev, mix_measuring(t, !s.live.history_playing.is_empty()))
+                            let tag = if dev.replay.is_empty() { "" } else { "   ·   Needs replay" }
+                            mix_text(mut v, "stats", "${flow_cost(cost)}$tag", 11.5, if tag.is_empty() { DIM } else { ROSE }, ui.FACE_MEDIUM)
+                        }
+                        label(mut v, "count", mix_params(dev.controls.len()), 11.5, DIM, ui.FACE_MEDIUM)
+                    }
+                }
+            }
+            v.col("parameters", ui.Box { w: .Fixed(right), h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+                let controls = s.live.devices[d].controls
+                if !controls.is_empty() {
+                    let active = mix_knob_index(s, d)
+                    let start = mix_first(active, controls.len(), page)
+                    for k in start..std.num.min(start + page, controls.len()) { mix_knob(mut v, s, d, k, right, active == k) }
+                } else {
+                    text_block(mut v, "path", s.live.devices[d].path, 14.0, MINT, ui.FACE_MEDIUM)
+                }
+            }
+        }
+    }
+}

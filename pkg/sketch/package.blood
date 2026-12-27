@@ -1,0 +1,11 @@
+Package {
+    name: "sketch"
+    caps: []
+    deps: [
+        Dep { name: "roll" }
+        Dep { name: "syntax" }
+        Dep { name: "keys" }
+        Dep { name: "conductor", allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "notate" }]
+}

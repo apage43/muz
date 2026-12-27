@@ -1,0 +1,60 @@
+namespace desk
+
+test "voice panel seeks a repeated syllable by occurrence and rejects stale or frozen takes at adoption" {
+    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-choir")?
+        defer dir.close_quiet()
+        let path = dir.join("line.mz")?
+        std.sys.write_text(path, r#"piece line
+meter 4/4
+tempo 120bpm
+form verse:1
+tail 0s
+part melody in verse : Vocal(voice = "alto", mode = Melody) {
+    score { | c4:q d4:q e4:q g4:q | }
+    lyrics "home home ~ now"
+}
+track lead = melody -> vocal.synth() -> master
+"#)?
+        let s = studio(session.open(path), false)
+        assert s.live.playable && s.live.voices.len() == 1
+        s.page = .Choir
+        choir_enter(mut s)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+        let base = ui.key("desk").child("body")
+        let second = base.child("voicesBody").child("syllables").index(1)
+        let .Some(r) = scene.rect_of(second) else { assert false; return }
+        assert r.h > 20.0 && r.x + r.w <= 800.0
+        let x = r.x + r.w / 2.0
+        let y = r.y + r.h / 2.0
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        let .Some(.Choir(click)) = s.pending.take() else { assert false; return }
+        choir_action(mut s, move click)
+        assert s.live.frame == 24000 && s.event == 1 && s.choir.word == 1
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        scene.input_with(mut s, .Key { key: .Right }, studio_draw, enqueue)
+        let .Some(.Choir(step)) = s.pending.take() else { assert false; return }
+        choir_action(mut s, move step)
+        assert s.live.frame == 72000 && s.event == 3 && !s.live.playing
+        let next = session.open(path)
+        let job = ChoirJob { generation: 0, project: path.clone(), revision: s.live.revision.clone(),
+            voice: 0, name: "lead", input: s.live.voices[0].input.clone(), ticket: 1, take: "take-a" }
+        next.voices[0].take = "take-a"
+        s.choir.job = .Some(move job)
+        assert choir_accept(mut s, 1, next)
+        next.voices[0].input.push("changed")
+        assert !choir_accept(mut s, 1, next) && !choir_active(s)
+        let other = ChoirJob { generation: 0, project: path.clone(), revision: s.live.revision.clone(),
+            voice: 0, name: "lead", input: s.live.voices[0].input.clone() }
+        assert choir_same(s.live, other)
+        s.live.strips[0].frozen = true
+        assert !choir_same(s.live, other)
+        s.live.strips[0].frozen = false
+        s.live.revision.push("different")
+        assert !choir_same(s.live, other)
+    }
+}

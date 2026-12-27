@@ -1,0 +1,44 @@
+namespace output
+
+test "one chased frame precedes the full loop; presentation follows sink latency, not page delivery" {
+    let t = Timeline {}
+    assert initial(mut t, [WIRE, 1, 0, KEYS_SILENT], CONTROL)
+    let p = Player { requested: 2, frames: 50003 }
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    assert update(mut t, mut voices, [WIRE, 2, 50002, SEEK, 50003], 24000)
+    let pages = Pages { loaded: 24000 }
+    assert source_frame(t.song) == 0 && t.song.cursor == 50002 && available(t.song, pages)
+    assert mark(mut t, block)
+    accepted(mut t, 9979)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.pending
+    assert p.state.consumed == 1 && p.state.frame == 0 && p.state.meter_frame == 1
+    assert accepts_page(pages, t, [WIRE, 2, 24000, MORE], 24000)
+    assert !accepts_page(pages, t, [WIRE, 2, 0, MORE], 24000)
+    assert !accepts_page(pages, t, [WIRE, 1, 24000, MORE], 24000)
+    advance(mut t.song, 23520)
+    assert !available(t.song, pages)
+    pages.loaded = 48000
+    assert !accepts_page(pages, t, [WIRE, 2, 48000, MORE], 2003)
+    assert accepts_page(pages, t, [WIRE, 2, 48000, MORE], 2004)
+    pages.loaded = 50004
+    advance(mut t.song, 26003)
+    assert t.song.cursor == 50002 && source_frame(t.song) == 50003 && available(t.song, pages)
+    advance(mut t.song, 1)
+    assert t.song.cursor == 0 && source_frame(t.song) == 1
+    assert update(mut t, mut voices, [WIRE, 3, 0, PAUSE], CONTROL)
+    advance(mut t.song, 480)
+    assert t.song.elapsed == 50004 && source_frame(t.song) == 1
+    assert !accepts_page(pages, t, [WIRE, 3, 50004, MORE], 100)
+}
+
+test "seeking to the loop head needs no duplicate traversal or partial first page" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    assert !update(mut t, mut voices, [WIRE, 2, 0, SEEK, 23999], 12000)
+    assert !update(mut t, mut voices, [WIRE, 2, 23999, SEEK, 23999], 23999)
+    assert update(mut t, mut voices, [WIRE, 2, 0, SEEK, 23999], 23999)
+    advance(mut t.song, 72000)
+    assert t.song.cursor == 3 && source_frame(t.song) == 3
+    assert available(t.song, Pages { loaded: 23999 })
+}

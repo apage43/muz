@@ -1,0 +1,360 @@
+namespace singer
+
+// The offline singer operates on the scored phones, not the spelling of a
+// lyric. The keyboard's Studio formant oscillator is a different instrument.
+priv const FORMANT_RATE: f64 = 48000.0
+priv const FORMANT_TAIL: f64 = 0.05
+priv const AA: [f64; 3] = [730.0, 1090.0, 2440.0]
+priv const AH: [f64; 3] = [640.0, 1190.0, 2390.0]
+priv const AO: [f64; 3] = [570.0, 840.0, 2410.0]
+priv const EH: [f64; 3] = [530.0, 1840.0, 2480.0]
+priv const IY: [f64; 3] = [270.0, 2290.0, 3010.0]
+priv const UW: [f64; 3] = [300.0, 870.0, 2240.0]
+
+priv fn vowel(phone: str, mut nucleus: Vec<[f64; 3]>) -> bool {
+    match phone {
+        "AA" | "A" => nucleus.push(AA)
+        "AE" => nucleus.push([660.0, 1720.0, 2410.0])
+        "AH" | "AX" | "U" => nucleus.push(AH)
+        "AO" => nucleus.push(AO)
+        "EH" | "E" => nucleus.push(EH)
+        "ER" => nucleus.push([490.0, 1350.0, 1690.0])
+        "IH" | "I" => nucleus.push([390.0, 1990.0, 2550.0])
+        "IY" => nucleus.push(IY)
+        "UH" => nucleus.push([440.0, 1020.0, 2240.0])
+        "UW" => nucleus.push(UW)
+        "AY" => { nucleus.push(AA); nucleus.push(IY) }
+        "EY" => { nucleus.push(EH); nucleus.push(IY) }
+        "OY" => { nucleus.push(AO); nucleus.push(IY) }
+        "AW" => { nucleus.push(AA); nucleus.push(UW) }
+        "OW" | "O" => { nucleus.push(AO); nucleus.push(UW) }
+        _ => return false
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Articulation {
+    seconds: f64
+    shape: [f64; 3] = [0.0; 3]
+    voicing: f64 = 0.0
+    aspiration: f64 = 0.0
+    centre: f64 = 0.0
+    bandwidth: f64 = 0.0
+    level: f64 = 0.0
+}
+
+priv fn sonorant(seconds: f64, shape: [f64; 3], voicing: f64) -> Articulation {
+    Articulation { seconds, shape, voicing }
+}
+
+priv fn hiss(seconds: f64, voicing: f64, centre: f64, bandwidth: f64, level: f64) -> Articulation {
+    Articulation { seconds, voicing, centre, bandwidth, level }
+}
+
+priv fn stop(mut out: Vec<Articulation>, voiced: bool, centre: f64, bandwidth: f64, level: f64) {
+    let voicing = if voiced { 0.18f64 } else { 0.0f64 }
+    out.push(Articulation { seconds: 0.045, voicing })
+    out.push(hiss(0.022, voicing, centre, bandwidth, level))
+}
+
+priv fn consonant(phone: str, mut out: Vec<Articulation>) {
+    match phone {
+        "P" => stop(mut out, false, 900.0, 1500.0, 0.09)
+        "B" => stop(mut out, true, 700.0, 1200.0, 0.06)
+        "T" => stop(mut out, false, 4500.0, 2500.0, 0.12)
+        "D" => stop(mut out, true, 3800.0, 2200.0, 0.07)
+        "K" | "C" | "Q" => stop(mut out, false, 2000.0, 900.0, 0.12)
+        "G" => stop(mut out, true, 1800.0, 900.0, 0.07)
+        "CH" => {
+            stop(mut out, false, 3800.0, 2000.0, 0.1)
+            out.push(hiss(0.065, 0.0, 2800.0, 1600.0, 0.1))
+        }
+        "JH" | "J" => {
+            stop(mut out, true, 3300.0, 2000.0, 0.07)
+            out.push(hiss(0.055, 0.35, 2600.0, 1600.0, 0.06))
+        }
+        "S" => out.push(hiss(0.095, 0.0, 6500.0, 2500.0, 0.11))
+        "Z" => out.push(hiss(0.08, 0.35, 6200.0, 2500.0, 0.07))
+        "SH" => out.push(hiss(0.095, 0.0, 2800.0, 1500.0, 0.12))
+        "ZH" => out.push(hiss(0.08, 0.35, 2600.0, 1500.0, 0.07))
+        "F" => out.push(hiss(0.085, 0.0, 4500.0, 6000.0, 0.045))
+        "V" => out.push(hiss(0.065, 0.4, 3500.0, 5000.0, 0.025))
+        "TH" => out.push(hiss(0.08, 0.0, 6800.0, 5000.0, 0.03))
+        "DH" => out.push(hiss(0.05, 0.4, 5500.0, 4500.0, 0.018))
+        "HH" | "H" => out.push(Articulation { seconds: 0.07, aspiration: 0.35 })
+        "M" => out.push(sonorant(0.07, [250.0, 1000.0, 2200.0], 0.45))
+        "N" => out.push(sonorant(0.065, [250.0, 1500.0, 2500.0], 0.45))
+        "NG" => out.push(sonorant(0.07, [250.0, 2100.0, 2700.0], 0.4))
+        "L" => out.push(sonorant(0.06, [360.0, 1100.0, 2600.0], 0.6))
+        "R" => out.push(sonorant(0.06, [330.0, 1100.0, 1500.0], 0.65))
+        "W" => out.push(sonorant(0.055, [290.0, 650.0, 2200.0], 0.65))
+        "Y" => out.push(sonorant(0.055, [270.0, 2200.0, 3000.0], 0.65))
+        "X" | "KS" => {
+            stop(mut out, false, 2000.0, 900.0, 0.12)
+            out.push(hiss(0.095, 0.0, 6500.0, 2500.0, 0.11))
+        }
+        _ => {}
+    }
+}
+
+priv fn fit(mut cluster: [Articulation], limit: f64) -> f64 {
+    let total = 0.0f64
+    for a in cluster { total += a.seconds }
+    if total <= limit { return total }
+    for a in mut cluster { a.seconds *= limit / total }
+    limit
+}
+
+priv struct Articulations {
+    timeline: Vec<Articulation> = []
+    nucleus: Vec<[f64; 3]> = []
+    coda: Vec<Articulation> = []
+    start: f64 = 0.0
+    vowel_start: f64 = 0.0
+    coda_start: f64 = 0.0
+}
+
+priv fn syllable(mut parts: Articulations, note: Segment, onset: f64, release: f64) {
+    parts.timeline.clear(); parts.nucleus.clear(); parts.coda.clear()
+    for raw in note.phones {
+        let token = raw.trim()
+        let end = token.len()
+        while end > 0 && token.byte(end - 1) >= '0' && token.byte(end - 1) <= '9' { end -= 1 }
+        let phone = std.text.ascii_upper_str(token[0..end].clone())
+        if vowel(phone, mut parts.nucleus) { continue }
+        if !parts.nucleus.is_empty() { consonant(phone, mut parts.coda) }
+        else if !note.slur { consonant(phone, mut parts.timeline) }
+    }
+    if parts.nucleus.is_empty() { parts.nucleus.push(AH) }
+    let lead = fit(mut parts.timeline, ((release - onset) * 0.45).min(0.25))
+    parts.start = (onset - lead).max(0.0)
+    parts.vowel_start = parts.start + lead
+    let tail = fit(mut parts.coda, (release - parts.vowel_start).max(0.0) * 0.45)
+    parts.coda_start = release - tail
+    // Convert durations to absolute ends. Diphthongs hold the first target
+    // through most of the vowel, then change without retriggering the source.
+    let at = parts.start
+    for a in mut parts.timeline { at += a.seconds; a.seconds = at }
+    let length = (parts.coda_start - parts.vowel_start).max(0.0)
+    let count = parts.nucleus.len()
+    for i in 0..count {
+        let end = if i + 1 == count { parts.coda_start }
+            else { parts.vowel_start + length * 0.72 * (i + 1).to_f64() / (count - 1).to_f64() }
+        parts.timeline.push(sonorant(end, parts.nucleus[i], 1.0))
+    }
+    at = parts.coda_start
+    for a in mut parts.coda {
+        at += a.seconds; a.seconds = at
+        parts.timeline.push(a)
+    }
+    // Obstruents anticipate the next voiced tract. A final unvoiced coda
+    // keeps the last target reached on a control boundary.
+    let next = [0.0f64; 3]
+    let i = parts.timeline.len()
+    while i > 0 {
+        i -= 1
+        if parts.timeline[i].shape[0] > 0.0 { next = parts.timeline[i].shape }
+        else { parts.timeline[i].shape = next }
+    }
+}
+
+@derive(Copy)
+priv struct Resonator {
+    a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0
+    y1: f64 = 0.0, y2: f64 = 0.0
+}
+
+priv fn resonate(mut r: Resonator, frequency: f64, bandwidth: f64) {
+    let radius = (-std.f64.PI * bandwidth / FORMANT_RATE).exp()
+    r.c = -radius * radius
+    r.b = 2.0 * radius * (std.f64.TAU * frequency.min(FORMANT_RATE * 0.45) / FORMANT_RATE).cos()
+    r.a = 1.0 - r.b - r.c
+}
+
+priv struct NoiseBand {
+    b0: f64 = 0.0, a1: f64 = 0.0, a2: f64 = 0.0, makeup: f64 = 0.0
+    x1: f64 = 0.0, x2: f64 = 0.0, y1: f64 = 0.0, y2: f64 = 0.0
+}
+
+priv fn noise_band(mut b: NoiseBand, part: Articulation) {
+    let centre = part.centre.min(FORMANT_RATE * 0.42)
+    let bandwidth = part.bandwidth.min(FORMANT_RATE * 0.4)
+    let w = std.f64.TAU * centre / FORMANT_RATE
+    let alpha = w.sin() * bandwidth / (2.0 * centre)
+    let a0 = 1.0 + alpha
+    b.b0 = alpha / a0
+    b.a1 = -2.0 * w.cos() / a0
+    b.a2 = (1.0 - alpha) / a0
+    b.makeup = (FORMANT_RATE * 0.5 / bandwidth).sqrt().min(8.0)
+}
+
+priv fn noise_sample(mut b: NoiseBand, x: f64) -> f64 {
+    let y = b.b0 * (x - b.x2) - b.a1 * b.y1 - b.a2 * b.y2
+    b.x2 = b.x1; b.x1 = x
+    b.y2 = b.y1; b.y1 = y
+    y * b.makeup
+}
+
+@overflow(wrap)
+priv fn formant_seed(digest: str, index: u64, seed: u64) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for i in 0..digest.len() { h = (h ^ digest.byte(i).to_u64()) * 0x100000001b3 }
+    for i in 0..8 { h = (h ^ ((index >> (8 * i)) & 255)) * 0x100000001b3 }
+    std.num.max(1u64, std.num.max(1u64, h) ^ seed)
+}
+
+@overflow(wrap)
+priv fn breath(mut rng: u64) -> f64 {
+    rng = rng ^ (rng >> 12)
+    rng = rng ^ (rng << 25)
+    rng = rng ^ (rng >> 27)
+    let bits = (rng * 0x2545f4914f6cdd1d) >> 11
+    bits.to_f64() / 4503599627370496.0 - 1.0
+}
+
+priv fn glottal_flow(phase: f64) -> f64 {
+    if phase < 0.4 { 0.5 * (1.0 - (std.f64.PI * phase / 0.4).cos()) }
+    else if phase < 0.56 { (std.f64.PI * 0.5 * (phase - 0.4) / 0.16).cos() }
+    else { 0.0 }
+}
+
+priv fn tract_scale(id: str) -> f64 {
+    let voice = std.text.ascii_lower_str(id)
+    if voice.contains("child") { 1.3 }
+    else if voice.contains("soprano") { 1.18 }
+    else if voice.contains("alto") || voice.contains("female") { 1.12 }
+    else if voice.contains("bass") || voice.contains("baritone") { 0.92 }
+    else { 1.0 }
+}
+
+priv fn smoothstep(x: f64) -> f64 {
+    let a = x.clamp(0.0, 1.0)
+    a * a * (3.0 - 2.0 * a)
+}
+
+priv fn ease(x: f64) -> f64 { 0.5 - 0.5 * (std.f64.PI * x.clamp(0.0, 1.0)).cos() }
+
+priv fn pitch_at(n: Segment, time: f64) -> f64 {
+    let since = (time - n.onset_s).max(0.0)
+    let pitch = n.pitch_midi
+    if n.glide_s > 0.0 && n.glide_from_midi is .Some(from) {
+        pitch = from + (pitch - from) * smoothstep(since / n.glide_s)
+    }
+    let elapsed = since - n.vibrato_delay_s.to_f32().to_f64().max(0.0)
+    if elapsed > 0.0 {
+        let depth = n.vibrato_depth_cents.to_f32().to_f64()
+        let rate = n.vibrato_rate_hz.to_f32().to_f64()
+        pitch += depth / 100.0 * smoothstep(elapsed / 0.2) * (std.f64.TAU * rate * elapsed).sin()
+    }
+    pitch += n.scoop_cents.to_f32().to_f64() / 100.0 * (1.0 - ease(since / 0.09))
+    let length = (n.release_s - n.onset_s).min(0.12)
+    if length > 0.0 { pitch += n.fall_cents.to_f32().to_f64() / 100.0 * ease((time - (n.release_s - length)) / length) }
+    pitch.clamp(12.0, 108.0)
+}
+
+@derive(Copy)
+priv struct Excitation { voiced: f64, hiss: f64 }
+
+priv struct Tract {
+    parts: Articulations = Articulations {}
+    samples: Vec<Excitation> = []
+    scale: f64
+    voice_k: f64
+    noise_k: f64
+    tract_k: f64
+}
+
+priv fn render_note(mut t: Tract, n: Segment, state: u64, mut mix: [f64]) {
+    let end = mix.len().to_f64() / FORMANT_RATE
+    let onset = n.onset_s.clamp(0.0, end)
+    let release = n.release_s.clamp(onset, end)
+    if release <= onset { return }
+    syllable(mut t.parts, n, onset, release)
+    let first = (t.parts.start * FORMANT_RATE).floor().to_u64()
+    let last = std.num.min(mix.len(), ((release + FORMANT_TAIL) * FORMANT_RATE).ceil().to_u64())
+    let tract = t.parts.timeline[0].shape
+    let target = tract
+    let resonators = [Resonator {}; 4]
+    resonate(mut resonators[3], 3500.0 * t.scale, 250.0 * t.scale)
+    let band = NoiseBand {}
+    let voicing = 0.0f64
+    let aspiration = 0.0f64
+    let level = 0.0f64
+    let phase = 0.0f64
+    let previous = 0.0f64
+    let f0 = 0.0f64
+    let segment = 0u64
+    let energy = 0.0f64
+    let count = 0u64
+    let rng = state
+    t.samples.clear()
+    t.samples.reserve(last - first)
+    for frame in first..last {
+        let time = frame.to_f64() / FORMANT_RATE
+        while segment + 1 < t.parts.timeline.len() && time >= t.parts.timeline[segment].seconds { segment += 1 }
+        let part = t.parts.timeline[segment]
+        let released = time >= release
+        if (frame - first) % 32 == 0 {
+            f0 = 440.0 * 2.0f64.pow((pitch_at(n, time) - 69.0) / 12.0)
+            if part.shape[0] > 0.0 { target = part.shape }
+            for j in 0..3 {
+                tract[j] += (target[j] - tract[j]) * t.tract_k
+                let width = 60.0 + 0.04 * tract[j] + 15.0 * j.to_f64()
+                resonate(mut resonators[j], tract[j] * t.scale, width * t.scale)
+            }
+            if part.level > 0.0 && !released { noise_band(mut band, part) }
+        }
+        let gate = if released { 0.0f64 } else { 1.0f64 }
+        voicing += (part.voicing * gate - voicing) * t.voice_k
+        aspiration += (part.aspiration * gate - aspiration) * t.voice_k
+        level += (part.level * gate - level) * t.noise_k
+        phase += f0 / FORMANT_RATE
+        if phase >= 1.0 { phase -= 1.0 }
+        let flow = glottal_flow(phase)
+        let pulse = (flow - previous) * FORMANT_RATE / f0 * 0.2
+        previous = flow
+        let air = breath(mut rng)
+        let sample = voicing * (pulse + air * flow * 0.025) + aspiration * air * 0.18
+        for r in mut resonators {
+            sample = r.a * sample + r.b * r.y1 + r.c * r.y2
+            r.y2 = r.y1; r.y1 = sample
+        }
+        let tail = if released { (1.0 - (time - release) / FORMANT_TAIL).clamp(0.0, 1.0) } else { 1.0 }
+        let voiced = sample * tail
+        let noise = noise_sample(mut band, breath(mut rng)) * level * tail
+        t.samples.push(Excitation { voiced, hiss: noise })
+        if time >= t.parts.vowel_start && time < t.parts.coda_start {
+            energy += voiced * voiced
+            count += 1
+        }
+    }
+    // Normalize only the voiced component, measured over this note's vowel.
+    // Each overlapping note has its own release and independent noise stream.
+    let rms = (energy / std.num.max(count, 1u64).to_f64()).sqrt()
+    let gain = if rms > 1e-9 { 0.16 / rms } else { 1.0 }
+    let dynamic = 0.25 + 0.75 * n.velocity.to_f32().to_f64().clamp(0.0, 1.0)
+    for i in 0..t.samples.len() {
+        let x = t.samples[i]
+        mix[first + i] += (x.voiced * gain + x.hiss) * dynamic
+    }
+}
+
+priv fn formant(p: Phrase, profile: Profile) -> Take {
+    let mix = Vec.filled<f64>(p.frames, 0.0)
+    let t = Tract { scale: tract_scale(profile.voice_id), voice_k: 1.0 - (-1.0 / (0.008 * FORMANT_RATE)).exp(),
+        noise_k: 1.0 - (-1.0 / (0.003 * FORMANT_RATE)).exp(), tract_k: 1.0 - (-32.0 / (0.016 * FORMANT_RATE)).exp() }
+    for i in 0..p.notes.len() {
+        let seed = formant_seed(p.request_digest, i, profile.seed ?? 0u64)
+        render_note(mut t, p.notes[i], seed, mut mix)
+    }
+    let peak = 0.0f64
+    for x in mix { peak = peak.max(x.abs()) }
+    let limit = if peak > 0.97 { 0.97 / peak } else { 1.0 }
+    let pcm = Vec.with_capacity<f32>(p.frames * 2)
+    for x in mix {
+        let y = (x * limit).to_f32()
+        pcm.push(y); pcm.push(y)
+    }
+    Take { pcm, silent: peak == 0.0 }
+}

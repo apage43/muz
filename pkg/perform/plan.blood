@@ -1,0 +1,288 @@
+namespace perform
+
+@derive(std.Json)
+pub struct Player {
+    family: str = "violin"
+    players: u64 = 1
+    low_extension: bool = false
+    profile: str = "flute"
+    max_voices: u64 = 16
+    release_tail: f64 = -1.0
+}
+
+/// `index` points into the written pattern. Generated hits have their own id,
+/// but retain that index, the producing tone and the full chain of sites.
+@derive(std.Json)
+pub struct Tone {
+    index: u64
+    id: u64
+    group: u64
+    at: u64
+    dur: u64
+    onset: f64
+    release: f64
+    pitch: f64
+    velocity: f64
+    voice: u64 = 0
+    legato: bool = false
+    tie_from: u64 = 0
+    glide_s: f64 = 0.0
+    sustained: bool = false
+    lyric: str = ""
+    articulation: str = ""
+    extra: str = ""
+    derived_from: u64 = 0
+    written: roll.Site
+    pitch_site: roll.Site
+    call: roll.Site
+    placement: roll.Site
+    modifiers: Vec<roll.Site> = []
+    strummed: bool = false
+    vibrato_rate: f64 = 0.0
+    vibrato_depth: f64 = 0.0
+    vibrato_delay: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Control {
+    kind: str
+    at: f64
+    number: i32 = 0
+    value: f64
+    duration: f64 = 0.0
+    lane: str = ""
+    shape: str = "step"
+    tone: u64 = 0
+    voice: u64 = 0
+    site: roll.Site
+    // Source order, before sorting seconds. Nearby gestures can quantize to
+    // the same frame, where their order is the performance program's order.
+    sequence: u64 = 0
+    // A takeover can cut through the middle of a curve. Keep the original
+    // segment for frame-accurate sampling at each consumer's own rate.
+    takeover: f64 = -1.0
+    previous: f64 = 0.0
+    target: f64 = 0.0
+    bias: f64 = 0.0
+    endpoint: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Syllable {
+    text: str
+    start: u64
+    text_at: u64
+    end: u64
+    onset: f64
+    release: f64
+    tones: Vec<u64>
+    site: roll.Site
+}
+
+@derive(std.Json)
+pub struct Steal { voice: u64, tone: u64, by: u64, at: f64, held: bool }
+
+@derive(std.Json)
+pub struct Fingering {
+    tone: u64
+    player: u64
+    string_idx: u64
+    hand_position: f64
+    bow_dir: str
+    bow_span_id: u64
+    stroke: str
+    contact: str
+    harmonic: f64
+    artificial: u64 = 0
+    mute: str
+    vibrato: str
+}
+
+@derive(std.Json)
+pub struct Wind {
+    tone: u64
+    profile: str
+    breath: u64
+    tongue: bool
+    pressure: f64
+    pitch: f64
+    previous_pitch: f64
+    end: f64
+}
+
+@derive(std.Json)
+pub struct Plan {
+    part: str
+    mode: str
+    player: Player = Player {}
+    written_ids: Vec<u64> = []
+    voicing_ids: Vec<u64> = []
+    instrument: str
+    tones: Vec<Tone> = []
+    controls: Vec<Control> = []
+    warnings: Vec<roll.Error> = []
+    syllables: Vec<Syllable> = []
+    stolen: Vec<Steal> = []
+    strings: Vec<Fingering> = []
+    winds: Vec<Wind> = []
+}
+
+/// Equal playing policies share a realization, even across layered tracks.
+pub fn realization_name(plan: Plan) -> str {
+    if plan.instrument == "synth.woodwind" { return "${plan.part}/woodwind" }
+    if plan.instrument != "synth.string_instrument" { return "${plan.part}/generic" }
+    let cfg = plan.player
+    let name = "${plan.part}/${cfg.family}/${cfg.players}"
+    if cfg.low_extension { name.push("/extended") }
+    name
+}
+
+priv const STEPS: u64 = 16777216
+priv const ROWS: u64 = 262144
+
+priv fn issue(site: roll.Site, code: str, message: str) -> roll.Error {
+    roll.Error { code: code.clone(), message: message.clone(), site }
+}
+
+priv fn charge(mut budget: u64, count: u64, site: roll.Site) fails { roll.Error } {
+    if count > budget { fail issue(site, "E0550", "performance program exceeds its step budget") }
+    budget = budget - count
+}
+
+priv fn check_time(s: f64, site: roll.Site) fails { roll.Error } {
+    if !s.is_finite() || s.abs() > 86400.0 {
+        fail issue(site, "E0519", "performed time ${s} s is not finite or exceeds 24 hours")
+    }
+}
+
+priv fn onset_or_zero(value: f64, site: roll.Site, written: roll.Site, mut warnings: Vec<roll.Error>) -> f64 fails { roll.Error } {
+    if value.is_finite() && value < -0.05 {
+        fail issue(site, "E0518", "onset ${value * 1000.0} ms is more than 50 ms before the piece")
+    }
+    check_time(value, site)?
+    if value >= 0.0 { return value }
+    warnings.push(roll.Error { code: "W0358", message: "clamped onset ${value * 1000.0} ms at the start of the piece", site, related: [written] })
+    0.0
+}
+
+priv fn order(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn chronological(mut tones: Vec<Tone>) {
+    tones.sort_by { a, b => order(a.onset, b.onset) }
+}
+
+@overflow(wrap)
+priv fn mix(bits: u64) -> u64 {
+    let z = bits + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn noise(t: Tone, seed: u64) -> f64 {
+    let rotated = (t.group << 23) | (t.group >> 41)
+    (mix(seed ^ rotated ^ t.id) >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+priv fn derived_id(parent: u64, ordinal: u64, role: u64, index: u64) -> u64 {
+    mix(mix(mix(parent) ^ ordinal) ^ ((role << 32) | index)) | 0x8000000000000000
+}
+
+priv fn written(clock: conductor.Clock, pattern: roll.Pattern, atoms: [Atom]) -> Vec<Tone> needs { dsp.Math } fails { roll.Error } {
+    let rows = Vec.with_capacity<Tone>(pattern.notes.len())
+    for i in 0..pattern.notes.len() {
+        let n = pattern.notes[i]
+        let a = atoms[i]
+        let gated = (a.dur.to_f64() * a.gate.to_f32().to_f64()).round()
+        if !gated.is_finite() || gated < 0.0 || gated >= 9223372036854775808.0 {
+            fail issue(n.written, "E0519", "written note duration is not representable")
+        }
+        let onset = conductor.seconds(clock, n.at)
+        let release = conductor.seconds(clock, n.at + gated.to_u64())
+        check_time(onset, n.written)?
+        check_time(release, n.written)?
+        if !n.velocity.is_finite() || n.velocity < 0.0 || n.velocity > 1.0 || !n.detune.is_finite() || !n.glide_s.is_finite() || n.glide_s < 0.0 {
+            fail issue(n.written, "E0347", "invalid note velocity, detune or glide")
+        }
+        rows.push(Tone { index: i, id: a.id, group: a.group, at: n.at, dur: a.dur, onset, release,
+            pitch: n.pitch.to_f64() + n.detune, velocity: n.velocity.to_f32().to_f64(), tie_from: a.tie_from, glide_s: a.glide,
+            lyric: n.lyric.clone(), articulation: n.articulation.clone(), written: n.written,
+            pitch_site: n.pitch_site, call: n.call, placement: n.placement })
+    }
+    rows.sort_by { a, b =>
+        if a.at != b.at { a.at.cmp(b.at) }
+        else if atoms[a.index].order != atoms[b.index].order { atoms[a.index].order.cmp(atoms[b.index].order) }
+        else { order(a.pitch, b.pitch) }
+    }
+    rows
+}
+
+priv fn recognized(mode: str) -> bool {
+    match mode {
+        "Poly" | "Mono" | "MonoLegato" | "PolyLegato" | "Drums" | "Vocal" | "Melody" | "Rap" | "Spoken" | "Choir" => true,
+        _ => mode.starts_with("Vocal(") && mode.ends_with(")"),
+    }
+}
+
+pub fn plan(part: str, mode: str, instrument: str, clock: conductor.Clock, pattern: roll.Pattern) -> Plan needs { dsp.Math } fails { roll.Error } {
+    configured(part, mode, instrument, clock, pattern, Player {})?
+}
+
+pub fn configured(part: str, mode: str, instrument: str, clock: conductor.Clock, pattern: roll.Pattern, player: Player) -> Plan needs { dsp.Math } fails { roll.Error } {
+    if pattern.notes.len() > ROWS { fail issue(pattern.notes[0].written, "E0550", "too many written tones") }
+    let end = conductor.seconds(clock, std.num.max(clock.end, pattern.span)) + clock.tail
+    let atoms = prepare(part, pattern, [], conductor.tick(clock, end))?
+    realize(part, mode, instrument, clock, pattern, player, atoms)?
+}
+
+pub fn realize(part: str, mode: str, instrument: str, clock: conductor.Clock, pattern: roll.Pattern, player: Player, atoms: [Atom]) -> Plan needs { dsp.Math } fails { roll.Error } {
+    let site = if pattern.notes.is_empty() { roll.Site {} } else { pattern.notes[0].written }
+    if !recognized(mode) { fail issue(site, "E0108", "unknown voice mode `$mode`") }
+    if player.players == 0 || player.players > 16 || player.max_voices == 0 || player.max_voices > 16 || !player.release_tail.is_finite() || (player.release_tail < 0.0 && player.release_tail != -1.0) {
+        fail issue(site, "E0347", "invalid player count, voice cap or release tail")
+    }
+    if pattern.notes.len() > ROWS { fail issue(site, "E0550", "too many written tones") }
+    let policy = player.clone()
+    // Mode describes the score, not the lifetime of a sounding slot. Only a
+    // single wind bore cannot carry independent release tails and expression.
+    if instrument == "synth.woodwind" {
+        policy.max_voices = 1
+        policy.release_tail = 0.0
+    }
+    let out = Plan { part: part.clone(), mode: mode.clone(), instrument: instrument.clone(), player: move policy }
+    let end = conductor.seconds(clock, clock.end) + clock.tail
+    out.tones = written(clock, pattern, atoms)?
+    out.written_ids = Vec.filled<u64>(out.tones.len(), 0)
+    out.voicing_ids = Vec.filled<u64>(out.tones.len(), 0)
+    for t in out.tones {
+        out.written_ids[t.index] = t.id
+        out.voicing_ids[t.index] = t.group
+    }
+    let budget = STEPS
+    clauses(mut out, clock, pattern, mut budget)?
+    channel_controls(mut out, pattern, clock, mut budget)?
+    chronological(mut out.tones)
+    reconcile(mut out, pattern)
+    let strings = instrument == "synth.string_instrument"
+    if strings && player.players == 1 { roll_stops(mut out.tones)? }
+    allocate(mut out)
+    if strings { string_plan(mut out, player, clock, mut budget)? }
+    if instrument == "synth.woodwind" { wind_plan(mut out, pattern, player)? }
+    expression(mut out, pattern, mut budget)?
+    syllables(mut out, pattern)
+    for i in 0..out.controls.len() { out.controls[i].sequence = i }
+    out.controls.sort_by { a, b =>
+        if a.at == b.at { control_priority(a, strings).cmp(control_priority(b, strings)) } else { order(a.at, b.at) }
+    }
+    for i in 0..out.tones.len() {
+        if out.tones[i].onset >= end {
+            let n = out.tones.len() - i
+            out.warnings.push(issue(out.tones[i].written, "W0357", "$n notes start after the form and tail (${end} s); first pitch ${out.tones[i].pitch} at ${out.tones[i].onset} s"))
+            break
+        }
+    }
+    out
+}

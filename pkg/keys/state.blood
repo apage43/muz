@@ -1,0 +1,93 @@
+namespace keys
+
+/// All event times are capture ticks, not frame offsets. Route off to the
+/// attack's original target and voice id, even after a track/octave change.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    on: bool
+    id: u64
+    target: u64
+    pitch: u64
+    velocity: u64
+    preview: bool = false
+    tick: u64
+}
+
+pub struct Outcome { handled: bool = false, events: Vec<Event> = [] }
+
+/// Physical US key position (e.g. KeyQ or Q), never composed text. Set
+/// blocked on text, modal or modified input. Always deliver releases.
+pub struct Key { code: str, down: bool, repeat: bool = false, blocked: bool = false }
+
+/// Scale is an absolute 12-bit pitch-class mask. The chord's ordered
+/// semitones above root preserve compound intervals for chord playing.
+pub struct Guide { scale: u64 = 0, root: u64 = 0, intervals: Vec<u64> = [] }
+
+@derive(Copy, Eq, Show)
+pub struct Capture {
+    id: u64
+    target: u64 = 0
+    pitch: u64
+    velocity: u64 = 96
+    start: u64
+    end: u64
+    selected: bool = false
+}
+
+@derive(Copy)
+pub struct Voice {
+    attack: Event
+    owners: u64 = 0
+    latched: bool = false
+    sustained: bool = false
+}
+
+@derive(Copy)
+pub struct Press { source: u64, index: u64, id: u64 }
+
+pub struct State {
+    armed: bool = false
+    iso: bool = false
+    octave: i64 = 4
+    velocity: u64 = 96
+    sustain: bool = false
+    latch: bool = false
+    target: u64 = 0
+    guide: Guide = Guide {}
+    captured: Vec<Capture> = []
+    voices: Vec<Voice> = []
+    // Channel/pedal ownership is resolved by the MIDI router. These attacks
+    // share the capture serial and buffer, never the computer-key owners.
+    midi: Vec<Event> = []
+    pressed: Vec<Press> = []
+    serial: u64 = 0
+}
+
+/// Independent from transport controls. Derive elapsed ticks from one anchor
+/// per constant-tempo interval; polling the display must not accumulate drift.
+pub struct Clock {
+    started: bool = false
+    playing: bool = false
+    base: u64 = 0
+    transport: u64 = 0
+    ns: u64 = 0
+    bpm: f64 = 120.0
+}
+
+pub fn clock_tick(mut clock: Clock, transport: u64, playing: bool, bpm: f64, now_ns: u64) -> u64 {
+    let rate = bpm.clamp(20.0, 360.0)
+    if !clock.started {
+        clock = Clock { started: true, playing, base: transport, transport, ns: now_ns, bpm: rate }
+        return transport
+    }
+    let elapsed = now_ns.saturating_sub(clock.ns).to_f64() * clock.bpm * roll.PPQ.to_f64() / 60000000000.0
+    let wall = clock.base.saturating_add(elapsed.round().to_u64())
+    // A backwards transport jump (loop or seek) must not invert a held note.
+    let tick = if clock.playing && transport >= clock.transport {
+        clock.base.saturating_add(transport - clock.transport)
+    } else { wall }
+    if playing || playing != clock.playing || rate != clock.bpm {
+        clock = Clock { started: true, playing, base: tick, transport, ns: now_ns, bpm: rate }
+    }
+    tick
+}

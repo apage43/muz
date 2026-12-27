@@ -1,0 +1,192 @@
+namespace book
+
+// For dependency discovery we only need to know whether an otherwise unbound
+// word occurs in value position. A field, parameter or label is not a read.
+priv fn reads(source: roll.Source, name: str) -> bool {
+    if !source.text.contains(name) { return false }
+    for d in source.decls {
+        if d.kind == "use" || d.kind == "asset" || d.kind == "piece" || d.kind == "form" { continue }
+        let text = source.text[d.start..d.end]
+        if !text.contains(name) { continue }
+        let tokens = words(source.text, d)
+        let parameters = d.kind == "fn" || d.kind == "patch"
+        let depth = 0u64
+        let shadowed = false
+        for i in 1..tokens.len() {
+            let token = tokens[i]
+            if parameters && token == "(" { depth += 1 }
+            if parameters && token == ")" && depth > 0 {
+                depth -= 1
+                if depth == 0 { parameters = false }
+            }
+            if token != name { continue }
+            let before = tokens[i - 1]
+            if i == 1 && (value(d.kind) || d.kind == "part" || d.kind == "bus" || d.kind == "track") { continue }
+            if before == "." { continue }
+            if (parameters && depth == 1 && (before == "(" || before == ",")) || before == "let" || before == "node" {
+                shadowed = true
+                continue
+            }
+            if i + 1 < tokens.len() && (tokens[i + 1] == ":" || tokens[i + 1] == "=") { continue }
+            if !shadowed { return true }
+        }
+    }
+    false
+}
+
+priv fn defined(source: roll.Source, name: str) -> bool {
+    for d in source.decls { if value(d.kind) && d.name == name { return true } }
+    false
+}
+
+priv fn needs_neighbor(files: [roll.Source], source: roll.Source, provider: roll.Source) -> bool {
+    for d in provider.decls {
+        if !value(d.kind) || !source.text.contains(d.name) { continue }
+        let local_name = for local in source.decls {
+            if local.name == d.name && (value(local.kind) || local.kind == "use" || local.kind == "part" || local.kind == "track" || local.kind == "bus") {
+                break true
+            }
+        } else { false }
+        if local_name { continue }
+        let imported = for edge in source.imports {
+            if edge.alias == "" && defined(files[edge.file], d.name) { break true }
+        } else { false }
+        if !imported && reads(source, d.name) { return true }
+    }
+    false
+}
+
+priv fn project_file(snap: Snapshot, file: u64) -> bool {
+    let source = snap.files[file]
+    if is_library(source) || source.role == "external_spine" { return false }
+    if source.role == "entry" || source.role == "spine" || snap.imported_by[file].is_empty() { return true }
+    if std.path.is_under_in(.Posix, source.path, snap.root) && has_music(source) { return true }
+    for importer in snap.imported_by[file] {
+        for edge in snap.files[importer].imports { if edge.file == file && edge.alias == "" { return true } }
+    }
+    false
+}
+
+priv fn duplicate(name: str, site: roll.Site, other: roll.Site, origin: str) -> roll.Error {
+    roll.Error { code: "E0367", site, message: "`$name` is already declared $origin", related: [other] }
+}
+
+priv fn check_names(snap: Snapshot) fails { roll.Error } {
+    let parts = Map.new<str, roll.Site>()
+    for file in 0..snap.files.len() {
+        if !project_file(snap, file) { continue }
+        for d in snap.files[file].decls {
+            if d.kind == "part" { parts.insert(d.name.clone(), location(file, d)) }
+        }
+    }
+    for file in 0..snap.files.len() {
+        let source = snap.files[file]
+        let project = project_file(snap, file)
+        let names = Map.new<str, roll.Site>()
+        for d in source.decls {
+            if !value(d.kind) && !(d.kind == "use" && d.name != "") { continue }
+            let site = location(file, d)
+            if names.lookup(d.name) is .Some(first) { fail duplicate(d.name, site, first, "in ${source.path}") }
+            names.insert(d.name.clone(), site)
+            if !project { continue }
+            if parts.lookup(d.name) is .Some(first) {
+                let is_import = source.role == "import" && first.file != file
+                if is_import {
+                    for by in snap.imported_by[file] {
+                        for edge in snap.files[by].imports {
+                            if edge.file == file && edge.alias == "" && reads(snap.files[by], d.name) {
+                                fail roll.Error { code: "E0368", site: edge.site, related: [first, site], message: "`${d.name}` names a part and a bare import; import ${source.path} under an alias" }
+                            }
+                        }
+                    }
+                } else { fail duplicate(d.name, site, first, "as a `part` in ${snap.files[first.file].path}") }
+            }
+            if source.spine != NONE {
+                let spine = snap.files[source.spine]
+                for shared in spine.decls {
+                    if shared.name == d.name && value(shared.kind) {
+                        fail duplicate(d.name, site, location(source.spine, shared), "in ${spine.path}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn index_imports(mut snap: Snapshot) {
+    snap.imported_by = Vec.filled<Vec<u64>>(snap.files.len(), [])
+    for file in 0..snap.files.len() {
+        for edge in snap.files[file].imports {
+            if !snap.imported_by[edge.file].contains(file) { snap.imported_by[edge.file].push(file) }
+        }
+    }
+    // Library status is transitive, including a helper first encountered as a
+    // directory seed. Reverse postorder visits all importers before a target.
+    let end = snap.files.len()
+    while end > 0 {
+        end -= 1
+        if snap.files[end].role == "directory_member" && !snap.imported_by[end].is_empty() {
+            snap.files[end].role = "import"
+        }
+        if !is_library(snap.files[end]) { continue }
+        for j in 0..snap.files[end].imports.len() {
+            let id = snap.files[end].imports[j].file
+            if snap.files[id].role == "import" || snap.files[id].role == "directory_member" {
+                snap.files[id].role = "library"
+                snap.files[id].spine = NONE
+            }
+        }
+    }
+}
+
+priv fn classify(mut snap: Snapshot, spine: u64, directory: bool) fails { roll.Error } {
+    index_imports(mut snap)
+    clocks(mut snap, spine, directory)?
+    check_names(snap)?
+    if spine == NONE { return }
+    for file in 0..snap.files.len() {
+        let source = snap.files[file]
+        if source.role == "directory_member" && snap.imported_by[file].is_empty() && !has_music(source) && !source.path.ends_with("/piece.mz") {
+            snap.warnings.push(roll.problem(file, 0, "W0318", "No file imports ${source.path}; add a use or move this module out of the piece directory"))
+        }
+        if source.spine == spine {
+            for edge in source.imports {
+                if edge.file == spine && (edge.alias == "" || !reads(source, edge.alias)) {
+                    snap.warnings.push(roll.Error { code: "W0319", site: edge.site, message: "The spine already shares its definitions here; remove this unused import" })
+                }
+            }
+        }
+        if directory && parent(source.path) == snap.root && !standalone(source) && !is_library(source) {
+            for d in source.decls {
+                if value(d.kind) { snap.providers.push(Provider { name: d.name.clone(), path: source.path.clone() }) }
+            }
+        }
+    }
+}
+
+/// Enrich a genuine unbound-name failure, never resolve an expression from a
+/// neighbor's text. In particular a local, builtin or explicit import wins.
+pub fn explain(snap: Snapshot, e: roll.Error) -> roll.Error {
+    if (e.code != "E0320" && e.code != "E0321") || e.site.file >= snap.files.len() { return e.clone() }
+    let source = snap.files[e.site.file]
+    let start = e.site.start
+    let end = start
+    while end < source.text.len() {
+        let c = source.text.byte(end)
+        if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { break }
+        end += 1
+    }
+    if end == start { return e.clone() }
+    let name = source.text[start..end]
+    let choices: Vec<str> = []
+    for provider in snap.providers {
+        if provider.name != name || provider.path == source.path { continue }
+        let path = std.path.file_name(provider.path) ?? provider.path.clone()
+        if !choices.contains(path) { choices.push(move path) }
+    }
+    if choices.is_empty() { return e.clone() }
+    choices.sort()
+    let code = if choices.len() > 1 { "E0368" } else { "E0320" }
+    let paths = std.text.join(choices, ", ")
+    roll.Error { code, site: e.site, related: e.related.clone(), message: "`$name` is defined in $paths. Add use \"./${choices[0]}\" or import a module under an alias." }
+}

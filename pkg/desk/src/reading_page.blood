@@ -1,0 +1,308 @@
+namespace desk
+
+@derive(Copy)
+priv struct Reader {
+    tab: ReadTab = .Trace
+    file: u64 = 0
+    origin: u64 = 0
+    follow: bool = false
+    meter: Option<u64> = .None
+    bus: roll.Site = roll.Site {}
+    manual: Option<ReadOffset> = .None
+    device: Option<u64> = .None
+}
+
+@derive(Copy)
+priv enum ReadAction {
+    Tab { tab: ReadTab }
+    Evidence
+    File { delta: i64 }
+    Choose { file: u64 }
+    Locate { file: u64, device: u64 }
+    Scroll { size: ReadSize, y: i64, x: i64 }
+    Edge { size: ReadSize, last: bool }
+    Origin { index: u64 }
+    Step { delta: i64 }
+    Meter
+    Bus { site: roll.Site }
+    Track
+    Tone { delta: i64 }
+    Follow
+}
+
+priv struct ReadDoc {
+    tab: ReadTab
+    path: view str
+    text: view str
+    site: roll.Site = roll.Site {}
+    number: u64 = 0
+    count: u64 = 0
+}
+
+priv const READ_LINE: f32 = 21.0
+priv const READ_TABS: f32 = 40.0
+priv const READ_HEAD: f32 = 38.0
+priv const READ_FOOT: f32 = 40.0
+priv const READ_CELL: f32 = 7.85
+
+priv fn read_side(width: f32) -> f32 { std.num.clamp(width * 0.27, 290.0f32, 368.0f32) }
+
+priv fn read_size(width: f32, height: f32) -> ReadSize {
+    let h = height - READ_TABS - READ_HEAD - READ_FOOT
+    let w = width - read_side(width) - 82.0
+    ReadSize {
+        rows: std.num.max(1u64, (std.f32.max(h, 0.0) / READ_LINE).to_u64()),
+        cols: std.num.max(16u64, (std.f32.max(w, 0.0) / READ_CELL).to_u64())
+    }
+}
+
+priv fn read_position(doc: ReadDoc, reader: Reader, size: ReadSize) -> ReadOffset {
+    if reader.manual is .Some(pos) {
+        let start = read_start(doc.text, std.num.min(pos.top, doc.text.len()))
+        return ReadOffset { top: std.num.min(start, read_last(doc.text, size)), left: pos.left }
+    }
+    let pos = read_reveal(doc.text, doc.site.start, size)
+    // Reveal the value too, not just the opening name of a call. Long
+    // expressions still start at their first token; manual scroll wins.
+    if doc.site.end > doc.site.start {
+        let line = read_start(doc.text, doc.site.start)
+        let end = std.num.min(doc.site.end, read_eol(doc.text, doc.site.start))
+        let right = read_cells(doc.text[line..end])
+        if right > pos.left + size.cols {
+            let left = read_cells(doc.text[line..doc.site.start])
+            pos.left = std.num.min(left, right - size.cols)
+        }
+    }
+    pos
+}
+
+priv fn read_tail(text: view str, limit: u64) -> str from {} {
+    if limit == 0 { return "" }
+    if text.len() <= limit { return text.to_owned() }
+    let cells = std.text.str_width(text)
+    if cells <= limit { return text.to_owned() }
+    let i = read_left(text, cells - limit + 1)
+    "…${text[i..text.len()]}"
+}
+
+priv fn read_tab(mut v: ui.View<ReadAction>, tab: ReadTab, active: ReadTab, name: str) {
+    button(mut v, name, name, tab == active, .Tab(tab))
+    if tab == active { v.describe(ui.SELECTED, name) }
+}
+
+priv fn read_tabs(mut v: ui.View<ReadAction>, active: ReadTab, follow: bool, track: bool, width: f32) {
+    v.row("tabs", ui.Box { h: .Fixed(READ_TABS), gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        read_tab(mut v, .Trace, active, "Trace")
+        read_tab(mut v, .Piece, active, "Piece")
+        read_tab(mut v, .Modules, active, "Modules")
+        read_tab(mut v, .Library, active, if width >= 1020.0 { "Standard library" } else { "Std" })
+        read_tab(mut v, .Packs, active, "Packs")
+        read_tab(mut v, .Diff, active, if width >= 1020.0 { "Pending diff" } else { "Diff" })
+        read_tab(mut v, .Evidence, active, if width >= 1020.0 { "Failed load" } else { "Failed" })
+        v.space()
+        if width >= 1140.0 { caption(mut v, "mode", "Read only") }
+        if track {
+            button(mut v, "follow", "F  Follow", follow, .Follow)
+            v.describe_switch(follow)
+        }
+    }
+}
+
+priv fn read_heading(mut v: ui.View<Msg>, doc: ReadDoc, width: f32) {
+    let many = doc.count > 1
+    let located = doc.site.end > doc.site.start
+    let room = width - (if many { 216.0f32 } else if located { 166.0f32 } else { 40.0f32 })
+    let limit = (room / 8.2).to_u64()
+    v.row("path", ui.Box { h: .Fixed(READ_HEAD), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        let path = if doc.path.is_empty() { "Failed load" } else { read_tail(doc.path, limit) }
+        v.text_box("file", path, .Fill, .Fixed(18.0), v.style(ui.Style { color: .Some(rgb(if doc.tab == .Evidence { ROSE } else { INK })),
+            font: ui.Font { size_pt: 12.5, face: ui.FACE_MONO, explicit_face: true }, clip_children: true }))
+        v.describe_heading()
+        if many {
+            caption(mut v, "index", "${doc.number} / ${doc.count}")
+            button(mut v, "previous", "Prev", false, .Read(.File(-1)))
+            button(mut v, "next", "Next", false, .Read(.File(1)))
+        } else if located {
+            let start = doc.site.start
+            let col = std.text.char_count(doc.text[read_start(doc.text, start)..start]) + 1
+            label(mut v, "location", "Ln ${read_line(doc.text, start)}  Col $col", 11.5, ACCENT, ui.FACE_MONO)
+        }
+    }
+}
+
+priv fn read_run<M>(mut v: ui.View<M>, id: str, text: str, ink: u32) {
+    if text.is_empty() { return }
+    if text.contains("\t") {
+        read_run(mut v, id, std.text.replace(text, "\t", "    "), ink)
+        return
+    }
+    let font = ui.Font { size_pt: 13.0, face: ui.FACE_MONO, explicit_face: true }
+    let st = v.style(ui.Style { color: .Some(rgb(ink)), font, skip_text_measure: true })
+    let w = std.text.str_width(text).to_f32() * READ_CELL
+    v.text_box(id, text, .Fixed(std.f32.max(1.0, w)), .Fixed(19.0), st)
+}
+
+// Keep adjacent tokens of the same colour in one run. In particular,
+// whitespace belongs to the preceding run, not a separate measured node.
+priv fn read_syntax(mut v: ui.View<Msg>, source: str, lo: u64, hi: u64,
+        base: u64, tokens: [syntax.Token], plain: u32) {
+    if lo >= hi { return }
+    let at = lo
+    let ink = plain
+    let first = read_token_at(tokens, std.num.max(lo, base) - base)
+    for i in first..tokens.len() {
+        let t = tokens[i]
+        if base + t.start >= hi { break }
+        if t.kind == "Whitespace" { continue }
+        let color = read_token_ink(t.kind)
+        if color == ink { continue }
+        let edge = std.num.max(lo, base + t.start)
+        if edge > at { read_run(mut v, "run$at", source[at..edge], ink) }
+        at = edge
+        ink = color
+    }
+    read_run(mut v, "run$at", source[at..hi], ink)
+}
+
+priv fn read_row(mut v: ui.View<Msg>, doc: ReadDoc, start: u64, end: u64, number: u64,
+        pos: ReadOffset, size: ReadSize, hot: [roll.Site], base: u64, tokens: [syntax.Token]) {
+    let source = doc.text
+    let line = source[start..end]
+    let site = doc.site
+    let selected = site.end > start && site.start < end && site.end > site.start
+    let live = for span in hot {
+        if span.file == site.file && span.start >= start && span.start < end { break true }
+    } else { false }
+    let from = if pos.left > 0 { read_left(line, pos.left) } else { 0u64 }
+    let to = from + read_cut(line[from..line.len()], size.cols)
+    let bg = if selected { ACTIVE } else if live { RAISED } else { BASE }
+    let gutter = if selected || live { bg } else { PANEL }
+    let accent = if live { MINT } else if selected { ACCENT } else { DIM }
+    let ink = if doc.tab == .Diff && line.starts_with("+") { MINT }
+        else if doc.tab == .Diff && line.starts_with("-") { ROSE }
+        else if tokens.is_empty() && read_comment(line) { DIM } else { INK }
+    v.row_ix(number, ui.Box { h: .Fixed(READ_LINE), align: .Center, style: surface(mut v, bg) }) { mut v =>
+        v.row("gutter", ui.Box { w: .Fixed(54.0), h: .Fill, align: .Center, style: surface(mut v, gutter) }) { mut v =>
+            v.rect("now", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if selected || live { accent } else { gutter }) })
+            let st = v.style(ui.Style { color: .Some(rgb(accent)),
+                font: ui.Font { size_pt: 11.5, align: .Right, face: ui.FACE_MONO, explicit_face: true } })
+            v.text_box("line", "$number", .Fixed(42.0), .Hug, st)
+            if live { v.describe(ui.READ_ONLY, "Now playing, line $number") }
+        }
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: surface(mut v, HAIRLINE) })
+        v.spacer("margin", .Fixed(12.0), .Fixed(1.0))
+        let lo = std.num.clamp(site.start, start + from, start + to)
+        let hi = std.num.clamp(site.end, start + from, start + to)
+        if selected && lo < hi && site.start >= start && site.end <= end && site.end - site.start <= 48 {
+            read_syntax(mut v, source, start + from, lo, base, tokens, ink)
+            v.row("mark", ui.Box { w: .Hug, h: .Fixed(19.0), style: surface(mut v, if live { MINT } else { ACCENT }) }) { mut v =>
+                read_run(mut v, "value", source[lo..hi], BASE)
+            }
+            read_syntax(mut v, source, hi, start + to, base, tokens, ink)
+        } else { read_syntax(mut v, source, start + from, start + to, base, tokens, ink) }
+        if to < line.len() { label(mut v, "more", "…", 12.0, DIM, ui.FACE_REGULAR) }
+    }
+}
+
+priv fn read_empty(doc: ReadDoc) -> str {
+    if doc.count > 0 { return "Empty file" }
+    match doc.tab {
+        .Trace => "No written source for this selection. Choose a source tab to browse."
+        .Piece => "No installed score. See Failed for the last load attempt."
+        .Modules => "This piece has no imported project modules."
+        .Library => "No standard library modules in this score."
+        .Packs => "No pack modules in this score."
+        .Diff => "No pending source changes."
+        .Evidence => "No failed source snapshot."
+    }
+}
+
+priv fn read_rows(mut v: ui.View<Msg>, doc: ReadDoc, pos: ReadOffset, size: ReadSize,
+        first: u64, hot: [roll.Site], base: u64, end: u64) {
+    let tokens = if base < end { syntax.lex(doc.text[base..end]) } else { [] }
+    let start = pos.top
+    for i in 0..size.rows {
+        let eol = read_eol(doc.text, start)
+        let right = if eol > start && doc.text.byte(eol - 1) == '\r' { eol - 1 } else { eol }
+        read_row(mut v, doc, start, right, first + i, pos, size, hot, base, tokens)
+        if eol == doc.text.len() { break }
+        start = eol + 1
+    }
+}
+
+priv fn read_visible(mut v: ui.View<Msg>, doc: ReadDoc, files: [roll.Source], pos: ReadOffset, size: ReadSize,
+        first: u64, hot: [roll.Site]) {
+    let end = pos.top
+    for _ in 0..size.rows {
+        end = read_eol(doc.text, end)
+        if end == doc.text.len() { break }
+        end += 1
+    }
+    let base = if doc.count > 0 { read_lex_start(files[doc.site.file].decls, pos.top, end) }
+        else if doc.tab == .Evidence && pos.top <= READ_CONTEXT { 0u64 } else { end }
+    let begin = std.num.min(base, pos.top)
+    // An unusually long line still scrolls by grapheme. Don't hash or
+    // tokenize its entire contents (or split a token at a byte budget).
+    if end - begin > READ_WINDOW {
+        read_rows(mut v, doc, pos, size, first, hot, end, end)
+        return
+    }
+    let site = doc.site
+    let stamp = ui.Stamp.stamp((pos.top, pos.left, size.rows, size.cols))
+    stamp = ui.Stamp.stamp((stamp, base, first, doc.tab == .Diff))
+    stamp = ui.Stamp.stamp((stamp, site.file, site.start, site.end))
+    stamp = ui.Stamp.stamp((stamp, ui.Stamp.stamp(doc.text[begin..end])))
+    for span in hot {
+        if span.file == site.file && span.start >= pos.top && span.start < end {
+            stamp = ui.Stamp.stamp((stamp, span.start))
+        }
+    }
+    if v.begin_memo("lines", stamp) is .Some(group) {
+        read_rows(mut v, doc, pos, size, first, hot, base, end)
+        v.end_memo(move group)
+    }
+}
+
+priv fn read_page(mut v: ui.View<Msg>, doc: ReadDoc, files: [roll.Source], reader: Reader, size: ReadSize,
+        width: f32, hot: [roll.Site], playing: bool, fallback: bool) {
+    let pos = read_position(doc, reader, size)
+    let first = read_line(doc.text, pos.top)
+    let count = read_line(doc.text, doc.text.len())
+    read_heading(mut v, doc, width)
+    let st = v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true })
+    v.col("source", ui.Box { h: .Fill, style: st }) { mut v =>
+        if doc.text.is_empty() {
+            v.col("notice", ui.Box { pad: ui.Insets.all(18.0) }) { mut v =>
+                v.text_box("empty", read_empty(doc), .Fill, .Hug, v.style(ui.Style { color: .Some(rgb(DIM)), font: ui.Font { size_pt: 14.0 } }))
+            }
+        } else {
+            read_visible(mut v, doc, files, pos, size, first, hot)
+        }
+    }
+    v.describe(ui.READ_ONLY, doc.path)
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } if dx != 0.0 || dy != 0.0 => {
+                let amount = if dx.abs() > dy.abs() { dx } else { dy }
+                let horizontal = e.mods.shift || dx.abs() > dy.abs()
+                let step = if amount > 0.0 { 1i64 } else { -1i64 }
+                .Send(.Read(.Scroll { size, y: if horizontal { 0 } else { 3 * step }, x: if horizontal { 8 * step } else { 0 } }))
+            }
+            _ => .Pass
+        }
+    }
+    v.row("foot", ui.Box { h: .Fixed(READ_FOOT), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        let column = if pos.left > 0 && (width >= 660.0 || !playing) { "   Col ${pos.left + 1}" } else { "" }
+        label(mut v, "number", "$first / $count$column", 11.5, DIM, ui.FACE_MONO)
+        if playing && !hot.is_empty() && doc.tab != .Evidence && doc.tab != .Diff {
+            label(mut v, "live", if fallback { "Live declaration" } else { "Live notes" }, 12.0, MINT, ui.FACE_SEMIBOLD)
+        } else if width > 640.0 { caption(mut v, "hint", "Alt + arrows to pan") }
+        v.space()
+        button(mut v, "up", "PgUp", false, .Read(.Scroll { size, y: 1 - size.rows.to_i64(), x: 0 }))
+        button(mut v, "down", "PgDn", false, .Read(.Scroll { size, y: size.rows.to_i64() - 1, x: 0 }))
+        button(mut v, "left", "‹", false, .Read(.Scroll { size, y: 0, x: -12 }))
+        v.describe(0, "Scroll left")
+        button(mut v, "right", "›", false, .Read(.Scroll { size, y: 0, x: 12 }))
+        v.describe(0, "Scroll right")
+    }
+}

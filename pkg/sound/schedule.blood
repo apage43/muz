@@ -1,0 +1,161 @@
+namespace sound
+
+// order is the event kind used by the players, not its sort priority. A pedal
+// or wheel arriving on an edge must be applied before releasing that key.
+@derive(Copy)
+priv struct Event {
+    frame: u64
+    order: u64
+    index: u64
+    slot: u64 = 0
+    chased: bool = false
+    lane: u64 = 0
+    value: f64 = 0.0
+    duration: u64 = 0
+    sequence: u64 = 0
+}
+
+priv fn priority(e: Event, plan: perform.Plan) -> u64 {
+    if e.order == 1 { return if plan.controls[e.index].kind == "ks" { 0 } else { 1 } }
+    if e.order == 4 { return if plan.controls[e.index].kind == "bend" { 1 } else { 6 } }
+    if e.order == 0 { 3 } else { 5 }
+}
+
+priv fn lane_id(name: str) -> u64 {
+    match name {
+        "volume" => 0, "pan" => 1, "expression" => 2, "tuning" => 3,
+        "level" => 4, "vibrato" => 5, "brightness" => 6, "pressure" => 7,
+        _ => std.u64.MAX,
+    }
+}
+
+priv fn sample_at(seconds: f64, rate: u64) -> u64 { (seconds.max(0.0) * rate.to_f64()).round().to_u64() }
+
+// A device can override the written part's voice policy. The target still
+// receives logical performer slots; only its physical allocation changes.
+priv fn route_mode(routing: wire.Routing, r: Route) -> str {
+    let t = routing.tracks[r.track]
+    if r.note == std.u64.MAX { return t.role.clone() }
+    if !t.expanded { return "Poly" }
+    for pad in t.pads {
+        if pad.id != r.id { continue }
+        let mode = muse.field(pad.source, "voice_mode")
+        if mode.kind == "str" { return move mode.text }
+        break
+    }
+    "Poly"
+}
+
+// Chained slides can interrupt each other before reaching their targets.
+// Find the last settled predecessor and replay only the interrupted glides,
+// forward, with the same f64 multiply/divide order as a running span.
+priv fn attack_pitch(plan: perform.Plan, index: u64, frame: u64, rate: u64) -> Glide {
+    let target = plan.tones[index].pitch
+    let i = index
+    let at = frame
+    let path = Vec.new<u64>()
+    let remaining = 0u64
+    while plan.tones[i].legato {
+        let t = plan.tones[i]
+        let duration = sample_at(t.glide_s, rate)
+        let start = sample_at(t.onset, rate)
+        let elapsed = at.saturating_sub(start)
+        if duration <= elapsed { break }
+        let previous = i
+        while previous > 0 {
+            previous -= 1
+            if plan.tones[previous].id == t.tie_from { break }
+        }
+        if previous == i || plan.tones[previous].id != t.tie_from { break }
+        if i == index { remaining = duration - elapsed }
+        path.push(i)
+        at = start
+        i = previous
+    }
+    let pitch = plan.tones[i].pitch
+    let count = path.len()
+    while count > 0 {
+        count -= 1
+        let note = plan.tones[path[count]]
+        let end = if count == 0 { frame } else { sample_at(plan.tones[path[count - 1]].onset, rate) }
+        let elapsed = end.saturating_sub(sample_at(note.onset, rate))
+        pitch += (note.pitch - pitch) * elapsed.to_f64() / sample_at(note.glide_s, rate).to_f64()
+    }
+    let g = Glide { value: pitch }
+    glide(mut g, target, remaining)
+    g
+}
+
+priv fn schedule(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
+    schedule_edges(mut out, plan, routing, r, start)
+    order_events(mut out.events, plan, false)
+}
+
+priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
+    let pad = r.note != std.u64.MAX && !routing.tracks[r.track].expanded
+    let chokes = [false; 128]
+    if pad && r.choke != 0 {
+        for other in routing.tracks[r.track].pads {
+            if other.choke_group == r.choke { chokes[other.midi_note] = true }
+        }
+    }
+    // The score allocator owns logical slots. Only the physical instrument can
+    // collapse these to a single held-note stack or move a note across strings.
+    if out.kind == .Program || out.kind == .Sample {
+        let mode = route_mode(routing, r)
+        out.mono = mode is "Mono" | "MonoLegato"
+        out.retrigger = mode == "Mono"
+        if out.mono { out.held = Vec.with_capacity<HeldNote>(32) }
+    }
+    let owners = [std.u64.MAX; 16]
+    let held = Map.new<u64, u64>()
+    if start > 0 {
+        for i in 0..plan.tones.len() {
+            let t = plan.tones[i]
+            let at = sample_at(t.onset, out.rate)
+            if at > start { break }
+            if at < start { owners[t.voice] = i }
+            else if !t.legato { owners[t.voice] = std.u64.MAX }
+        }
+    }
+    let slots = 0u64
+    for i in 0..plan.tones.len() {
+        let note = plan.tones[i]
+        let attack = sample_at(note.onset, out.rate)
+        let release = std.num.max(attack + 1, sample_at(note.release, out.rate))
+        if pad {
+            let pitch = note.pitch.round().clamp(0.0, 127.0).to_u64()
+            if chokes[pitch] && attack >= start { out.events.push(Event { frame: attack, order: 2, index: i }) }
+            if pitch != r.note { continue }
+        }
+        let off = !note.sustained && release >= start
+        let on = attack >= start || (owners[note.voice] == i && (note.sustained || release > start))
+        if !off && !on { continue }
+        let slot = if out.mono { 0u64 } else { note.voice }
+        slots = std.num.max(slots, slot + 1)
+        if on {
+            if attack < start { held.insert(note.id, i) }
+            out.events.push(Event { frame: std.num.max(start, attack), order: 3, index: i, slot, chased: attack < start })
+        }
+        if off { out.events.push(Event { frame: release, order: 0, index: i, slot }) }
+    }
+    out.voices = Vec.filled<Voice>(slots, Voice {})
+    schedule_controls(mut out, plan, start, held)
+    if !plan.strings.is_empty() { schedule_strings(mut out.events, plan, start, out.rate, held) }
+}
+
+priv fn order_events(mut events: Vec<Event>, plan: perform.Plan, projected: bool) {
+    events.sort_by { a, b =>
+        if a.frame != b.frame { a.frame.cmp(b.frame) }
+        else if a.chased != b.chased { if a.chased { .Less } else { .Greater } }
+        else {
+            let x = if projected || a.order >= 7 { event_rank(a, plan) } else { priority(a, plan) }
+            let y = if projected || b.order >= 7 { event_rank(b, plan) } else { priority(b, plan) }
+            if x != y { x.cmp(y) }
+            else if a.sequence != b.sequence { a.sequence.cmp(b.sequence) }
+            else if a.index != b.index { a.index.cmp(b.index) }
+            else if a.order != b.order { a.order.cmp(b.order) }
+            else { a.duration.cmp(b.duration) }
+        }
+    }
+}

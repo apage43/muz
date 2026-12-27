@@ -1,0 +1,348 @@
+namespace sound
+
+priv struct Planes { left: Vec<f32> = [], right: Vec<f32> = [] }
+priv fn planes(n: u64) -> Planes { Planes { left: Vec.filled<f32>(n, 0.0), right: Vec.filled<f32>(n, 0.0) } }
+
+priv fn copy_block(mut dest: Planes, src: Planes, n: u64) {
+    for i in 0..n { dest.left[i] = src.left[i]; dest.right[i] = src.right[i] }
+}
+
+priv struct Delay { ring: Vec<Pair> = [], cursor: u64 = 0 }
+priv fn delay(n: u64) -> Delay { Delay { ring: Vec.filled<Pair>(n, Pair {}) } }
+priv fn aligned(mut line: Delay, x: Pair) -> Pair {
+    if line.ring.is_empty() { return x }
+    let y = line.ring[line.cursor]
+    line.ring[line.cursor] = x
+    line.cursor += 1
+    if line.cursor == line.ring.len() { line.cursor = 0 }
+    y
+}
+
+priv struct Bus { input: Planes = Planes {}, insert: Planes = Planes {}, output: Planes = Planes {} }
+
+@derive(Copy, Eq)
+priv enum Algorithm { Dynamics, TimeFx, Space, Color, Patch, Rack, Hosted }
+
+priv struct Modulator {
+    slot: u64
+    kind: u64
+    phase: f64
+    hz: f64
+    depth: f32
+    base: f32
+    attack: f32
+    release: f32
+    envelope: f32 = 0.0
+    values: Vec<f32>
+}
+
+priv fn follower_coeff(ms: f64, rate: u64) -> f32 needs { dsp.Math } {
+    -dsp.Math.expm1(-1.0 / (ms.to_f32().clamp(0.001, 60000.0) * 0.001 * rate.to_f32()))
+}
+
+priv fn modulation(m: wire.Modulation, rate: u64, slot: u64, n: u64) -> Modulator needs { dsp.Math } {
+    let kind = match m.source { "triangle" => 1u64, "saw" => 2u64, "square" => 3u64, "follower" => 4u64, _ => 0u64 }
+    Modulator { slot, kind, phase: m.phase.to_f32().to_f64(), hz: m.rate_hz.to_f32().to_f64(),
+        depth: m.depth.to_f32(), base: m.base.to_f32(), attack: follower_coeff(m.attack_ms, rate),
+        release: follower_coeff(m.release_ms, rate), values: Vec.filled<f32>(n, 0.0) }
+}
+
+// Rack LFOs follow the source timeline, not the number of frames rendered
+// since opening a preview. All targets share the dry rack input as detector.
+priv fn modulate(mut m: Modulator, at: u64, rate: u64, x: Pair) -> f32 needs { dsp.Math } {
+    let t = at.to_f64() * m.hz / rate.to_f64() + m.phase
+    let phase = (t - t.floor()).to_f32()
+    let value: f32 = match m.kind {
+        1 => 1.0 - 4.0 * (phase - 0.5).abs(),
+        2 => 2.0 * phase - 1.0,
+        3 => if phase < 0.5 { 1.0 } else { -1.0 },
+        4 => {
+            let peak = x.l.abs().max(x.r.abs())
+            let k = if peak > m.envelope { m.attack } else { m.release }
+            m.envelope += k * (peak - m.envelope)
+            m.envelope
+        }
+        _ => dsp.Math.sin(std.f32.TAU * phase),
+    }
+    m.base + m.depth * value
+}
+
+priv struct Leg {
+    processors: Vec<u64> = []
+    latency: u64 = 0
+    delay: Delay = Delay {}
+    dry: Planes
+    levels: [f64; 4]
+    mods: Vec<Modulator> = []
+}
+
+priv struct Processor {
+    device: u64
+    algorithm: Algorithm
+    params: Bank
+    offset: u64
+    prime: u64
+    latency: u64 = 0
+    tail: u64 = 0
+    sync: u64 = std.u64.MAX
+    key: u64 = std.u64.MAX
+    key_delay: Delay = Delay {}
+    key_gain: f32 = 1.0
+    mods: Vec<Modulator> = []
+    kernel: u64 = 0
+    dynamics: Vec<fx.Dynamics> = []
+    time_fx: Vec<fx.TimeFx> = []
+    space: Vec<fx.Space> = []
+    color: Vec<fx.Color> = []
+    legs: Vec<Leg> = []
+    dry: Delay = Delay {}
+    wet: Planes = Planes {}
+}
+
+priv fn algorithm(d: Device) -> Algorithm fails { roll.Error } {
+    if d.program.is_some() { return .Patch }
+    if d.hosted { return .Hosted }
+    match d.id {
+        "fx.delay" | "fx.stutter" | "fx.chorus" | "fx.allpass" | "fx.pitch_shift" | "fx.freq_shift" | "fx.sympathetic" | "fx.granular" => .TimeFx,
+        "fx.reverb" | "fx.stage" | "fx.convolution" | "fx.spring" => .Space,
+        "fx.stereo" | "fx.rotary" | "fx.amp_crunch" | "fx.drive" | "fx.tape" | "fx.bitcrusher" | "fx.envelope_filter" | "fx.morph_filter" => .Color,
+        "bus.stereo" | "fx.gain" | "fx.hp" | "fx.lp" | "fx.bp" | "fx.eq" | "fx.dynamic_eq" | "fx.comp" | "fx.limiter" | "fx.gate" | "fx.transient" => .Dynamics,
+        "fx.rack" => .Rack,
+        _ => fail issue(d.site, "E0374", "Missing insert processor `${d.path}`"),
+    }
+}
+
+priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, offset: u64, inputs: [Feed],
+                  latencies: [u64], mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut profiles: Vec<Profile>, mut stages: Vec<Processor>) -> u64
+        needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let d = p.devices[index]
+    if d.unavailable is .Some(e) { fail e.clone() }
+    let state = Processor { device: index, algorithm: algorithm(d)?, params: controls(m, opts, d), offset, prime: offset }
+    let rate = opts.rate
+    for link in inputs {
+        let e = m.routing.edges[link.edge]
+        if link.key && e.stage == d.path {
+            state.key = link.source
+            state.key_delay = delay(offset - latencies[link.source])
+            state.key_gain = link_gain(e.db)
+        }
+    }
+    if d.synced { state.sync = if d.id == "fx.stutter" { 1u64 } else { 0u64 } }
+    match state.algorithm {
+        .Hosted => {
+            state.kernel = launch(mut hosts, d, opts, state.key != std.u64.MAX, mut state.params, mut profiles[index])?
+            state.latency = profiles[index].latency
+            state.tail = profiles[index].tail
+        }
+        .Patch => {
+            if d.program is .Some(program) {
+                state.kernel = kernels.len()
+                kernels.push(patch.start(program, rate, !opts.interpreted)?)
+                state.latency = patch.latency(program)
+                profiles[index].backend = if opts.interpreted { "interpreter" } else { "llvm" }
+            }
+        }
+        .Dynamics => {
+            let fx_state = fx.dynamics_new(d.id, rate, d.values, d.call, d.ir)?
+            state.latency = fx.dynamics_latency(fx_state)
+            state.tail = fx.dynamics_tail(fx_state)
+            state.dynamics.push(move fx_state)
+        }
+        .TimeFx => {
+            let fx_state = fx.time_new(d.id, rate, d.values, d.call, d.ir)?
+            state.latency = fx.time_latency(fx_state)
+            state.tail = fx.time_tail(fx_state)
+            state.time_fx.push(move fx_state)
+        }
+        .Space => {
+            let fx_state = fx.space_new(d.id, rate, d.values, d.call, d.ir)?
+            state.latency = fx.space_latency(fx_state)
+            state.tail = fx.space_tail(fx_state)
+            state.space.push(move fx_state)
+        }
+        .Color => {
+            let fx_state = fx.color_new(d.id, rate, d.values, d.call, d.ir)?
+            state.latency = fx.color_latency(fx_state)
+            state.tail = fx.color_tail(fx_state)
+            state.color.push(move fx_state)
+        }
+        .Rack => {
+            state.wet = planes(opts.block)
+            for j in 0..d.branches.len() {
+                let b = d.branches[j]
+                let leg = Leg { dry: planes(opts.block), levels: [b.db, b.pan, 0.0, 0.0] }
+                let tail = 0u64
+                for sub in b.chain {
+                    let slot = processor(m, p, opts, sub, offset + leg.latency, inputs, latencies, mut kernels, mut hosts, mut profiles, mut stages)?
+                    leg.latency += stages[slot].latency
+                    tail = tail.saturating_add(stages[slot].tail)
+                    leg.processors.push(slot)
+                }
+                for ctl in d.mods {
+                    if ctl.branch != j { continue }
+                    if ctl.device == 65535 {
+                        let slot = match ctl.param { "gain_db" => 0u64, "pan" => 1u64, "mute" => 2u64, _ => 3u64 }
+                        leg.mods.push(modulation(ctl, rate, slot, 0))
+                    } else {
+                        let member = p.devices[b.chain[ctl.device]]
+                        for k in 0..member.knobs.len() {
+                            let knob = member.knobs[k]
+                            if ctl.param == knob.id { stages[leg.processors[ctl.device]].mods.push(modulation(ctl, rate, k, opts.block)) }
+                        }
+                    }
+                }
+                state.latency = std.num.max(state.latency, leg.latency)
+                state.tail = std.num.max(state.tail, tail)
+                state.legs.push(move leg)
+            }
+            for leg in mut state.legs { leg.delay = delay(state.latency - leg.latency) }
+            state.dry = delay(state.latency)
+        }
+    }
+    profiles[index].latency = state.latency
+    profiles[index].tail = state.tail
+    let slot = stages.len()
+    stages.push(move state)
+    slot
+}
+
+priv fn clock_at(clock: conductor.Clock, times: [Time], i: u64, slot: u64, rate: u64) -> Time needs { dsp.Math } {
+    if slot <= i { return times[i - slot] }
+    position(clock, behind(times[i].frame, slot), rate)
+}
+
+// The store is flat and postordered. Only the parent buffer handles leave it
+// during fan-out: a nested rack never borrows or copies its parent's state.
+priv fn rack(mut legs: Vec<Leg>, mut wet: Planes, mut stages: Vec<Processor>, p: Plan, clock: conductor.Clock,
+             mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, sources: [Bus], block: Planes, times: [Time], rate: u64,
+             offset: u64, n: u64, mut profiles: Vec<Profile>, profile: bool) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    for i in 0..n { wet.left[i] = 0.0; wet.right[i] = 0.0 }
+    for leg in mut legs {
+        copy_block(mut leg.dry, block, n)
+        for j in 0..leg.processors.len() {
+            let slot = leg.processors[j]
+            for mod in mut stages[slot].mods {
+                for i in 0..n {
+                    let sample = Pair { l: block.left[i], r: block.right[i] }
+                    let value = modulate(mut mod, behind(times[i].frame, offset), rate, sample)
+                    mod.values[i] = value
+                }
+            }
+            run_insert(mut stages, slot, p, clock, mut kernels, mut hosts, sources, mut leg.dry, times, rate, n, mut profiles, profile)?
+        }
+        let fixed = leg.mods.is_empty()
+        let base = db_gain(leg.levels[0].clamp(-160.0, 48.0))
+        for i in 0..n {
+            for mod in mut leg.mods {
+                let sample = Pair { l: block.left[i], r: block.right[i] }
+                leg.levels[mod.slot] = modulate(mut mod, behind(times[i].frame, offset), rate, sample).to_f64()
+            }
+            let gain = if fixed { base } else if leg.levels[2] >= 0.5 { 0.0f32 } else {
+                let g = db_gain(leg.levels[0].clamp(-160.0, 48.0))
+                if leg.levels[3] >= 0.5 { -g } else { g }
+            }
+            let pan = leg.levels[1].to_f32().clamp(-1.0, 1.0)
+            // Delay the branch after its mix controls. A mute must not also
+            // erase audio already in flight through the alignment delay.
+            let y = aligned(mut leg.delay, Pair { l: (leg.dry.left[i] * gain) * (1.0 - pan.max(0.0)),
+                                                  r: (leg.dry.right[i] * gain) * (1.0 + pan.min(0.0)) })
+            wet.left[i] += y.l
+            wet.right[i] += y.r
+        }
+    }
+}
+
+priv fn blend(mut proc: Processor, clock: conductor.Clock, mut block: Planes, times: [Time], rate: u64, n: u64, lead: u64) needs { dsp.Math } {
+    for i in 0..n {
+        let x = Pair { l: block.left[i], r: block.right[i] }
+        let y = aligned(mut proc.dry, x)
+        if i >= lead { automate(mut proc.params, clock_at(clock, times, i, proc.offset, rate)) }
+        for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
+        let mix = if proc.legs.is_empty() { 0.0f32 } else { proc.params.values[0].to_f32().clamp(0.0, 1.0) }
+        let gain = db_gain(proc.params.values[1])
+        block.left[i] = gain * (y.l + mix * (proc.wet.left[i] - y.l))
+        block.right[i] = gain * (y.r + mix * (proc.wet.right[i] - y.r))
+    }
+}
+
+priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conductor.Clock, mut kernels: Vec<patch.State>,
+                   mut hosts: Vec<Hosted>, sources: [Bus], mut block: Planes, times: [Time], rate: u64, n: u64, mut profiles: Vec<Profile>,
+                   profile: bool) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let before = if profile { std.perf.now_ns() } else { 0u64 }
+    // Each insert has its own arrival within the graph prime. Its pre-origin
+    // input has no scheduled controls and is a separate silence decision.
+    let lead = std.num.min(n, stages[slot].prime)
+    stages[slot].prime -= lead
+    if stages[slot].algorithm == .Rack {
+        let legs = std.mem.take(mut stages[slot].legs)
+        let wet = std.mem.replace(mut stages[slot].wet, Planes {})
+        let offset = stages[slot].offset
+        rack(mut legs, mut wet, mut stages, p, clock, mut kernels, mut hosts, sources, block, times, rate, offset, n, mut profiles, profile)?
+        stages[slot].wet = move wet
+        stages[slot].legs = move legs
+        blend(mut stages[slot], clock, mut block, times, rate, n, lead)
+    } else if stages[slot].algorithm == .Hosted {
+        let h = stages[slot].kernel
+        let index = stages[slot].device
+        plugin_insert(mut hosts[h], mut stages[slot], p.devices[index], clock, sources, mut block, times, rate, n, lead, mut profiles[index])?
+    } else {
+        if lead > 0 { process_span(mut stages[slot], p, clock, mut kernels, sources, mut block, times, rate, 0, lead, true) }
+        if lead < n { process_span(mut stages[slot], p, clock, mut kernels, sources, mut block, times, rate, lead, n, false) }
+    }
+    let index = stages[slot].device
+    if profile { profiles[index].ns += std.perf.now_ns() - before }
+    profiles[index].frames += n
+}
+
+priv fn quiescent(params: Bank, last: u64) -> bool {
+    for control in params.moves {
+        let c = control.path
+        if c.live || (c.next < c.points.len() && c.points[c.next].at <= last) { return false }
+        if c.next > 0 {
+            let p = c.points[c.next - 1]
+            if p.duration > 0 && c.frame < p.at + p.duration { return false }
+        }
+    }
+    true
+}
+
+priv fn process_span(mut proc: Processor, p: Plan, clock: conductor.Clock, mut kernels: Vec<patch.State>,
+                     sources: [Bus], mut block: Planes, times: [Time], rate: u64, first: u64, end: u64, priming: bool) needs { patch.Jit } {
+        if proc.algorithm == .Space && proc.key == std.u64.MAX && proc.mods.is_empty() &&
+                (priming || quiescent(proc.params, behind(times[end - 1].frame, proc.offset))) &&
+                fx.space_skip_silent(proc.space[0], block.left[first..end], block.right[first..end]) { return }
+        for i in first..end {
+            let t = clock_at(clock, times, i, proc.offset, rate)
+            let x = Pair { l: block.left[i], r: block.right[i] }
+            let frame = fx.Frame { left: x.l, right: x.r, at: t.frame, beats: t.beats, bpm: t.bpm }
+            if proc.key != std.u64.MAX {
+                let signal = sources[proc.key].output
+                let key = aligned(mut proc.key_delay, Pair { l: signal.left[i], r: signal.right[i] })
+                frame.keyed = true
+                frame.key_left = key.l * proc.key_gain
+                frame.key_right = key.r * proc.key_gain
+            }
+            if !priming { automate(mut proc.params, t) }
+            for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
+            let params = proc.params.values
+            if proc.sync != std.u64.MAX {
+                frame.synced = true
+                frame.interval = wire.interval(clock, t.tick, params[proc.sync])
+            }
+            let (l, r) = match proc.algorithm {
+                .Dynamics => fx.dynamics_tick(mut proc.dynamics[0], params, frame),
+                .TimeFx => fx.time_tick(mut proc.time_fx[0], params, frame),
+                .Space => fx.space_tick(mut proc.space[0], params, frame),
+                .Color => fx.color_tick(mut proc.color[0], params, frame),
+                .Patch => {
+                    let .Some(program) = p.devices[proc.device].program else { assert false; return }
+                    let input = patch.Input { left: x.l.to_f64(), right: x.r.to_f64(), beats: t.beats, seconds: t.seconds, bpm: t.bpm }
+                    let y = patch.process(program, mut kernels[proc.kernel], params, input)
+                    (y.left.to_f32(), y.right.to_f32())
+                }
+                .Rack | .Hosted => { assert false; return }
+            }
+            block.left[i] = l
+            block.right[i] = r
+        }
+}

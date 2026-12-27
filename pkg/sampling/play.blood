@@ -1,0 +1,339 @@
+namespace sampling
+
+@derive(Copy)
+priv struct SampleRamp { now: f64 = 0.0, target: f64 = 0.0, frames: u64 = 0 }
+
+priv fn set_sample_ramp(mut x: SampleRamp, to: f64, frames: u64) {
+    x.target = to
+    x.frames = frames
+    if frames == 0 { x.now = to }
+}
+
+priv fn advance_sample_ramp(mut x: SampleRamp, zone: bool = false) {
+    if x.frames == 0 { return }
+    if zone {
+        let current = x.now.to_f32()
+        let goal = x.target.to_f32()
+        x.now = if x.frames == 1 { goal.to_f64() } else { (current + (goal - current) / x.frames.to_f32()).to_f64() }
+    } else { x.now += (x.target - x.now) / x.frames.to_f64() }
+    x.frames -= 1
+}
+
+@derive(Copy)
+priv struct Lanes {
+    tuning: SampleRamp = SampleRamp {}
+    expression: SampleRamp = SampleRamp { now: 1.0 }
+    volume: SampleRamp = SampleRamp { now: 1.0 }
+    level: SampleRamp = SampleRamp { now: 1.0 }
+    pan: SampleRamp = SampleRamp {}
+    brightness: SampleRamp = SampleRamp { now: -1.0 }
+    pressure: SampleRamp = SampleRamp { now: -1.0 }
+}
+
+@derive(Copy)
+priv struct HeldSample {
+    active: bool = false
+    pedal: bool = false
+    tone: u64 = 0
+    slot: u64 = 0
+    key: u64 = 0
+    owner: u64 = 0
+    group: u64 = 0
+    pitch: f64 = 0.0
+    velocity: f64 = 0.0
+    frame: u64 = 0
+}
+
+@derive(Copy)
+priv struct SampleVoice {
+    active: bool = false
+    zone: u64 = 0
+    note: HeldSample = HeldSample {}
+    onset: u64 = 0
+    age: u64 = 0
+    delay: u64 = 0
+    released: bool = false
+    release_env: bool = false
+    choked: bool = false
+    joining: bool = false
+    wrapped: bool = false
+    pos: f64 = 0.0
+    pitch: SampleRamp = SampleRamp {}
+    pitch_random: f64 = 0.0
+    cached_pitch: f64 = std.f64.MAX
+    step: f64 = 0.0
+    gain: f64 = 1.0
+    fade: f64 = 1.0
+    fade_step: f64 = 0.0
+    level: f32 = 0.0
+    tracking: f32 = -1.0
+    velocity_gain: f32 = 1.0
+    lanes: Lanes = Lanes {}
+    modulation: Mod = Mod {}
+    studio: StudioSample = StudioSample {}
+}
+
+@derive(Copy)
+priv struct Sequence { event: u64 = 0, count: u64 = 0 }
+
+/// An independent, clonable playback checkpoint. Even the delayed, pedal-held
+/// and release-triggered notes and per-region modulators live here, not in Bank.
+pub struct Player {
+    rate: f64 = 0.0
+    frame: u64 = 0
+    event: u64 = 0
+    pad: bool = false
+    poly_legato: bool = false
+    priv mono: bool = false
+    priv voices: Vec<SampleVoice> = []
+    priv active: Vec<u64> = []
+    priv count: u64 = 0
+    priv dirty: bool = false
+    priv held: Vec<HeldSample> = []
+    cc: Vec<f64> = []
+    down: [u64; 128] = [0; 128]
+    musical: u64 = 0
+    previous: i32 = -1
+    musical_previous: i32 = -1
+    switch: i32 = -1
+    priv sequences: Vec<Sequence> = []
+    priv next: u64 = 0
+    priv bend: SampleRamp = SampleRamp {}
+    unanswered: u64 = 0
+}
+
+pub fn start(bank: Bank, rate: u64) -> Player {
+    let n = bank.program.max_voices
+    Player { rate: rate.to_f64(), voices: Vec.filled<SampleVoice>(n, SampleVoice {}),
+        active: Vec.filled<u64>(n, 0), held: Vec.filled<HeldSample>(std.num.max(if bank.zones { 128u64 } else { 1024u64 }, n), HeldSample {}),
+        cc: bank.program.cc.clone(), switch: bank.program.default_switch,
+        sequences: Vec.filled<Sequence>(bank.program.scopes, Sequence {}) }
+}
+
+pub fn silence(mut state: Player) {
+    for v in mut state.voices { v.active = false }
+    for h in mut state.held { h.active = false }
+    state.count = 0
+    state.down = [0; 128]
+    state.musical = 0
+    state.dirty = false
+}
+
+@overflow(wrap)
+priv fn sample_mix(n: u64) -> u64 {
+    let z = n + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn sample_gates(gates: [CcGate], cc: [f64]) -> bool {
+    for g in gates { if cc[g.cc] < g.lo || cc[g.cc] > g.hi { return false } }
+    true
+}
+
+priv fn sample_trigger(r: Region, p: Player, kind: Trigger, legato: bool, velocity: u64, random: f64) -> bool {
+    let matches = match kind {
+        .Attack => r.trigger is .Attack || (r.trigger is .First && !legato) || (r.trigger is .Legato && legato),
+        .Release => r.trigger is .Release,
+        .ReleaseKey => r.trigger is .ReleaseKey,
+        _ => false,
+    }
+    matches && velocity_match(r, velocity) && random >= r.lorand && (random < r.hirand || r.hirand == 1.0) &&
+        (r.switch < 0 || p.switch == r.switch) && (r.previous < 0 || p.previous == r.previous) &&
+        (r.down < 0 || p.down[r.down.to_u64()] != 0) && (r.up < 0 || p.down[r.up.to_u64()] == 0) && sample_gates(r.gates, p.cc)
+}
+
+priv fn sample_slot(p: Player) -> u64 {
+    let oldest = 0u64
+    for i in 0..p.voices.len() {
+        if !p.voices[i].active { return i }
+        if p.voices[i].onset < p.voices[oldest].onset { oldest = i }
+    }
+    oldest
+}
+
+priv fn sample_fade(mut v: SampleVoice, seconds: f64, rate: f64) {
+    v.released = true
+    if v.delay != 0 { v.active = false; return }
+    v.fade_step = 1.0 / (seconds * rate).max(1.0)
+}
+
+priv fn pad_choke(mut v: SampleVoice, rate: f64) {
+    v.released = true
+    v.fade_step = 1.0 / (rate / 125.0).floor().max(1.0)
+}
+
+/// A kit pad is a patch voice: choke its existing hits over eight milliseconds.
+pub fn choke(mut state: Player) {
+    for v in mut state.voices {
+        if v.active { pad_choke(mut v, state.rate) }
+    }
+}
+
+priv fn zone_choke(mut v: SampleVoice) {
+    v.choked = true
+    v.released = true
+}
+
+priv fn sample_choke(mut p: Player, b: Bank, r: Region) {
+    if r.group == 0 { return }
+    for v in mut p.voices {
+        if !v.active || v.onset == p.event { continue }
+        let old: view Region = b.program.regions[v.zone]
+        if old.off_by != r.group { continue }
+        if b.kit { pad_choke(mut v, p.rate); continue }
+        if b.zones { zone_choke(mut v); continue }
+        v.released = true
+        if v.delay > 0 || old.off is .Immediate { v.active = false }
+        else if old.off is .Normal { v.release_env = true }
+        else if old.off is .Fast { sample_fade(mut v, old.off_time, p.rate) }
+        else if v.modulation.timed < 0.0 {
+            v.release_env = true
+            v.modulation.timed = if old.off_time == 0.0 { 0.0 } else { (-9.0 / (old.off_time.max(0.006) * p.rate)).exp() }
+        }
+    }
+}
+
+priv fn sample_victim(p: Player, b: Bank, r: Region, h: HeldSample) -> u64 {
+    let group = 0u64
+    let same = 0u64
+    let oldest = p.voices.len()
+    let quietest = p.voices.len()
+    for i in 0..p.voices.len() {
+        let v: view SampleVoice = p.voices[i]
+        if !v.active || v.fade_step != 0.0 || b.program.regions[v.zone].group != r.group { continue }
+        group += 1
+        if oldest == p.voices.len() || v.onset < p.voices[oldest].onset { oldest = i }
+        if v.note.key != h.key { continue }
+        same += 1
+        let velocity = sample_midi(v.note.velocity * 127.0)
+        if velocity > sample_midi(h.velocity * 127.0) { continue }
+        if quietest == p.voices.len() { quietest = i; continue }
+        let other = sample_midi(p.voices[quietest].note.velocity * 127.0)
+        if velocity < other || (velocity == other && v.onset < p.voices[quietest].onset) { quietest = i }
+    }
+    if group >= r.polyphony { oldest } else if same >= r.note_polyphony { quietest } else { p.voices.len() }
+}
+
+// Group and key limits retire whole notes, not individual microphone layers.
+// A region can impose a lower cap than the one that started the old voices.
+priv fn sample_limit(mut p: Player, b: Bank, r: Region, h: HeldSample) {
+    if r.polyphony >= p.voices.len() && r.note_polyphony >= p.voices.len() { return }
+    while true {
+        let victim = sample_victim(p, b, r, h)
+        if victim == p.voices.len() { return }
+        let owner = p.voices[victim].note
+        for v in mut p.voices {
+            if v.active && v.note.tone == owner.tone && v.note.slot == owner.slot { sample_fade(mut v, 0.006, p.rate) }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum SampleJoin { Fresh, Preserve, Cross(f64), Retrigger(SampleRamp) }
+
+priv fn launch_sample(mut p: Player, b: Bank, index: u64, h: HeldSample, random: f64, controller: bool, join: SampleJoin) {
+    let r: view Region = b.program.regions[index]
+    let s = b.spans[index]
+    if !p.pad && !(b.zones && join is .Cross(_)) { sample_choke(mut p, b, r) }
+    p.dirty = true
+    if s.end == 0.0 { return }
+    if !b.zones { sample_limit(mut p, b, r, h) }
+    let i = if p.mono && b.zones { 0u64 } else { sample_slot(p) }
+    let pitch = if controller || s.unpitched || p.pad { r.root } else { h.pitch }
+    let v = SampleVoice { active: true, note: h, zone: index, onset: p.event, pos: initial_frame(s),
+        pitch: SampleRamp { now: pitch, target: pitch }, gain: s.gain }
+    if join is .Retrigger(ramp) { v.pitch = ramp }
+    if !b.zones {
+        if r.trigger is .Release | .ReleaseKey { v.note.active = false }
+        v.modulation.random = random
+        v.modulation.previous = p.musical_previous
+        sfz_latch(mut v.modulation, r, p.cc, pitch, h.velocity)
+        let (offset, delay) = sfz_note(r, v.modulation, p.cc, pitch, h.velocity)
+        v.delay = ((delay + random * r.delay_random).max(0.0) * p.rate).round().to_u64()
+        v.pos = (offset + random * r.offset_random).max(0.0)
+        v.pitch_random = random * r.pitch_random * 0.01
+        let elapsed = (p.frame - h.frame).to_f64() / p.rate
+        let loss = if r.trigger is .Release | .ReleaseKey { r.rt_decay * elapsed } else { 0.0 }
+        v.gain = sample_db(random * r.amp_random - loss)
+    }
+    if !(r.trigger is .Legato) && join is .Cross(seconds) {
+        if !b.zones { sfz_skip_attack(mut v.modulation) }
+        let skip = seconds * s.rate
+        let cursor = (s.start + skip).max(v.pos)
+        if !s.reverse && s.hi > s.lo && cursor >= s.hi && (b.zones || r.mode is .Continuous | .Sustain) {
+            v.pos = cursor
+            v.wrapped = wrap_frame(s, mut v.pos, true)
+        } else {
+            let room = (s.end - s.start - 0.05 * s.rate).max(0.0)
+            v.pos = if s.reverse { (initial_frame(s) - skip.min(room)).max(s.start) } else { cursor.min((s.start + room).max(v.pos)) }
+        }
+        v.delay = 0
+        if b.zones { v.joining = true }
+        else {
+            v.fade = 0.0
+            v.fade_step = -1.0 / (0.006 * p.rate).max(1.0)
+        }
+    }
+    p.voices[i] = v
+}
+
+priv fn dispatch_sample(mut p: Player, b: Bank, h: HeldSample, kind: Trigger, legato: bool, cc: i32, changed: bool, join: SampleJoin) {
+    let velocity = sample_midi(h.velocity * 127.0)
+    if b.zones {
+        if !(kind is .Attack) || cc >= 0 { return }
+        if p.pad {
+            if velocity_match(b.program.regions[0], velocity) {
+                p.event += 1
+                launch_sample(mut p, b, 0, h, 0.0, false, .Fresh)
+            }
+            return
+        }
+        if b.kit {
+            // Multiple pads can map to the same key. They are layers, not
+            // round-robin alternatives like overlapping sampler.zones.
+            if b.keys[h.key].is_empty() { p.unanswered += 1; return }
+            p.event += 1
+            for index in b.keys[h.key] {
+                if velocity_match(b.program.regions[index], velocity) {
+                    launch_sample(mut p, b, index, h, 0.0, false, .Fresh)
+                }
+            }
+            return
+        }
+        let count = 0u64
+        for index in b.keys[h.key] { if velocity_match(b.program.regions[index], velocity) { count += 1 } }
+        if count == 0 { p.unanswered += 1; return }
+        let pick = p.next % count
+        p.next += 1
+        p.event += 1
+        for index in b.keys[h.key] {
+            if !velocity_match(b.program.regions[index], velocity) { continue }
+            if pick == 0 { launch_sample(mut p, b, index, h, 0.0, false, join); return }
+            pick -= 1
+        }
+        return
+    }
+    p.event += 1
+    let identity = if cc >= 0 { sample_mix(p.frame) ^ cc.to_u64() } else { h.tone }
+    let salt = if kind is .Attack { 1u64 } else { 2u64 }
+    let random = (sample_mix(sample_mix(sample_mix(0) ^ identity) ^ salt) >> 11).to_f64() / 9007199254740992.0
+    let candidates: [u64] = if cc < 0 { b.keys[h.key][..] } else { b.controllers[cc.to_u64()][..] }
+    let answered = cc >= 0 || !(kind is .Attack) || b.program.switch_keys[h.key]
+    for index in candidates {
+        let r: view Region = b.program.regions[index]
+        if r.trigger is .Release | .ReleaseKey { answered = true }
+        if cc < 0 && !sample_trigger(r, p, kind, legato, velocity, random) { continue }
+        if !sample_gates(r.on, p.cc) { continue }
+        if p.sequences[r.scope].event != p.event {
+            p.sequences[r.scope].event = p.event
+            p.sequences[r.scope].count += 1
+        }
+        // Repeated controller receipts advance their scope without retriggering.
+        if !changed || (p.sequences[r.scope].count - 1) % r.seq_length + 1 != r.seq_position { continue }
+        launch_sample(mut p, b, index, h, random, cc >= 0, join)
+        if r.end != 0 { answered = true }
+    }
+    if !answered { p.unanswered += 1 }
+}

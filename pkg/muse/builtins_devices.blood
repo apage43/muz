@@ -1,0 +1,264 @@
+namespace muse
+
+// Patch instance names use a key that cannot be a declared control.
+pub const PATCH_INSTANCE_ID_KEY: str = ".id"
+
+priv fn instance_id_key(d: Value) -> str { if d.id > 0 { PATCH_INSTANCE_ID_KEY } else { "id" } }
+
+pub fn device_instance_name(d: Value) -> str {
+    let i = field_slot(d, instance_id_key(d))
+    if i < d.items.len() && d.items[i].kind == "str" { return d.items[i].text.clone() }
+    ""
+}
+
+priv fn external_device(name: str) -> bool { name is "plugin" | "clap" | "vst3" }
+
+priv fn constructor_known(name: str) -> bool {
+    name == "fx" || external_device(name) || device.known(name)
+}
+
+priv fn require_keys(value: Value, allowed: [str], label: str, site: roll.Site) fails {roll.Error} {
+    if value.kind != "record" { fail problem(site, "E0327", "`$label` requires a record") }
+    for key in value.keys {
+        let ok = false
+        for k in allowed { if key == k { ok = true; break } }
+        if !ok { fail problem(site, "E0323", "Unknown `$label` field `$key`") }
+    }
+}
+
+priv fn device_key(id: str, key: str) -> str {
+    match key {
+        "voices" if id == "synth.kit" => "pads",
+        "branches" if id == "fx.rack" => "chains",
+        "modulations" if id == "fx.rack" => "mods",
+        "overlays" if id == "sampler.sfz" => "source_overlays",
+        "asset" | "sfz" if id.starts_with("sampler.") => "path",
+        _ => key.clone(),
+    }
+}
+
+priv fn add_option(mut dev: Value, key: str, val: Value, site: roll.Site) fails {roll.Error} {
+    if dev.text == "vocal.synth" && (key is "opts" | "synth_opts") && val.kind == "record" {
+        for i in 0..val.keys.len() { add_option(mut dev, val.keys[i], val.items[i], site)? }
+        return
+    }
+    let k = device_key(dev.text, key)
+    if has_field(dev, k) { fail problem(site, "E0324", "`${dev.text}` received `$k` twice") }
+    if k == "chains" && dev.text == "fx.rack" { put(mut dev, k, rack_chains(val, site)?) }
+    else if k == "pads" && dev.text == "synth.kit" { put(mut dev, k, kit_pads(val, site)?) }
+    else { put(mut dev, k, val.clone()) }
+}
+
+priv fn positional_options(mut dev: Value, options: Value, site: roll.Site) fails {roll.Error} {
+    if options.kind != "record" { fail problem(site, "E0327", "`${dev.text}` requires an options record") }
+    for i in 0..options.keys.len() { add_option(mut dev, options.keys[i], options.items[i], site)? }
+}
+
+priv fn device_arg(key: str, v: Value) -> roll.Arg {
+    roll.Arg { name: key.clone(), unit: if v.kind == "num" { v.dim.clone() } else { v.kind.clone() }, value: v.n, text: v.text.clone() }
+}
+
+pub fn device_args(dev: Value) -> Vec<roll.Arg> {
+    let args = Vec.with_capacity<roll.Arg>(dev.keys.len())
+    for i in 0..dev.keys.len() { args.push(device_arg(dev.keys[i], dev.items[i])) }
+    args
+}
+
+priv fn check_device(dev: Value, bpm: f64, site: roll.Site) fails {roll.Error} {
+    if external_device(dev.text) { check_plugin(dev, site)?; return }
+    device.validate_at(dev.text, device_args(dev), bpm, site)?
+    if dev.text == "fx.rack" { check_modulations(dev, site)? }
+    if dev.text == "sampler.zones" {
+        let i = field_slot(dev, "zones")
+        if i < dev.keys.len() {
+            for zone in dev.items[i].items { check_zone(zone, site)? }
+        }
+    }
+    if dev.text == "sampler.sfz" { check_sfz(dev, site)? }
+    if dev.text == "vocal.synth" {
+        let index = field_slot(dev, "depends")
+        if index < dev.keys.len() {
+            for path in dev.items[index].items {
+                if path.kind != "str" { fail problem(site, "E0327", "Vocal dependencies must be paths") }
+            }
+        }
+    }
+}
+
+priv fn construct_device(name: str, args: [Arg], bpm: f64, site: roll.Site) -> Value fails {roll.Error} {
+    let generic = name == "fx"
+    let id = device.canonical(name)
+    let start = 0u64
+    if generic {
+        if args.is_empty() || !args[0].name.is_empty() { fail problem(site, "E0326", "`fx` requires a device ID") }
+        if args[0].value.kind != "str" { fail problem(site, "E0327", "`fx` requires a device ID string") }
+        id = device.canonical(args[0].value.text)
+        if !device.known(id) { fail problem(site, "E0340", "Unknown device `$id`") }
+        start = 1
+    }
+    let plugin = external_device(id)
+    let role = if plugin { "Device" } else if device.instrument(id) { "Instrument" } else { "Fx" }
+    let dev = Value { kind: "device", text: id.clone(), dim: move role, site }
+    let pos = 0u64
+    let slot = 0u64
+    for i in start..args.len() {
+        let a: view Arg = args[i]
+        let loc = if a.site.end > a.site.start { a.site } else { site }
+        if !a.name.is_empty() {
+            if plugin && a.name == "bundle" { fail problem(loc, "E0323", "Supply the bundle as a positional string or `id`") }
+            add_option(mut dev, a.name, a.value, loc)?
+            continue
+        }
+        let v: view Value = a.value
+        if generic {
+            if pos != 0 { fail problem(loc, "E0325", "`fx` takes a type ID and a single options record") }
+            if v.kind != "null" { positional_options(mut dev, v, loc)? }
+        } else if id == "fx.rack" {
+            if pos > 1 { fail problem(loc, "E0325", "`rack` takes branches and optional modulations") }
+            add_option(mut dev, if pos == 0 { "chains" } else { "mods" }, v, loc)?
+        } else if id == "synth.kit" {
+            if pos > 0 { fail problem(loc, "E0325", "`kit` takes one pad record or list") }
+            add_option(mut dev, "pads", v, loc)?
+        } else if id == "sampler.zones" && pos == 0 {
+            add_option(mut dev, "zones", v, loc)?
+        } else if v.kind == "record" {
+            positional_options(mut dev, v, loc)?
+        } else if plugin {
+            if pos != 0 || v.kind != "str" { fail problem(loc, "E0327", "`$name` expects a bundle ID followed by option records") }
+            add_option(mut dev, "bundle", v, loc)?
+        } else if id == "sampler.sfz" {
+            if v.kind != "str" || has_field(dev, "path") { fail problem(loc, "E0327", "Use one SFZ path and options records") }
+            add_option(mut dev, "path", v, loc)?
+        } else if id == "sampler.zones" {
+            fail problem(loc, "E0327", "Expected an options record after the zone list")
+        } else if id == "vocal.synth" && v.kind == "str" {
+            let path = v.text.ends_with(".wav") || v.text.ends_with(".flac") || v.text.contains("/")
+            add_option(mut dev, if path { "prompt_wav" } else { "voice" }, v, loc)?
+        } else if v.kind == "str" && (id.starts_with("sampler.") || id == "fx.convolution") {
+            add_option(mut dev, "path", v, loc)?
+        } else if v.kind == "ir" {
+            add_option(mut dev, "ir", v, loc)?
+        } else {
+            let .Some(p) = device.positional(id, slot, v.dim) else { fail problem(loc, "E0325", "Too many arguments for `$id`") }
+            slot += 1
+            if v.kind != "null" { add_option(mut dev, p.id, v, loc)? }
+        }
+        pos += 1
+    }
+    // Without a positional bundle, `id` identifies the plugin itself, not
+    // the instance. Keep that bundle stable across subsequent `.id()` calls.
+    let positional_bundle = plugin && has_field(dev, "bundle")
+    if plugin && !positional_bundle {
+        let supplied = field(dev, "id")
+        if supplied.kind != "str" { fail problem(site, "E0326", "`$name` requires a bundle ID") }
+        put(mut dev, "bundle", move supplied)
+    }
+    check_device(dev, bpm, site)?
+    if plugin {
+        let instance = field_slot(dev, "id")
+        if !positional_bundle || instance == dev.keys.len() || dev.items[instance].text.is_empty() {
+            let alias = field(dev, "alias")
+            if !alias.text.is_empty() { put(mut dev, "id", move alias) }
+            else if positional_bundle {
+                let bundle = field(dev, "bundle")
+                put(mut dev, "id", move bundle)
+            }
+        }
+    }
+    dev
+}
+
+priv fn device_method(env: Env, receiver: Value, name: str, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let dev = receiver.clone()
+    if name == "id" {
+        if !args[0].value.text.is_empty() { put(mut dev, instance_id_key(receiver), args[0].value.clone()) }
+        return dev
+    }
+    let patch = dev.id > 0
+    let builtin = !patch && device.known(dev.text)
+    let updates = Value { kind: "device", text: dev.text.clone() }
+    for a in args {
+        if a.value.kind == "null" && a.name != "voice_mode" { continue }
+        if external_device(dev.text) && a.name == "bundle" { fail problem(site, "E0323", "A plugin bundle cannot be changed with `.with`") }
+        add_option(mut updates, a.name, a.value, site)?
+    }
+    let supplied = Set.new<str>()
+    for i in 0..updates.keys.len() {
+        let key = updates.keys[i].clone()
+        let canonical = key.clone()
+        let v = std.mem.replace(mut updates.items[i], Value {})
+        if key == "id" && (!patch || v.kind == "str" || !has_field(dev, key)) {
+            if v.kind != "str" { fail problem(site, "E0327", "Device ID must be a string") }
+            if !v.text.is_empty() { put(mut dev, instance_id_key(receiver), move v) }
+            continue
+        }
+        if builtin {
+            if device.param(dev.text, key) is .Some(p) {
+                canonical = p.id.clone()
+                for j in 0..dev.keys.len() {
+                    if device.param(dev.text, dev.keys[j]) is .Some(previous) {
+                        if previous.index == p.index { dev.keys[j] = key.clone(); break }
+                    }
+                }
+            }
+        } else if patch {
+            if key == "voice_mode" {
+                if v.kind != "null" && (v.kind != "str" || !(v.text is "Mono" | "MonoLegato" | "Poly" | "PolyLegato")) {
+                    fail problem(site, "E0327", "Invalid patch voice mode")
+                }
+            } else {
+                let node: view Expr = env.nodes[dev.id - 1]
+                let slot = node.labels.index_of(key) ?? node.labels.len()
+                if slot == node.labels.len() { fail problem(site, "E0341", "Patch `${dev.text}` has no parameter `$key`") }
+                patch_argument(env.nodes[node.children[slot]], mut v, site)?
+            }
+        }
+        if !supplied.insert(move canonical) { fail problem(site, "E0324", "`$key` was supplied twice") }
+        put(mut dev, key, move v)
+    }
+    if !patch && (builtin || external_device(dev.text)) { check_device(dev, conductor.bpm(env.clock, env.start), site)? }
+    dev
+}
+
+priv fn plugin_param(key: str) -> bool {
+    if !key.starts_with("p") || key.len() < 2 { return false }
+    let n = 0u64
+    for i in 1..key.len() {
+        let c = key.byte(i)
+        if c < 48 || c > 57 { return false }
+        n = n * 10 + (c - 48).to_u64()
+        if n > 4294967295 { return false }
+    }
+    true
+}
+
+priv fn check_plugin(dev: Value, site: roll.Site) fails {roll.Error} {
+    for i in 0..dev.keys.len() {
+        let k: view str = dev.keys[i]
+        let v: view Value = dev.items[i]
+        let expected = match k {
+            "bundle" | "id" | "alias" | "state" | "state_nih_json" | "glide_mode" | "keyswitch_mode" => "str",
+            "offline" | "legato_notes" => "bool",
+            "params" => "record",
+            "voice_mode" | "sidechain" | "bend_range" => "any",
+            _ if plugin_param(k) => "num",
+            _ => fail problem(site, "E0323", "Unknown plugin option `$k`"),
+        }
+        if v.kind == "null" && k != "bundle" { continue }
+        if !arg_accepts(expected, v) { fail problem(site, "E0327", "Plugin `$k` expects $expected") }
+        if k == "bundle" && v.text.trim().is_empty() { fail problem(site, "E0326", "Missing plugin bundle ID") }
+        if k == "params" {
+            for val in v.items {
+                if !arg_accepts("num", val) || !val.n.is_finite() { fail problem(site, "E0327", "Plugin parameters must be numbers or booleans") }
+            }
+        }
+        if k == "voice_mode" && !(v.text is "Poly" | "PolyLegato" | "Mono" | "MonoLegato") { fail problem(site, "E0327", "Invalid plugin voice mode") }
+        if k == "sidechain" && (!(v.kind is "send" | "pattern" | "str") || v.text.is_empty()) { fail problem(site, "E0327", "Expected a sidechain source") }
+        if k == "bend_range" {
+            if v.kind == "record" {
+                require_keys(v, ["up", "down"], k, site)?
+                for amount in v.items { require_unit(k, amount, "st", site)? }
+            } else { require_unit(k, v, "st", site)? }
+        }
+    }
+}

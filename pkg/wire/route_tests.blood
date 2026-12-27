@@ -1,0 +1,278 @@
+namespace wire
+
+priv fn fixture(text: str) -> muse.Env needs { dsp.Math } fails { roll.Error } {
+    let files: Vec<roll.Source> = [roll.Source { path: "piece.mz", text: text.clone(), decls: syntax.declarations(text, 0)? }]
+    let clock = conductor.build(files, [], 0)?
+    muse.initialize(move files, move clock)?
+}
+
+priv fn compiled(text: str) -> Routing needs { dsp.Math } fails { roll.Error } {
+    let env = fixture(text)?
+    build(mut env)?
+}
+
+priv fn failure(text: str) -> str needs { dsp.Math } {
+    try { compiled(text)?; "" } catch { roll.Error { code, .. } => code }
+}
+
+test "forward bus references, nested inserts, sidechain taps and editable levels" {
+    provide { dsp.Math } {
+        let env = fixture(r#"let shared = -8dB
+let chain = [[fx.gain(-1dB).id("trim")], fx.pitch_shift(cents = 20c)]
+track key = note(C4) -> synth.studio() -> group @ shared, pan = -25%, sends = {air: {gain: -12dB, pre: true}}
+bus group = chain -> master @ shared
+bus air = [comp(sidechain = key @ -6dB)] -> master
+bus master = [fx.gain(-1dB)]
+automate key.send.air: -12dB -> -9dB
+automate group.pitch_shift.cents: 20c -> 0.4st
+"#)?
+        let r = build(mut env)?
+        let t = r.tracks[0]
+        assert t.part == "key.part" && env.parts.contains(t.part)
+        assert t.pan == -0.25 && t.db == -8.0 && t.sends[0].pre
+        assert t.binding == "shared" && text_at(env, t.level) == "shared" && text_at(env, t.definition) == "-8dB"
+        assert r.buses[0].definition == t.definition && r.buses[0].effects[0].path == "group.trim"
+        assert r.order[0] == "key" && r.order[r.order.len() - 1] == "master"
+        let tapped = false
+        for e in r.edges { if e.kind == "sidechain" { tapped = e.stage == "air.comp" && e.from == "key" && e.db == -6.0 } }
+        assert tapped
+        assert lookup(r, "key.send.air.gain_db", 0) == .Some(-12.0)
+        assert lookup(r, "group.pitch_shift.cents", env.clock.end) == .Some(40.0)
+    }
+}
+
+test "send linear gain accepts ratios without changing dB aliases or insert slots" {
+    provide { dsp.Math } {
+        let text = "track t = synth.studio() -> fx.gain() -> master, sends = {room: -6dB}\nbus room = -> master\n"
+        let r = compiled("${text}automate t.send.room.gain_linear = curve([[0, 0%], [2beats, 50%]])\nautomate t.send.room.gain: -12dB -> 0dB\nautomate t.gain.gain_linear: 1 -> 0")?
+        assert lookup(r, "t.send.room.gain_linear", roll.PPQ) == .Some(0.25)
+        assert lookup(r, "t.send.room.gain_db", 0) == .Some(-12.0)
+        assert lookup(r, "t.gain.gain_linear", 0) == .Some(1.0)
+        assert failure("${text}automate t.send.room.gain_linear: 0dB -> 0.5") == "E0346"
+        assert failure("${text}automate t.send.room.gain_linear: 0 -> 125%") == "E0347"
+        let inverted = compiled("${text}automate t.send.room.invert: false -> true step")?
+        assert lookup(inverted, "t.send.room.invert", 0) == .Some(0.0)
+        assert lookup(inverted, "t.send.room.invert", 100 * roll.PPQ) == .Some(1.0)
+    }
+}
+
+test "aliased patch origin, argument and binding sites survive imported device construction" {
+    provide { dsp.Math } {
+        let text = "use \"./tone.mz\" as lib\ntrack singer = lib.voice() -> main @ lib.level\nbus main = [lib.air(tone = 8kHz)] -> master\nautomate main.air.tone: 2kHz -> 3kHz\n"
+        let mod_text = "let level = -7dB\npatch voice() : Instrument { out stereo(osc.sine(note.freq)) }\npatch air(tone: Freq = 11.5kHz) : Fx { out stereo(filter.one_pole_lp(audio.in_l, tone), filter.one_pole_lp(audio.in_r, tone)) }\n"
+        let files: Vec<roll.Source> = [
+            roll.Source { path: "song.mz", text: text.clone(), decls: syntax.declarations(text, 0)?, imports: [roll.Import { alias: "lib", file: 1, site: roll.Site {} }] },
+            roll.Source { path: "tone.mz", text: mod_text.clone(), active: false, decls: syntax.declarations(mod_text, 1)? },
+        ]
+        let clock = conductor.build(files, [], 0)?
+        let env = muse.initialize(move files, move clock)?
+        let r = build(mut env)?
+        let air = r.buses[0].effects[0]
+        assert air.origin.file == 1 && text_at(env, air.site) == "lib.air(tone = 8kHz)"
+        assert air.args[0].name == "tone" && text_at(env, air.args[0].site) == "8kHz"
+        assert r.tracks[0].definition.file == 1 && text_at(env, r.tracks[0].definition) == "-7dB"
+        assert lookup(r, "main.air.tone", 0) == .Some(2000.0)
+    }
+}
+
+test "plugin bundle and instance names resolve external controls without a host" {
+    provide { dsp.Math } {
+        let src = r#"fn bell() = plugin("org.example.bell", {alias: "chime", id: ""})
+let sound = bell()
+track t = note(C4) -> sound -> clap(id = "org.example.space", alias = "room") -> master
+track u = vst3("reed") -> master
+automate t.chime.Brightness = curve([[0, 0.25], [2beats, 0.75]], "linear")
+automate t.chime.p17: 0 -> 1
+automate t.room.Depth: 0.5 -> 0
+automate u.reed.Air: 1 -> 0
+"#
+        let r = compiled(src)?
+        assert lookup(r, "t.instrument.Brightness", roll.PPQ) == .Some(0.5)
+        assert lookup(r, "t.instrument.p17", 0) == .Some(0.0)
+        assert lookup(r, "t.room.Depth", 0) == .Some(0.5)
+        assert lookup(r, "u.instrument.Air", 0) == .Some(1.0)
+        assert muse.field(r.tracks[0].effects[0].device, "bundle").text == "org.example.space"
+        let layered = compiled("${src}automate t.instrument.Brightness: 0 -> 1")?
+        assert lookup(layered, "t.instrument.Brightness", 0) == .Some(0.0)
+        assert lookup(layered, "t.instrument.Brightness", 2 * roll.PPQ) == .Some(0.75)
+        assert failure("${src}automate t.plugin.Depth: 0 -> 1") == "E0305"
+    }
+}
+
+test "explicit plugin instance names win over aliases and collide with matching inserts" {
+    provide { dsp.Math } {
+        let src = "track t = plugin(\"engine\", alias = \"alt\", id = \"solo\") -> master\n"
+        let r = compiled("${src}automate t.solo.Tilt: 0.25 -> 1")?
+        assert lookup(r, "t.instrument.Tilt", 0) == .Some(0.25)
+        assert failure("${src}automate t.alt.Tilt: 0 -> 1") == "E0305"
+        assert failure("track t = plugin(\"engine\", alias = \"trim\") -> gain().id(\"trim\") -> master\nautomate t.trim.gain_db: 0 -> 1") == "E0305"
+    }
+}
+
+test "section ramps resolve by start not declaration order and curves advance through the tail" {
+    provide { dsp.Math } {
+        let r = compiled(r#"form a:1 a:1
+track t = synth.studio() -> master
+automate t.pan in a#2 [bars 1..2]: 0.5 -> 1 smooth
+automate t.pan in a#1: -1 -> 0 step
+automate master.gain_db = curve([[0beats, 0dB], [9beats, -18dB]], "linear")
+"#)?
+        assert lookup(r, "t.pan", 4 * roll.PPQ - 1) == .Some(-1.0)
+        assert lookup(r, "t.pan", 4 * roll.PPQ) == .Some(0.5)
+        assert lookup(r, "t.pan", 6 * roll.PPQ) == .Some(0.75)
+        assert lookup(r, "master.gain_db", 9 * roll.PPQ) == .Some(-18.0)
+    }
+}
+
+test "touching windows merge, switch to exact silence and leave the fader intact" {
+    provide { dsp.Math } {
+        let r = compiled(r#"track t = synth.studio() -> master
+automate t.gain_db: -12dB -> -4dB
+mute [t, master] during window(2beats, 3beats, ramp = 0.1beats, floor_db = -80dB)
+mute t during window(3beats, 5beats, ramp = 0beats, silent = true)
+"#)?
+        assert r.mutes.len() == 2
+        assert mute_gain(r, "t", 2 * roll.PPQ - 1) == 1.0
+        assert mute_gain(r, "t", 2 * roll.PPQ) == 0.0 && mute_gain(r, "t", 5 * roll.PPQ) == 1.0
+        assert (mute_gain(r, "master", 2 * roll.PPQ + 96000) - 0.0001).abs() < 1.0e-12
+        assert lookup(r, "t.gain_db", 4 * roll.PPQ) == .Some(-10.0)
+    }
+}
+
+test "a placed lane drives each exact slot only on tracks that play that part" {
+    provide { dsp.Math } {
+        let env = fixture("track a = line -> synth.studio() -> fx.gain() -> master\ntrack b = line -> synth.studio() -> master\ntrack other = synth.studio() -> master\ntrack layer = stack([line]) -> synth.studio() -> master\n")?
+        let v = muse.pattern(mut env, roll.Pattern { span: 4 * roll.PPQ, lanes: [roll.Lane { name: "gain_db", unit: "dB", points: [roll.Point { at: 0, value: -30.0 }, roll.Point { at: 2 * roll.PPQ, value: -10.0 }] }] })
+        v.dim = "Mono"
+        muse.bind(mut env, 0, "line", move v)
+        let r = build(mut env)?
+        assert r.tracks[3].role == "Mono" && r.tracks[3].part == "layer.part"
+        assert lookup(r, "a.instrument.gain_db", roll.PPQ) == .Some(-20.0)
+        assert lookup(r, "a.gain.gain_db", roll.PPQ) == .Some(-20.0)
+        assert lookup(r, "b.instrument.gain_db", roll.PPQ) == .Some(-20.0)
+        assert lookup(r, "other.instrument.gain_db", roll.PPQ).is_none()
+    }
+}
+
+test "isolated output is a disclosed dry bus; unrelated unknown targets still fail" {
+    provide { dsp.Math } {
+        let env = fixture("track t = synth.studio() -> sibling\n")?
+        env.sources[0].assumed_buses.push("sibling")
+        let r = build(mut env)?
+        assert r.buses[1].assumed && r.buses[1].id == "sibling" && r.buses[1].output == "master"
+        assert failure("track t = synth.studio() -> nowhere") == "E0320"
+        assert failure("track t = synth.studio() -> master, sends = {missing: -6dB}") == "E0320"
+        assert failure("bus a = -> b\nbus b = -> a") == "E0372"
+    }
+}
+
+test "role errors, target ambiguity, invalid clocks, scopes, units and conflicts are not dropped" {
+    provide { dsp.Math } {
+        assert failure("track a = fx.gain() -> master") == "E0351"
+        assert failure("let phrase_a = note(C4)\ntrack a = phrase_a -> synth.studio() -> master") == "E0362"
+        assert failure("bus master = [fx.gain(), fx.gain()]\nautomate master.gain.gain_db: 0 -> 1") == "E0305"
+        assert failure("bus master = [fx.delay(time = 1beats)]\nautomate master.delay.time: 1s -> 0.5s") == "E0346"
+        assert failure("automate master.pan in gone: 1 -> 0") == "E0343"
+        assert failure("automate master.gain_db = 1") == "E0338"
+        assert failure("mute master during window(0beats, 1beats, floor_db = -180dB)") == "E0308"
+        assert failure("track x = synth.studio() -> master @ 1s") == "E0309"
+        assert failure("track x = synth.studio() -> master, pan = 150%") == "E0347"
+        assert failure("track x = note(C4).lane(\"gain_db\", curve([[0, -4], [1, -3]])) -> synth.studio() -> master\nautomate x.instrument.gain_db: -2 -> -4") == "E0557"
+    }
+}
+
+test "kit taps split pitches, choke across pads and keep rack paths local" {
+    provide { dsp.Math } {
+        let env = fixture(r#"track kit_line = stack([note(36, 2beats), note(38).shift(1beats)]) -> kit({
+        kick: { source: synth.studio(), midi_note: 36, choke_group: 2, sends: { room: -8dB } },
+        snare: { source: synth.studio(), midi_note: 38, choke_group: 2 }
+    }) -> master
+bus room = [rack([[fx.gain().id("wet")]]), comp(sidechain = kit_line.kick)] -> master
+automate room.wet.gain_db: -3dB -> -1dB
+automate kit_line.kick.send.room: -8dB -> -6dB
+"#)?
+        let r = build(mut env)?
+        let kick = env.parts.get("kit_line.kick")?
+        let snare = env.parts.get("kit_line.snare")?
+        assert env.patterns[kick.id].notes.len() == 1 && env.patterns[kick.id].notes[0].dur == roll.PPQ
+        assert env.patterns[snare.id].notes.len() == 1 && env.patterns[snare.id].notes[0].at == roll.PPQ
+        assert lookup(r, "room.rack.wet.gain_db", 0) == .Some(-3.0)
+        assert lookup(r, "kit_line.kick.send.room.gain_db", 0) == .Some(-8.0)
+        assert failure("bus master = [rack([[fx.gain()], [fx.gain()]])]\nautomate master.gain.gain_db: 0 -> -1") == "E0305"
+    }
+}
+
+test "inline sources contribute to inference before automation and have distinct placements" {
+    provide { dsp.Math } {
+        let env = fixture("track melody = note(C4, 24beats) -> synth.studio(voice_mode = Mono) -> master\nautomate melody.pan: -1 -> 1\n")?
+        inline_parts(mut env)?
+        let v = env.parts.get("melody.part")?
+        let length = env.patterns[v.id].span
+        assert length == 24 * roll.PPQ
+        env.clock = conductor.build(env.sources, [], length)?
+        let r = build(mut env)?
+        assert env.parts.get("melody.part")?.id == v.id
+        assert env.patterns[v.id].notes[0].placement == r.tracks[0].source_site
+        assert r.tracks[0].role == "Mono" && v.dim == "Poly"
+        assert lookup(r, "melody.pan", length / 2) == .Some(0.0)
+        assert failure("form a:1\ntrack over = note(C4).shift(4beats) -> synth.studio() -> master") == "E0365"
+    }
+}
+
+test "whole form bars count after a pickup and repeated sections emit separate ramps" {
+    provide { dsp.Math } {
+        let r = compiled("pickup 1beats\nform a:1 b:1 a:1\nautomate master.pan [bars 1..2]: -1 -> 0\nautomate master.gain_db in a: -6dB -> -2dB\n")?
+        assert lookup(r, "master.pan", roll.PPQ - 1).is_none()
+        assert lookup(r, "master.pan", 3 * roll.PPQ) == .Some(-0.5)
+        assert lookup(r, "master.gain_db", 9 * roll.PPQ) == .Some(-6.0)
+        assert failure("form a:1\nautomate master.pan in a [bars 1..3]: 0 -> 1") == "E0344"
+        assert failure("track t = synth.woodwind() -> master\nautomate t.instrument.profile: 0 -> 1") == "E0244"
+    }
+}
+
+test "an unused part warning excludes parts consumed by functions, checks and named tracks" {
+    provide { dsp.Math } {
+        let env = fixture("part base : Mono = note(C4)\npart spare = rest(1beats)\npart checked = rest(1beats)\npart played = note(C4)\nfn layer() = stack([base])\ntrack t = layer() -> synth.studio() -> dry\ntrack lead = played -> synth.studio() -> master\nbus dry = -> master\ncheck len(notes(checked)) == 0\n")?
+        for i in 0..4 {
+            let key = env.sources[0].decls[i].name.clone()
+            let value = muse.pattern(mut env, roll.Pattern { span: roll.PPQ })
+            value.dim = if i == 0 { "Mono" } else { "Poly" }
+            value.site = decl_site(0, env.sources[0].decls[i])
+            muse.bind(mut env, 0, key, move value)
+        }
+        inline_parts(mut env)?
+        let r = build(mut env)?
+        assert r.tracks[0].role == "Mono"
+        assert r.warnings.len() == 1 && r.warnings[0].code == "W0312" && r.warnings[0].message.contains("spare")
+        let linked = false
+        for dep in env.dependencies {
+            if dep.use_site == r.tracks[0].output_site && dep.declaration == r.buses[0].site { linked = true }
+        }
+        assert linked
+    }
+}
+
+test "render-only automatic instruments use part roles and retain the authored master chain" {
+    provide { dsp.Math } {
+        let env = fixture("part z : Mono = note(60)\npart a = note(48)\nbus master = [gain(-6dB)]\nautomate master.gain.gain_db: -9dB -> -3dB")?
+        for i in 0..2 {
+            let key = env.sources[0].decls[i].name.clone()
+            let v = muse.pattern(mut env, roll.Pattern { span: roll.PPQ })
+            v.site = decl_site(0, env.sources[0].decls[i])
+            if i == 0 { v.dim = "Mono" }
+            muse.bind(mut env, 0, key, move v)
+        }
+        let r = build(mut env)?
+        assert r.tracks.is_empty()
+        auto_route(env, mut r)?
+        assert r.order == ["a", "z", "master"] && r.edges.len() == 2
+        assert r.tracks[0].role == "Poly" && r.tracks[1].role == "Mono"
+        for t in r.tracks {
+            assert t.part == t.id && t.instrument.text == "synth.studio" && t.db == -3.0 && t.output == "master"
+        }
+        assert r.ports[0].address == "a.inst" && r.ports[2].address == "z.inst"
+        assert lookup(r, "master.gain.gain_db", 0) == .Some(-9.0)
+        auto_route(env, mut r)?
+        assert r.tracks.len() == 2 && r.ports.len() == 6
+    }
+}

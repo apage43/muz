@@ -1,0 +1,252 @@
+namespace desk
+
+priv struct Bounce { page: u64 = 0 }
+
+priv const BOUNCE_TOOLS: f32 = 44.0
+priv const BOUNCE_STATUS: f32 = 38.0
+priv const BOUNCE_ROW: f32 = 52.0
+priv const BOUNCE_HEAD: f32 = 40.0
+
+priv fn bounce_rows(height: f32) -> u64 {
+    let h = height - BOUNCE_TOOLS - BOUNCE_STATUS - BOUNCE_HEAD
+    std.num.max(1u64, (std.f32.max(0.0, h) / BOUNCE_ROW).to_u64())
+}
+
+priv fn bounce_percent(r: session.Recorder) -> str { "${(r.progress * 100.0).to_u64()}%" }
+
+priv fn bounce_badge(mut v: ui.View<Msg>, live: session.Desk) {
+    let r = live.recorder
+    let title = if r.busy { "Bounce  ${bounce_percent(r)}" }
+        else if r.retry { "Bounce · Retry" }
+        else if r.stale { "Mix edited · Update" }
+        else if r.dropout { "Dropouts · Bounce" }
+        else if !live.history_playing.is_empty() { "Take  ${short_id(live.history_playing)}" }
+        else { return }
+    tl_button(mut v, "recordings", title, 152.0, 28.0, false, .View(.Record))
+}
+
+priv fn bounce_keys(mut v: ui.View<Msg>, s: Studio) {
+    let m = ui.Mods {}
+    let r = s.live.recorder
+    v.key(.Backspace, m, .View(.Mix))
+    if r.busy { v.key(.Char('x'), m, .Record(.Cancel)) }
+    else {
+        v.key(.Char('a'), m, .Record(.Mode(.Auto)))
+        v.key(.Char('l'), m, .Record(.Mode(.Live)))
+        v.key(.Char('b'), m, .Record(.Mode(.Bounce)))
+        v.key(.Char('w'), m, .Record(.Whole))
+        if s.live.loop_end > s.live.loop_start { v.key(.Char('j'), m, .Record(.Loop)) }
+        if r.retry { v.key(.Char('t'), m, .Record(.Retry)) }
+        if r.stale { v.key(.Char('u'), m, .Record(.Update)) }
+        else if r.dropout { v.key(.Char('d'), m, .Record(.Dismiss)) }
+    }
+    let count = r.history.len()
+    if count == 0 { return }
+    let i = r.selected
+    let step = bounce_rows(desk_body(s, v.height())).to_i64()
+    v.key(.Up, m, .Record(.Select(offset(i, -1, count))))
+    v.key(.Down, m, .Record(.Select(offset(i, 1, count))))
+    v.key(.Home, m, .Record(.Select(0)))
+    v.key(.End, m, .Record(.Select(count - 1)))
+    v.key(.PageUp, m, .Record(.Select(offset(i, -step, count))))
+    v.key(.PageDown, m, .Record(.Select(offset(i, step, count))))
+    if !r.busy {
+        v.key(.Char('k'), m, .Record(.Play(r.history[i].id.clone())))
+        v.key(.Char('f'), m, .Record(.Redo))
+    }
+}
+
+priv fn bounce_tools(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
+    let r = live.recorder
+    v.row("recordTools", ui.Box { h: .Fixed(BOUNCE_TOOLS), gap: 5.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        tl_button(mut v, "back", "‹  Mix", 60.0, 28.0, false, .View(.Mix))
+        label(mut v, "title", "Recordings", 15.0, INK, ui.FACE_SEMIBOLD)
+        v.describe_heading()
+        v.space()
+        if r.busy {
+            let mode = match r.mode { .Auto => "Auto", .Live => "Live", .Bounce => "Bounce" }
+            label(mut v, "mode", "Playback · $mode", 13.0, MINT, ui.FACE_MEDIUM)
+            tl_button(mut v, "cancel", "X  Cancel", 94.0, 28.0, false, .Record(.Cancel))
+        } else {
+            if width >= 900.0 { caption(mut v, "source", "PLAYBACK") }
+            tl_button(mut v, "auto", "A  Auto", 68.0, 28.0, r.mode == .Auto, .Record(.Mode(.Auto)))
+            tl_button(mut v, "live", "L  Live", 64.0, 28.0, r.mode == .Live, .Record(.Mode(.Live)))
+            tl_button(mut v, "bounce", "B  Bounce", 84.0, 28.0, r.mode == .Bounce, .Record(.Mode(.Bounce)))
+            v.spacer("divider", .Fixed(12.0), .Fixed(1.0))
+            if width >= 900.0 { caption(mut v, "render", "RECORD") }
+            tl_button(mut v, "whole", "W  Whole piece", 118.0, 28.0, false, .Record(.Whole))
+            if live.loop_end > live.loop_start {
+                tl_button(mut v, "loop", "J  Current loop", 118.0, 28.0, false, .Record(.Loop))
+            }
+        }
+    }
+}
+
+priv fn bounce_status(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
+    let r = live.recorder
+    if r.history.is_empty() && !r.busy && !r.retry && !r.dropout && !r.stale && r.notice.is_empty() && live.history_playing.is_empty() { return }
+    v.row("recordStatus", ui.Box { h: .Fixed(BOUNCE_STATUS), gap: 7.0, pad: ui.Insets.xy(14.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        if !live.history_playing.is_empty() {
+            let state = if live.playing { "Playing" } else { "Loaded" }
+            label(mut v, "playing", "$state  ${short_id(live.history_playing)}", 12.5, MINT, ui.FACE_MEDIUM)
+        }
+        if r.busy {
+            mix_label(mut v, "job", r.notice, BLUE)
+            let rail = std.f32.min(290.0, width * 0.25)
+            let progress = r.progress
+            v.canvas_static("progress", ui.Size { w: rail, h: 14.0 }) { mut g =>
+                line(mut g, 0.0, 7.0, rail, 7.0, 4.0, EDGE)
+                if progress > 0.0 { line(mut g, 0.0, 7.0, progress * rail, 7.0, 4.0, ACCENT) }
+            }
+            label(mut v, "percent", bounce_percent(r), 13.0, INK, ui.FACE_MONO)
+        } else {
+            if r.retry { tl_button(mut v, "retry", "T  Retry", 74.0, 28.0, false, .Record(.Retry)) }
+            if r.stale {
+                mix_label(mut v, "stale", "Mix edited · recording unchanged", AMBER)
+                tl_button(mut v, "update", "U  Update bounce", 135.0, 28.0, false, .Record(.Update))
+                tl_button(mut v, "return", "L  Back to live", 106.0, 28.0, false, .Record(.Mode(.Live)))
+            } else if r.dropout {
+                mix_label(mut v, "dropout", "Audio dropouts · try offline playback", AMBER)
+                tl_button(mut v, "use", "B  Use Bounce", 116.0, 28.0, false, .Record(.Mode(.Bounce)))
+                tl_button(mut v, "dismiss", "D  Dismiss", 92.0, 28.0, false, .Record(.Dismiss))
+            } else if !r.notice.is_empty() { mix_label(mut v, "notice", r.notice, if r.retry { ROSE } else { INK }) }
+            else { mix_label(mut v, "hint", "Select a take to inspect its receipt or play the original audio.", DIM) }
+        }
+    }
+}
+
+priv fn bounce_row(mut v: ui.View<Msg>, live: session.Desk, i: u64) {
+    let r = live.recorder
+    let take = r.history[i]
+    let selected = i == r.selected
+    let active = take.id == r.active || take.id == live.history_playing
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if selected { ACTIVE } else { PANEL })), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })),
+        clip_children: true
+    })
+    let duration = std.text.fmt_f64_fixed(take.frames.to_f64() / take.rate.to_f64(), 2)
+    let scope = if take.looped { "Loop" } else { "Piece" }
+    let state = if !take.verified { "Unverified" } else if !take.stored { "Memory only" } else if take.hit { "Cache hit" } else { "Stored" }
+    v.row_ix(i, ui.Box { h: .Fixed(BOUNCE_ROW), style, pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
+        v.on_click(.Record(.Select(i)))
+        v.on_key(.Enter, ui.Mods {}, .Record(.Select(i)))
+        v.col("take", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("heading", ui.Box { h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+                label(mut v, "scope", scope, 13.5, INK, ui.FACE_SEMIBOLD)
+                label(mut v, "id", short_id(take.id), 12.0, if selected { BLUE } else { DIM }, ui.FACE_MONO)
+                v.space()
+                label(mut v, "duration", "${duration}s", 12.0, if selected { INK } else { DIM }, ui.FACE_MONO)
+            }
+            v.row("state", ui.Box { h: .Fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+                label(mut v, "store", state, 11.5, if take.verified && take.stored { DIM } else { AMBER }, ui.FACE_MEDIUM)
+                if take.stale { label(mut v, "stale", "Older mix", 11.5, AMBER, ui.FACE_MEDIUM) }
+                v.space()
+                if active { label(mut v, "active", "Active", 11.5, MINT, ui.FACE_SEMIBOLD) }
+            }
+        }
+    }
+    v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "$scope ${take.id} · $state")
+}
+
+priv fn bounce_history(mut v: ui.View<Msg>, live: session.Desk, rows: u64, width: f32) {
+    let r = live.recorder
+    let count = r.history.len()
+    let i = r.selected
+    let first = inspect_first(i, count, rows)
+    let end = std.num.min(first + rows, count)
+    v.col("history", ui.Box { w: .Fixed(width), h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(BOUNCE_HEAD), align: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            caption(mut v, "title", "HISTORY")
+            caption(mut v, "count", "${i + 1} / $count")
+            v.space()
+            if count > rows {
+                tl_button(mut v, "up", "PgUp", 53.0, 26.0, false, .Record(.Select(offset(i, -rows.to_i64(), count))))
+                tl_button(mut v, "down", "PgDn", 53.0, 26.0, false, .Record(.Select(offset(i, rows.to_i64(), count))))
+            } else if count > 1 { caption(mut v, "hint", "Up / Down") }
+        }
+        for k in first..end { bounce_row(mut v, live, k) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } if dy != 0.0 => .Send(.Record(.Select(offset(i, if dy > 0.0 { 1 } else { -1 }, count))))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn bounce_time(frame: u64) -> str {
+    let seconds = frame / 48000
+    "${two(seconds / 60)}:${two(seconds % 60)}.${two(frame % 48000 / 480)}"
+}
+
+priv fn bounce_source(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let live = s.live
+    let total = tl_total(s)
+    let looped = live.loop_end > live.loop_start
+    v.col("source", ui.Box { w: .Fixed(width), gap: 9.0 }) { mut v =>
+        caption(mut v, "scope", "CURRENT MIX    /    ${short_id(live.revision)}")
+        text_block(mut v, "piece", live.piece, 18.0, INK, ui.FACE_SEMIBOLD)
+        v.describe_heading()
+        v.row("length", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let tracks = if live.tracks.len() == 1 { "1 track" } else { "${live.tracks.len()} tracks" }
+            let sections = if live.sections.len() == 1 { "1 section" } else { "${live.sections.len()} sections" }
+            label(mut v, "tracks", "$tracks    ·    $sections", 13.0, DIM, ui.FACE_MEDIUM)
+            v.space()
+            label(mut v, "duration", bounce_time(total), 13.0, INK, ui.FACE_MONO)
+        }
+        v.canvas_static("range", ui.Size { w: width, h: 24.0 }) { mut g =>
+            let scale = width / total.to_f32()
+            line(mut g, 0.0, 12.0, width, 12.0, 12.0, EDGE)
+            if looped {
+                let a = live.loop_start.to_f32() * scale
+                let b = live.loop_end.to_f32() * scale
+                line(mut g, a, 12.0, b, 12.0, 12.0, ACCENT)
+            }
+            let last = 0.0f32
+            for section in live.sections {
+                let x = section.start.to_f32() * scale
+                if x - last < 5.0 { continue }
+                line(mut g, x, 5.0, x, 19.0, 1.5, BASE)
+                last = x
+            }
+        }
+        if looped {
+            let section = live.sections[live.section]
+            let title = if section.start == live.loop_start && section.end == live.loop_end && live.section < live.clock.sections.len() {
+                section_title(live.clock, live.section)
+            } else { "Custom range" }
+            v.row("loop", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                text_block(mut v, "name", "Loop   ·   $title", 13.0, BLUE, ui.FACE_SEMIBOLD)
+                label(mut v, "time", "${bounce_time(live.loop_start)} – ${bounce_time(live.loop_end)}", 12.5, PLAYHEAD, ui.FACE_MONO)
+            }
+        }
+        text_block(mut v, "store", "Takes are cached for listening, not exported. A memory-only take lasts until the next recording.", 13.0, DIM, ui.FACE_REGULAR)
+    }
+}
+
+priv fn bounce(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    bounce_tools(mut v, s.live, width)
+    bounce_status(mut v, s.live, width)
+    let r = s.live.recorder
+    let list = std.num.clamp(width * 0.34, 304.0f32, 420.0f32)
+    let detail = width - list - 1.0
+    v.row("recordings", ui.Box { h: .Fill, gap: 1.0, style: surface(mut v, HAIRLINE) }) { mut v =>
+        if r.history.is_empty() {
+            v.col("empty", ui.Box { w: .Fixed(list), h: .Fill, gap: 9.0, pad: ui.Insets.all(16.0), style: surface(mut v, PANEL) }) { mut v =>
+                caption(mut v, "history", "HISTORY")
+                label(mut v, "title", if r.busy { "Preparing recording" } else { "No recordings yet" }, 17.0, INK, ui.FACE_SEMIBOLD)
+                v.describe_heading()
+                let hint = if r.busy { "Completed takes appear here with their receipts." }
+                    else if s.live.loop_end > s.live.loop_start { "Choose Whole piece or Current loop above to record the mix." }
+                    else { "Choose Whole piece above to record the mix, or set a loop in Arrange." }
+                text_block(mut v, "start", hint, 13.5, DIM, ui.FACE_REGULAR)
+            }
+            v.scroll("preview", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), style: surface(mut v, BASE) }) { mut v =>
+                bounce_source(mut v, s, std.f32.min(760.0, detail - 40.0))
+            }
+        } else {
+            bounce_history(mut v, s.live, bounce_rows(height), list)
+            bounce_receipt(mut v, s, detail, height - BOUNCE_TOOLS - BOUNCE_STATUS)
+        }
+    }
+}

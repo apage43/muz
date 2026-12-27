@@ -1,0 +1,70 @@
+namespace session
+
+// Only the uncoloured Studio path can be sent as a small parameter packet.
+// Anything else needs the actual selected graph, including sends, the master,
+// authored lanes and live changes. No instrument is ever substituted.
+priv fn monitor(p: Project, selected: u64, changes: [sound.Change]) -> Option<output.Monitor> {
+    let track = p.rig.routes[selected]
+    let source = p.rig.devices[track.source]
+    if source.id != "synth.studio" || source.unavailable.is_some() || source.graph.is_some() ||
+        track.output != "master" || !track.chain.is_empty() || !p.music.routing.tracks[selected].sends.is_empty() ||
+        !track.gain.is_empty() || !track.balance.is_empty() { return .None }
+    for change in changes {
+        if change.path.starts_with("master.") || (change.path.starts_with(track.id) &&
+            change.path.len() > track.id.len() && change.path.byte(track.id.len()) == 46) { return .None }
+    }
+    let master = p.rig.routes[p.rig.master]
+    if !master.chain.is_empty() || master.db != 0.0 || master.pan != 0.0 ||
+        !master.gain.is_empty() || !master.balance.is_empty() { return .None }
+    let bank = dsp.Studio { values: [0.0; 12] }
+    for i in 0..bank.values.len() {
+        let knob = source.knobs[i]
+        if !knob.lanes.is_empty() { return .None }
+        bank.values[i] = source.values[i].clamp(knob.min, knob.max)
+    }
+    let level = 0.35 * std.f64.pow(10.0, track.db / 20.0)
+    .Some(output.Monitor { sound: bank, left: (level * (1.0 - track.pan.max(0.0))).to_f32(),
+        right: (level * (1.0 + track.pan.min(0.0))).to_f32() })
+}
+
+priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi: bool)
+        needs { output.Linux, patch.Jit, host.Worker } {
+    if s.worker_failed { return }
+    // Neither a changed target nor an unavailable replacement instrument may
+    // trap a held key. Release by ownership, not the current route.
+    if velocity == 0 {
+        let ok = if midi { output.midi_lift(mut s.player, pitch) } else { output.lift(mut s.player, pitch, preview) }
+        if !ok { refresh(mut s) }
+        return
+    }
+    let .Some(silent) = s.silent else { s.status = "Invalid BMZ_OUTPUT · choose pulse or null"; return }
+    let .Some(p) = s.saved else { return }
+    if s.selected >= p.music.routing.tracks.len() { s.status = "Select a track to play Keys"; return }
+    if pitch > 127 || velocity > 127 { s.status = "Expected a MIDI pitch and velocity in 0..127"; return }
+    // Both hardware MIDI and Keys change the performance. Neither may
+    // reuse an untouched loop checkpoint after an attack.
+    s.touched = true
+    s.cached_loop = .None
+    let changes = s.moves
+    let ok = if monitor(p, s.selected, changes) is .Some(mix) {
+        if midi { output.midi_note(mut s.player, pitch, velocity, mix) }
+        else { output.note(mut s.player, pitch, velocity, preview, silent, mix) }
+    } else {
+        let hold = RATE / 2
+        let opts = sound.Options { live: true, trust: s.trust, changes: changes.clone() }
+        plugin_options(s, mut opts)
+        let pcm = try {
+            sound.key_with_options(p.music, p.rig, s.selected, s.frame, pitch, velocity, hold, RATE, move opts)?
+        } catch {
+            e => {
+                s.status = "Keys · ${p.music.routing.tracks[s.selected].id} · ${e.code}: ${e.message}"
+                return
+            }
+        }
+        let source = p.rig.devices[p.rig.routes[s.selected].source]
+        let sustain = !(source.id is "synth.drums" | "synth.kit")
+        if midi { output.midi_prepared(mut s.player, pitch, velocity, pcm, hold, sustain) }
+        else { output.prepared(mut s.player, pitch, velocity, preview, silent, pcm, hold, sustain) }
+    }
+    if !ok { refresh(mut s) } else { s.active = true }
+}

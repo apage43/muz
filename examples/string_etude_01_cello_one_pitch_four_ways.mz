@@ -1,0 +1,61 @@
+// Benchmark Étude 1: Solo Cello — One Pitch Four Ways
+// Exercises persistent 4-string physics on `synth.string_instrument`:
+//   1. Open D3 vs. stopped D3 on the G string (timbre, stiffness, vibrato capability)
+//   2. Natural harmonics (@harm(2..4)) and P4 artificial harmonic (@harm(5st))
+//   3. Sympathetic open-string ring over rests and stopped touch-damp contrast
+//   4. Uninterrupted same-bow string crossings and mid-note bow reversal on held D3
+
+piece etude_01_cello_one_pitch_four_ways
+
+use "std/strings.mz" as strings
+
+tail 3.0s
+meter 4/4
+tempo 68bpm
+key D minor
+form open_vs_stopped:4 harmonics:4 sympathy_and_damp:4 crossings_and_rebow:4
+
+part cello in open_vs_stopped : Poly {
+  score {
+    | d3:h@down@open@mf d3:h@up@sul_g@mf |
+    | d3:q@down@open@p r:q d3:h@up@sul_g@mp |
+    | (d3:h@down@sul_g@mp@< e3:q@sul_g d3:q@sul_g@f) |
+    | d3:h.@up@open@mf r:q |
+  }
+}
+
+part cello in harmonics : Poly {
+  score {
+    | d4:h@down@harm(2)@sul_d@p a4:h@up@harm(3)@sul_d@mp |
+    | d5:h@down@harm(4)@sul_d@p d4:h@up@harm(2)@sul_d@pp |
+    | d5:h@down@harm(5st)@sul_d@mp e5:h@up@harm(5st)@sul_d@mp |
+    | d5:h.@down@harm(5st)@sul_d@p r:q |
+  }
+}
+
+part cello in sympathy_and_damp : Poly {
+  score {
+    | d3:q@down@open@f r:h. |
+    | [g2 d3]:q@down@open@f r:q d3:q@up@sul_g@pp r:q |
+    | c2:q@down@open@mf (d3:q@up@open a3:q@open d3:q@open) |
+    | d3:h@down@open@mp r:h |
+  }
+}
+
+part cello in crossings_and_rebow : Poly {
+  score {
+    | (g2:q@down@open@mf d3:q@open a3:q@open d3:q@open) |
+    | (c2:q@up@open@mp g2:q@open d3:q@open a3:q@open) |
+    | d3~:h@down@mp d3:h@up@mf |
+    | d3~:h@up@mf@< d3:h@down@f |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 1.9, room_size = 0.95)] -> master @ -14dB
+
+track cello_trk = cello -> strings.solo_cello(profile = strings.profiles.solo_lyric, tier = "standard")
+  -> [strings.scoring_stage("solo_cello", spot_mix = 0.65, tree_mix = 0.35, early_mix = 0.28)]
+  -> master @ -2.0dB, sends = { hall: -10dB }
+
+check cello_trk: range(C2..E5)
+check master: true_peak(< -1.0dBTP)

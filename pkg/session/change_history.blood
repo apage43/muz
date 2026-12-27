@@ -1,0 +1,198 @@
+namespace session
+
+@derive(std.Json)
+priv struct ChangeRow { id: str, status: str, by: str, stale: bool, draft: Change }
+
+@derive(std.Json)
+priv struct Transition { id: str, status: str, by: str, generation: u64 }
+
+priv fn retired_path(id: str) -> str { ".bmz/retired-$id.json" }
+
+priv fn change_state(root: str, id: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    verify_id(id)?
+    let path = std.path.join(root, retired_path(id))
+    let applied = exists(std.path.join(root, applied_path(id)))?
+    if !exists(path)? { return (if applied { "applied" } else { "staged" }, "") }
+    if applied { fail conflict("change $id is both retired and applied") }
+    let data = text(path)?
+    let t = try { std.json.decode<Transition>(data)? } catch { _ => fail conflict("invalid transition for $id") }
+    if t.id != id || !(t.status is "superseded" | "discarded") || (t.status == "discarded") != t.by.is_empty() {
+        fail conflict("invalid change history for $id")
+    }
+    if !t.by.is_empty() { verify_id(t.by)? }
+    (move t.status, move t.by)
+}
+
+priv fn pending(root: str, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let (status, _) = change_state(root, id)?
+    status == "staged"
+}
+
+priv fn change_rows(p: Project, history: bool) -> Vec<ChangeRow> needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.join(p.root, ".bmz")
+    if !exists(dir)? { return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
+    let result = Vec.new<ChangeRow>()
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with("change-") || !name.ends_with(".json") || name.len() != 76 { continue }
+        let id = name[7..71]
+        let (status, by) = change_state(p.root, id)?
+        if !history && status != "staged" { continue }
+        let c = load_change(p.root, id)?
+        let stale = status == "staged" && c.base != p.revision
+        result.push(ChangeRow { id: id.clone(), status, by, stale, draft: move c })
+    }
+    result.sort_by { a, b => if a.draft.generation == b.draft.generation { std.text.cmp(a.id, b.id) } else { a.draft.generation.cmp(b.draft.generation) } }
+    result
+}
+
+priv fn guard_change(root: str, id: str, mut edits: Vec<journal.Edit>) needs { std.sys.Fs } fails { Error } {
+    let content = change_bytes(root, id)?
+    edits.push(journal.replace(change_path(id), content, content))
+}
+
+priv fn retire(p: Project, id: str, by: str, mut edits: Vec<journal.Edit>) needs { std.sys.Fs } fails { Error } {
+    if !pending(p.root, id)? { fail conflict("change $id is no longer pending") }
+    guard_change(p.root, id, mut edits)?
+    let record = Transition { id: id.clone(), status: if by.is_empty() { "discarded" } else { "superseded" },
+        by: by.clone(), generation: p.generation + 1 }
+    edits.push(journal.create(retired_path(id), std.json.encode(record)))
+}
+
+priv fn add_change(c: Change, mut edits: Vec<journal.Edit>) -> str {
+    let data = std.json.encode(c)
+    let id = digest(data)
+    edits.push(journal.create(change_path(id), data))
+    id
+}
+
+priv fn project_stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let draft = Change { base: p.revision.clone(), target: "", node: req.node.clone(), param: req.param.clone(),
+        index: req.index, target_file: req.target.clone(), from_db: req.before, to_db: req.after,
+        linked: req.linked || req.automatic, summary: req.summary.clone() }
+    let _ = project_change(p, mut draft)?
+    StageReport { preview: true, diff: draft.diff.clone(), impact: draft.impact.clone(), review: draft.review.clone(), draft: move draft }
+}
+
+// Both proposals must describe the same control on the same saved source.
+// Compare its meaning before the gesture, not the proposed value or the set
+// of derived controls that happen to move at that particular destination.
+priv fn same_gesture(p: Project, old: Change, current: Change) -> bool fails { Error } {
+    if old.version != 2 || old.base != current.base || old.primary_file != current.primary_file ||
+            old.target_file != current.target_file || old.linked != current.linked || old.binding != current.binding ||
+            old.node != current.node || old.owner != current.owner || old.param != current.param ||
+            old.index != current.index || old.from_db != current.from_db || old.review != review_key(old) { return false }
+    for prior in old.controls {
+        if prior.node != old.node || prior.param != old.param || prior.index != old.index { continue }
+        if current.controls.is_empty() {
+            // Returning to the saved value has no diff. Reconstruct the source
+            // side, including all shared-bus taps, before retiring anything.
+            let rows = control_bank(p)?
+            let slot = try { score.knob(rows, current.node, current.param, current.index)? } catch { e => fail conflict(e.message) }
+            let source = movement(p, rows[slot], prior.to_value)
+            return std.json.encode(prior) == std.json.encode(source)
+        }
+        for m in current.controls {
+            if m.node != current.node || m.param != current.param || m.index != current.index { continue }
+            return prior.owner == m.owner && prior.schema == m.schema && prior.unit == m.unit &&
+                prior.from_value == m.from_value && prior.expression == m.expression && prior.inputs == m.inputs &&
+                prior.routes == m.routes && prior.part == m.part && prior.instrument == m.instrument && prior.output == m.output
+        }
+    }
+    false
+}
+
+priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+    let result = project_stage(p, req)?
+    if req.automatic { return result }
+    result.preview = false
+    if !req.review_id.is_empty() && req.review_id != result.review {
+        fail conflict("review does not match these values, scope, source or owners; request a fresh preview")
+    }
+    if result.draft.linked && result.draft.controls.len() > 1 && req.review_id.is_empty() && !direct_levels(p, result.draft) {
+        fail conflict("${scope_text(result.draft)}\nReview every linked value with --linked --review-id ${result.review}")
+    }
+    for bus in result.draft.buses {
+        if !req.ack_buses.contains(bus) && !(req.ack_bus && bus == result.draft.owner) {
+            fail conflict("${scope_text(result.draft)}\nShared bus requires --acknowledge-bus $bus")
+        }
+    }
+    let edits = Vec.new<journal.Edit>()
+    let ids = Vec.new<str>()
+    // A local detach and editing the binding are independent alternatives.
+    // Repeating exactly the same gesture does not create a fresh decision.
+    for row in change_rows(p, false)? {
+        let old = row.draft
+        if !same_gesture(p, old, result.draft)? { continue }
+        if old.review == result.review && old.summary == result.draft.summary {
+            result.change = row.id.clone(); result.draft = old.clone()
+        }
+        ids.push(row.id.clone())
+    }
+    if result.draft.controls.is_empty() {
+        if ids.is_empty() { fail conflict("already at the source value; no pending move to withdraw") }
+        result.withdrawn = true
+        result.diff = "Withdrew ${std.text.join(ids, ", ")} · saved source unchanged"
+    } else if result.change.is_empty() { result.change = add_change(result.draft, mut edits) }
+    for id in ids {
+        if id != result.change { retire(p, id, result.change, mut edits)? }
+        else if !p.operation.id.is_empty() { guard_change(p.root, id, mut edits)? }
+    }
+    if edits.is_empty() && p.operation.id.is_empty() { return result }
+    let reply = stage_reply(result)
+    let saved = publish_reply(p, "stage:${p.generation}:${digest(reply.json)}", mut edits, .None, move reply)?
+    if p.operation.id.is_empty() { return result }
+    try { std.json.decode<StageReport>(saved.json)? } catch { _ => fail conflict("invalid stored stage reply") }
+}
+
+priv fn list_changes(p: Project, history: bool) -> Reply needs { std.sys.Fs } fails { Error } {
+    let rows = change_rows(p, history)?
+    let legacy = legacy_changes(p.root)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("revision", p.generation)
+    if history { w.field_str("tree_digest", p.revision) } else { w.field_null("tree_digest") }
+    w.key("changes")
+    w.begin_array()
+    let out = ""
+    for row in rows {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${row.id} ${row.status}")
+        if !row.by.is_empty() { out.push(" by ${row.by}") }
+        if row.stale { out.push(", stale") }
+        let c = row.draft
+        w.begin_object()
+        w.field_str("id", row.id)
+        w.field_str("status", row.status)
+        w.field_str("by", row.by)
+        w.field_bool("stale", row.stale)
+        w.field_str("summary", c.summary)
+        w.field_str("primary_file", c.primary_file)
+        w.field_str("target_file", c.target_file)
+        w.field_u64("base_revision", c.generation)
+        w.field_str("base_tree_digest", c.base)
+        w.field("draft", c)
+        w.end_object()
+        out.push(" · ${c.summary} · ${c.target_file}")
+        if c.version != 3 { out.push(" · ${c.node}.${c.param}: ${c.from_db} -> ${c.to_db}") }
+        if !c.diff.is_empty() { out.push("\n${scope_text(c)}") }
+    }
+    w.end_array()
+    w.field("legacy", legacy)
+    w.end_object()
+    for row in legacy {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${row.id} ${row.status} · legacy, read-only · ${row.path} · ${row.review}")
+    }
+    if out.is_empty() { out = "changes: (none)" }
+    Reply { text: move out, json: w.finish() }
+}
+
+priv fn discard_change(p: Project, id: str) -> Reply needs { std.sys.Fs, journal.Os } fails { Error } {
+    let edits = Vec.new<journal.Edit>()
+    retire(p, id, "", mut edits)?
+    let report = Transition { id: id.clone(), status: "discarded", by: "", generation: p.generation + 1 }
+    let reply = Reply { text: "Discarded change $id · saved source unchanged", json: std.json.encode(report) }
+    publish_reply(p, "discard:$id", mut edits, .None, move reply)?
+}

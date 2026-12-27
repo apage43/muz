@@ -1,0 +1,210 @@
+namespace patch
+
+@derive(Copy, Eq)
+priv enum Placement { Pure, NodeTop, Nested, Write }
+priv fn nested(place: Placement) -> Placement { if place == .Pure { .Pure } else { .Nested } }
+priv fn plain(d: str) -> bool { d is "" | "ratio" | "bool" }
+priv fn comparable(a: str, b: str) -> bool { a == b || (plain(a) && plain(b)) }
+
+priv fn arithmetic(op: Op, a: str, b: str, site: roll.Site) -> str fails { roll.Error } {
+    if op == .Mul {
+        if plain(a) { return b.clone() }
+        if plain(b) { return a.clone() }
+        if (a == "Hz" && b == "s") || (a == "s" && b == "Hz") { return "" }
+    } else if op == .Div {
+        if a == b { return "" }
+        if plain(b) { return a.clone() }
+        if plain(a) && b == "Hz" { return "s" }
+        if plain(a) && b == "s" { return "Hz" }
+    } else if comparable(a, b) { return if a == b { a.clone() } else { "" } }
+    fail muse.problem(site, "E0201", "incompatible dimensions for $op: `$a` and `$b`")
+}
+
+// Preserve score precision for indices, table literals and fixed ports.
+// Playback narrows individual signal registers to f32 separately.
+priv fn math_fact(c: Lower, ins: Instruction, dim: str, site: roll.Site) -> Fact fails { roll.Error } {
+    let f = Fact { dim: dim.clone(), known: true }
+    let args: [f64; 8] = [0.0; 8]
+    let local = ins
+    for i in 0..ins.count {
+        let a = c.facts[ins.args[i]]
+        if !a.known { f.known = false }
+        if a.parametric { f.parametric = true }
+        args[i] = a.n
+        local.args[i] = i
+    }
+    if ins.op == .Div {
+        let divisor = c.facts[ins.args[1]]
+        if divisor.known && !divisor.parametric && divisor.n == 0.0 { fail muse.problem(site, "E0246", "division by zero") }
+    }
+    if f.known {
+        f.n = constant_math(local, args)
+        if !f.n.is_finite() {
+            if !f.parametric { fail muse.problem(site, "E0246", "non-finite compile-time result") }
+            f.known = false
+        }
+    }
+    move f
+}
+
+priv fn combine(mut c: Lower, m: Module, env: muse.Env, x: Span, op: Op, a: u64, b: u64) -> u64 fails { roll.Error } {
+    let ins = Instruction { op, count: 2 }
+    ins.args[0] = a
+    ins.args[1] = b
+    let dim = arithmetic(op, c.facts[a].dim, c.facts[b].dim, location(m, x))?
+    let f = math_fact(c, ins, dim, location(m, x))?
+    let label = match op { .Mul => "mul", .Add => "add", .Sub => "sub", .Div => "div", .Min => "min", _ => "max" }
+    emit(mut c, m, env, x, ins, move f, Node { name: "", op: label, inputs: [a, b], ports: ["a", "b"] })?
+}
+
+priv fn context_op(name: str) -> Option<Op> {
+    match name {
+        "audio.in_l" | "audio.left" => .Some(.Left), "audio.in_r" | "audio.right" => .Some(.Right),
+        "sample_rate" | "audio.sample_rate" => .Some(.Rate), "note.freq" => .Some(.Freq),
+        "note.target_freq" => .Some(.TargetFreq), "note.velocity" | "note.vel" => .Some(.Velocity),
+        "note.gate" => .Some(.Gate), "note.age" => .Some(.Age), "note.pressure" => .Some(.Pressure),
+        "note.brightness" => .Some(.Brightness), "note.expression" => .Some(.Expression),
+        "note.tuning" => .Some(.Tuning), "song.beats" => .Some(.Beats), "song.seconds" => .Some(.Seconds),
+        "tempo" | "song.tempo" => .Some(.Tempo), _ => .None,
+    }
+}
+priv fn context_input(mut c: Lower, m: Module, env: muse.Env, x: Span, op: Op, name: str) -> u64 fails { roll.Error } {
+    if (op == .Left || op == .Right) && c.p.graph.instrument { fail issue(m, x, "E0203", "audio inputs require an Fx patch") }
+    let dim = match op { .Freq | .TargetFreq | .Rate => "Hz", .Age | .Seconds => "s", .Tempo => "bpm", .Velocity => "ratio", _ => "" }
+    emit(mut c, m, env, x, Instruction { op }, Fact { dim }, Node { name: name.clone(), op: "input" })?
+}
+
+priv fn leaf(mut c: Lower, m: Module, mut env: muse.Env, x: Span) -> u64 needs { dsp.Math } fails { roll.Error } {
+    let name = dotted(m, x)
+    if binding(c, name) is .Some(id) {
+        if c.bindings[id].reg == NO_REG { fail issue(m, x, "E0230", "`$name` is a list or table, not a signal") }
+        return c.bindings[id].reg
+    }
+    if !c.helpers.is_empty() && !(m.words[x.a].kind is "IntLit" | "FloatLit" | "UnitLit" | "PitchLit" | "KwTrue" | "KwFalse") {
+        fail issue(m, x, "E0230", "pass `$name` explicitly as a signal helper argument")
+    }
+    if context_op(name) is .Some(op) { return context_input(mut c, m, env, x, op, name)? }
+    let v = try { muse.eval(mut env, location(m, x))? } catch {
+        roll.Error { .. } => fail issue(m, x, "E0203", "unknown patch input `$name`"),
+    }
+    if !(v.kind is "num" | "bool" | "pitch") { fail issue(m, x, "E0230", "`$name` is not a numeric signal") }
+    number(mut c, m, env, x, v.n, dimension(v))?
+}
+
+priv fn helper(mut c: Lower, m: Module, mut env: muse.Env, x: Span, place: Placement, def: Span) -> u64 needs { dsp.Math } fails { roll.Error } {
+    let name = word(m, def.a + 1)
+    if c.helpers.len() >= 16 { fail issue(m, x, "E0230", "signal helper nesting exceeds 16 calls") }
+    for active in c.helpers { if call_name(m, active) == name { fail issue(m, x, "E0230", "recursive signal helper `$name`") } }
+    let open = def.a + 2
+    let params = split(m, inside(m, open), false)
+    let args = arguments(m, x)
+    let after = m.words[open].next
+    let typed = word(m, after) is ":" | "->"
+    if typed { after += 2 }
+    let rhs = if word(m, after) == "=" { after + 1 } else { after }
+    let body = if word(m, rhs) == "{" { inside(m, rhs) } else { span(rhs, def.b) }
+    if args.len() != params.len() || body.a == body.b || split(m, body, true).len() != 1 || word(m, body.a) is "let" | "return" | "if" {
+        fail issue(m, x, "E0230", "`$name` requires one signal expression and ${params.len()} explicit arguments")
+    }
+    let local = Vec.new<Binding>()
+    for i in 0..args.len() {
+        let p = params[i]
+        if named(m, args[i]) || (p.b > p.a + 1 && (p.b != p.a + 3 || word(m, p.a + 1) != ":")) {
+            fail issue(m, x, "E0230", "signal helpers take positional arguments without defaults")
+        }
+        let reg = signal(mut c, m, mut env, args[i], nested(place))?
+        if p.b == p.a + 3 {
+            let wanted = param_dim(word(m, p.a + 2), location(m, p))?
+            if !comparable(wanted, c.facts[reg].dim) {
+                let e = issue(m, args[i], "E0202", "wrong dimension for argument `${word(m, p.a)}` to `$name`")
+                e.related.push(location(m, p))
+                fail move e
+            }
+        }
+        local.push(Binding { name: m.words[p.a].text.clone(), reg })
+    }
+    let floor = c.floor
+    let group = c.group.clone()
+    c.floor = c.bindings.len()
+    for b in move local { c.bindings.push(move b) }
+    c.helpers.push(x)
+    c.group = subgroup(c, "$name@${location(m, x).start}")
+    defer {
+        c.group = move group
+        c.helpers.truncate(c.helpers.len() - 1)
+        c.bindings.truncate(c.floor)
+        c.floor = floor
+    }
+    let result = signal(mut c, m, mut env, body, .Pure)?
+    if typed {
+        let wanted = param_dim(word(m, after - 1), location(m, def))?
+        if !comparable(wanted, c.facts[result].dim) { fail issue(m, body, "E0202", "wrong return dimension for `$name`") }
+    }
+    result
+}
+
+priv fn binary_at(m: Module, x: Span) -> u64 {
+    let at = x.b
+    let best = 5u64
+    let i = x.a
+    let unary = true
+    while i < x.b {
+        let prec = precedence(word(m, i))
+        if !unary && prec > 0 && prec <= best { at = i; best = prec }
+        unary = prec > 0 || word(m, i) == "!"
+        i = m.words[i].next
+    }
+    at
+}
+
+priv fn signal(mut c: Lower, m: Module, mut env: muse.Env, expr: Span, place: Placement) -> u64 needs { dsp.Math } fails { roll.Error } {
+    let x = ungroup(m, expr)
+    if x.a >= x.b { fail issue(m, x, "E0230", "expected a signal") }
+    if c.depth >= 128 { fail issue(m, x, "E0230", "split this signal into smaller expressions") }
+    c.depth += 1
+    defer c.depth -= 1
+    if !c.helpers.is_empty() {
+        c.visits += 1
+        if c.visits > 4096 { fail issue(m, x, "E0230", "signal helper expansion exceeds 4096 expressions") }
+    }
+    let cut = binary_at(m, x)
+    if cut < x.b {
+        let a = signal(mut c, m, mut env, span(x.a, cut), nested(place))?
+        let b = signal(mut c, m, mut env, span(cut + 1, x.b), nested(place))?
+        let op = word(m, cut)
+        if op == "&&" || op == "||" {
+            if c.facts[a].dim != "bool" || c.facts[b].dim != "bool" { fail issue(m, x, "E0201", "logical operators require Bool operands") }
+            let product = combine(mut c, m, env, x, .Mul, a, b)?
+            if op == "&&" { return product }
+            let sum = combine(mut c, m, env, x, .Add, a, b)?
+            return combine(mut c, m, env, x, .Sub, sum, product)?
+        }
+        let tag: Op = match op { "+" => .Add, "-" => .Sub, "*" => .Mul, _ => .Div }
+        return combine(mut c, m, env, x, tag, a, b)?
+    }
+    let first = word(m, x.a)
+    if first is "+" | "-" | "!" {
+        let a = signal(mut c, m, mut env, span(x.a + 1, x.b), nested(place))?
+        if first == "+" { return a }
+        if first == "!" {
+            if !plain(c.facts[a].dim) { fail issue(m, x, "E0201", "logical negation requires a dimensionless value") }
+            let one = number(mut c, m, env, x, 1.0, "bool")?
+            return combine(mut c, m, env, x, .Sub, one, a)?
+        }
+        let i = Instruction { op: .Neg, count: 1 }
+        i.args[0] = a
+        let f = math_fact(c, i, c.facts[a].dim, location(m, x))?
+        return emit(mut c, m, env, x, i, move f, Node { name: "", op: "neg", inputs: [a], ports: ["x"] })?
+    }
+    if word(m, x.b - 1) == "]" { return indexed(mut c, m, mut env, x)? }
+    if path_end(m, x) == x.b { return leaf(mut c, m, mut env, x)? }
+    let name = call_name(m, x)
+    if name == "" { fail issue(m, x, "E0230", "expected a named signal operator or arithmetic expression") }
+    if name == "stereo" { fail issue(m, x, "E0212", "stereo is only valid as the output expression") }
+    if binding(c, name).is_some() { fail issue(m, x, "E0230", "a signal cannot be called as a function") }
+    if schema(name) is .Some(spec) { return operator(mut c, m, mut env, x, place, name, spec)? }
+    if m.helpers.lookup(name) is .Some(def) { return helper(mut c, m, mut env, x, place, def)? }
+    if name == "sum" && c.helpers.is_empty() { return sum_signals(mut c, m, mut env, x, place)? }
+    if name is "map" | "range" | "oversample" || !c.helpers.is_empty() { fail issue(m, x, "E0230", "`$name` is not a scalar signal here") }
+    fail issue(m, x, "E0213", "unknown signal operator `$name`")
+}

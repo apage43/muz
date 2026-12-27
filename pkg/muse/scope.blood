@@ -1,0 +1,338 @@
+namespace muse
+
+priv struct Global {
+    name: str
+    root: u64
+    site: roll.Site
+    busy: bool = false
+    ready: bool = false
+    value: Value = Value {}
+    effects: Effects = Effects {}
+    clients: Vec<u64> = []
+}
+
+priv struct Scope {
+    own: Map<str, u64> = Map.new<str, u64>()
+    aliases: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn pitch_word(s: str) -> bool {
+    if s.len() < 2 || s.len() > 4 { return false }
+    let letter = s.byte(0)
+    if !(letter >= 'A' && letter <= 'G') && !(letter >= 'a' && letter <= 'g') { return false }
+    let end = s.byte(s.len() - 1)
+    if end < '0' || end > '9' { return false }
+    if s.len() > 2 && s.byte(1) != '#' && s.byte(1) != 'b' { return false }
+    s.len() != 4 || s.byte(1) == s.byte(2)
+}
+
+priv fn global_index(env: Env, file: u64, name: str, site: roll.Site) -> Option<u64> fails { roll.Error } {
+    if env.scopes[file].own.lookup(name) is .Some(i) { return .Some(i) }
+    let src = env.sources[file]
+    if src.spine < env.scopes.len() {
+        if env.scopes[src.spine].own.lookup(name) is .Some(i) { return .Some(i) }
+    }
+    let found = env.globals.len()
+    for imp in src.imports {
+        if imp.alias != "" { continue }
+        if env.scopes[imp.file].own.lookup(name) is .Some(i) {
+            if found < env.globals.len() && i != found {
+                let e = problem(site, "E0368", "ambiguous `$name` from two bare imports; give one an alias")
+                e.related = [env.globals[found].site, env.globals[i].site]
+                fail move e
+            }
+            found = i
+        }
+    }
+    if found < env.globals.len() { return .Some(found) }
+    .None
+}
+
+priv fn distance(a: str, b: str) -> u64 {
+    if a.len() > b.len() + 2 || b.len() > a.len() + 2 || a.len() > 100 { return 3 }
+    let row = Vec.with_capacity<u64>(b.len() + 1)
+    for i in 0..=b.len() { row.push(i) }
+    for i in 0..a.len() {
+        let previous = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let replace = previous + (if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 })
+            previous = row[j + 1]
+            row[j + 1] = std.num.min(replace, 1 + std.num.min(previous, row[j]))
+        }
+    }
+    row[b.len()]
+}
+
+priv fn undefined(env: Env, name: str, site: roll.Site, called: bool, locals: [str]) -> roll.Error {
+    let word = if called { "function" } else { "name" }
+    let message = "undefined $word `$name`"
+    let names = Vec.new<str>()
+    for local in locals { names.push(local.clone()) }
+    for global in env.globals { names.push(global.name.clone()) }
+    for key in env.routes.keys_view() { names.push(key.clone()) }
+    if called {
+        for candidate in ["map", "filter", "reduce", "fold", "flat_map", "format", "join", "range", "len", "sum", "abs", "min", "max", "clamp", "zip", "note", "notes", "chord", "seq", "stack", "span", "repeat", "transpose", "map_notes", "filter_notes", "from_notes", "curve", "section", "harmony"] { names.push(candidate.clone()) }
+        for spec in device.CATALOGUE {
+            names.push(spec.id.clone())
+            for alias in spec.aliases { names.push(alias.clone()) }
+        }
+    }
+    let best = 3u64
+    let suggest = ""
+    for other in names {
+        let d = distance(name, other)
+        if d < best && d > 0 { best = d; suggest = other.clone() }
+    }
+    if best == 1 || (best == 2 && name.len() >= 5) { message.push("; did you mean `$suggest`?") }
+    problem(site, if called { "E0321" } else { "E0320" }, message)
+}
+
+priv fn dependency(mut env: Env, id: u64, slot: u64, owner: u64) {
+    if owner < env.globals.len() { env.globals[slot].clients.push(owner) }
+    env.nodes[id].kind = "global"
+    env.nodes[id].slot = slot
+    env.dependencies.push(Dependency { use_site: env.nodes[id].site, declaration: env.globals[slot].site })
+}
+
+priv struct Lexical {
+    names: Vec<str> = []
+    locals: Vec<u64> = []
+    functions: Vec<u64> = []
+    boundaries: Vec<u64> = []
+    modifier: u64 = std.u64.MAX
+    owner: u64 = std.u64.MAX
+}
+
+priv fn link_builtin(mut env: Env, id: u64, owner: u64, name: str) {
+    env.nodes[id].kind = "builtin"
+    builtin_effects(mut env, owner, name)
+}
+
+priv fn link_name(mut env: Env, id: u64, scope: Lexical, called: bool) fails { roll.Error } {
+    let site = env.nodes[id].site
+    let name = env.nodes[id].text.clone()
+    let file = site.file
+    if called && scope.modifier == id && pat_modifier_name(name) {
+        link_builtin(mut env, id, scope.owner, name)
+        return
+    }
+    let j = scope.names.len()
+    while j > 0 {
+        j -= 1
+        if scope.names[j] == name {
+            for k in 0..scope.functions.len() {
+                if j < scope.boundaries[k] {
+                    let fn_id = scope.functions[k]
+                    if !env.nodes[fn_id].captures.contains(name) { env.nodes[fn_id].captures.push(name.clone()) }
+                }
+            }
+            env.nodes[id].kind = "local"
+            env.nodes[id].slot = scope.locals[j]
+            return
+        }
+    }
+    if file < env.scopes.len() {
+        if env.scopes[file].aliases.lookup(name) is .Some(other) {
+            // An alias still names the module as a value or member receiver.
+            if called && (builtin_known(name) || pattern_known(name)) {
+                link_builtin(mut env, id, scope.owner, name)
+            } else {
+                env.nodes[id].kind = "module"
+                env.nodes[id].slot = other
+            }
+            return
+        }
+        if global_index(env, file, name, site)? is .Some(i) {
+            dependency(mut env, id, i, scope.owner)
+            return
+        }
+    }
+    if name is "true" | "false" | "null" | "none" | "pi" | "PI" | "tau" | "TAU" {
+        env.nodes[id].kind = "constant"
+        return
+    }
+    if called && (builtin_known(name) || pattern_known(name)) {
+        link_builtin(mut env, id, scope.owner, name)
+        return
+    }
+    if name == "tracks" || name == "buses" {
+        env.nodes[id].kind = "routes"
+        env.nodes[id].slot = std.u64.MAX
+        return
+    }
+    if env.routes.lookup(name) is .Some(route) {
+        env.nodes[id].kind = "route"
+        if route.end > route.start { env.dependencies.push(Dependency { use_site: site, declaration: route }) }
+        return
+    }
+    if pitch_word(name) {
+        let pitch = conductor.pitch(name, site)?
+        env.nodes[id].kind = "pitch"
+        env.nodes[id].n = pitch.to_f64()
+        return
+    }
+    fail undefined(env, name, site, called, scope.names)
+}
+
+/// Check all lexical occurrences, including uncalled bodies, argument
+/// defaults, splices, and branches skipped by short-circuit evaluation.
+priv fn link(mut env: Env, id: u64, mut scope: Lexical, called: bool) fails { roll.Error } {
+    let kind = env.nodes[id].kind.clone()
+    if kind == "name" {
+        link_name(mut env, id, scope, called)?
+        if scope.owner < env.globals.len() { infer(mut env, id)? }
+        return
+    }
+    let start = scope.names.len()
+    let function = kind == "fn" || kind == "patch"
+    if function {
+        scope.functions.push(id)
+        scope.boundaries.push(start)
+    }
+    let size = env.nodes[id].children.len()
+    if kind == "field" && called {
+        let base = env.nodes[id].children[0]
+        if env.nodes[base].kind == "name" {
+            let ns = env.nodes[base].text.clone()
+            let name = "$ns.${env.nodes[id].text}"
+            let site = env.nodes[id].site
+            let file = site.file
+            let bound = scope.names.contains(ns) || (file < env.scopes.len() && (env.scopes[file].aliases.contains(ns) || global_index(env, file, ns, site)?.is_some()))
+            if !bound && (builtin_known(name) || pattern_known(name)) {
+                link_builtin(mut env, id, scope.owner, name)
+                env.nodes[id].text = move name
+                return
+            }
+            if !bound && (ns is "fx" | "synth" | "sampler" | "vocal" | "amp" | "bus") && !env.routes.contains(ns) {
+                fail problem(site, "E0340", "unknown device `$name`")
+            }
+        }
+    }
+    for i in 0..size {
+        let child = env.nodes[id].children[i]
+        if kind == "call" && i > 0 && env.nodes[child].kind == "call" {
+            let head = env.nodes[id].children[0]
+            if env.nodes[head].kind == "field" && env.nodes[head].text == "with" {
+                scope.modifier = env.nodes[child].children[0]
+            }
+        }
+        link(mut env, child, mut scope, kind == "call" && i == 0)?
+        if (function && env.nodes[child].kind == "param") || (kind == "block" && env.nodes[child].kind == "let") {
+            scope.names.push(env.nodes[child].text.clone())
+            scope.locals.push(child)
+        }
+    }
+    if kind == "field" {
+        let root = env.nodes[id].children[0]
+        if env.nodes[root].kind == "module" {
+            let file = env.nodes[root].slot
+            let name = env.nodes[id].text.clone()
+            if env.scopes[file].own.lookup(name) is .Some(index) {
+                dependency(mut env, id, index, scope.owner)
+            } else if name == "tracks" || name == "buses" {
+                env.nodes[id].kind = "routes"
+                env.nodes[id].slot = file
+            } else if env.routes.lookup(name) is .Some(route) && route.file == file {
+                env.nodes[id].kind = "route"
+                env.dependencies.push(Dependency { use_site: env.nodes[id].site, declaration: route })
+            } else {
+                fail problem(env.nodes[id].site, if called { "E0321" } else { "E0331" }, "module `${env.sources[file].path}` has no symbol `$name`")
+            }
+        }
+    }
+    scope.names.truncate(start)
+    scope.locals.truncate(start)
+    if scope.owner < env.globals.len() { infer(mut env, id)? }
+    if function {
+        scope.functions.truncate(scope.functions.len() - 1)
+        scope.boundaries.truncate(scope.boundaries.len() - 1)
+    }
+}
+
+priv fn index_source(mut env: Env, src: roll.Source, file: u64) fails { roll.Error } {
+    let scope = Scope {}
+    for imp in src.imports {
+        if imp.alias != "" { scope.aliases.insert(imp.alias.clone(), imp.file) }
+    }
+    if src.active {
+        for s in src.assumed_tracks { env.routes.insert(s.clone(), roll.Site {}); env.tracks.insert(s.clone(), roll.Site {}) }
+        for s in src.assumed_buses { env.routes.insert(s.clone(), roll.Site {}); env.buses.insert(s.clone(), roll.Site {}) }
+        for s in src.assumed_parts { env.routes.insert(s.clone(), roll.Site {}) }
+    }
+    let reader = Reader { src: src.text, file, nodes: std.mem.take(mut env.nodes) }
+    tokenize(mut reader, syntax.lex(src.text), 0)
+    for i in 0..src.decls.len() {
+        let d = src.decls[i]
+        let site = roll.Site { file, start: d.start, end: d.end }
+        if d.kind is "part" | "bus" | "track" {
+            if src.active {
+                env.routes.insert(d.name.clone(), site)
+                if d.kind == "track" { env.tracks.insert(d.name.clone(), site) }
+                if d.kind == "bus" { env.buses.insert(d.name.clone(), site) }
+            }
+            continue
+        }
+        if !(d.kind is "fn" | "let" | "asset" | "patch") { continue }
+        if scope.own.contains(d.name) || scope.aliases.contains(d.name) { fail problem(site, "E0367", "duplicate binding `${d.name}`") }
+        if src.role == "spine" && (builtin_known(d.name) || pattern_known(d.name)) {
+            env.warnings.push(problem(site, "W0320", "spine binding `${d.name}` shadows a built-in in every part"))
+        }
+        let root = parse_decl(mut reader, d)?
+        scope.own.insert(d.name.clone(), env.globals.len())
+        env.globals.push(Global { name: d.name.clone(), root, site, effects: Effects { uses_asset: d.kind == "asset" } })
+    }
+    env.nodes = move reader.nodes
+    env.scopes.push(move scope)
+}
+
+pub fn initialize(move sources: Vec<roll.Source>, move clock: conductor.Clock) -> Env fails { roll.Error } {
+    let env = Env { clock: move clock }
+    env.routes.insert("master", roll.Site {})
+    for file in 0..sources.len() {
+        index_source(mut env, sources[file], file)?
+    }
+    env.sources = move sources
+    for i in 0..env.globals.len() {
+        let scope = Lexical { owner: i }
+        let root = env.globals[i].root
+        link(mut env, root, mut scope, false)?
+    }
+    propagate_effects(mut env)
+    move env
+}
+
+pub fn bind(mut env: Env, file: u64, name: str, move v: Value) {
+    if v.kind == "pattern" {
+        v.text = name.clone()
+        if !env.routes.contains(name) { env.routes.insert(name.clone(), v.site) }
+        env.parts.insert(name.clone(), move v)
+        return
+    }
+    if env.scopes[file].own.lookup(name) is .Some(i) {
+        env.globals[i].value = move v
+        env.globals[i].ready = true
+        return
+    }
+    let site = v.site
+    env.scopes[file].own.insert(name.clone(), env.globals.len())
+    env.globals.push(Global { name: name.clone(), root: env.nodes.len(), site, value: move v, ready: true })
+}
+
+pub fn validate(mut env: Env) needs { dsp.Math } fails { roll.Error } {
+    for i in 0..env.globals.len() {
+        if !env.globals[i].ready {
+            let site = env.globals[i].site
+            force(mut env, i, site)?
+        }
+    }
+}
+
+pub fn resolve(mut env: Env, file: u64, name: str) -> Value needs { dsp.Math } fails { roll.Error } {
+    let site = roll.Site { file }
+    if global_index(env, file, name, site)? is .Some(i) { return read_global(mut env, i, site)? }
+    if env.parts.lookup(name) is .Some(v) { return move v }
+    if env.routes.contains(name) { return string(name) }
+    if env.scopes[file].aliases.lookup(name) is .Some(i) { return Value { kind: "module", id: i, text: name.clone(), site } }
+    fail undefined(env, name, site, false, [])
+}

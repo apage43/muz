@@ -1,0 +1,235 @@
+namespace desk
+
+priv enum ApprovalAction {
+    Scope { linked: bool }
+    Read { row: u64 }
+    Previous { cols: u64, rows: u64 }
+    Bus
+    Stage
+    Cancel
+    Revert
+    Back
+}
+
+// The mixer changes selection on pointer down. Keep the pre-down selection
+// and value, not just the saved score or the most recent pointer sample.
+priv struct ControlUndo {
+    point: session.ControlPoint
+    value: f64
+    candidate: f64
+    selected: u64
+    strip: u64
+    device: u64
+    control: u64
+    event: u64
+    reader: Reader
+    trace: str
+    playing: bool
+    previous: Option<session.ControlPoint>
+}
+
+priv struct Approval {
+    focus: Option<session.ControlPoint> = .None
+    drag: Option<ControlUndo> = .None
+    key: Option<ControlUndo> = .None
+    undo: Option<ControlUndo> = .None
+    started: bool = false
+    back: Page = .Mix
+    linked: bool = false
+    review: Option<session.ControlReview> = .None
+    acknowledged: Vec<str> = []
+    error: str = ""
+    row: u64 = 0
+}
+
+priv fn approval_snapshot(s: Studio, point: session.ControlPoint, value: f64) -> ControlUndo {
+    ControlUndo { point, value, candidate: s.live.candidate_db, selected: s.live.selected, strip: s.strip,
+        device: s.device, control: s.console.control, event: s.event, reader: s.reader,
+        trace: s.live.trace.clone(), playing: s.live.requested || session.updating(s.live), previous: s.approval.focus }
+}
+
+priv fn approval_begin(mut s: Studio, drag: MixDrag) {
+    s.approval.drag = .Some(approval_snapshot(s, drag.target, drag.start))
+}
+
+priv fn approval_before(mut s: Studio, target: session.ControlPoint) {
+    if s.approval.drag.is_some() { return }
+    let (value, _) = session.control_values(s.live, target)
+    s.approval.key = .Some(approval_snapshot(s, target, value))
+}
+
+priv fn approval_touch(mut s: Studio, target: session.ControlPoint) {
+    if s.approval.drag.is_some() { return }
+    let prior = s.approval.key.take()
+    let started = false
+    if prior is .Some(old) && old.point == target {
+        let (value, _) = session.control_values(s.live, target)
+        if old.value == value { return }
+        started = !old.playing && (s.live.requested || session.updating(s.live))
+    }
+    s.approval = Approval { focus: .Some(target), undo: move prior, started }
+}
+
+priv fn approval_selection(mut s: Studio, move old: ControlUndo) needs { dsp.Math } {
+    if old.selected != s.live.selected {
+        session.select_track(mut s.live, old.selected)
+        seek_selection(mut s)
+    }
+    s.live.trace = move old.trace
+    s.live.candidate_db = old.candidate
+    s.strip = old.strip; s.device = old.device; s.console.control = old.control
+    s.event = old.event; s.reader = old.reader
+    s.approval.focus = old.previous
+}
+
+priv fn approval_finish(mut s: Studio, target: session.ControlPoint, value: f64) needs { dsp.Math } {
+    let .Some(old) = s.approval.drag.take() else { return }
+    let (current, _) = session.control_values(s.live, target)
+    if value == old.value || current == old.value {
+        approval_selection(mut s, move old)
+        return
+    }
+    s.approval = Approval { focus: .Some(target), undo: .Some(move old) }
+}
+
+priv fn approval_abort(mut s: Studio) needs { output.Linux, patch.Jit, host.Worker } {
+    let .Some(old) = s.approval.drag.take() else { return }
+    s.console.drag = .None
+    try { session.control_restore(mut s.live, old.point, old.value)? } catch { e => {
+        s.live.status = e.message.clone()
+        return
+    } }
+    approval_selection(mut s, move old)
+    s.live.status = "Gesture cancelled · previous mix restored"
+}
+
+priv fn approval_point(s: Studio) -> session.ControlPoint {
+    if s.page != .Mix { return .Level(s.live.selected) }
+    if s.console.tab == .Chain {
+        let d = mix_device(s)
+        if d < s.live.devices.len() && !s.live.devices[d].controls.is_empty() {
+            return .Knob { device: d, control: mix_knob_index(s, d) }
+        }
+    }
+    if s.approval.focus is .Some(point) {
+        match point {
+            .Level(i) | .Pan(i) => if i == s.strip { return point }
+            .Knob { device, .. } => if device == mix_device(s) { return point }
+        }
+    }
+    .Level(s.strip)
+}
+
+priv fn approval_build(mut s: Studio, linked: bool)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    let .Some(point) = s.approval.focus else { return }
+    s.approval.linked = linked
+    s.approval.row = 0
+    s.approval.acknowledged.clear()
+    s.approval.review = .None
+    s.approval.error = ""
+    match try session.control_review(s.live, point, linked) {
+        .Ok(review) => {
+            s.approval.review = .Some(move review)
+            s.live.status = "Review only · Enter confirms the displayed scope · saved source unchanged"
+        }
+        .Err(e) => { s.live.status = e.message.clone(); s.approval.error = move e.message }
+    }
+}
+
+priv fn approval_open(mut s: Studio, linked: bool)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    if !s.live.playable || s.strip >= s.live.strips.len() || s.approval.drag.is_some() { return }
+    if s.page != .Control {
+        let point = approval_point(s)
+        s.approval.focus = .Some(point)
+        s.approval.back = s.page
+        s.page = .Control
+    }
+    approval_build(mut s, linked)
+}
+
+priv fn approval_enter(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    approval_open(mut s, false)
+}
+
+priv fn approval_linked(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    approval_open(mut s, true)
+}
+
+priv fn approval_return(mut s: Studio, revert: bool)
+        needs { relay.Os, output.Linux, patch.Jit, host.Worker } {
+    let .Some(point) = s.approval.focus else { s.page = .Mix; return }
+    let (current, saved) = session.control_values(s.live, point)
+    let cancel = if s.approval.undo is .Some(old) { !revert && old.point == point } else { false }
+    let value = if revert { saved } else if cancel && s.approval.undo is .Some(old) { old.value } else { current }
+    if current != value {
+        if (s.live.requested || session.updating(s.live)) && !claim_transport(mut s) { return }
+        try { session.control_restore(mut s.live, point, value)? } catch { e => {
+            s.live.status = e.message.clone()
+            return
+        } }
+    }
+    s.page = s.approval.back
+    if cancel && s.approval.undo.take() is .Some(old) {
+        if s.approval.started && !s.live.review.active && !s.live.trial && s.live.history_playing.is_empty() {
+            session.stop(mut s.live)
+        }
+        approval_selection(mut s, move old)
+    }
+    s.approval = Approval { focus: s.approval.focus }
+    s.live.status = if revert { "Saved value restored · pending decisions unchanged" } else { "Cancelled · no decision written" }
+}
+
+priv fn approval_stage(mut s: Studio)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    if s.approval.review.is_none() { return }
+    if !claim_edit(mut s) { return }
+    let .Some(review) = s.approval.review else { return }
+    if s.approval.acknowledged.len() < review.buses.len() {
+        s.live.status = "Acknowledge every shared bus before staging"
+        return
+    }
+    let withdraw = review.withdraw
+    try { session.control_stage(mut s.live, review, s.approval.acknowledged)? } catch { e => {
+        s.approval.review = .None
+        s.approval.acknowledged.clear()
+        s.live.status = e.message.clone()
+        s.approval.error = move e.message
+        s.approval.row = 0
+        return
+    } }
+    if s.live.review.staged { let _ = session.review(mut s.live, .Invalidate) }
+    if s.live.trial || s.live.review.active { session.stop(mut s.live) }
+    s.approval = Approval {}
+    if withdraw { s.page = .Mix; return }
+    s.discussion.tab = .Edits
+    s.page = .Review
+}
+
+priv fn approval_action(mut s: Studio, move action: ApprovalAction)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    if s.page != .Control { return }
+    match move action {
+        .Scope(linked) => approval_build(mut s, linked)
+        .Read(row) => s.approval.row = row
+        .Previous { cols, rows } => {
+            let row = s.approval.row
+            s.approval.row = if s.approval.review is .Some(review) { approval_prev(review.detail, row, cols, rows) }
+                else { approval_prev(s.approval.error, row, cols, rows) }
+        }
+        .Bus => {
+            let .Some(review) = s.approval.review else { return }
+            let i = s.approval.acknowledged.len()
+            if i < review.buses.len() { s.approval.acknowledged.push(review.buses[i].clone()) }
+        }
+        .Stage => approval_stage(mut s)
+        .Cancel => approval_return(mut s, false)
+        .Revert => approval_return(mut s, true)
+        .Back => {
+            s.page = s.approval.back
+            s.approval.review = .None; s.approval.acknowledged.clear()
+            s.live.status = "Audition kept · no decision written"
+        }
+    }
+}

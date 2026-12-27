@@ -1,0 +1,173 @@
+namespace session
+
+// The mz writer serializes scalar fields, arrays of scalars and named tables
+// (including repeated [[candidates]], [[mutations]] and [[reviewed.ID]]).
+// Keep the original TOML regardless of whether its schema can be indexed.
+priv struct MzTable {
+    name: str
+    fields: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+}
+
+priv struct MzReader { at: u64 = 0 }
+
+priv fn mz_space(s: str, mut r: MzReader, lines: bool) {
+    while r.at < s.len() {
+        let c = s.byte(r.at)
+        if c == 35 {
+            while r.at < s.len() && s.byte(r.at) != 10 { r.at += 1 }
+        } else if c == 32 || c == 9 || c == 13 || (lines && c == 10) { r.at += 1 }
+        else { break }
+    }
+}
+
+priv fn mz_bad(r: MzReader) -> Error { conflict("unsupported legacy TOML at byte ${r.at}") }
+
+priv fn mz_escape(s: str, mut r: MzReader, mut out: str) fails { Error } {
+    if r.at == s.len() { fail mz_bad(r) }
+    let c = s.byte(r.at)
+    r.at += 1
+    if c == 10 || c == 13 {
+        while r.at < s.len() && (s.byte(r.at) is 9 | 10 | 13 | 32) { r.at += 1 }
+        return
+    }
+    if c == 117 || c == 85 || c == 120 {
+        let count: u64 = if c == 117 { 4 } else if c == 85 { 8 } else { 2 }
+        let code: u32 = 0
+        for _ in 0..count {
+            if r.at == s.len() { fail mz_bad(r) }
+            let digit = std.text.ascii_lower(s.byte(r.at))
+            r.at += 1
+            code = code << 4
+            if digit >= 48 && digit <= 57 { code += digit.to_u32() - 48 }
+            else if digit >= 97 && digit <= 102 { code += digit.to_u32() - 87 }
+            else { fail mz_bad(r) }
+        }
+        let .Some(scalar) = std.text.Char.check(code) else { fail mz_bad(r) }
+        std.text.push_char(mut out, scalar)
+        return
+    }
+    out.push(match c {
+        34 => "\"", 92 => "\\", 98 => "\x08", 116 => "\t", 110 => "\n", 114 => "\r",
+        102 => "\x0c", 101 => "\x1b", _ => fail mz_bad(r)
+    })
+}
+
+priv fn mz_string(s: str, mut r: MzReader) -> str fails { Error } {
+    let quote = s.byte(r.at)
+    r.at += 1
+    let block = r.at + 1 < s.len() && s.byte(r.at) == quote && s.byte(r.at + 1) == quote
+    if block {
+        r.at += 2
+        if r.at < s.len() && s.byte(r.at) == 13 { r.at += 1 }
+        if r.at < s.len() && s.byte(r.at) == 10 { r.at += 1 }
+    }
+    let out = ""
+    let start = r.at
+    while r.at < s.len() {
+        let c = s.byte(r.at)
+        if c == quote {
+            let end = r.at + 1
+            if block { while end < s.len() && s.byte(end) == quote { end += 1 } }
+            if !block || end - r.at >= 3 {
+                let count: u64 = if block { 3 } else { 1 }
+                out.push(s[start..end - count]); r.at = end
+                return out
+            }
+            r.at = end
+        } else if c == 92 && quote == 34 {
+            out.push(s[start..r.at]); r.at += 1
+            mz_escape(s, mut r, mut out)?
+            start = r.at
+        } else {
+            if c == 10 && !block { fail mz_bad(r) }
+            r.at += 1
+        }
+    }
+    fail mz_bad(r)
+}
+
+priv fn mz_scalar(s: str, mut r: MzReader) -> str fails { Error } {
+    if r.at == s.len() { fail mz_bad(r) }
+    if s.byte(r.at) is 34 | 39 { return mz_string(s, mut r)? }
+    let start = r.at
+    while r.at < s.len() && !(s.byte(r.at) is 9 | 10 | 13 | 32 | 35 | 44 | 93) { r.at += 1 }
+    if r.at == start { fail mz_bad(r) }
+    s[start..r.at].clone()
+}
+
+priv fn mz_values(s: str, mut r: MzReader) -> Vec<str> fails { Error } {
+    mz_space(s, mut r, false)
+    if r.at == s.len() || s.byte(r.at) != 91 { return [mz_scalar(s, mut r)?] }
+    r.at += 1
+    let result: Vec<str> = []
+    loop {
+        mz_space(s, mut r, true)
+        if r.at == s.len() { fail mz_bad(r) }
+        if s.byte(r.at) == 93 { r.at += 1; break }
+        result.push(mz_scalar(s, mut r)?)
+        mz_space(s, mut r, true)
+        if r.at == s.len() { fail mz_bad(r) }
+        if s.byte(r.at) == 93 { r.at += 1; break }
+        if s.byte(r.at) != 44 { fail mz_bad(r) }
+        r.at += 1
+    }
+    result
+}
+
+priv fn mz_tables(s: str) -> Vec<MzTable> fails { Error } {
+    let r = MzReader {}
+    let tables = [MzTable { name: "" }]
+    loop {
+        mz_space(s, mut r, true)
+        if r.at == s.len() { break }
+        let start = r.at
+        if s.byte(start) == 91 {
+            while r.at < s.len() && s.byte(r.at) != 93 && s.byte(r.at) != 10 { r.at += 1 }
+            if r.at == s.len() || s.byte(r.at) != 93 { fail mz_bad(r) }
+            let repeated = s.byte(start + 1) == 91
+            let skip: u64 = if repeated { 2 } else { 1 }
+            if start + skip >= r.at { fail mz_bad(r) }
+            let name = s[start + skip..r.at].trim()
+            tables.push(MzTable { name })
+            r.at += 1
+            if repeated {
+                if r.at == s.len() || s.byte(r.at) != 93 { fail mz_bad(r) }
+                r.at += 1
+            }
+        } else {
+            while r.at < s.len() && s.byte(r.at) != 61 && s.byte(r.at) != 10 { r.at += 1 }
+            if r.at == s.len() || s.byte(r.at) != 61 { fail mz_bad(r) }
+            let key = s[start..r.at].trim()
+            let i = tables.len() - 1
+            if key.is_empty() || tables[i].fields.contains(key) { fail mz_bad(r) }
+            r.at += 1
+            let values = mz_values(s, mut r)?
+            tables[i].fields.insert(move key, move values)
+        }
+        mz_space(s, mut r, false)
+        if r.at < s.len() && s.byte(r.at) != 10 { fail mz_bad(r) }
+    }
+    tables
+}
+
+priv fn mz_field(table: MzTable, key: str) -> Option<str> {
+    let .Some(values) = table.fields.get_view(key) else { return .None }
+    if values.len() != 1 { return .None }
+    .Some(values[0].clone())
+}
+
+priv fn mz_required(table: MzTable, key: str) -> str fails { Error } {
+    let .Some(value) = mz_field(table, key) else { fail conflict("missing legacy field $key") }
+    value
+}
+
+priv fn mz_number(table: MzTable, key: str) -> u64 fails { Error } {
+    let value = mz_required(table, key)?
+    try { std.num.parse_u64(value)? } catch { _ => fail conflict("invalid legacy integer $key") }
+}
+
+priv fn mz_bool(table: MzTable, key: str) -> bool fails { Error } {
+    let value = mz_field(table, key) ?? "false"
+    if value != "true" && value != "false" { fail conflict("invalid legacy flag $key") }
+    value == "true"
+}

@@ -1,0 +1,132 @@
+namespace desk
+
+@derive(Copy)
+priv struct TimelineScale { low: f64, high: f64 }
+priv struct NoteAxis { name: str, scale: TimelineScale }
+priv struct TimelinePlots {
+    scales: Vec<TimelineScale> = []
+    expression: Vec<NoteAxis> = []
+    vocal: bool = false
+}
+
+priv fn tl_channels(plots: TimelinePlots) -> u64 {
+    1 + plots.scales.len() + plots.expression.len()
+}
+
+priv fn tl_expr_axis(arg: roll.Arg) -> TimelineScale {
+    let pitch = arg.name is "tuning" | "pitch"
+    let low = if pitch { -2.0f64 } else if arg.name == "pan" { -1.0f64 } else { 0.0f64 }
+    let high = if pitch { 2.0f64 } else { 1.0f64 }
+    if arg.list.is_empty() {
+        low = low.min(arg.value)
+        high = high.max(arg.value)
+    } else {
+        for k in 0..arg.list.len() / 2 {
+            low = low.min(arg.list[2 * k + 1])
+            high = high.max(arg.list[2 * k + 1])
+        }
+    }
+    if pitch || arg.name == "pan" {
+        high = high.max(-low)
+        low = -high
+    }
+    TimelineScale { low, high }
+}
+
+// Cache only display domains. The original curves stay on the written
+// notes, so overlapping voices never get joined into a fictitious ramp.
+priv fn tl_plots(track: session.Lane, notes: [roll.Note]) -> TimelinePlots {
+    let plots = TimelinePlots {}
+    for lane in track.automation { plots.scales.push(tl_curve_axis(lane)) }
+    let index = Map.new<str, u64>()
+    for note in notes {
+        if !note.lyric.is_empty() { plots.vocal = true }
+        for arg in note.express {
+            if arg.name is "nudge_ms" | "timing_ms" | "offset_ms" { continue }
+            let scale = tl_expr_axis(arg)
+            if index.lookup(arg.name) is .Some(i) {
+                let old = plots.expression[i].scale
+                plots.expression[i].scale = TimelineScale { low: old.low.min(scale.low), high: old.high.max(scale.high) }
+            } else {
+                index.insert(arg.name.clone(), plots.expression.len())
+                plots.expression.push(NoteAxis { name: arg.name.clone(), scale })
+            }
+        }
+    }
+    plots
+}
+
+priv fn tl_expression<M>(mut v: ui.View<M>, c: Camera, hit: session.Hit, arg: roll.Arg, id: u64,
+        scale: TimelineScale, color: u32, w: f32, h: f32) {
+    let left = tl_project(c, w, hit.start)
+    let right = tl_project(c, w, hit.end)
+    let count = arg.list.len() / 2
+    v.stack_at("expression", id, ui.Box { h: .Fill }) { mut v =>
+        let start = 0u64
+        while start <= count {
+            let stop = std.num.min(count + 1, start + ui.canvas.CTX_STROKES)
+            v.stack_ix(start, ui.Box { h: .Fill }) { mut v =>
+                v.canvas_static("line", ui.Size { w, h }) { mut g =>
+                    g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+                    let x = 0.0f32
+                    let y = 0.0f32
+                    for k in start..=stop {
+                        let phase = if k == 0 { 0.0 } else if k > count { 1.0 } else { arg.list[(k - 1) * 2] }
+                        let value = if count == 0 { arg.value } else { arg.list[(std.num.clamp(k, 1, count) - 1) * 2 + 1] }
+                        let xx = left + (right - left) * std.f32.clamp(phase.to_f32(), 0.0, 1.0)
+                        let yy = tl_curve_y(value, scale.low, scale.high, h)
+                        if k > start && xx >= 0.0 && x < w && (xx > x || yy != y) {
+                            line(mut g, x, y, xx, yy, 1.8, color)
+                        }
+                        x = xx
+                        y = yy
+                    }
+                }
+            }
+            start = stop
+        }
+    }
+}
+
+priv fn tl_note_channel(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, window: TimelineRange,
+        axis: NoteAxis, w: f32, h: f32) {
+    if axis.scale.low < 0.0 {
+        v.canvas_static("zero", ui.Size { w, h }) { mut g =>
+            let y = tl_curve_y(0.0, axis.scale.low, axis.scale.high, h)
+            line(mut g, 0.0, y, w, y, 1.0, EDGE)
+        }
+    }
+    for j in window.start..window.end {
+        let hit = s.live.tracks[track].events[j]
+        if hit.generated || !visible(c, tl_hit(hit)) { continue }
+        for arg in s.live.notes[track][hit.note].express {
+            if arg.name != axis.name { continue }
+            let color = if c.track == track && c.event == j { LIME } else { family(hit.voice + 1) }
+            tl_expression(mut v, c, hit, arg, j, axis.scale, color, w, h)
+            break
+        }
+    }
+}
+
+priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 needs { dsp.Math } {
+    if !s.timeline.details || s.live.auxiliary.is_empty() { return 0.0 }
+    let i = s.timeline.aux_index
+    let count = s.live.auxiliary.len()
+    let lane = s.live.auxiliary[i]
+    let h = 38.0f32
+    v.row("auxiliary", ui.Box { h: .Fixed(h), style: surface(mut v, PLANE) }) { mut v =>
+        v.col("route", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), justify: .Center,
+                style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+            if count > 1 { v.on_click(.Timeline(.Auxiliary)) }
+            v.describe(ui.READ_ONLY, lane.name)
+            let title = if count == 1 { "Bus automation" } else { "Bus   ${i + 1}/$count    ·    Shift E" }
+            caption(mut v, "title", title)
+            tl_field(mut v, "name", lane.name, LABEL - 20.0, 12.0, BLUE, ui.FACE_MEDIUM)
+        }
+        v.stack("plot", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            tl_curve(mut v, s.live.clock, c, lane, w, h, s.timeline.auxiliary[i])
+            v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }
+        }
+    }
+    h
+}

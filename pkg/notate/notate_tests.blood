@@ -1,0 +1,278 @@
+namespace notate
+
+priv fn whole(text: str) -> roll.Site { roll.Site { file: 7, end: text.len() } }
+priv fn read_block(text: str) -> roll.Pattern fails { roll.Error } {
+    let warnings = Vec.new<roll.Error>()
+    let pat = block(text, whole(text), conductor.Clock {}, "", 0, [], mut warnings)?
+    pat.warnings = move warnings
+    pat
+}
+
+priv fn rejected(text: str) -> roll.Error {
+    let result = try read_block(text)
+    match move result {
+        .Err(e) => move e,
+        .Ok(_) => roll.problem(0, 0, "", "unexpected success"),
+    }
+}
+
+test "septuplet bases survive grace, change of numerator, rest and inherited duration" {
+    let p = read_block("score { | c4:q/7 d4 e4:g [e4 g4] r f4:2/7 g4:q/7 a4:h. | }")?
+    assert p.music[0] == 4 * roll.PPQ
+    assert p.notes[2].grace && p.notes[2].at == 274286 && p.notes[2].dur == 68571
+    assert p.notes[3].at == 342857 && p.notes[4].at == p.notes[3].at
+    assert p.notes[5].at == 548571 && p.notes[5].dur == 274286
+    assert p.notes[6].at == 822857
+    assert p.notes[7].at == roll.PPQ
+    assert p.warnings.is_empty()
+}
+
+test "written repeats preserve alternate endings and restart fractional runs" {
+    let p = read_block("score { | c4:w |1,3 d4 | e4 |2 f4 | * 3 | g4:w | }")?
+    assert p.span == 36 * roll.PPQ
+    assert p.notes[0].pitch == 60 && p.notes[1].pitch == 62 && p.notes[2].pitch == 64
+    assert p.notes[3].pitch == 60 && p.notes[4].pitch == 65
+    assert p.notes[5].pitch == 60 && p.notes[6].pitch == 62 && p.notes[7].pitch == 64 && p.notes[8].pitch == 67
+    assert p.notes[5].written == p.notes[0].written && p.notes[5].group != p.notes[0].group
+    assert rejected("score { |1,3 c4:w | * 2 }").code == "E0146"
+    assert rejected("score { | f4:w | * 0 }").code == "E0138"
+}
+
+test "gliding siblings split together and controls stay on first attack" {
+    let p = read_block("score { | [cb4~>d4 b#4@pp~]:h@glide(50ms)@cc(1,40%)@ks(C2)@bend(-30c) [f4~>>g4 a4]:h | }")?
+    assert p.notes[0].pitch == 59 && p.notes[1].pitch == 72
+    assert p.notes[0].tie && p.notes[1].tie && p.notes[0].gate == 1.0
+    assert p.notes[0].cc[0].value == 0.4 && p.notes[0].ks == 36 && p.notes[0].bend == -0.3
+    assert p.notes[2].slur && p.notes[2].pitch == 62 && p.notes[2].glide_s == 0.05
+    assert p.notes[2].cc.is_empty() && p.notes[2].ks == -1 && p.notes[2].bend == 0.0
+    assert p.notes[3].tie && p.notes[3].velocity == 0.30 && p.notes[3].at == roll.PPQ
+    assert p.notes[4].dur == 1 && p.notes[6].at == 2 * roll.PPQ + 1
+    assert p.notes[6].dur + 1 == 2 * roll.PPQ
+}
+
+test "hairpin follows onset, per-tone levels and grace do not reset it" {
+    let p = read_block("score { | c4:q@p@< [d4 e4@pp] f4:g g4 a4@ff | }")?
+    assert p.notes[1].velocity > 0.616 && p.notes[1].velocity < 0.617
+    assert p.notes[2].velocity < p.notes[1].velocity
+    assert p.notes[3].grace && p.notes[4].at == 2 * roll.PPQ + roll.PPQ / 8
+    assert p.notes[5].velocity == 0.95
+    assert rejected("score { | c4:g@< d4:w@mf | }").code == "E0147"
+    assert rejected("score { | c4:w@> | }").code == "E0147"
+    let err = rejected("score { | c4:w g4:g | r:q | }")
+    assert err.code == "E0145" && err.site.file == 7 && err.site.start == 15
+}
+
+test "graces cross bar lines without consuming time or a lyric" {
+    let text = "score { | a4:w f4:g | [b4 d5]:q (x:q c4:q d4:q) | }"
+    let p = read_block(text)?
+    assert p.notes[1].at == 4 * roll.PPQ && p.notes[2].at == 4 * roll.PPQ + 120000
+    assert p.notes[4].muted && p.notes[4].gate == 0.15 && p.notes[5].slur
+    let warnings = Vec.new<roll.Error>()
+    lyrics(mut p, "wait | wa1-ter0 _", whole(text), conductor.Clock {}, "vox", 0, mut warnings)
+    assert p.notes[1].lyric == "" && p.notes[2].lyric == "wa1-" && p.notes[3].lyric == ""
+    assert p.notes[4].lyric == "ter0" && p.notes[5].lyric == "_" && p.notes[6].lyric == "~"
+    assert warnings.is_empty()
+    assert rejected("score { | c4:q:x | }").code == "E0110"
+}
+
+test "annotation failures point at the expression rather than the declaration" {
+    let bad = rejected("score { | d4:w@vel(110%) | }")
+    assert bad.code == "E0378" && bad.site.start == 19 && bad.site.end == 23
+    assert rejected("score { | d4:w@fermata(0.5) | }").code == "E0376"
+    assert rejected("score { | d4:w@bogus | }").code == "E0377"
+    assert rejected("score { | d4:q/0 | }").code == "E0138"
+    assert rejected("score { | ^2_11 | }").code == "E0138"
+    assert rejected("score { | d4:1/65535/65535 | }").code == "E0347"
+    let p = read_block("score { | c4:q@pizz@harm(5st) d4@fermata(1.5) e4@stacc f4@accent | }")?
+    assert p.notes[0].articulation == "pizz+harm(5st)" && p.notes[1].articulation == "fermata(1.5)"
+    assert p.notes[2].gate < 0.42 && p.notes[3].velocity > p.notes[2].velocity
+}
+
+test "drum groups retain flams, accents, ghost strokes, multiple bars and uneven grids" {
+    let p = read_block("drums { | kick: X@flam . . . | x . . . | hat: g o x . | x@vel(23%) . . . | * 2 }")?
+    assert p.span == 16 * roll.PPQ && p.notes[0].grace && p.notes[0].dur == 38400
+    assert p.notes[1].tags.contains("ghost") && p.notes[1].velocity == 0.35
+    assert p.notes[2].at == 38400 && p.notes[2].velocity == 0.96 && p.notes[3].pitch == 46
+    assert p.notes[5].group == p.notes[6].group && p.notes[6].velocity == 0.23
+    let q = read_block("drums { kick: x.x.x.x | kick: .... }")?
+    assert q.warnings[0].code == "W0313" && q.warnings[1].code == "W0314"
+    assert q.notes[3].at + q.notes[3].dur == 4 * roll.PPQ
+    assert rejected("drums { | kick: x | x | hat: x | }").code == "E0148"
+    assert rejected("drums { | snare: x@slur | }").code == "E0377"
+    assert rejected("drums { | frying_pan: x | }").code == "E0379"
+}
+
+test "splices trim source offsets, inherit rhythm, retain origins and scope modifiers" {
+    let src = "// π\nscore { | c4:e@vel(gain) #{ [A4, B4] } #{ build(1, {a: 2}) } g4 | }"
+    let site = roll.Site { file: 4, start: 6, end: src.len() }
+    let ins = inputs(src, site)?
+    assert ins.len() == 3 && src[ins[1].site.start..ins[1].site.end] == "[A4, B4]"
+    let origin = roll.Site { file: 3, start: 5, end: 7 }
+    let p = roll.Pattern { notes: [roll.Note { written: origin }], span: roll.PPQ,
+        lanes: [roll.Lane { name: "pressure", points: [roll.Point { at: 12, value: 0.4 }] }],
+        controls: [roll.Control { at: 100, kind: "bend" }], modifiers: [roll.Modifier { name: "gate" }] }
+    let values: Vec<Splice> = [Splice { site: ins[0].site, kind: "number", value: 0.48 },
+        Splice { site: ins[1].site, kind: "list", pitches: [69.0, 71.0], origins: [origin] },
+        Splice { site: ins[2].site, kind: "pattern", pattern: move p }]
+    let warnings = Vec.new<roll.Error>()
+    let result = block(src, site, conductor.Clock {}, "", 0, values, mut warnings)?
+    assert result.notes[1].pitch_site == origin && result.notes[1].velocity == 0.48 && result.notes[2].group == result.notes[1].group
+    assert result.notes[3].written == origin && result.notes[3].call == ins[2].site
+    assert result.notes[3].scopes[0] == result.modifiers[0].scope && result.notes[4].scopes.is_empty()
+    assert result.lanes[0].points[0].at == roll.PPQ + 12 && result.controls[0].at == roll.PPQ + 100
+    assert result.notes[4].at == 2 * roll.PPQ && result.notes[4].dur == roll.PPQ / 2
+}
+
+test "part body clauses distinguish nested modifiers, pattern lyrics and overrides" {
+    let src = "part lead in verse#2 [pickup = 1beats] : Poly { score { | a4:h | }\n with strum(down 8ms), gate(75%)\n lyrics \"wait\" }"
+    let c = clauses(src, whole(src))?
+    assert c.len() == 4 && c[0].kind == "score" && c[1].kind == "with" && c[2].kind == "with"
+    assert src[c[1].site.start..c[1].site.end] == "strum(down 8ms)"
+    let p = "part solo in a : Vocal(voice = \"alto\") = seq(tune, rest(1beats)).with(gate()) lyrics \"once\";"
+    let xs = clauses(p, whole(p))?
+    assert xs[0].kind == "pattern" && p[xs[0].site.start..xs[0].site.end] == "seq(tune, rest(1beats)).with(gate())"
+    assert xs[1].kind == "lyrics" && p[xs[1].site.start..xs[1].site.end] == "\"once\""
+    let over = "override a#2 / solo [bars 2..3] { score { | f4:w | } }"
+    let ys = clauses(over, whole(over))?
+    assert over[ys[0].site.start..ys[0].site.end] == "score { | f4:w | }"
+}
+
+priv fn meters() -> conductor.Clock {
+    conductor.Clock { end: 7 * roll.PPQ, sections: [conductor.Section { name: "a", id: "a#1", bars: 2, end: 7 * roll.PPQ }],
+        bars: [conductor.Bar { end: 4 * roll.PPQ }, conductor.Bar { start: 4 * roll.PPQ, end: 7 * roll.PPQ, number: 2, num: 3 }],
+        harmony: [conductor.Chord { root: 0, symbol: "C", end: 4 * roll.PPQ, intervals: [0, 4, 7] },
+            conductor.Chord { root: 7, symbol: "G7", start: 4 * roll.PPQ, end: 7 * roll.PPQ, intervals: [0, 4, 7, 10] }],
+        locals: [conductor.Scope { part: "odd", bars: [conductor.Bar { end: 2400000, num: 5, den: 8 },
+            conductor.Bar { start: 2400000, end: 4800000, num: 5, den: 8, number: 2 }],
+            harmony: [conductor.Chord { end: 2400000, site: roll.Site { file: 2, start: 33, end: 35 } }] }] }
+}
+
+test "degree resolves at its own onset after a transpose; local NC masks global harmony" {
+    let clock = meters()
+    let p = read_block("score { | ^7:w | ^7:h. | }")?
+    p.notes[0].pitch -= 12
+    resolve(mut p, clock, "lead", 0)?
+    assert p.notes[0].pitch == 59 && p.notes[1].pitch == 77
+    resolve(mut p, clock, "lead", 0)?
+    assert p.notes[0].pitch == 59
+    let q = read_block("score { | ^1 | }")?
+    let bad = try resolve(mut q, clock, "odd", 0)
+    if bad is .Err(e) {
+        assert e.code == "E0383" && e.related[0].file == 2 && e.site.start == 10
+    } else { assert false }
+    let folded = read_block("score { | [^1 ^3 ^5]:w | ^1:h. | }")?
+    let text = "closest(C3, C3, B3)"
+    voicing(mut folded, text, whole(text))?
+    resolve(mut folded, clock, "lead", 0)?
+    assert folded.notes[0].pitch == 48 && folded.notes[2].pitch == 55 && folded.notes[3].pitch == 55
+}
+
+test "local meters reflow padded notes and redivide drums from exact cells" {
+    let clock = meters()
+    let warnings = Vec.new<roll.Error>()
+    let p = read_block("score { | c4:q | d4:h | }")?
+    p.controls.push(roll.Control { at: 4 * roll.PPQ, kind: "bend" })
+    relayout(mut p, roll.Site {}, clock, "odd", 0, mut warnings)
+    assert p.span == 4800000 && p.notes[1].at == 2400000 && p.controls[0].at == 2400000
+    let d = read_block("drums { | hat: x.x.x.x | X@flam... | }")?
+    relayout(mut d, roll.Site {}, clock, "odd", 0, mut warnings)
+    assert d.span == 4800000 && d.notes[1].at == 685714
+    assert d.notes[4].grace && d.notes[4].at == 2400000 - 38400 && d.notes[5].at == 2400000
+    assert warnings[0].code == "W0314" && warnings[0].message.contains("5/8")
+    warnings.clear()
+    let phrase = "score { | c4:h. | }"
+    let standalone = block(phrase, whole(phrase), clock, "", 0, [], mut warnings)?
+    assert standalone.span == 3 * roll.PPQ && warnings.is_empty()
+}
+
+test "pickup lyric barlines distinguish a written pattern from a beat sequence" {
+    let clock = meters()
+    let warnings = Vec.new<roll.Error>()
+    let pat = read_block("score { | c4:q d4:h. | }")?
+    let loose = pat.clone()
+    loose.bars.clear()
+    loose.music.clear()
+    lyrics(mut pat, "wa1-ter0 |", roll.Site {}, clock, "lead", 3 * roll.PPQ, mut warnings)
+    assert warnings.is_empty() && pat.notes[1].lyric == "ter0"
+    lyrics(mut loose, "one | two", roll.Site {}, clock, "lead", 3 * roll.PPQ, mut warnings)
+    assert warnings.is_empty() && loose.notes[1].lyric == "two"
+    lyrics(mut loose, "ré-pond |", roll.Site {}, clock, "lead", 3 * roll.PPQ, mut warnings)
+    assert warnings[0].code == "W0315" && warnings[1].code == "W0302"
+}
+
+test "detached bars warn on destination drift but do not undo a shift" {
+    let p = read_block("score { | c4:h | d4:h | }")?
+    p.detached = true
+    for n in mut p.notes { n.at += roll.PPQ / 2 }
+    p.span += roll.PPQ / 2
+    let warnings = Vec.new<roll.Error>()
+    relayout(mut p, roll.Site {}, conductor.Clock {}, "lead", 0, mut warnings)
+    assert warnings.is_empty()
+    relayout(mut p, roll.Site {}, meters(), "odd", 0, mut warnings)
+    assert warnings[0].code == "W0317" && warnings[0].message.contains("bar 2")
+    assert p.notes[1].at == 4320000
+}
+
+test "same source repeated warns only once; long single items can fill whole bars" {
+    let p = read_block("score { | c4:w e4:q | * 2 | r:8 | }")?
+    assert p.warnings.len() == 1 && p.warnings[0].code == "W0301"
+    assert p.warnings[0].message.contains("bar 1 lasts 5") && p.notes[2].at == 5 * roll.PPQ
+    assert p.span == 18 * roll.PPQ
+}
+
+test "preserve generator and pitch sites through a score splice" {
+    let text = "score { | #{ made } | }"
+    let origin = roll.Site { file: 1, start: 11, end: 15 }
+    let call = roll.Site { file: 2, start: 41, end: 60 }
+    let p = roll.Pattern { span: 4 * roll.PPQ, notes: [roll.Note { written: origin, pitch_site: origin, call }] }
+    let req = inputs(text, whole(text))?
+    let warnings = Vec.new<roll.Error>()
+    let q = block(text, whole(text), conductor.Clock {}, "", 0, [Splice { site: req[0].site, kind: "pattern", pattern: move p }], mut warnings)?
+    assert q.notes[0].call == call && q.notes[0].pitch_site == origin
+}
+
+test "annotation order, expression argument roles and onset-aligned glides" {
+    let text = "score { | a4~>b4:q@glide(38ms, align = onset)@ff [d5@pp~ f5]:q r:h | }"
+    let req = inputs(text, whole(text))?
+    assert req.len() == 1 && text[req[0].site.start..req[0].site.end] == "38ms"
+    let p = read_block(text)?
+    assert p.notes[1].at == 1 && p.notes[1].glide_s == 0.038
+    assert p.notes[2].velocity == 0.30 && p.notes[2].tie && !p.notes[3].tie
+    assert p.notes[3].velocity == 0.95
+}
+
+test "glide keeps the normalized millisecond value on a written successor" {
+    let p = read_block("score { | c4~>d4:w@glide(52ms) | }")?
+    assert p.notes[1].glide_s == 52.0 * 0.001
+}
+
+test "a hairpin wraps on a repeat and continues to a later dynamic on its last pass" {
+    let p = read_block("score { | c4:q@p d4@< e4 f4 | * 2 | g4:w@ff | }")?
+    assert p.notes[2].velocity == (0.45f32).to_f64()
+    assert p.notes[6].velocity > 0.6 && p.notes[7].velocity > p.notes[6].velocity
+}
+
+test "a new block's initial flam stays inside its first bar after regridding" {
+    let p = read_block("drums { | kick: ..x. | }")?
+    let other = read_block("drums { | snare: x@flam... | }")?
+    for hit in move other.notes {
+        let n = move hit
+        n.at += p.span
+        p.notes.push(move n)
+    }
+    p.bars.push(p.span)
+    p.music.push(other.span)
+    p.span += other.span
+    let warnings = Vec.new<roll.Error>()
+    relayout(mut p, roll.Site {}, meters(), "odd", 0, mut warnings)
+    assert p.notes[1].grace && p.notes[1].at == 2400000 && p.notes[2].at == 2438400
+}
+
+test "hairpins widen the written levels and inherited accents round on every attack" {
+    let p = read_block("score { | c4:h@mp@< d4:q e4:q@f | a4:q@mf b4:q@spiccato a4:q@spiccato x:q@mf | }")?
+    let initial = (0.60f32).to_f64()
+    let goal = (0.86f32).to_f64()
+    assert p.notes[1].velocity == (initial + (goal - initial) * (2.0 / 3.0)).to_f32().to_f64()
+    assert p.notes[5].velocity == (0.74f32 * 1.05f32 * 1.05f32).to_f64()
+    assert p.notes[6].velocity == (0.74f32 * 0.3f32).to_f64()
+}

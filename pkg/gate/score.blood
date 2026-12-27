@@ -1,0 +1,300 @@
+namespace gate
+
+priv fn measured(rule: Rule, name: str, value: f64, limit: f64, severity: str) -> Reading {
+    Reading { gate_id: name.clone(), target: rule.target.clone(), value, threshold: .Some(limit), severity: severity.clone(), site: rule.site }
+}
+
+priv fn unavailable(rule: Rule, name: str, reason: str) -> Reading {
+    Reading { gate_id: name.clone(), target: rule.target.clone(), site: rule.site, reason: reason.clone() }
+}
+
+priv fn note(t: perform.Tone) -> Note { Note { tick: t.at, pitch_midi: t.pitch, velocity: t.velocity } }
+
+priv fn pitch_range(r: Rule, tones: [perform.Tone]) -> Reading {
+    if tones.is_empty() { return unavailable(r, "range", "NoNotes") }
+    let worst = 0u64
+    let margin = std.f64.MAX
+    let b = r.bound
+    for i in 0..tones.len() {
+        let p = tones[i].pitch
+        let distance = match b.op {
+            "<" | "<=" => b.high - p,
+            ">" | ">=" => p - b.low,
+            _ => (p - b.low).min(b.high - p),
+        }
+        if i == 0 || distance < margin { margin = distance; worst = i }
+    }
+    let p = tones[worst].pitch
+    let lower = (b.op is ">" | ">=") || (b.op == ".." && p - b.low <= b.high - p)
+    let failed = margin < 0.0 || (margin == 0.0 && (b.op is "<" | ">"))
+    let m = measured(r, "range", p, if lower { b.low } else { b.high }, if failed { "Fail" } else { "Pass" })
+    m.comparator = b.op.clone()
+    if failed { m.notes.push(note(tones[worst])) }
+    m
+}
+
+priv fn tolerance(clock: conductor.Clock, at: u64, ticks: u64) -> f64 needs { dsp.Math } {
+    conductor.seconds(clock, at + std.num.min(std.u64.MAX - at, ticks)) - conductor.seconds(clock, at)
+}
+
+/// Plans are chronological. The latest release up to this attack gives the
+/// longest simultaneous interval, even for a short note inside a sustained one.
+priv fn mono(r: Rule, clock: conductor.Clock, tones: [perform.Tone]) -> Reading needs { dsp.Math } {
+    let ticks = (r.bound.low * roll.PPQ.to_f64()).round().to_u64()
+    let limit = tolerance(clock, 0, ticks)
+    let held = 0u64
+    let worst = 0u64
+    let value = 0.0
+    for i in 1..tones.len() {
+        let earlier = tones[held]
+        let later = tones[i]
+        let overlap = earlier.release.min(later.release) - later.onset
+        if overlap > 0.0 && (later.tie_from == 0 || later.tie_from != earlier.id) {
+            let allowed = tolerance(clock, later.at, ticks)
+            if worst == 0 || overlap - allowed > value - limit {
+                value = overlap
+                limit = allowed
+                worst = i
+            }
+        }
+        if later.release > earlier.release { held = i }
+    }
+    let failed = value - limit > 1.0e-9
+    let m = measured(r, "monophonic", value, limit, if failed { "Fail" } else { "Pass" })
+    if failed { m.notes.push(note(tones[worst])) }
+    m
+}
+
+priv struct Sung { shape: Sounds, symbols: Vec<str> }
+
+priv fn stress_override(mut song: Sung, text: str) {
+    let accent = stress(text)
+    if accent < 0 { return }
+    let index = song.shape.onset
+    let base = song.symbols[index].trim_matches("012")
+    song.symbols[index] = "$base$accent"
+    song.shape.accent = accent
+}
+
+priv fn explicit_vowel(text: str) -> bool {
+    text.len() == 3 && text.byte(2) >= '0' && text.byte(2) <= '2' && nucleus(text[0..2])
+}
+
+// If any written part is an explicit phone, or the whole-word lookup has
+// the wrong number of syllables, every part uses the single-syllable parser.
+// Looking up fragments as standalone dictionary words changes both vowels
+// and consonant boundaries, even when the written stress is the same.
+priv fn fragment(text: str) -> Sung {
+    if text.contains(" ") {
+        let symbols = Vec.new<str>()
+        let at = std.u64.MAX
+        let valid = true
+        for raw in std.text.split_whitespace(text) {
+            let token = phone_token(raw)
+            if token.is_empty() { continue }
+            if nucleus(token) || explicit_vowel(token) {
+                if at == std.u64.MAX { at = symbols.len() }
+            } else if !phone_consonant(token) { valid = false; break }
+            symbols.push(move token)
+        }
+        if valid && at < symbols.len() {
+            let shape = Sounds { onset: at, coda: symbols.len() - at - 1, accent: stress(symbols[at]) }
+            return Sung { shape, symbols: move symbols }
+        }
+    }
+    let literal = phone_token(text)
+    if explicit_vowel(literal) { return Sung { shape: Sounds { accent: stress(literal) }, symbols: [move literal] } }
+    let word = letters(text).replace("'", "")
+    let start = 0u64
+    while start < word.len() && !(vowel(word.byte(start)) || (start > 0 && word.byte(start) == 'y')) { start += 1 }
+    let end = start
+    while end < word.len() && (vowel(word.byte(end)) || word.byte(end) == 'y') { end += 1 }
+    let silent = word.len() > end + 1 && word.ends_with("e")
+    let symbols = Vec.new<str>()
+    if start == word.len() {
+        for i in 0..start { symbols.push(std.text.ascii_upper_str(word[i..i + 1].clone())) }
+    } else { fragment_consonants(word[0..start], mut symbols) }
+    let onset = symbols.len()
+    symbols.push(if start == end { "AH" } else { fragment_vowel(word[start..end].clone(), silent) })
+    let last = if silent { word.len() - 1 } else { word.len() }
+    fragment_consonants(word[end..last], mut symbols)
+    let song = Sung { shape: Sounds { onset, coda: symbols.len() - onset - 1 }, symbols: move symbols }
+    stress_override(mut song, text)
+    song
+}
+
+@derive(Copy)
+priv struct WrittenPart { owner: u64, start: u64, end: u64 }
+
+priv fn phonetics(syllables: [perform.Syllable]) -> Vec<Sung> {
+    let out = Vec.with_capacity<Sung>(syllables.len())
+    let parts = Vec.new<WrittenPart>()
+    let i = 0u64
+    while i < syllables.len() {
+        let start = i
+        parts.clear()
+        let explicit = false
+        let alphabetic = false
+        let word = ""
+        while i < syllables.len() {
+            let text = syllables[i].text
+            let begin = 0u64
+            let first = parts.len()
+            for end in 0..=text.len() {
+                if end < text.len() && text.byte(end) != '-' {
+                    let c = std.text.ascii_lower(text.byte(end))
+                    if c >= 'a' && c <= 'z' { alphabetic = true }
+                    continue
+                }
+                if end > begin {
+                    let token = text[begin..end]
+                    if token.contains(" ") || (stress(token) >= 0 && explicit_vowel(phone_token(token))) { explicit = true }
+                    word.push(token)
+                    parts.push(WrittenPart { owner: i, start: begin, end })
+                }
+                begin = end + 1
+            }
+            if parts.len() == first { parts.push(WrittenPart { owner: i, start: 0, end: text.len() }) }
+            i += 1
+            if !text.ends_with("-") { break }
+        }
+        let symbols = if !alphabetic || explicit { Vec.new<str>() } else { pronunciation(word) }
+        let group = syllabify(symbols)
+        let matched = group.len() == parts.len() || (parts.len() == 1 && !group.is_empty())
+        let needs_stress = false
+        let next = 0u64
+        for j in 0..parts.len() {
+            let part = parts[j]
+            let text = syllables[part.owner].text[part.start..part.end]
+            let song = if !matched { fragment(text) } else if parts.len() == 1 {
+                let shape = group[0]
+                shape.coda = symbols.len() - shape.onset - 1
+                let row = Sung { shape, symbols: std.mem.take(mut symbols) }
+                stress_override(mut row, text)
+                move row
+            } else {
+                let shape = group[j]
+                let count = shape.onset + 1 + shape.coda
+                let row = Sung { shape, symbols: Vec.with_capacity<str>(count) }
+                for k in next..next + count { row.symbols.push(std.mem.take(mut symbols[k])) }
+                next += count
+                stress_override(mut row, text)
+                move row
+            }
+            if part.owner == out.len() {
+                if song.shape.accent < 0 { needs_stress = true }
+                out.push(move song)
+            }
+            else {
+                // A note-level lyric can contain several hyphenated parts.
+                // Their complete phones follow the first part's nucleus.
+                out[part.owner].shape.coda += song.symbols.len()
+                out[part.owner].symbols.append_move(move song.symbols)
+            }
+        }
+        // A mismatch changes the sung phones, not the gate's lexical
+        // stress estimate for fragments with no written stress.
+        if needs_stress && alphabetic {
+            let stresses = if explicit { syllabify(pronunciation(word)) } else { move group }
+            if !stresses.is_empty() {
+                for j in start..i {
+                    if out[j].shape.accent < 0 {
+                        out[j].shape.accent = stresses[(j - start) * stresses.len() / (i - start)].accent
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The attack belongs to the first tone (possibly a grace), the release to
+/// the last. Every intervening tone sustains just the first nucleus.
+pub fn phones(plan: perform.Plan) -> Map<u64, Vec<str>> {
+    let result = Map.new<u64, Vec<str>>()
+    let songs = phonetics(plan.syllables)
+    for i in 0..plan.syllables.len() {
+        let ids = plan.syllables[i].tones
+        if ids.is_empty() { continue }
+        let nucleus_at = songs[i].shape.onset
+        let symbols = std.mem.take(mut songs[i].symbols)
+        if ids.len() == 1 { result.insert(ids[0], move symbols); continue }
+        for j in 0..ids.len() {
+            let start = if j == 0 { 0u64 } else { nucleus_at }
+            let end = if j + 1 == ids.len() { symbols.len() } else { nucleus_at + 1 }
+            let group = Vec.with_capacity<str>(end - start)
+            for k in start..end {
+                if k == nucleus_at && j + 1 != ids.len() { group.push(symbols[k].clone()) }
+                else { group.push(std.mem.take(mut symbols[k])) }
+            }
+            result.insert(ids[j], move group)
+        }
+    }
+    result
+}
+
+priv fn position_in_bar(clock: conductor.Clock, part: str, at: u64) -> i32 {
+    let bar = conductor.bar(clock, part, at)
+    if at < bar.start || at >= bar.end { return -1 }
+    if at == bar.start { return 0 }
+    let pulse = if bar.den >= 8 && bar.num > 3 && bar.num % 3 == 0 { 12 * roll.PPQ } else { 4 * roll.PPQ }
+    if (at - bar.start) * bar.den % pulse == 0 { 1 } else { 2 }
+}
+
+/// Keep a melisma's separate performed tones: a long breath between its notes
+/// still breaks the phrase. Only the last tone sings the release consonants.
+priv fn prosody(mut report: Report, sources: [roll.Source], r: Rule, clock: conductor.Clock, plan: perform.Plan) {
+    let sounds = phonetics(plan.syllables)
+    let by_id = Map.new<u64, u64>()
+    for i in 0..plan.tones.len() { by_id.insert(plan.tones[i].id, i) }
+    let sung = Vec.filled(plan.tones.len(), false)
+    let inversions = 0u64
+    let misplaced = 0u64
+    let cluster_s = std.f64.MAX
+    let compared = false
+    let prior_release = 0.0
+    let prior_stress = -1i32
+    let prior_meter = -1i32
+    for i in 0..plan.syllables.len() {
+        let s = plan.syllables[i]
+        let phon = sounds[i].shape
+        let valid = !s.tones.is_empty()
+        let principal = false
+        let last_at = s.start
+        for j in 0..s.tones.len() {
+            let .Some(index) = by_id.lookup(s.tones[j]) else { valid = false; continue }
+            let tone = plan.tones[index]
+            if sung[index] || tone.at < last_at || tone.at >= s.end { valid = false }
+            if tone.at == s.text_at && tone.lyric == s.text { principal = true }
+            last_at = tone.at
+            sung[index] = true
+            let attack = if j == 0 { phon.onset } else { 0u64 }
+            let release = if j + 1 == s.tones.len() { phon.coda } else { 0u64 }
+            if attack + release >= 3 { cluster_s = cluster_s.min((tone.release - tone.onset).max(0.0)) }
+        }
+        if phon.coda > 0 && (!valid || !principal) { misplaced += 1 }
+        let meter = position_in_bar(clock, plan.part, s.start)
+        if prior_stress >= 0 && phon.accent >= 0 && prior_meter >= 0 && meter >= 0 && s.onset - prior_release < 0.15 - 1.0e-9 {
+            compared = true
+            if (prior_stress == 0 && prior_meter == 0 && phon.accent == 1 && meter == 2) || (prior_stress == 1 && prior_meter == 2 && phon.accent == 0 && meter == 0) { inversions += 1 }
+        }
+        prior_meter = meter
+        prior_stress = phon.accent
+        prior_release = s.release
+    }
+    let phrase: f64 = 0.0
+    let start: f64 = 0.0
+    let end = -std.f64.MAX
+    for i in 0..plan.tones.len() {
+        let t = plan.tones[i]
+        if !sung[i] || t.release <= t.onset { continue }
+        if t.onset - end >= 0.15 - 1.0e-9 { start = t.onset }
+        end = end.max(t.release)
+        phrase = phrase.max(end - start)
+    }
+    if cluster_s == std.f64.MAX { cluster_s = 0.09 }
+    add(mut report, sources, measured(r, "prosody.max_phrase", phrase, r.bound.low, if phrase > r.bound.low + 1.0e-9 { "Fail" } else { "Pass" }))
+    add(mut report, sources, measured(r, "prosody.stress_meter", inversions.to_f64(), 0.0, if inversions > 0 { "Warn" } else if compared { "Pass" } else { "Info" }))
+    add(mut report, sources, measured(r, "prosody.consonant_cluster", cluster_s, 0.09, if cluster_s < 0.09 - 1.0e-9 { "Warn" } else { "Pass" }))
+    add(mut report, sources, measured(r, "prosody.syllable_coda", misplaced.to_f64(), 0.0, if misplaced > 0 { "Fail" } else { "Pass" }))
+}

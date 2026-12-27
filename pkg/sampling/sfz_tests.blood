@@ -1,0 +1,178 @@
+namespace sampling
+
+priv fn sfz_test_wave(path: str, amplitude: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = Vec.new<u8>()
+    data.push_str("RIFF")
+    data.push_u32_le(68)
+    data.push_str("WAVEfmt ")
+    data.push_u32_le(16)
+    data.push_u16_le(1)
+    data.push_u16_le(1)
+    data.push_u32_le(48000)
+    data.push_u32_le(96000)
+    data.push_u16_le(2)
+    data.push_u16_le(16)
+    data.push_str("data")
+    data.push_u32_le(32)
+    for _ in 0..16 { data.push_u16_le(amplitude) }
+    std.sys.Fs.write(path, data)?
+}
+
+test "SFZ dependencies track nested sources, overlays, and decoded audio independently" {
+    provide { std.sys.MemFs, waves.Codec } {
+        std.sys.Fs.make_dir_all("/p/parts")?
+        std.sys.Fs.make_dir_all("/p/audio")?
+        let main = "/p/test.sfz"
+        let layer = "/p/parts/layer.inc"
+        let file = "/p/audio/Viola One.wav"
+        sfz_test_wave(file, 1000)?
+        std.sys.write_text(main, r#"#define $LOW C2
+<control> default_path=Audio/ set_cc1=63 set_hdcc74=0.75 label_cc1=Intensity
+<global> sample=viola one.WAV sw_lokey=20 sw_hikey=29 sw_last=24 sw_default=24 sw_label=Short
+<master> lokey=$LOW hikey=75 lovel=65
+<group> seq_length=2 ampeg_release=3
+#include "parts/layer.inc"
+<region> seq_position=2 trigger=release_key off_by=42 off_mode=time off_time=0.5
+"#)?
+        std.sys.write_text(layer, "<region> offset=3 end=12 loop_mode=loop_sustain loop_start=1 loop_end=8 locc1=64 hicc1=100")?
+        let dev = muse.Value { kind: "device", text: "sampler.sfz" }
+        let defs = muse.record()
+        muse.put(mut defs, "LOW", muse.string("D3"))
+        muse.put(mut dev, "defines", move defs)
+        muse.put(mut dev, "max_voices", muse.num(7.0))
+        muse.put(mut dev, "release_s", muse.qty(0.25, "s"))
+        let a = sfz(main, dev)?
+        assert a.regions.len() == 2 && a.clips.len() == 1 && a.files.len() == 2
+        assert a.max_voices == 7 && a.default_switch == 24 && a.switch_keys[24]
+        assert a.switch_labels.get(24)? == "Short" && a.labels.get(1)? == "Intensity"
+        assert a.cc[74] == 0.75 && a.cc[1] == 63.0 / 127.0
+        let first: view Region = a.regions[0]
+        assert first.origin.path == layer && first.origin.line == 1
+        assert first.lokey == 50 && first.hikey == 75 && first.lovel == 65
+        assert first.mode is .Sustain && first.offset == 3 && first.end == 13 && first.loop_start == 3 && first.loop_end == 9
+        assert first.gates[0].lo == 64.0 / 127.0 && first.gates[0].hi == 100.0 / 127.0
+        assert first.dsp.envelopes[0].params[4].base == 0.25
+        assert a.regions[1].scope == first.scope && a.regions[1].trigger is .ReleaseKey && a.regions[1].off is .Time
+        std.sys.write_text(layer, "<region> key=60")?
+        let b = sfz(main, dev)?
+        assert a.digest != b.digest && b.regions[0].hikey == 60
+        sfz_test_wave(file, 8000)?
+        let c = sfz(main, dev)?
+        assert b.digest != c.digest && b.clips[0].pcm[0] != c.clips[0].pcm[0]
+        std.sys.write_text(layer, "// recursion\n#include \"../test.sfz\"")?
+        let .Err(err) = try sfz(main, dev) else { assert false; return }
+        assert err.message.contains("/p/parts/layer.inc:2: recursive include")
+        let overlays = muse.record()
+        muse.put(mut overlays, "parts/layer.inc", muse.string("<region> key=63"))
+        muse.put(mut dev, "source_overlays", move overlays)
+        let d = sfz(main, dev)?
+        assert c.digest != d.digest && d.files[1].overlay && d.regions[0].lokey == 63
+    }
+}
+
+test "SFZ per-note modulation and cascaded filter state survive mid-note restoration" {
+    provide { std.sys.MemFs, waves.Codec } {
+        let path = "/v.sfz"
+        std.sys.write_text(path, "<control> set_cc7=127\n<curve> curve_index=20 v0=0 v64=0.25 v127=1\n<region> sample=*silence key=60 amp_veltrack=0 pitch_oncc129=1200 pitch_curvecc129=20 pitch_oncc140=5 offset_oncc1=15 delay_cc1=0.25 amplitude_oncc11=100 xfin_locc1=0 xfin_hicc1=127 xf_cccurve=gain ampeg_attack=0.002 ampeg_release=0.004 ampeg_release_shape=0 cutoff=2000 fil_type=lpf_4p cutoff_oncc74=1200 lfo01_freq=7 lfo1_pitch=15 lfo2_freq=2 lfo2_freq_lfo01=0.5 eq1_gain=3 eq1_freq=1000 eg01_time1=0.03 eg1_level1=1 eg1_pitch=100")?
+        let b = sfz(path, muse.Value {})?
+        let r: view Region = b.regions[0]
+        let cc = b.cc.clone()
+        cc[1] = 0.5
+        let m = Mod { pressure: 64.0 / 127.0, previous: 58, brightness: 0.5 }
+        let (offset, delay) = sfz_note(r, m, cc, 60.0, 1.0)
+        assert offset == 7.5 && delay == 0.125
+        sfz_latch(mut m, r, cc, 60.0, 1.0)
+        assert (m.pitch - 3.1).abs() < 0.000001
+        for i in 0..125 { let _ = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, i.to_f64() / 48000.0, false, (1.0, -1.0)) }
+        let saved = m
+        assert m.pitch > 3.15 && !m.done
+        let energy = 0.0f64
+        for i in 125..360 {
+            let age = i.to_f64() / 48000.0
+            let (l, right) = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5))
+            let (a, z) = sfz_tick(mut saved, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5))
+            assert l == a && right == z && l == -right && m.pitch == saved.pitch
+            energy += l * l
+        }
+        assert m.done && saved.done && energy > 1.0 && energy < 40.0
+    }
+}
+
+test "SFZ latches, fades and switches separate note-on controls from live controllers" {
+    provide { std.sys.MemFs, waves.Codec } {
+        std.sys.write_text("/p.sfz", "<control> set_cc7=127\n<group> sample=*silence sw_last=19 sw_default=19\n<region> key=48 ampeg_attack_oncc1=0.01 xfin_locc2=0 xfin_hicc2=100 xf_cccurve=gain\n<region> sw_last=20 on_locc4=80 on_hicc4=100 key=-1")?
+        let dev = muse.Value { text: "sampler.sfz" }
+        let a = muse.record()
+        muse.put(mut a, "key", muse.string("G#0"))
+        muse.put(mut a, "cc", muse.list([muse.list([muse.num(1.0), muse.num(127.0)]), muse.list([muse.num(2.0), muse.num(50.0)])]))
+        let arts = muse.record()
+        muse.put(mut arts, "mute", move a)
+        muse.put(mut dev, "articulations", move arts)
+        muse.put(mut dev, "default_articulation", muse.string("mute"))
+        let b = sfz("/p.sfz", dev)?
+        assert b.default_switch == 20 && b.switch_keys[19] && b.switch_keys[20]
+        assert b.regions[1].on[0].cc == 4 && b.regions[1].hikey < 0
+        let cc = b.cc.clone()
+        let m = Mod {}
+        sfz_latch(mut m, b.regions[0], cc, 48.0, 1.0)
+        cc[1] = 0.0
+        let (first, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.0, false, (1.0, 1.0))
+        assert (first - 0.05).abs() < 1.0e-8
+        cc[2] = 1.0
+        let (second, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.001, false, (1.0, 1.0))
+        assert (second - 0.2).abs() < 1.0e-8
+    }
+}
+
+test "SFZ malformed inherited DSP and selection values identify the region source" {
+    provide { std.sys.MemFs, waves.Codec } {
+        for op in ["seq_length=0", "loop_mode=bad", "sw_down=Y0", "on_locc130=2", "locc7=40 hicc7=39", "ampeg_dynamic=5", "cutoff=1200 fil_type=oops", "lfo1_freq_lfo2=1 lfo2_freq_lfo1=2", "eg1_level8=1", "volume_cc1=6 volume_curvecc1=22", "pitch_cc130=1", "xfin_lovel=90 xfin_hivel=81"] {
+            std.sys.write_text("/bad.sfz", "<group> sample=*silence $op\n\n<region> key=C4")?
+            let .Err(err) = try sfz("/bad.sfz", muse.Value {}) else { assert false; return }
+            assert err.message.contains("/bad.sfz:3:")
+        }
+        std.sys.write_text("/bad.sfz", "<region> sample=absent.wav")?
+        let .Err(err) = try sfz("/bad.sfz", muse.Value {}) else { assert false; return }
+        assert err.message.contains("/bad.sfz:1:") && err.message.contains("absent.wav")
+    }
+}
+
+test "SFZ directory groups equal roots into deterministic independent rotations" {
+    provide { std.sys.MemFs, waves.Codec } {
+        std.sys.Fs.make_dir_all("/kit")?
+        for name in ["z_C4.wav", "a_C4.wav", "top-F4.WAV", "unpitched.wav"] { sfz_test_wave("/kit/$name", 4000)? }
+        let b = sfz("/kit", muse.Value {})?
+        assert b.regions.len() == 3 && b.clips[0].path == "/kit/a_C4.wav"
+        assert b.regions[0].seq_length == 2 && b.regions[1].seq_position == 2
+        assert b.regions[0].lokey == 0 && b.regions[1].hikey == 62 && b.regions[2].lokey == 63 && b.regions[2].hikey == 127
+        assert b.regions[2].scope != b.regions[0].scope && b.regions[2].root == 65.0
+    }
+}
+
+test "SFZ sample roots preserve fractional pitch and embedded loops; legato skips only the attack" {
+    provide { std.sys.MemFs, waves.Codec } {
+        sfz_test_wave("/tone.wav", 1000)?
+        let data = std.sys.Fs.read("/tone.wav")?
+        data.push_str("smpl")
+        data.push_u32_le(60)
+        let payload = Vec.zeroed_u8(60)
+        payload.put_u32_le(12, 57)
+        payload.put_u32_le(16, 0x80000000)
+        payload.put_u32_le(28, 1)
+        payload.put_u32_le(44, 5)
+        payload.put_u32_le(48, 9)
+        for byte in payload { data.push(byte) }
+        data.put_u32_le(4, 136)
+        std.sys.Fs.write("/tone.wav", data)?
+        std.sys.write_text("/embed.sfz", "<control> set_cc7=127 <group> sample=tone.wav ampeg_attack=1 ampeg_sustain=75 <region> pitch_keycenter=sample <region> key=G4 loop_mode=no_loop")?
+        let bank = sfz("/embed.sfz", muse.Value {})?
+        let r: view Region = bank.regions[0]
+        assert r.mode is .Continuous && r.root == 57.5 && r.loop_start == 5 && r.loop_end == 10
+        assert bank.regions[1].mode is .None && bank.regions[1].root == 67.0
+        let m = Mod {}
+        sfz_latch(mut m, r, bank.cc, 57.0, 1.0)
+        sfz_skip_attack(mut m)
+        let (a, _) = sfz_tick(mut m, r, bank.cc, 44100.0, 57.0, 1.0, 0.2, false, (1.0, 1.0))
+        assert a == 0.75
+    }
+}

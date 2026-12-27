@@ -1,0 +1,15 @@
+namespace waves
+
+/// A decoded recording at its original rate. PCM is always interleaved
+/// stereo, with mono sources duplicated. Loop endpoints are half-open.
+pub struct Clip {
+    path: str = ""
+    digest: str = ""
+    rate: u64 = 0
+    channels: u64 = 0
+    frames: u64 = 0
+    root: f64 = -1.0
+    loop_start: u64 = 0
+    loop_end: u64 = 0
+    pcm: Vec<f32> = []
+}

@@ -1,0 +1,214 @@
+namespace desk
+
+priv struct DraftList {
+    rows: Vec<session.ReviewDraft> = []
+    history: bool = false
+    index: u64 = 0
+    included: Vec<str> = []
+    report: str = ""
+    failed: bool = false
+    discard: str = ""
+}
+
+priv fn review_inspect(mut d: DraftList, index: u64) {
+    d.index = index
+    d.report = ""; d.discard = ""; d.failed = false
+}
+
+priv fn review_draft_list(mut s: Studio) needs { std.sys.Fs, journal.Os } {
+    let history = s.discussion.drafts.history
+    let rows = try { session.review_drafts(s.live, history)? } catch { e => {
+        s.discussion.drafts = DraftList { history, report: e.message.clone(), failed: true }
+        s.live.status = e.message.clone()
+        return
+    } }
+    let d = s.discussion.drafts
+    let selected = if d.index < d.rows.len() { d.rows[d.index].id.clone() } else { s.live.change.clone() }
+    let index = rows.find_index({ row => row.id == selected }) ?? 0u64
+    let changed = false
+    for id in d.included {
+        if !rows.any({ row => row.id == id && row.state == "staged" }) { changed = true; break }
+    }
+    s.discussion.drafts.rows = move rows
+    review_inspect(mut s.discussion.drafts, index)
+    // Never silently remove a member and present the rest as the same batch.
+    if changed {
+        s.discussion.drafts.included.clear()
+        s.discussion.drafts.failed = true
+        s.discussion.drafts.report = "Pending set changed. Select the whole batch again."
+    }
+}
+
+priv fn review_include(mut d: DraftList) {
+    if d.index >= d.rows.len() || d.rows[d.index].state != "staged" { return }
+    let id = d.rows[d.index].id
+    if d.included.find_index({ item => item == id }) is .Some(i) { let _ = d.included.remove(i) ?? return }
+    else { d.included.push(id.clone()) }
+    d.report = ""
+}
+
+priv fn review_all(mut d: DraftList) {
+    d.report = ""
+    if !d.included.is_empty() { d.included.clear(); return }
+    for row in d.rows { if row.state == "staged" { d.included.push(row.id.clone()) } }
+}
+
+priv fn review_link(mut s: Studio, id: str) needs { std.sys.Fs, journal.Os, relay.Os, std.sys.Env, std.sys.Process, std.sys.Random, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if s.live.review.active { let _ = session.review(mut s.live, .Stop) }
+    s.discussion.tab = .Drafts
+    s.discussion.drafts.history = true
+    s.discussion.drafts.included.clear()
+    review_draft_list(mut s)
+    if s.discussion.drafts.failed { return }
+    if s.discussion.drafts.rows.find_index({ row => row.id == id }) is .Some(i) { review_inspect(mut s.discussion.drafts, i) }
+    else {
+        s.discussion.drafts.report = "Missing attachment · $id"
+        s.discussion.drafts.failed = true
+    }
+}
+
+priv fn review_draft_action(mut s: Studio, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    let d = s.discussion.drafts
+    if d.index >= d.rows.len() { return }
+    let focus = d.rows[d.index]
+    if action == "resume" {
+        let id = focus.id.clone()
+        if !claim_edit(mut s) { return }
+        try { session.edit_rewrite(mut s.live, id)? } catch { e => {
+            s.live.status = e.message.clone()
+            s.discussion.drafts.failed = true
+            s.discussion.drafts.report = e.message.clone()
+            return
+        } }
+        if s.live.review.staged { let _ = session.review(mut s.live, .Invalidate) }
+        edit_proposal(mut s)
+        return
+    }
+    if action == "discard" && d.discard != focus.id {
+        let id = focus.id.clone()
+        s.live.status = "Discard ${short_id(id)}? The original decision will remain in History."
+        s.discussion.drafts.discard = move id
+        return
+    }
+    let ids: Vec<str> = if action == "discard" || d.included.is_empty() { [focus.id.clone()] } else { d.included.clone() }
+    s.discussion.drafts.discard = ""
+    let write = action is "rebase" | "discard"
+    if write && !claim_edit(mut s) { return }
+    let reply = try { session.review_change(mut s.live, action, ids)? } catch { e => {
+        s.live.status = e.message.clone()
+        s.discussion.drafts.failed = true
+        s.discussion.drafts.report = e.message.clone()
+        return
+    } }
+    if write || action == "review" {
+        if s.live.review.staged { let _ = session.review(mut s.live, .Invalidate) }
+        if s.live.trial || s.live.review.active { session.stop(mut s.live) }
+    }
+    if action == "review" {
+        s.discussion.tab = .Edits
+        bind_console(mut s)
+        seek_selection(mut s)
+    } else if write {
+        s.discussion.drafts.included.clear()
+        review_draft_list(mut s)
+        if s.discussion.drafts.failed {
+            s.discussion.drafts.report = "${reply.text}\nRefresh failed · ${s.live.status}"
+            return
+        }
+    }
+    s.live.status = if reply.exit != 0 { "Conflicts · read the item results before continuing" }
+        else if action == "preview" { "Checked against saved source · no changes written" }
+        else if action == "rebase" { "Rebase result below · review updated drafts again" }
+        else { reply.text.clone() }
+    s.discussion.drafts.failed = reply.exit != 0
+    s.discussion.drafts.report = move reply.text
+}
+
+priv fn review_draft_sidebar(mut v: ui.View<Msg>, d: DraftList, width: f32, body: f32) {
+    let count = std.num.max(1u64, (std.f32.max(0.0, body - 138.0) / 52.0).to_u64())
+    let first = if d.rows.is_empty() { 0u64 } else { d.index / count * count }
+    let end = std.num.min(d.rows.len(), first + count)
+    v.col("drawer", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets.all(10.0), gap: 4.0, style: surface(mut v, PLANE) }) { mut v =>
+        v.row("filters", review_bar()) { mut v =>
+            button(mut v, "mode", if d.history { "Pending only" } else { "History" }, d.history, .Discuss(.History))
+            if !d.rows.is_empty() { button(mut v, "all", if d.included.is_empty() { "Select all" } else { "Clear batch" }, false, .Discuss(.All)) }
+        }
+        for i in first..end {
+            let row = d.rows[i]
+            let order = if d.included.find_index({ id => id == row.id }) is .Some(n) { "${n + 1} · " } else { "" }
+            v.row_ix(i, ui.Box { h: .Fixed(48.0), align: .Center, gap: 7.0 }) { mut v =>
+                button(mut v, "inspect", "$order${i + 1}", d.index == i, .Discuss(.Inspect(i)))
+                v.col("item", ui.Box { gap: 2.0 }) { mut v =>
+                    text_block(mut v, "title", review_snip(row.summary, 24), 13.0, INK, ui.FACE_MEDIUM)
+                    let state = if row.stale { "stale · rebase" } else { row.state.clone() }
+                    text_block(mut v, "state", "$state · ${short_id(row.id)}", 11.5, if row.stale { AMBER } else { DIM }, ui.FACE_REGULAR)
+                }
+            }
+        }
+        v.space()
+        v.row("pages", review_bar()) { mut v =>
+            if first > 0 { button(mut v, "prev", "Prev", false, .Discuss(.Inspect(first - 1))) }
+            text_block(mut v, "count", "${d.rows.len()} records", 12.0, DIM, ui.FACE_REGULAR)
+            if first == 0 && end == d.rows.len() { button(mut v, "reopen", "Reopen", false, .Reopen) }
+            if end < d.rows.len() { button(mut v, "next", "Next", false, .Discuss(.Inspect(end))) }
+        }
+    }
+}
+
+priv fn review_draft_buttons(mut v: ui.View<Msg>, d: DraftList, row: session.ReviewDraft) {
+    let staged = row.state == "staged"
+    if staged {
+        v.row("item", review_bar()) { mut v =>
+            if d.discard == row.id {
+                button(mut v, "confirm", "Confirm discard", true, .Discuss(.Draft("discard")))
+                button(mut v, "cancel", "Keep draft", false, .Discuss(.Inspect(d.index)))
+                text_block(mut v, "id", short_id(row.id), 13.0, ROSE, ui.FACE_MONO)
+            } else {
+                let included = d.included.contains(row.id)
+                button(mut v, "include", if included { "Remove from batch" } else { "Add to batch" }, included, .Discuss(.Include))
+                button(mut v, "discard", "Discard this draft…", false, .Discuss(.Draft("discard")))
+                if row.rewrite { button(mut v, "edit", "Resume", false, .Discuss(.Draft("resume"))) }
+            }
+        }
+    }
+    if d.discard.is_empty() && (staged || !d.included.is_empty()) {
+        let target = if d.included.is_empty() { "draft" } else { "batch (${d.included.len()})" }
+        v.row("apply", review_bar()) { mut v =>
+            button(mut v, "review", "Review $target", true, .Discuss(.Draft("review")))
+            button(mut v, "check", "Check", false, .Discuss(.Draft("preview")))
+            button(mut v, "rebase", "Rebase $target", false, .Discuss(.Draft("rebase")))
+        }
+    }
+}
+
+priv fn review_draft_view(mut v: ui.View<Msg>, d: DraftList, width: f32, body: f32) {
+    v.row("drafts", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        review_draft_sidebar(mut v, d, review_side(width), body)
+        v.col("inspector", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            if d.index < d.rows.len() { review_draft_buttons(mut v, d, d.rows[d.index]) }
+            v.scroll("details${d.index}", ui.Box { h: .Fill, gap: 9.0, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+                if !d.report.is_empty() {
+                    caption(mut v, "result", if d.failed { "CONFLICT   /   NOT APPROVED" } else { "RESULT" })
+                    text_block(mut v, "report", d.report, 13.0, if d.failed { ROSE } else { MINT }, ui.FACE_MEDIUM)
+                }
+                if !d.included.is_empty() {
+                    caption(mut v, "order", "ORDERED BATCH   /   CHECK AND REBASE USE THE WHOLE SELECTION")
+                    for i in 0..d.included.len() { text_block(mut v, "id$i", "${i + 1} · ${d.included[i]}", 12.0, BLUE, ui.FACE_MONO) }
+                }
+                if d.index < d.rows.len() {
+                    let row = d.rows[d.index]
+                    text_block(mut v, "summary", row.summary, 18.0, INK, ui.FACE_SEMIBOLD)
+                    if row.stale { text_block(mut v, "stale", "Saved source changed · rebase only if the reviewed meaning is intact.", 13.0, AMBER, ui.FACE_MEDIUM) }
+                    text_block(mut v, "scope", row.scope, 14.0, MINT, ui.FACE_MEDIUM)
+                    if !row.diff.is_empty() { text_block(mut v, "diff", row.diff, 13.0, INK, ui.FACE_MONO) }
+                    text_block(mut v, "key", "${row.state} · ${row.id}\nBase ${row.base}\nTarget ${row.target}", 12.0, DIM, ui.FACE_MONO)
+                    if !row.review.is_empty() { text_block(mut v, "token", "Scope review · ${row.review}", 12.0, DIM, ui.FACE_MONO) }
+                    if !row.by.is_empty() { button(mut v, "next", "Superseded by ${short_id(row.by)}", false, .Discuss(.Link(row.by.clone()))) }
+                } else if d.report.is_empty() {
+                    text_block(mut v, "empty", if d.history { "No saved decisions yet" } else { "No pending mix changes" }, 18.0, INK, ui.FACE_SEMIBOLD)
+                    button(mut v, "mix", "Open Mix", false, .View(.Mix))
+                }
+            }
+        }
+    }
+}

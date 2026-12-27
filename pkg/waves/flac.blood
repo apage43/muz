@@ -1,0 +1,226 @@
+namespace waves
+
+// RFC 9639. Work space is two blocks, independent of channel count.
+// Grow the output after CRC checks, never from an untrusted 36-bit total.
+@derive(Copy)
+priv struct BadFlac {}
+
+priv fn bits_be(data: [u8], mut pos: u64, width: u64) -> u64 fails { BadFlac } {
+    if width == 0 { return 0 }
+    let start = pos / 8
+    let offset = pos & 7
+    pos = pos + width
+    if start + 8 <= data.len() {
+        return (std.bytes.load_u64_be(data, start) << offset) >> (64 - width)
+    }
+    if (pos + 7) / 8 > data.len() { fail BadFlac {} }
+    let word = 0u64
+    for i in start..data.len() { word = (word << 8) | data[i].to_u64() }
+    (word >> (data.len() * 8 - pos)) & ((1u64 << width) - 1)
+}
+
+priv fn signed_bits(data: [u8], mut pos: u64, width: u64) -> i64 fails { BadFlac } {
+    if width == 0 { return 0 }
+    let raw = bits_be(data, mut pos, width)?
+    let sign = 1u64 << (width - 1)
+    (raw ^ sign).to_i64() - sign.to_i64()
+}
+
+priv fn unary(data: [u8], mut pos: u64) -> u64 fails { BadFlac } {
+    let start = pos
+    while pos / 8 < data.len() {
+        let skip = pos & 7
+        let byte = data[pos / 8] << skip.to_u8()
+        if byte != 0 {
+            pos = pos + byte.leading_zeros().to_u64() + 1
+            return pos - start - 1
+        }
+        pos = pos + 8 - skip
+    }
+    fail BadFlac {}
+}
+
+priv fn residuals(data: [u8], mut pos: u64, mut block: [i64], order: u64) fails { BadFlac } {
+    let method = bits_be(data, mut pos, 2)?
+    if method > 1 { fail BadFlac {} }
+    let width = 4 + method
+    let partitions = 1u64 << bits_be(data, mut pos, 4)?
+    let length = block.len() / partitions
+    if block.len() % partitions != 0 || length < order { fail BadFlac {} }
+    let i = order
+    for part in 1..=partitions {
+        let rice = bits_be(data, mut pos, width)?
+        let end = length * part
+        if rice == (1u64 << width) - 1 {
+            let raw = bits_be(data, mut pos, 5)?
+            while i < end {
+                block[i] = signed_bits(data, mut pos, raw)?
+                i = i + 1
+            }
+        } else {
+            while i < end {
+                let q = unary(data, mut pos)?
+                if q > (0xffffffffu64 >> rice) { fail BadFlac {} }
+                let folded = (q << rice) | bits_be(data, mut pos, rice)?
+                let magnitude = (folded >> 1).to_i64()
+                block[i] = if (folded & 1) == 0 { magnitude } else { -1 - magnitude }
+                i = i + 1
+            }
+        }
+    }
+}
+
+priv fn subframe(data: [u8], mut pos: u64, depth: u64, mut block: [i64], mut coeff: [i64]) fails { BadFlac } {
+    let code = bits_be(data, mut pos, 7)?
+    let wasted = if bits_be(data, mut pos, 1)? == 1 { unary(data, mut pos)? + 1 } else { 0u64 }
+    if wasted >= depth || code > 63 { fail BadFlac {} }
+    let width = depth - wasted
+    if code == 0 {
+        let dc = signed_bits(data, mut pos, width)? << wasted.to_i64()
+        for sample in mut block { sample = dc }
+        return
+    }
+    if code == 1 {
+        for sample in mut block { sample = signed_bits(data, mut pos, width)? << wasted.to_i64() }
+        return
+    }
+    let lpc = code >= 32
+    if !lpc && (code < 8 || code > 12) { fail BadFlac {} }
+    let order = if lpc { code - 31 } else { code - 8 }
+    if order > block.len() { fail BadFlac {} }
+    for i in 0..order { block[i] = signed_bits(data, mut pos, width)? }
+    let shift = 0i64
+    if lpc {
+        let precision = bits_be(data, mut pos, 4)? + 1
+        shift = signed_bits(data, mut pos, 5)?
+        if precision == 16 || shift < 0 { fail BadFlac {} }
+        for j in 0..order { coeff[j] = signed_bits(data, mut pos, precision)? }
+    } else {
+        // Coefficients for inverse finite differencing, orders zero to four.
+        let fixed = [1i64, 2, -1, 3, -3, 1, 4, -6, 4, -1]
+        for j in 0..order { coeff[j] = fixed[order * (order - 1) / 2 + j] }
+    }
+    residuals(data, mut pos, mut block, order)?
+    let limit = 1i64 << (width - 1).to_i64()
+    for i in order..block.len() {
+        let prediction = 0i64
+        for j in 0..order { prediction = prediction + coeff[j] * block[i - 1 - j] }
+        let value = (prediction >> shift) + block[i]
+        // Also bounds every subsequent predictor product (33-bit side
+        // channel, at most 32 coefficients, each at most 15 bits).
+        if value < -limit || value >= limit { fail BadFlac {} }
+        block[i] = value
+    }
+    if wasted != 0 {
+        for sample in mut block { sample = sample << wasted.to_i64() }
+    }
+}
+
+priv fn crc(data: [u8], width: u64, polynomial: u64) -> u64 {
+    let value = 0u64
+    let top = 1u64 << (width - 1)
+    for byte in data {
+        value = value ^ (byte.to_u64() << (width - 8))
+        for _ in 0..8 {
+            value = if (value & top) == 0 { value << 1 } else { (value << 1) ^ polynomial }
+        }
+    }
+    value & ((1u64 << width) - 1)
+}
+
+priv fn frame_header(data: [u8], mut pos: u64, info: Clip, depth: u64) -> (u64, u64) fails { BadFlac } {
+    let start = pos / 8
+    if bits_be(data, mut pos, 15)? != 0x7ffc { fail BadFlac {} }
+    let variable = bits_be(data, mut pos, 1)? == 1
+    let block_code = bits_be(data, mut pos, 4)?
+    let rate_code = bits_be(data, mut pos, 4)?
+    let assignment = bits_be(data, mut pos, 4)?
+    let channels = if assignment < 8 { assignment + 1 } else { 2u64 }
+    let depths = [depth, 8, 12, 0, 16, 20, 24, 32]
+    let bits = depths[bits_be(data, mut pos, 3)?]
+    if assignment > 10 || channels != info.channels || depth != bits || bits_be(data, mut pos, 1)? != 0 { fail BadFlac {} }
+    // The frame or sample number is coded in one to seven UTF-8-like bytes.
+    let lead = bits_be(data, mut pos, 8)?
+    let count = (lead ^ 255).leading_zeros() - 56
+    if count == 1 || count > 7 || (count == 7 && !variable) { fail BadFlac {} }
+    for _ in 1..count {
+        if (bits_be(data, mut pos, 8)? & 192) != 128 { fail BadFlac {} }
+    }
+    let size = match block_code {
+        0 => fail BadFlac {}, 1 => 192u64,
+        6 => bits_be(data, mut pos, 8)? + 1, 7 => bits_be(data, mut pos, 16)? + 1,
+        _ => if block_code < 6 { 576u64 << (block_code - 2) } else { 256u64 << (block_code - 8) },
+    }
+    let rates = [info.rate, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+    let rate = match rate_code {
+        12 => bits_be(data, mut pos, 8)? * 1000, 13 => bits_be(data, mut pos, 16)?,
+        14 => bits_be(data, mut pos, 16)? * 10, 15 => fail BadFlac {}, _ => rates[rate_code],
+    }
+    let check = bits_be(data, mut pos, 8)?
+    if rate != info.rate || size > 65535 || crc(data[start..pos / 8 - 1], 8, 7) != check { fail BadFlac {} }
+    (size, assignment)
+}
+
+priv fn decode_flac(data: [u8], depth: u64, stereo: bool, mut out: Clip) fails { BadFlac } {
+    if depth < 4 || std.bytes.load_u24_be(data, 5) != 34 { fail BadFlac {} }
+    let at = 4u64
+    while true {
+        if at + 4 > data.len() { fail BadFlac {} }
+        let last = (data[at] & 128) != 0
+        at = at + 4 + std.bytes.load_u24_be(data, at + 1).to_u64()
+        if last { break }
+    }
+    let pos = at * 8
+    let coeff = Vec.filled(32, 0i64)
+    let channel = Vec.new<i64>()
+    let sum = Vec.new<i64>()
+    let scale = 1.0f64 / (1u64 << (depth - 1)).to_f64()
+    let mix = scale / out.channels.to_f64()
+    let frames = 0u64
+    while frames < out.frames || (out.frames == 0 && pos / 8 < data.len()) {
+        let start = pos / 8
+        let (size, assignment) = frame_header(data, mut pos, out, depth)?
+        if out.frames > 0 && size > out.frames - frames { fail BadFlac {} }
+        if channel.len() < size { channel = Vec.filled(size, 0i64); sum = Vec.filled(size, 0i64) }
+        for c in 0..out.channels {
+            let side = (assignment == 8 && c == 1) || (assignment == 9 && c == 0) || (assignment == 10 && c == 1)
+            let bits = if side { depth + 1 } else { depth }
+            subframe(data, mut pos, bits, mut channel[0..size], mut coeff)?
+            if stereo && c == 1 { break }
+            for i in 0..size {
+                // For onset analysis reconstruct just L+R, even in mid/side.
+                let s = channel[i]
+                if c == 0 { sum[i] = s }
+                else if assignment == 8 { sum[i] = 2 * sum[i] - s }
+                else if assignment == 9 { sum[i] = 2 * s + sum[i] }
+                else if assignment == 10 { sum[i] = 2 * sum[i] + (s & 1) }
+                else { sum[i] = sum[i] + s }
+            }
+        }
+        let padding = (8 - (pos & 7)) & 7
+        if bits_be(data, mut pos, padding)? != 0 { fail BadFlac {} }
+        let check = bits_be(data, mut pos, 16)?
+        if crc(data[start..pos / 8 - 2], 16, 0x8005) != check { fail BadFlac {} }
+        if stereo {
+            out.pcm.reserve(2 * size)
+            for i in 0..size {
+                let left = sum[i]
+                let right = channel[i]
+                if assignment == 8 { right = left - right }
+                else if assignment == 9 { left = left + right }
+                else if assignment == 10 {
+                    let mid = 2 * left + (right & 1)
+                    left = (mid + right) >> 1
+                    right = (mid - right) >> 1
+                }
+                out.pcm.push((left.to_f64() * scale).to_f32())
+                out.pcm.push((right.to_f64() * scale).to_f32())
+            }
+        } else {
+            out.pcm.reserve(size)
+            for i in 0..size { out.pcm.push((sum[i].to_f64() * mix).to_f32()) }
+        }
+        frames += size
+    }
+    out.frames = frames
+}

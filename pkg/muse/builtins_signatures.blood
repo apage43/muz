@@ -1,0 +1,244 @@
+namespace muse
+
+// Positional-only arguments name just their type. Other arguments use
+// name|alias:type. The first `required` arguments cannot be omitted.
+priv struct Signature {
+    params: str = ""
+    required: u64 = 0
+    named: str = ""
+    rest: str = ""
+    open: bool = false
+}
+
+priv fn signature(params: str, required: u64) -> Signature {
+    Signature { params: params.clone(), required }
+}
+
+priv fn builtin_signature(name: str) -> Option<Signature> {
+    let spec = match name {
+        "len" => signature("sized", 1),
+        "range" => signature("num_or_range num num", 1),
+        "map" | "filter" | "flat_map" | "contains" => signature("any any", 2),
+        "fold" | "reduce" => signature("list any fn", 3),
+        "sort_by" | "group_by" | "group_entries" | "index_by" | "any" | "all" | "find" => signature("list fn", 2),
+        "flatten" | "enumerate" | "reverse" | "sum" => signature("list", 1),
+        "concat" => Signature { rest: "any" },
+        "merge" => Signature { rest: "record" },
+        "zip" => signature("list list", 2),
+        "take" | "drop" => signature("list num", 2),
+        "slice" => signature("list num num", 1),
+        "join" => signature("list str", 1),
+        "has_tag" => signature("record str", 2),
+        "keys" | "values" => signature("record", 1),
+        "get" => signature("any any any", 2),
+        "has" => signature("any any", 2),
+        "memo" | "str" => signature("any", 1),
+        "format" => Signature { params: "str", required: 1, rest: "any" },
+        "warn" | "fail" => signature("str", 1),
+        "rand" => Signature { params: "any", required: 1, rest: "any" },
+        "min" | "max" => Signature { params: "num num", required: 2, rest: "num" },
+        "clamp" | "clamp_vel" => signature("num num num", 1),
+        "int" | "float" | "num" | "ticks" | "abs" | "sin" | "cos" | "tan" | "atan" | "tanh" | "exp" | "exp2" | "ln" | "log" | "log2" | "sqrt" | "floor" | "ceil" | "round" | "hz_to_midi" | "db_to_lin" | "gain_of" | "lin_to_db" | "db_of" | "detune" | "midi_to_pitch" => signature("num", 1),
+        "atan2" | "pow" | "mod" => signature("num num", 2),
+        "midi_to_hz" | "pitch_to_midi" => signature("pitch", 1),
+        "curve" => signature("list interp:str", 1),
+        "curve_value" => signature("curve num", 2),
+        "curve_integral" => signature("curve num num", 3),
+        "curve_map" => signature("curve fn", 2),
+        "curve_add" | "curve_mul" => signature("curve num_or_curve", 2),
+        "section" => signature("name:str", 1),
+        "sections" => Signature {},
+        "at" => signature("section|name:str_or_record bar:num beat:num", 1),
+        "harmony" => signature("section|name:str_or_record octave:num", 1),
+        "window" => Signature { params: "start:num end:num ramp:num floor_db|floor:num", required: 2, named: "silent:bool" },
+        "json_encode" => signature("value:any", 1),
+        "plate_body_ir" => Signature { params: "record", named: "low_modes:list f_lo:num f_hi:num density:num eta_curve:list direct_ratio:list taps:num seed:num" },
+        "modal_ir" => signature("modes:list_or_record taps|length:num direct:num", 1),
+        "minphase_ir" => signature("points|points_hz_db:list_or_record taps:num", 1),
+        "audio_info" => signature("path:str", 1),
+        "audio_onsets" => signature("path:str threshold:num min_gap_s|min_gap:num max_slices:num", 1),
+        _ => return .None,
+    }
+    .Some(move spec)
+}
+
+priv fn method_signature(kind: str, name: str) -> Option<Signature> {
+    if kind == "str" {
+        let spec = match name {
+            "len" | "trim" | "to_lower" | "to_upper" => Signature {},
+            "contains" | "starts_with" | "ends_with" => signature("str", 1),
+            "split" => signature("str", 0),
+            "replace" => signature("str str", 2),
+            _ => return .None,
+        }
+        return .Some(move spec)
+    }
+    if kind == "device" && name == "id" { return .Some(signature("id:str", 1)) }
+    if kind == "device" && name == "with" { return .Some(Signature { open: true }) }
+    if kind == "curve" {
+        let spec = match name {
+            "at" | "value" => signature("num", 1),
+            "integral" => signature("num num", 2),
+            "map" => signature("fn", 1),
+            _ => return .None,
+        }
+        return .Some(move spec)
+    }
+    .None
+}
+
+priv fn pattern_signature(name: str, method: bool, site: roll.Site) -> Signature fails {roll.Error} {
+    if method {
+        return match name {
+            "gate" => signature("ratio:num", 1),
+            "express" | "meta" => Signature { params: "record", open: true },
+            "tag" => signature("str", 1),
+            "transpose" => signature("semitones:num", 1),
+            "repeat" => Signature { params: "n:num", required: 1, named: "span:num" },
+            "slice" => signature("start:num end:num", 1),
+            "shift" | "at" => signature("num", 1),
+            "lane" => signature("name:str curve:curve", 2),
+            "scale_vel" | "vel_scale" | "vel" | "velocity" => Signature { params: "num", required: 1, named: "clamp:bool" },
+            "map_notes" | "flat_map_notes" | "filter_notes" => signature("fn", 1),
+            "with" => Signature { rest: "modifiers" },
+            "span" | "notes" => Signature {},
+            "in_range" | "fold_octaves" => signature("low:pitch high:pitch", 2),
+            "closest_voicing" | "voice_lead" => signature("center:pitch low:pitch high:pitch", 0),
+            _ => fail problem(site, "E0322", "Unknown pattern method `$name`"),
+        }
+    }
+    match name {
+        "note" => Signature { params: "pitch:pitch dur:num velocity|vel:num", required: 1, named: "gate:num tag:str tags:list articulation:str express:record meta:record slur:any clamp:bool" },
+        "rest" => signature("dur:num", 0),
+        "chord" => Signature { params: "pitches:list dur:num velocity|vel:num", required: 1, named: "gate:num" },
+        "seq" | "stack" => Signature { rest: "any" },
+        "drums" => signature("lanes:record span:num voices:record", 1),
+        "cc_event" => signature("cc:num value:num at:num", 2),
+        "cc_pattern" => signature("events:list span:num", 1),
+        "bend_event" => signature("semitones:num at:num", 1),
+        "ks_event" => signature("key:pitch at:num", 1),
+        "lane" => signature("name:str curve:curve", 2),
+        "part_lyrics" => signature("part|pattern:pattern", 1),
+        "span" | "notes" => signature("pattern", 1),
+        "from_notes" => signature("list span:num clip:bool", 1),
+        "disjoint" => signature("pattern pattern", 2),
+        "no_notes_in" => signature("pattern start:num end:num", 3),
+        "exempt" => signature("modifier:any classes|except:any", 2),
+        "only" => signature("modifier:any classes|only:any", 2),
+        "strum" => Signature { params: "any any", named: "direction|dir:str step|time:num except:any only:any" },
+        "swing" => Signature { params: "ratio|amount:num grid:num", named: "anchor:str phase:num except:any only:any" },
+        "pedal" => Signature { params: "gap:num level|depth:num", named: "cc:num except:any only:any" },
+        _ => {
+            let params = match name {
+                "gate" => "ratio:num",
+                "humanize" => "timing|time:num velocity|vel:num seed:num",
+                "groove" => "timing|offsets:list velocities|vel:list grid:num",
+                "displace" | "pocket" => "offset:num",
+                "rubato" => "amount:num period:num",
+                "flam" => "offset:num velocity|vel:num",
+                "roll" => "subdivisions|count:num start:num end:num",
+                "dynamics" => "start|from:num_or_range end|to:num",
+                "releases" => "offset:num velocity|vel:num dur|duration:num",
+                "vibrato" => "rate:num depth:num delay:num",
+                "slur" => "glide:num",
+                "accent_bar_start" => "boost:num",
+                "smooth_velocity" => "weight:num",
+                _ => fail problem(site, "E0321", "Unknown function `$name`"),
+            }
+            Signature { params, named: "except:any only:any" }
+        },
+    }
+}
+
+priv fn arg_accepts(kind: str, v: Value) -> bool {
+    let numeric = v.kind == "num" || v.kind == "pitch"
+    match kind {
+        "any" => true,
+        "num" => numeric || v.kind == "bool",
+        "num_or_range" => numeric || v.kind == "range",
+        "num_or_curve" => numeric || v.kind == "curve",
+        "pitch" => numeric || v.kind == "str",
+        "sized" => v.kind == "list" || v.kind == "record" || v.kind == "str" || v.kind == "pattern",
+        "list_or_record" => v.kind == "list" || v.kind == "record",
+        "str_or_record" => v.kind == "str" || v.kind == "record",
+        "modifiers" => v.kind == "modifier" || v.kind == "fn" || v.kind == "list",
+        _ => v.kind == kind,
+    }
+}
+
+// Binding keeps argument order for open records and variadics. In particular,
+// named arguments do not advance the positional cursor or erase duplicates.
+priv struct BoundArg { index: u64, name: str = "" }
+
+priv struct CallFrame { env: view Env, local: view Local }
+
+priv fn call_operand(arg: Arg, local: Local) -> Loan from { arg, local } {
+    if arg.value.kind == "local" { return local_loan(local, arg.value.text) }
+    Loan { value: arg.value }
+}
+
+priv fn check_args(name: str, spec: Signature, args: [Arg], site: roll.Site, frame: Option<CallFrame> = .None) -> Vec<BoundArg> fails {roll.Error} {
+    let count = args.len()
+    let params = std.text.split_whitespace(spec.params)
+    let positional = params.len()
+    if !spec.named.is_empty() { params.append_move(std.text.split_whitespace(spec.named)) }
+    let slots = Vec.with_capacity<BoundArg>(count)
+    let given = Vec.filled<bool>(params.len(), false)
+    let next = 0u64
+    let open = Set.new<str>()
+    for i in 0..count {
+        let name_arg: view str = args[i].name
+        let value: view Value = if frame is .Some(f) {
+            loan_value(f.env, call_operand(args[i], f.local))
+        } else { args[i].value }
+        let arg_site = args[i].site
+        let index = next
+        let canonical = ""
+        let kind = ""
+        let location = if arg_site.end > arg_site.start { arg_site } else { site }
+        if name_arg.is_empty() {
+            next += 1
+            if index >= positional {
+                if spec.rest.is_empty() { fail problem(location, "E0325", "`$name` accepts at most $positional positional arguments") }
+                kind = spec.rest.clone()
+            } else {
+                let raw = params[index]
+                let at = raw.find(":") ?? raw.len()
+                kind = if at < raw.len() { raw[at + 1..].clone() } else { raw.clone() }
+            }
+        } else {
+            index = params.len()
+            for i in 0..params.len() {
+                let raw = params[i]
+                let colon = raw.find(":") ?? raw.len()
+                if colon == raw.len() { continue }
+                let names = raw[..colon].clone()
+                let aliases = names.split("|")
+                if aliases.contains(name_arg) {
+                    canonical = aliases[0].clone()
+                    kind = raw[colon + 1..].clone()
+                    index = i
+                    break
+                }
+            }
+            if index == params.len() {
+                if !spec.open { fail problem(location, "E0323", "`$name` has no argument `$name_arg`") }
+                if !open.insert(name_arg.to_owned()) { fail problem(location, "E0324", "Duplicate argument `$name_arg` to `$name`") }
+                canonical = name_arg.to_owned()
+                kind = "any"
+            }
+        }
+        if index < params.len() {
+            if given[index] { fail problem(location, "E0324", "Duplicate argument `${params[index]}` to `$name`") }
+            given[index] = index < spec.required || value.kind != "null"
+        }
+        if !(index >= spec.required && index < params.len() && value.kind == "null") && !arg_accepts(kind, value) {
+            fail problem(location, "E0327", "`$name` expected $kind for argument ${index + 1}, got ${value.kind}")
+        }
+        slots.push(BoundArg { index, name: move canonical })
+    }
+    for i in 0..spec.required {
+        if !given[i] { fail problem(site, "E0326", "Missing argument ${i + 1} (${params[i]}) to `$name`") }
+    }
+    slots
+}

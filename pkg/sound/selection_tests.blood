@@ -1,0 +1,80 @@
+namespace sound
+
+test "return solo keeps direct and grouped feeders without their dry or sibling sends" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"form a:1
+tail 0s
+part held = note(C4, 4beats)
+patch left() { out stereo(0.25, 0) }
+patch right() { out stereo(0, 0.5) }
+track direct = held -> left() -> master, sends = {room: -6dB, other: 0dB}
+track grouped = held -> right() -> inner
+bus inner = -> band
+bus band = [fx.gain(-12dB)] -> master, sends = {room: {gain: 0dB, pre: true}, other: 0dB}
+bus room = -> returns @ -6dB
+bus other = -> returns
+bus returns = -> master
+automate direct.send.room: -6dB -> -6dB
+"#)?
+        let rig = prepare(mut m, "solo")?
+        let opts = Options { block: 13, first: 32, end: 96, only: ["room"] }
+        load(mut m, mut rig, ".", "solo", Options {})?
+        let wet = listen_to(m, rig, opts.clone())?
+        let gain = 10.0f64.pow(-6.0 / 20.0)
+        for i in 0..64u64 {
+            assert (wet[2 * i].to_f64() - 0.25 * gain * gain).abs() < 0.000001
+            assert (wet[2 * i + 1].to_f64() - 0.5 * gain).abs() < 0.000001
+        }
+        opts.only = ["direct"]
+        let dry = listen_to(m, rig, opts.clone())?
+        assert (dry[0].to_f64() - 0.25 * (2.0 + gain * gain)).abs() < 0.000001
+        assert dry[1] == 0.0
+        opts.only = ["band"]
+        let stem = listen_to(m, rig, opts.clone())?
+        assert stem[0] == 0.0
+        assert (stem[1].to_f64() - 0.5 * (2.0 * gain * gain + gain)).abs() < 0.000001
+        opts.only = ["room", "direct"]
+        let both = listen_to(m, rig, move opts)?
+        assert (both[0] - wet[0] - 0.25).abs() < 0.000001 && both[1] == wet[1]
+    }
+}
+
+test "return solo keeps a detector's own input tree but not its outgoing audio" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+track dry = note(60) -> synth.studio() -> master, sends = {wet: -6dB}
+track pulse = note(36) -> synth.studio() -> keybus, sends = {spare: -10dB}
+bus keybus = -> master
+bus spare = -> master
+bus wet = [fx.comp(sidechain = keybus)] -> master
+"#)?
+        let rig = prepare(mut m, "detector")?
+        let opts = Options { only: ["wet"] }
+        let choice = select(m.routing, rig, opts, [])?
+        let master = choice.through[rig.master]
+        assert master.len() == 1 && rig.routes[master[0].source].id == "wet"
+        assert choice.active[require_route(rig, "pulse")?] && !choice.active[require_route(rig, "spare")?]
+        let frozen = select(m.routing, rig, opts, [Cut { id: "keybus", digest: "key", pcm: [0.25, 0.25] }])?
+        assert frozen.active[require_route(rig, "keybus")?] && !frozen.active[require_route(rig, "pulse")?]
+    }
+}
+
+test "muting an ancestor also closes descendant post-fader sends outside that bus" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece branches
+form a:1
+tail 0s
+patch steady() { out stereo(0.25, 0.25) }
+track dry = note(60) -> steady() -> stem, sends = {room: 0dB}
+bus stem = -> group, sends = {room: 0dB}
+bus group = -> master
+bus room = -> master
+"#)?
+        let rig = prepare(mut m, "group")?
+        load(mut m, mut rig, ".", "group", Options {})?
+        let muted = listen_to(m, rig, Options { muted: ["group"], end: 128 })?
+        assert muted[128] == 0.0
+        let wet = listen_to(m, rig, Options { muted: ["group"], only: ["room"], end: 128 })?
+        assert wet[128] > 0.0
+    }
+}

@@ -1,0 +1,97 @@
+namespace voices
+
+// Tune against the same implicit midpoint model that scatters the waves.
+// The other strings are terminated in their own impedances and listen at
+// the unplayed coupling, regardless of which notes are currently sounding.
+priv fn str_bridge_frequency(b: CoupledBridge, theta: f64) -> Complex64 needs { dsp.Math } {
+    let warped = dsp.Math.tan64(0.5 * theta)
+    Complex64 { im: 2.0 / b.dt * warped }
+}
+
+priv fn str_bridge_project(x: Complex64, a: f64, b: f64) -> Complex64 {
+    sc_scale(sc_scale(x, a), b)
+}
+
+priv fn str_bridge_body_admittance(b: CoupledBridge, s: Complex64) -> [Complex64; 3] {
+    let y = [Complex64 {}; 3]
+    let square = sc_mul(s, s)
+    for m in b.modes {
+        let den = sc_add(sc_add(square, sc_scale(s, m.damping)), Complex64 { re: m.stiffness })
+        let t = sc_div(s, den)
+        y[0] = sc_add(y[0], str_bridge_project(t, m.n[0], m.n[0]))
+        y[1] = sc_add(y[1], str_bridge_project(t, m.n[0], m.n[1]))
+        y[2] = sc_add(y[2], str_bridge_project(t, m.n[1], m.n[1]))
+    }
+    y
+}
+
+priv fn str_bridge_pad(p: Port, alpha: f64, s: Complex64) -> Complex64 {
+    let spring = sc_div(Complex64 { re: p.pad_stiffness / alpha }, s)
+    let held = sc_add(Complex64 { re: p.pad_resistance / alpha }, spring)
+    sc_add(Complex64 { re: p.conductance * alpha }, sc_div(Complex64 { re: 1.0 }, held))
+}
+
+priv fn str_bridge_absorbing(p: Port, pad: Complex64) -> Complex64 {
+    sc_div(Complex64 { re: 1.0 }, sc_add(Complex64 { re: p.inv_z }, pad))
+}
+
+priv fn str_bridge_mute_impedance(b: CoupledBridge, s: Complex64) -> Complex64 {
+    if b.mute_kg <= 0.0 { return Complex64 {} }
+    let spring = Complex64 { re: b.mute_stiffness }
+    let damper = sc_scale(s, b.mute_damping)
+    let num = sc_mul(sc_scale(s, b.mute_kg), sc_add(damper, spring))
+    let den = sc_add(sc_add(sc_scale(sc_mul(s, s), b.mute_kg), damper), spring)
+    sc_add(sc_div(num, den), Complex64 { re: b.mute_waist_damp })
+}
+
+priv fn str_bridge_around(b: CoupledBridge, s: Complex64, exclude: u64) -> Complex64 {
+    let others = Complex64 {}
+    let lever = b.listening * b.listening
+    for i in 0..b.ports.len() {
+        if i == exclude { continue }
+        let pad = str_bridge_pad(b.ports[i], b.ports[i].alpha, s)
+        others = sc_add(others, sc_scale(str_bridge_absorbing(b.ports[i], pad), lever))
+    }
+    sc_add(others, str_bridge_mute_impedance(b, s))
+}
+
+// Project (I + Y L)^-1 Y onto e. Y and L are symmetric, but the product
+// need not be; retain both off-diagonal entries throughout the solve.
+priv fn str_bridge_loaded_mobility(b: CoupledBridge, s: Complex64, load: [Complex64; 3], e: [f64; 2]) -> Complex64 {
+    let y = str_bridge_body_admittance(b, s)
+    let one = Complex64 { re: 1.0 }
+    let m00 = sc_add(sc_add(one, sc_mul(y[0], load[0])), sc_mul(y[1], load[1]))
+    let m01 = sc_add(sc_mul(y[0], load[1]), sc_mul(y[1], load[2]))
+    let m10 = sc_add(sc_mul(y[1], load[0]), sc_mul(y[2], load[1]))
+    let m11 = sc_add(sc_add(one, sc_mul(y[1], load[1])), sc_mul(y[2], load[2]))
+    let det = sc_sub(sc_mul(m00, m11), sc_mul(m01, m10))
+    let hh = sc_div(sc_sub(sc_mul(m11, y[0]), sc_mul(m01, y[1])), det)
+    let hv = sc_div(sc_sub(sc_mul(m11, y[1]), sc_mul(m01, y[2])), det)
+    let vh = sc_div(sc_sub(sc_mul(m00, y[1]), sc_mul(m10, y[0])), det)
+    let vv = sc_div(sc_sub(sc_mul(m00, y[2]), sc_mul(m10, y[1])), det)
+    let first = sc_add(str_bridge_project(hh, e[0], e[0]), str_bridge_project(sc_add(hv, vh), e[0], e[1]))
+    sc_add(first, str_bridge_project(vv, e[1], e[1]))
+}
+
+priv fn str_bridge_mobility(b: CoupledBridge, angle: f64, theta: f64) -> Complex64 needs { dsp.Math } {
+    let s = str_bridge_frequency(b, theta)
+    let around = str_bridge_around(b, s, b.ports.len())
+    let direction = sc_polar(1.0, angle)
+    str_bridge_loaded_mobility(b, s, [around, Complex64 {}, around], [direction.re, direction.im])
+}
+
+priv fn str_bridge_reflection(b: CoupledBridge, port: u64, alpha: f64, theta: f64) -> Complex64 needs { dsp.Math } {
+    let s = str_bridge_frequency(b, theta)
+    let around = str_bridge_around(b, s, port)
+    let cos = b.ports[port].cos
+    let sin = b.ports[port].sin
+    // Only the transverse polarization of this string loads the body; the
+    // incident wave itself sees the result in series with its own loss pad.
+    let pad = str_bridge_pad(b.ports[port], alpha, s)
+    let across = str_bridge_absorbing(b.ports[port], pad)
+    let load = [sc_add(around, str_bridge_project(across, -sin, -sin)), str_bridge_project(across, -sin, cos),
+        sc_add(around, str_bridge_project(across, cos, cos))]
+    let seen = str_bridge_loaded_mobility(b, s, load, [cos, sin])
+    let total = sc_scale(sc_add(pad, seen), b.ports[port].z)
+    sc_div(Complex64 { re: -(1.0 - total.re), im: total.im }, sc_add(Complex64 { re: 1.0 }, total))
+}

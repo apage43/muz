@@ -1,0 +1,158 @@
+namespace samples
+
+/// Static upper bound only. The velocity mask for each key includes articulation
+/// selectors; controller, sequence and random gates are deliberately not run.
+pub struct Profile {
+    keyswitches: Vec<i32> = []
+    brightness: bool = false
+    pressure: bool = false
+    priv velocities: Vec<std.BitSet128> = Vec.filled(128, std.BitSet128.empty())
+}
+
+pub fn answers(profile: Profile, pitch: i32, velocity: i32) -> bool {
+    pitch >= 0 && pitch < 128 && velocity >= 0 && velocity < 128 &&
+        profile.velocities[pitch.to_u64()].get(velocity.to_u64())
+}
+
+priv fn cover(mut result: Profile, low: i32, high: i32, soft: u64, loud: u64) {
+    if soft > loud { return }
+    let mask = std.BitSet128.empty()
+    for v in soft..=loud { let _ = mask.set(v) }
+    for k in low.to_u64()..=high.to_u64() { let _ = result.velocities[k].union_changed(mask) }
+}
+
+// -1 is outside the MIDI domain; treat the explicit SFZ -1 sentinel separately
+// from a misspelled note, which must never silently widen a region's bounds.
+priv fn midi(s: str) -> i32 {
+    if s.is_empty() { return -1 }
+    let n = match std.text.ascii_lower(s.byte(0)) {
+        99 => 0i64, 100 => 2, 101 => 4, 102 => 5, 103 => 7, 97 => 9, 98 => 11,
+        _ => {
+            let key = std.num.parse_u64(s) ?? 128
+            if key > 127 { return -1 }
+            return key.to_i32()
+        },
+    }
+    let start = 1u64
+    if s.len() > 1 {
+        let accidental = std.text.ascii_lower(s.byte(1))
+        if accidental == 35 || accidental == 98 {
+            let shift = if accidental == 35 { 1i64 } else { -1i64 }
+            n += shift
+            start += 1
+            if s.len() > 2 && s.byte(2) == s.byte(1) { n += shift; start += 1 }
+        }
+    }
+    let octave = std.num.parse_i64(s[start..s.len()]) ?? 100
+    if octave < -2 || octave > 9 { return -1 }
+    let pitch = (octave + 1) * 12 + n
+    if pitch < 0 || pitch > 127 { return -1 }
+    pitch.to_i32()
+}
+
+priv fn note_bound(ops: Map<str, str>, name: str, fallback: i32, header: Origin) -> i32 fails { roll.Error } {
+    let .Some(value) = ops.get_view(name) else { return fallback }
+    if value == "-1" { return fallback }
+    let k = midi(value)
+    if k < 0 { fail invalid(header, "invalid value: $name=$value") }
+    k
+}
+
+priv fn velocity_bound(ops: Map<str, str>, name: str, fallback: u64, header: Origin) -> u64 fails { roll.Error } {
+    let .Some(value) = ops.get_view(name) else { return fallback }
+    let v = std.num.parse_u64(value) ?? std.u64.MAX
+    if v > 4294967295 { fail invalid(header, "invalid value: $name=$value") }
+    std.num.min(v, 127)
+}
+
+priv fn switch_bound(ops: Map<str, str>, name: str, fallback: i32) -> i32 {
+    let .Some(value) = ops.get_view(name) else { return fallback }
+    let pitch = midi(value)
+    if pitch < 0 { fallback } else { pitch }
+}
+
+@derive(Copy)
+pub struct SfzRange { low: i32, high: i32, soft: u64, loud: u64, disabled: bool }
+
+priv fn key_range(ops: Map<str, str>, header: Origin) -> SfzRange fails { roll.Error } {
+    if !ops.contains("sample") { fail invalid(header, "region without sample") }
+    let fixed = note_bound(ops, "key", -1, header)?
+    let low = note_bound(ops, "lokey", 0, header)?
+    let high = note_bound(ops, "hikey", 127, header)?
+    if fixed >= 0 { low = fixed; high = fixed }
+    if low > high { fail invalid(header, "invalid value: lokey=$low hikey=$high") }
+    let soft = velocity_bound(ops, "lovel", 0, header)?
+    let loud = velocity_bound(ops, "hivel", 127, header)?
+    SfzRange { low, high, soft, loud, disabled: (ops.get("key") ?? "") == "-1" || (ops.get("hikey") ?? "") == "-1" }
+}
+
+priv fn add_region(mut result: Profile, ops: Map<str, str>, keys: SfzRange) {
+    result.brightness = result.brightness || ops.contains("routes_cc74")
+    result.pressure = result.pressure || ops.contains("routes_cc129")
+    let key = switch_bound(ops, "sw_last", -1)
+    if key >= switch_bound(ops, "sw_lokey", 0) && key <= switch_bound(ops, "sw_hikey", 127) {
+        if !result.keyswitches.contains(key) {
+            result.keyswitches.push(key)
+            cover(mut result, key, key, 0, 127)
+        }
+    }
+    // CC-triggered regions don't answer note-ons, even with valid bounds.
+    if !ops.contains("on_cc") && !keys.disabled {
+        cover(mut result, keys.low, keys.high, keys.soft, keys.loud)
+    }
+}
+
+priv fn named_sample(leaf: str) -> i32 {
+    let ext = std.text.ascii_lower_str(std.path.extension(leaf) ?? "")
+    if ext != "wav" && ext != "flac" && ext != "wv" { return -1 }
+    let stem = leaf[0..leaf.len() - ext.len() - 1].clone()
+    let root = -1i32
+    for field in stem.replace(" ", "_").replace(".", "_").split("_") {
+        let key = midi(field)
+        if key >= 0 { root = key }
+    }
+    if root >= 0 { return root }
+    for field in stem.split("-") {
+        let key = midi(field)
+        if key >= 0 { root = key }
+    }
+    root
+}
+
+priv fn directory(mut p: Parser, path: str) needs { std.sys.Fs } fails { roll.Error } {
+    let entries = try { std.sys.Fs.list(path)? }
+        catch { std.sys.IoError { .. } => fail roll.problem(0, 0, "sfz", "cannot read sample directory: $path") }
+    // The directory sampler divides 0..127 at midpoints between roots; its
+    // union always covers the entire keyboard if at least one root is named.
+    let roots = Vec.filled<Vec<str>>(128, [])
+    for entry in entries {
+        let key = named_sample(entry.name)
+        if key < 0 { continue }
+        if !p.retain { cover(mut p.result, 0, 127, 0, 127); return }
+        if p.count >= 65536 { fail invalid(Origin { path: path.clone() }, "program too large") }
+        roots[key.to_u64()].push(std.path.join(path, entry.name))
+        p.count += 1
+    }
+    if p.count == 0 { fail roll.problem(0, 0, "sfz", "$path: no regions") }
+    p.program.directory = true
+    let low = 0i32
+    for i in 0..128 {
+        if roots[i].is_empty() { continue }
+        let high = 127i32
+        for j in i + 1..128 {
+            if !roots[j].is_empty() { high = ((i + j) / 2).to_i32(); break }
+        }
+        roots[i].sort()
+        let count = roots[i].len()
+        for pos in 0..count {
+            let ops = Map.new<str, str>()
+            ops.insert("pitch_keycenter", "$i")
+            ops.insert("seq_length", "$count")
+            ops.insert("seq_position", "${pos + 1}")
+            let file = std.mem.take(mut roots[i][pos])
+            p.program.regions.push(SfzRegion { origin: Origin { path: file.clone() }, path: move file,
+                group_id: i, ops: move ops, keys: SfzRange { low, high, soft: 0, loud: 127, disabled: false } })
+        }
+        low = high + 1
+    }
+}

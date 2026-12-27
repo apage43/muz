@@ -1,0 +1,247 @@
+namespace voices
+
+@derive(Copy, Eq)
+priv enum StringStroke {
+    Legato, Loure, Detache, Marcato, Martele, Staccato, Spiccato,
+    Sautille, Tratto, Ricochet, Measured, Tremolo, Pluck, LeftPluck, Snap, Wood,
+}
+
+priv fn str_plucked(stroke: StringStroke) -> bool { stroke is .Pluck | .LeftPluck | .Snap }
+priv fn str_shares(stroke: StringStroke) -> bool { stroke is .Legato | .Loure | .Detache | .Martele | .Marcato | .Measured | .Tremolo }
+priv fn str_technique(stroke: StringStroke, previous: u64) -> u64 {
+    match stroke {
+        .Legato => 0, .Detache | .Staccato | .Loure | .Measured | .Tremolo => 1,
+        .Martele | .Marcato => 2, .Spiccato | .Sautille | .Ricochet => 3, .Wood => 4, _ => previous,
+    }
+}
+
+// Common note lanes share the same post-attack clock as bow controls.
+// Tuning is different: a hand needs the current pose and its destination.
+priv const STR_VOLUME: u64 = 6
+priv const STR_PAN: u64 = 7
+priv const STR_EXPRESSION: u64 = 8
+priv const STR_LEVEL: u64 = 9
+priv const STR_VIBRATO: u64 = 10
+priv const STR_BRIGHTNESS: u64 = 11
+priv const STR_PRESSURE: u64 = 12
+
+@derive(Copy)
+priv struct StringTurn {
+    frame: u64
+    tone: u64
+    direction: u64 = 0
+    lane: u64 = std.u64.MAX
+    value: f32 = 0.0
+    duration: u64 = 0
+}
+@derive(Copy)
+priv struct StringSwitch { frame: u64, key: i32 }
+
+priv fn string_frame(at: f64, rate: f64) -> u64 { (at.max(0.0) * rate).round().to_u64() }
+
+/// Keyswitches establish the default stroke. The host supplies the other
+/// controls separately, after applying its transport and chase policy.
+pub fn string_prepare(mut v: StringVoice, plan: perform.Plan) {
+    v.turns.clear()
+    v.switches.clear()
+    v.turn = 0
+    v.cursor = 0
+    let note = 0u64
+    let latched = 0i32
+    let restored = false
+    for c in plan.controls {
+        let frame = string_frame(c.at, v.rate)
+        if c.kind == "ks" && ((c.number >= 0 && c.number <= 5) || (c.number >= 24 && c.number <= 29)) {
+            while note < plan.tones.len() && string_frame(plan.tones[note].onset, v.rate) < frame { note += 1 }
+            let key = c.number % 24
+            if restored && v.switches[v.switches.len() - 1].frame > frame { v.switches.truncate(v.switches.len() - 1) }
+            v.switches.push(StringSwitch { frame, key })
+            restored = note < plan.tones.len() && string_frame(plan.tones[note].onset, v.rate) == frame
+            if restored { v.switches.push(StringSwitch { frame: frame + 1, key: latched }) }
+            else { latched = key }
+        }
+    }
+}
+
+/// Queue one event from the host's chronological performance stream.
+/// Both time and duration are already in output frames, including chase.
+pub fn string_control(mut v: StringVoice, frame: u64, tone: u64, lane: str, value: f64, duration: u64) {
+    if lane == "bow_turn" {
+        v.turns.push(StringTurn { frame, tone, direction: if value > 0.0 { 2 } else { 1 } })
+        return
+    }
+    let index = match lane {
+        "dynamic" => 0u64, "color" => 1, "contact" => 2, "vibrato_depth" => 3,
+        "vibrato_rate" => 4, "mute_grams" => 5,
+        "volume" => STR_VOLUME, "pan" => STR_PAN, "expression" => STR_EXPRESSION,
+        "level" => STR_LEVEL, "vibrato" => STR_VIBRATO, "brightness" => STR_BRIGHTNESS,
+        "pressure" => STR_PRESSURE, _ => return,
+    }
+    let goal = match index {
+        3 => value.clamp(0.0, 60.0), 4 => value.clamp(2.0, 9.0),
+        5 => value.clamp(0.0, 15.0), 0 | 1 | 2 => value.clamp(0.0, 1.0), _ => value,
+    }
+    v.turns.push(StringTurn { frame, tone, lane: index, value: goal.to_f32(), duration })
+}
+
+priv fn string_switch(v: StringVoice, frame: u64) -> StringStroke {
+    let lo = 0u64
+    let hi = v.switches.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v.switches[mid].frame <= frame { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .Legato }
+    match v.switches[lo - 1].key {
+        1 => .Spiccato, 2 => .Marcato, 3 => .Tremolo, 4 => .Pluck, 5 => .Detache, _ => .Legato,
+    }
+}
+
+// The compiled fingering is required, not a suggested frequency or a
+// generic polyphony slot. Bass always carries the additional low C port.
+priv fn string_mark(mut n: StringNote, f: perform.Fingering, offset: u64) {
+    n.required = f.string_idx + offset
+    n.span = f.bow_span_id
+    n.direction = match f.bow_dir { "down" => 1, "up" => 2, "retake" => 3, _ => 0 }
+    n.contact = match f.contact { "pont" => 0.92, "tasto" => 0.12, "flautando" => 0.18, "ordinario" => 0.5, _ => -1.0 }
+    n.flautando = f.contact == "flautando"
+    n.partial = f.harmonic.max(1.0)
+    n.natural = f.artificial == 0 && f.harmonic > 1.0
+    n.vib_scale = match f.vibrato { "non_vib" => 0.0, "molto_vib" => 1.6, _ => 1.0 }
+    if f.mute == "senza_sordino" { n.mute = 0.0 }
+    else if f.mute.starts_with("sordino(") {
+        n.sordino = true
+        // The mark selects On, not a zero-gram override. An unweighted
+        // mute uses the instrument mass before the ordinary family mute.
+        let grams = std.num.parse_f64(f.mute[8..f.mute.len() - 1]) ?? 0.0
+        if grams > 0.0 { n.mute = grams.min(15.0) }
+    }
+    n.stroke = match f.stroke {
+        "legato" => .Legato, "loure" => .Loure, "detache" => .Detache,
+        "marcato" => .Marcato, "martele" => .Martele, "staccato" => .Staccato,
+        "spiccato" => .Spiccato, "sautille" => .Sautille, "clt" => .Tratto,
+        "pizz" => .Pluck, "lh_pizz" => .LeftPluck, "snap_pizz" => .Snap, "col_legno" => .Wood,
+        "tremolo(0)" => .Tremolo,
+        _ if f.stroke.starts_with("ricochet(") => {
+            n.bounces = std.num.min(12u64, std.num.parse_u64(f.stroke[9..f.stroke.len() - 1]) ?? 3)
+            .Ricochet
+        },
+        _ if f.stroke.starts_with("tremolo(") => .Measured,
+        _ => n.stroke,
+    }
+}
+
+priv fn str_compatible(a: StringNote, b: StringNote) -> bool {
+    str_shares(a.stroke) && str_shares(b.stroke) && a.direction != 3 && b.direction != 3 &&
+        (a.direction == 0 || b.direction == 0 || a.direction == b.direction) &&
+        (a.contact < 0.0 || b.contact < 0.0 || a.contact == b.contact)
+}
+
+priv fn str_can_play(v: PlayerInstrument, n: StringNote, i: u64, hz: f64, used: u64, beside: u64) -> bool needs { dsp.Math } {
+    if i >= v.strings.len() || (used & (1u64 << i)) != 0 { return false }
+    if beside != 5 && beside + 1 != i && i + 1 != beside { return false }
+    let cents = 1200.0 * dsp.Math.log2_64(hz / v.calibration.strings[i].f0_hz)
+    if n.natural { return cents.abs() <= 45.0 }
+    cents >= -0.01 && (n.partial == 1.0 || cents > 0.01)
+}
+
+priv fn str_select(v: PlayerInstrument, n: StringNote, used: u64, beside: u64, stay: u64, prefer_stopped: bool) -> u64 needs { dsp.Math } {
+    let hz = str_midi_hz(n.pitch - 12.0 * dsp.Math.log2_64(n.partial))
+    if n.required != 5 { return if str_can_play(v, n, n.required, hz, used, beside) { n.required } else { 5 } }
+    let first = stay
+    if !str_can_play(v, n, first, hz, used, beside) {
+        first = 5
+        for k in 0..v.strings.len() {
+            let i = v.strings.len() - 1 - k
+            if str_can_play(v, n, i, hz, used, beside) { first = i; break }
+        }
+    }
+    if first == 5 { return 5 }
+    if prefer_stopped && n.partial == 1.0 && (hz / v.calibration.strings[first].f0_hz - 1.0).abs() < 0.000001 {
+        for k in 0..first {
+            let i = first - 1 - k
+            if str_can_play(v, n, i, hz, used, beside) { return i }
+        }
+    }
+    first
+}
+
+priv fn str_pose_for(v: StringVoice, n: StringNote, seat: u64, exclude: u64, stay: u64, tried: u64) -> Option<ResolvedPose> needs { dsp.Math } {
+    let used = tried
+    let beside = 5u64
+    let mate = ResolvedPose {}
+    for i in 0..v.end {
+        if i == exclude || (v.lines[i].mask & (1u64 << seat)) == 0 { continue }
+        let other = v.lines[i].note
+        let pose = v.lines[i].poses[seat]
+        used = used | (1u64 << pose.string)
+        if n.stroke == .LeftPluck || other.stroke == .LeftPluck { continue }
+        if v.players > 1 || beside != 5 || !str_compatible(n, other) { return .None }
+        mate = pose
+        beside = pose.string
+    }
+    let s = v.seats[seat]
+    let (depth, _) = str_vibrato(s, if stay == 5 { 0 } else { stay }, v.depth, v.vib_rate)
+    let string = str_select(s.player, n, used, beside, stay, depth > 0.0)
+    if string == 5 { return .None }
+    let solved = str_player_resolve(s.player, string, n.pitch, n.tuning, v.detune * s.sharp, n.partial, n.natural)
+    if beside != 5 {
+        if solved is .Some(pose) {
+            let a = s.player.calibration.strings[string].length_m * pose.ratio * pose.mode_share
+            let b = s.player.calibration.strings[beside].length_m * mate.ratio * mate.mode_share
+            if 0.01 * a.max(b) > 0.5 * a.min(b) { return .None }
+        }
+    }
+    solved
+}
+
+priv fn str_lane(mut n: StringNote, event: StringTurn) {
+    if event.direction != 0 { n.direction = event.direction; return }
+    let lane = n.lanes[event.lane]
+    lane.goal = event.value
+    lane.left = event.duration
+    if lane.left == 0 { lane.value = event.value; lane.step = 0.0 }
+    else {
+        if !lane.set {
+            lane.value = if event.lane == STR_VOLUME || event.lane == STR_EXPRESSION || event.lane == STR_LEVEL { 1.0 } else { 0.0 }
+        }
+        lane.step = (event.value - lane.value) / lane.left.to_f32()
+    }
+    lane.set = true
+    n.lanes[event.lane] = lane
+}
+
+priv fn str_event(mut v: StringVoice, event: StringTurn) {
+    for i in 0..v.end {
+        if v.lines[i].mask == 0 || v.lines[i].note.id != event.tone { continue }
+        str_lane(mut v.lines[i].note, event)
+        if event.direction != 0 {
+            for j in 0..v.players {
+                if (v.lines[i].started & (1u64 << j)) != 0 { str_turn(mut v.seats[j], event.direction) }
+            }
+        } else { v.dirty = v.dirty | v.lines[i].started }
+        return
+    }
+    for i in 0..v.pending.len() {
+        if v.pending[i].id == event.tone { str_lane(mut v.pending[i], event); return }
+    }
+}
+
+priv fn str_before(a: StringNote, b: StringNote) -> bool {
+    if a.slot == b.slot { return false }
+    if a.linked != b.linked { return a.linked }
+    if (a.stroke == .LeftPluck) != (b.stroke == .LeftPluck) { return b.stroke == .LeftPluck }
+    if (a.required == 5) != (b.required == 5) { return b.required == 5 }
+    a.slot < b.slot
+}
+
+// At most 32 attacks in a frame. Keep equal-slot event order and avoid
+// allocating a sort buffer on the audio thread.
+priv fn str_order(mut notes: Vec<StringNote>) {
+    for i in 1..notes.len() {
+        let n = notes[i]
+        let j = i
+        while j > 0 && str_before(n, notes[j - 1]) { notes[j] = notes[j - 1]; j -= 1 }
+        if j != i { notes[j] = n }
+    }
+}

@@ -1,0 +1,368 @@
+namespace device
+
+/// Native storage units, limits and reset value, in parameter slot order.
+/// Label groups are separated by spaces, equivalent spellings by `|`.
+pub struct Param {
+    id: str
+    index: u64 = 0
+    default_value: f64
+    unit: str = ""
+    min: f64 = 0.0
+    max: f64 = 1.0
+    scale: str = "linear"
+    labels: str = ""
+    percent: bool = false
+    synced: bool = false
+    automatable: bool = true
+}
+
+pub struct Spec {
+    id: str
+    category: str
+    aliases: Vec<str>
+    sidechain: u64
+    params: Vec<Param>
+}
+
+priv fn spec(move id: str, move category: str, move aliases: Vec<str>, sidechain: u64, move params: Vec<Param>) -> Spec {
+    for i in 0..params.len() { params[i].index = i }
+    Spec { id, category, aliases, sidechain, params }
+}
+
+/// One immutable catalogue for constructor names, device roles and automation.
+pub const CATALOGUE: [Spec; 43] = [
+    spec("synth.studio", "Instrument", ["studio_synth", "synth"], 0, [
+        Param { id: "gain_db", default_value: -12.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "cutoff_hz", default_value: 3200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "resonance", default_value: 0.707, min: 0.1, max: 30.0 },
+        Param { id: "waveform", default_value: 0.0, max: 4.0, scale: "stepped", labels: "saw|sawtooth square sine triangle formant" },
+        Param { id: "attack_s", default_value: 0.006, unit: "s", max: 10.0 },
+        Param { id: "decay_s", default_value: 0.12, unit: "s", max: 10.0 },
+        Param { id: "sustain", default_value: 0.65 },
+        Param { id: "release_s", default_value: 0.18, unit: "s", max: 20.0 },
+        Param { id: "drive", default_value: 1.0, max: 32.0 },
+        Param { id: "filter_mode", default_value: 0.0, max: 2.0, scale: "stepped", labels: "lowpass|lp highpass|hp bandpass|bp" },
+        Param { id: "vibrato_hz", default_value: 5.0, unit: "Hz", max: 30.0 },
+        Param { id: "vibrato_semitones", default_value: 0.06, unit: "st", max: 2.0 },
+    ]),
+    spec("synth.drums", "Instrument", ["drums.kit", "drum_synth"], 0, [
+        Param { id: "gain_db", default_value: -6.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("sampler.clean_strat", "Instrument", [], 0, [
+        Param { id: "gain_db", default_value: -12.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "cutoff_hz", default_value: 3200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "resonance", default_value: 0.707, min: 0.1, max: 30.0 },
+        Param { id: "waveform", default_value: 3.0, max: 4.0, scale: "stepped", labels: "saw|sawtooth square sine triangle formant" },
+        Param { id: "attack_s", default_value: 0.001, unit: "s", max: 10.0 },
+        Param { id: "decay_s", default_value: 0.32, unit: "s", max: 10.0 },
+        Param { id: "sustain", default_value: 0.03 },
+        Param { id: "release_s", default_value: 0.18, unit: "s", max: 20.0 },
+        Param { id: "drive", default_value: 1.0, max: 32.0 },
+        Param { id: "filter_mode", default_value: 0.0, max: 2.0, scale: "stepped", labels: "lowpass|lp highpass|hp bandpass|bp" },
+        Param { id: "vibrato_hz", default_value: 5.0, unit: "Hz", max: 30.0 },
+        Param { id: "vibrato_semitones", default_value: 0.0, unit: "st", max: 2.0 },
+    ]),
+    spec("vocal.synth", "VocalSynth", [], 0, [
+        Param { id: "gain_db", default_value: -12.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "cutoff_hz", default_value: 750.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "resonance", default_value: 4.0, min: 0.1, max: 30.0 },
+        Param { id: "waveform", default_value: 4.0, max: 4.0, scale: "stepped", labels: "saw|sawtooth square sine triangle formant" },
+        Param { id: "attack_s", default_value: 0.006, unit: "s", max: 10.0 },
+        Param { id: "decay_s", default_value: 0.12, unit: "s", max: 10.0 },
+        Param { id: "sustain", default_value: 0.65 },
+        Param { id: "release_s", default_value: 0.18, unit: "s", max: 20.0 },
+        Param { id: "drive", default_value: 1.0, max: 32.0 },
+        Param { id: "filter_mode", default_value: 2.0, max: 2.0, scale: "stepped", labels: "lowpass|lp highpass|hp bandpass|bp" },
+        Param { id: "vibrato_hz", default_value: 5.0, unit: "Hz", max: 30.0 },
+        Param { id: "vibrato_semitones", default_value: 0.06, unit: "st", max: 2.0 },
+    ]),
+    spec("fx.gain", "InsertFx", ["gain"], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "invert", default_value: 0.0, scale: "boolean" },
+        Param { id: "gain_linear", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.hp", "InsertFx", ["hp", "filter.hp"], 0, [
+        Param { id: "cutoff_hz", default_value: 1200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 0.707, min: 0.1, max: 30.0 },
+    ]),
+    spec("fx.lp", "InsertFx", ["lp", "filter.lp"], 0, [
+        Param { id: "cutoff_hz", default_value: 1200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 0.707, min: 0.1, max: 30.0 },
+    ]),
+    spec("fx.bp", "InsertFx", ["bp", "filter.bp"], 0, [
+        Param { id: "cutoff_hz", default_value: 1200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 0.707, min: 0.1, max: 30.0 },
+    ]),
+    spec("fx.comp", "InsertFx", ["comp"], 2, [
+        Param { id: "threshold_db", default_value: -18.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "ratio", default_value: 4.0, min: 1.0, max: 40.0 },
+        Param { id: "attack_ms", default_value: 5.0, unit: "ms", min: 0.01, max: 500.0 },
+        Param { id: "release_ms", default_value: 80.0, unit: "ms", min: 0.01, max: 5000.0 },
+        Param { id: "makeup_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "upward", default_value: 0.0, scale: "boolean" },
+        Param { id: "upward_threshold_db", default_value: -36.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "upward_ratio", default_value: 4.0, min: 1.0, max: 20.0 },
+        Param { id: "knee_db", default_value: 0.0, unit: "dB", max: 24.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+        Param { id: "max_up_db", default_value: 18.0, unit: "dB", max: 36.0 },
+    ]),
+    spec("fx.amp_crunch", "InsertFx", ["amp.crunch", "amp"], 0, [
+        Param { id: "drive", default_value: 3.0, max: 32.0 },
+        Param { id: "tone_hz", default_value: 4500.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "output_db", default_value: -6.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("bus.stereo", "BusFx", [], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "pan", default_value: 0.0, min: -1.0 },
+    ]),
+    spec("sampler.sfz", "Instrument", [], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "pan", default_value: 0.0, min: -1.0 },
+        Param { id: "release_s", default_value: -1.0, unit: "s", min: -1.0, max: 20.0, automatable: false },
+        Param { id: "attack_ms", default_value: -1.0, unit: "ms", min: -1.0, max: 10000.0, automatable: false },
+    ]),
+    spec("sampler.dir", "Instrument", [], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("synth.waveguide", "Instrument", ["waveguide"], 0, [
+        Param { id: "gain_db", default_value: -12.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "feedback", default_value: 0.995, percent: true },
+        Param { id: "damping", default_value: 0.18, percent: true },
+        Param { id: "excitation", default_value: 0.0, max: 2.0, scale: "stepped", labels: "burst friction breath" },
+    ]),
+    spec("synth.string_instrument", "Instrument", ["string_instrument"], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "family", default_value: 0.0, max: 3.0, scale: "stepped", labels: "violin viola cello contrabass|bass" },
+        Param { id: "body_variant", default_value: 0.0, max: 7.0, scale: "stepped" },
+        Param { id: "tier", default_value: 1.0, max: 2.0, scale: "stepped", labels: "monitor standard hq" },
+        Param { id: "players", default_value: 1.0, min: 1.0, max: 16.0 },
+        Param { id: "seed", default_value: 0.0, max: 10000.0 },
+        Param { id: "dynamic", default_value: 0.62, percent: true },
+        Param { id: "color", default_value: 0.5, percent: true },
+        Param { id: "contact", default_value: 0.5, percent: true },
+        Param { id: "rosin", default_value: 1.0, max: 2.0 },
+        Param { id: "vibrato_depth", default_value: 22.0, unit: "c", max: 60.0 },
+        Param { id: "vibrato_rate", default_value: 5.4, unit: "Hz", min: 2.0, max: 9.0 },
+        Param { id: "mute_grams", default_value: 0.0, max: 15.0 },
+        Param { id: "reflex_assist", default_value: 0.0, percent: true },
+        Param { id: "ensemble_spread", default_value: 0.5, percent: true },
+        Param { id: "ensemble_detune", default_value: 6.0, unit: "c", max: 30.0 },
+        Param { id: "ensemble_timing_ms", default_value: 12.0, unit: "ms", max: 50.0 },
+        Param { id: "glide_ms", default_value: 0.0, unit: "ms", max: 500.0 },
+    ]),
+    spec("synth.woodwind", "Instrument", ["woodwind"], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "profile", default_value: 0.0, max: 4.0, scale: "stepped", labels: "flute oboe clarinet bass_clarinet bassoon", automatable: false },
+        Param { id: "breath", default_value: 1.0, percent: true },
+        Param { id: "embouchure", default_value: 0.5, percent: true },
+        Param { id: "tongue", default_value: 0.5, percent: true },
+        Param { id: "air", default_value: 0.14, percent: true },
+        Param { id: "vibrato_depth", default_value: 10.0, unit: "c", max: 60.0 },
+        Param { id: "vibrato_rate", default_value: 5.2, unit: "Hz", min: 2.0, max: 9.0 },
+        Param { id: "seed", default_value: 0.0, max: 10000.0, automatable: false },
+        Param { id: "keys", default_value: 0.15, percent: true },
+        Param { id: "cutoff", default_value: 20000.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "formant", default_value: 0.0, unit: "Hz", max: 20000.0 },
+        Param { id: "warmth", default_value: 0.5, percent: true },
+    ]),
+    spec("fx.convolution", "InsertFx", ["conv", "convolution"], 0, [
+        Param { id: "mix", default_value: 1.0, percent: true },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("fx.reverb", "InsertFx", ["reverb"], 0, [
+        Param { id: "feedback", default_value: 0.82, percent: true },
+        Param { id: "damping", default_value: 0.35, percent: true },
+        Param { id: "mix", default_value: 0.18, percent: true },
+        Param { id: "size", default_value: 1.0, min: 0.25, max: 2.5 },
+        Param { id: "pre_delay_ms", default_value: 0.0, unit: "ms", max: 500.0 },
+        Param { id: "early", default_value: 0.0, percent: true },
+        Param { id: "early_ms", default_value: 40.0, unit: "ms", min: 1.0, max: 100.0 },
+    ]),
+    spec("fx.stage", "InsertFx", ["stage"], 0, [
+        Param { id: "stage_x", default_value: 0.0, min: -1.0 },
+        Param { id: "stage_y", default_value: 0.3, percent: true },
+        Param { id: "room_size", default_value: 1.0, min: 0.5, max: 2.0 },
+        Param { id: "spot_mix", default_value: 0.42, percent: true },
+        Param { id: "tree_mix", default_value: 0.62, percent: true },
+        Param { id: "outrigger_mix", default_value: 0.38, percent: true },
+        Param { id: "early_mix", default_value: 0.36, percent: true },
+        Param { id: "hall_mix", default_value: 0.0, percent: true },
+        Param { id: "rt60_s", default_value: 2.2, unit: "s", min: 0.4, max: 6.0 },
+        Param { id: "damping", default_value: 0.45, percent: true },
+        Param { id: "width", default_value: 1.0, max: 1.5 },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("fx.delay", "InsertFx", ["delay"], 0, [
+        Param { id: "time_s", default_value: 0.25, unit: "s", max: 2.0, synced: true },
+        Param { id: "feedback", default_value: 0.35, min: -1.0 },
+        Param { id: "mix", default_value: 0.3, percent: true },
+        Param { id: "ping_pong", default_value: 0.0, percent: true },
+        Param { id: "damping", default_value: 0.0, percent: true },
+    ]),
+    spec("fx.eq", "InsertFx", ["eq"], 0, [
+        Param { id: "frequency_hz", default_value: 1000.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 0.707, min: 0.1, max: 32.0 },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "mode", default_value: 0.0, max: 3.0, scale: "stepped", labels: "bell|peak low_shelf|ls high_shelf|hs notch" },
+    ]),
+    spec("fx.rack", "InsertFx", ["rack"], 0, [
+        Param { id: "mix", default_value: 1.0, percent: true },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("synth.kit", "Instrument", ["kit"], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "pan", default_value: 0.0, min: -1.0 },
+    ]),
+    spec("sampler.zones", "Instrument", [], 0, [
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "pan", default_value: 0.0, min: -1.0 },
+        Param { id: "release_s", default_value: 0.035, unit: "s", max: 20.0 },
+        Param { id: "velocity_track", default_value: 1.0, max: 2.0 },
+        Param { id: "attack_ms", default_value: 2.0, unit: "ms", max: 10000.0 },
+    ]),
+    spec("fx.limiter", "InsertFx", ["limiter"], 0, [
+        Param { id: "ceiling_db", default_value: -1.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "release_ms", default_value: 60.0, unit: "ms", min: 1.0, max: 2000.0 },
+        Param { id: "lookahead_ms", default_value: 2.0, unit: "ms", max: 20.0 },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("fx.chorus", "InsertFx", ["chorus", "flanger"], 0, [
+        Param { id: "rate_hz", default_value: 0.4, unit: "Hz", min: 0.01, max: 20.0 },
+        Param { id: "depth_ms", default_value: 5.0, unit: "ms", max: 40.0 },
+        Param { id: "delay_ms", default_value: 18.0, unit: "ms", max: 60.0 },
+        Param { id: "feedback", default_value: 0.0, min: -0.95, max: 0.95 },
+        Param { id: "voices", default_value: 1.0, max: 7.0, scale: "stepped" },
+        Param { id: "spread", default_value: 0.5, percent: true },
+        Param { id: "mix", default_value: 0.3, percent: true },
+    ]),
+    spec("fx.allpass", "InsertFx", ["allpass"], 0, [
+        Param { id: "frequency_hz", default_value: 800.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "stages", default_value: 4.0, min: 1.0, max: 32.0 },
+        Param { id: "feedback", default_value: 0.5, min: -0.98, max: 0.98 },
+        Param { id: "mix", default_value: 0.5, percent: true },
+        Param { id: "pinch", default_value: 0.0, min: -4.0, max: 4.0 },
+    ]),
+    spec("fx.pitch_shift", "InsertFx", ["pitch_shift"], 0, [
+        Param { id: "semitones", default_value: 0.0, unit: "st", min: -24.0, max: 24.0 },
+        Param { id: "cents", default_value: 0.0, unit: "c", min: -100.0, max: 100.0 },
+        Param { id: "window_ms", default_value: 40.0, unit: "ms", min: 5.0, max: 200.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.sympathetic", "InsertFx", ["sympathetic"], 0, [
+        Param { id: "decay_s", default_value: 1.5, unit: "s", min: 0.05, max: 12.0 },
+        Param { id: "damping", default_value: 0.35, percent: true },
+        Param { id: "mix", default_value: 0.25, percent: true },
+        Param { id: "gain_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+    spec("fx.granular", "InsertFx", ["granular"], 0, [
+        Param { id: "grain_ms", default_value: 80.0, unit: "ms", min: 5.0, max: 500.0 },
+        Param { id: "density", default_value: 12.0, min: 1.0, max: 64.0 },
+        Param { id: "pitch_st", default_value: 0.0, unit: "st", min: -24.0, max: 24.0 },
+        Param { id: "spray", default_value: 0.25, percent: true },
+        Param { id: "freeze", default_value: 0.0, scale: "boolean" },
+        Param { id: "mix", default_value: 0.5, percent: true },
+    ]),
+    spec("fx.stereo", "InsertFx", ["stereo"], 0, [
+        Param { id: "width", default_value: 1.0, max: 2.0 },
+        Param { id: "haas_ms", default_value: 0.0, unit: "ms", max: 30.0 },
+        Param { id: "mono_below_hz", default_value: 0.0, unit: "Hz", max: 500.0 },
+        Param { id: "pan", default_value: 0.0, min: -1.0 },
+    ]),
+    spec("fx.drive", "InsertFx", ["drive"], 0, [
+        Param { id: "drive", default_value: 3.0, max: 36.0 },
+        Param { id: "mode", default_value: 0.0, max: 3.0, scale: "stepped", labels: "soft|tanh tube|asym|asymmetric hard|clip fold" },
+        Param { id: "tone_hz", default_value: 6000.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "asymmetry", default_value: 0.0, min: -1.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+        Param { id: "output_db", default_value: 0.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "oversample", default_value: 2.0, min: 1.0, max: 4.0, automatable: false },
+    ]),
+    spec("fx.tape", "InsertFx", ["tape"], 0, [
+        Param { id: "drive", default_value: 0.35, percent: true },
+        Param { id: "wow_hz", default_value: 0.6, unit: "Hz", max: 4.0 },
+        Param { id: "wow_depth", default_value: 0.15, percent: true },
+        Param { id: "flutter_hz", default_value: 6.0, unit: "Hz", max: 20.0 },
+        Param { id: "flutter_depth", default_value: 0.08, percent: true },
+        Param { id: "hiss_db", default_value: -60.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "tone_hz", default_value: 12000.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.spring", "InsertFx", ["spring"], 0, [
+        Param { id: "decay", default_value: 0.65, percent: true },
+        Param { id: "boing", default_value: 0.3, percent: true },
+        Param { id: "damping", default_value: 0.4, percent: true },
+        Param { id: "mix", default_value: 0.25, percent: true },
+    ]),
+    spec("fx.rotary", "InsertFx", ["rotary"], 0, [
+        Param { id: "speed_hz", default_value: 6.0, unit: "Hz", min: 0.1, max: 15.0 },
+        Param { id: "horn_depth", default_value: 0.7, percent: true },
+        Param { id: "drum_depth", default_value: 0.5, percent: true },
+        Param { id: "drive", default_value: 0.2, percent: true },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.envelope_filter", "InsertFx", ["envelope_filter"], 0, [
+        Param { id: "base_hz", default_value: 300.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "range_hz", default_value: 2400.0, unit: "Hz", max: 16000.0 },
+        Param { id: "q", default_value: 2.5, min: 0.2, max: 20.0 },
+        Param { id: "attack_ms", default_value: 8.0, unit: "ms", min: 0.5, max: 250.0 },
+        Param { id: "release_ms", default_value: 120.0, unit: "ms", min: 5.0, max: 2000.0 },
+        Param { id: "sensitivity", default_value: 0.7, max: 4.0 },
+        Param { id: "mode", default_value: 0.0, max: 2.0, scale: "stepped", labels: "lowpass|lp highpass|hp bandpass|bp" },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.bitcrusher", "InsertFx", ["bitcrusher"], 0, [
+        Param { id: "bits", default_value: 12.0, min: 1.0, max: 24.0 },
+        Param { id: "downsample", default_value: 1.0, min: 1.0, max: 64.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.dynamic_eq", "InsertFx", ["dynamic_eq"], 2, [
+        Param { id: "frequency_hz", default_value: 1000.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 1.5, min: 0.1, max: 24.0 },
+        Param { id: "threshold_db", default_value: -18.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "ratio", default_value: 3.0, min: 1.0, max: 20.0 },
+        Param { id: "max_cut_db", default_value: -6.0, unit: "dB", min: -24.0, max: 24.0 },
+        Param { id: "attack_ms", default_value: 10.0, unit: "ms", min: 0.5, max: 250.0 },
+        Param { id: "release_ms", default_value: 100.0, unit: "ms", min: 5.0, max: 2000.0 },
+        Param { id: "mode", default_value: 0.0, max: 2.0, scale: "stepped", labels: "bell|peak low_shelf|ls high_shelf|hs" },
+        Param { id: "detect_mode", default_value: 0.0, scale: "stepped", labels: "band broadband" },
+    ]),
+    spec("fx.transient", "InsertFx", ["transient"], 0, [
+        Param { id: "attack", default_value: 0.0, unit: "dB", min: -36.0, max: 36.0, scale: "decibel" },
+        Param { id: "sustain", default_value: 0.0, unit: "dB", min: -36.0, max: 36.0, scale: "decibel" },
+        Param { id: "fast_ms", default_value: 4.0, unit: "ms", min: 0.5, max: 50.0 },
+        Param { id: "slow_ms", default_value: 120.0, unit: "ms", min: 10.0, max: 300.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.morph_filter", "InsertFx", ["morph_filter"], 0, [
+        Param { id: "cutoff_hz", default_value: 1200.0, unit: "Hz", min: 20.0, max: 20000.0, scale: "log_hz" },
+        Param { id: "q", default_value: 1.2, min: 0.2, max: 20.0 },
+        Param { id: "morph", default_value: 0.0, percent: true },
+        Param { id: "drive", default_value: 0.0, unit: "dB", max: 32.0 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+        Param { id: "preset", default_value: 6.0, max: 6.0, scale: "stepped", labels: "neuro_talk dual_notch vowel_morph liquid_sweep acid_comb band_sculpt svf" },
+        Param { id: "stereo_offset", default_value: 0.0, min: -0.5, max: 0.5 },
+    ]),
+    spec("fx.freq_shift", "InsertFx", ["freq_shift"], 0, [
+        Param { id: "shift_hz", default_value: 0.0, unit: "Hz", min: -2000.0, max: 2000.0 },
+        Param { id: "stereo_offset_hz", default_value: 0.0, unit: "Hz", min: -500.0, max: 500.0 },
+        Param { id: "feedback", default_value: 0.0, min: -0.95, max: 0.95 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.stutter", "InsertFx", ["stutter"], 0, [
+        Param { id: "active", default_value: 0.0, scale: "boolean" },
+        Param { id: "slice_s", default_value: 0.125, unit: "s", min: 0.01, max: 2.0, synced: true },
+        Param { id: "rate", default_value: 1.0, min: -2.0, max: 4.0 },
+        Param { id: "reverse", default_value: 0.0, scale: "boolean" },
+        Param { id: "tape_stop", default_value: 0.0, percent: true },
+        Param { id: "feedback", default_value: 0.0, max: 0.95 },
+        Param { id: "mix", default_value: 1.0, percent: true },
+    ]),
+    spec("fx.gate", "InsertFx", ["noise_gate"], 0, [
+        Param { id: "threshold_db", default_value: -40.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+        Param { id: "ratio", default_value: 10.0, min: 1.0, max: 40.0 },
+        Param { id: "attack_ms", default_value: 2.0, unit: "ms", min: 0.1, max: 100.0 },
+        Param { id: "hold_ms", default_value: 20.0, unit: "ms", max: 500.0 },
+        Param { id: "release_ms", default_value: 80.0, unit: "ms", min: 5.0, max: 2000.0 },
+        Param { id: "range_db", default_value: -80.0, unit: "dB", min: -96.0, max: 24.0, scale: "decibel" },
+    ]),
+]

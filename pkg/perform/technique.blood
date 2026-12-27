@@ -1,0 +1,206 @@
+namespace perform
+
+priv struct Mark {
+    stroke: str = ""
+    direction: str = ""
+    contact: str = ""
+    string: str = ""
+    harmonic: str = ""
+    vibrato: str = ""
+    mute: str = ""
+    grams: f64 = 0.0
+    partial: f64 = 1.0
+    natural: bool = false
+    artificial: u64 = 0
+    division: u64 = 0
+}
+
+priv fn choose(mut old: str, value: str, site: roll.Site) fails { roll.Error } {
+    if !old.is_empty() && old != value { fail issue(site, "E0558", "conflicting string markings @$old and @$value") }
+    old = value.clone()
+}
+
+priv fn mark(t: Tone) -> Mark fails { roll.Error } {
+    let m = Mark {}
+    if t.articulation.is_empty() { return m }
+    let raw = std.text.ascii_lower_str(t.articulation)
+    for token in std.text.split_views(raw, "+") {
+        let s = token.trim()
+        let end = s.find("(") ?? s.len()
+        let name = s[0..end].clone()
+        let arg = if end + 1 < s.len() && s.ends_with(")") { s[end + 1..s.len() - 1].trim() } else { "" }
+        match name {
+            "slur" | "legato" => choose(mut m.stroke, "legato", t.written)?,
+            "accent" | "marcato" => choose(mut m.stroke, "marcato", t.written)?,
+            "stacc" | "staccato" => choose(mut m.stroke, "staccato", t.written)?,
+            "spicc" | "spiccato" => choose(mut m.stroke, "spiccato", t.written)?,
+            "detache" | "martele" | "sautille" | "lh_pizz" | "clt" => choose(mut m.stroke, name, t.written)?,
+            "col_legno" | "clb" => choose(mut m.stroke, "col_legno", t.written)?,
+            "portato" | "tenuto" | "loure" => choose(mut m.stroke, "loure", t.written)?,
+            "pizz" | "pizzicato" => choose(mut m.stroke, "pizz", t.written)?,
+            "snap" | "snap_pizz" | "bartok" => choose(mut m.stroke, "snap_pizz", t.written)?,
+            "ricochet" => {
+                let n = std.num.clamp(std.num.parse_u64(arg) ?? 3, 2, 8)
+                choose(mut m.stroke, "ricochet($n)", t.written)?
+            },
+            "tremolo" => {
+                let n = if arg.is_empty() { 0u64 } else { std.num.parse_u64(arg) ?? 65 }
+                if n > 64 { fail issue(t.written, "E0558", "tremolo needs a whole subdivision from 0 to 64") }
+                choose(mut m.stroke, "tremolo($n)", t.written)?
+                m.division = n
+            },
+            "up" | "up_bow" => choose(mut m.direction, "up", t.written)?,
+            "down" | "down_bow" => choose(mut m.direction, "down", t.written)?,
+            "retake" => choose(mut m.direction, "retake", t.written)?,
+            "ord" | "ordinario" | "nat" => choose(mut m.contact, "ordinario", t.written)?,
+            "sul_ponticello" | "sul_pont" | "pont" | "ponticello" => choose(mut m.contact, "pont", t.written)?,
+            "sul_tasto" | "tasto" => choose(mut m.contact, "tasto", t.written)?,
+            "flautando" => choose(mut m.contact, name, t.written)?,
+            "open" | "stopped" | "sul_c" | "sul_g" | "sul_d" | "sul_a" | "sul_e" => choose(mut m.string, name, t.written)?,
+            "harm" | "harmonic" => {
+                choose(mut m.harmonic, "harm($arg)", t.written)?
+                if arg.ends_with("st") || arg.starts_with("artificial,") {
+                    let number = if arg.ends_with("st") { arg[0..arg.len() - 2].trim() } else { arg[11..arg.len()].trim() }
+                    let interval = std.num.clamp(std.num.parse_u64(number) ?? 5, 3, 7)
+                    m.artificial = interval
+                    m.partial = match interval { 3 => 6.0, 4 => 5.0, 5 => 4.0, 6 => 7.0, _ => 3.0 }
+                } else {
+                    m.natural = true
+                    m.partial = std.num.clamp(std.num.parse_u64(arg) ?? 2, 2, 8).to_f64()
+                }
+            },
+            "senza_vib" | "non_vib" => choose(mut m.vibrato, "non_vib", t.written)?,
+            "molto_vib" | "vib" => choose(mut m.vibrato, name, t.written)?,
+            "senza_sordino" | "senza_sord" => choose(mut m.mute, "senza_sordino", t.written)?,
+            "sordino" | "con_sordino" => {
+                choose(mut m.mute, "sordino($arg)", t.written)?
+                m.grams = (std.num.parse_f64(arg) ?? 0.0).clamp(0.0, 15.0)
+            },
+            _ => {},
+        }
+    }
+    m
+}
+
+priv fn shares(stroke: str) -> bool {
+    stroke == "" || stroke == "legato" || stroke == "loure" || stroke == "marcato" || stroke == "martele" || stroke == "detache" || stroke.starts_with("tremolo(")
+}
+
+priv fn plucked(stroke: str) -> bool { stroke == "pizz" || stroke == "snap_pizz" || stroke == "lh_pizz" }
+
+priv fn roll_stops(mut tones: Vec<Tone>) fails { roll.Error } {
+    let tied = Set.new<u64>()
+    let seq = Vec.new<u64>()
+    for k in 0..tones.len() {
+        let t = tones[k]
+        if t.tie_from != 0 { tied.insert(t.tie_from) }
+        if t.strummed { seq.push(k) }
+    }
+    seq.sort_by { a, b => tones[a].group.cmp(tones[b].group) }
+    let start = 0u64
+    while start < seq.len() {
+        let end = start + 1
+        while end < seq.len() && tones[seq[end]].group == tones[seq[start]].group { end += 1 }
+        let eligible = end - start > 2
+        if eligible {
+            for j in start..end {
+                let t = tones[seq[j]]
+                let m = mark(t)?
+                if t.tie_from != 0 || tied.contains(t.id) || !shares(m.stroke) || (j > start && tones[seq[j - 1]].onset >= t.onset) { eligible = false; break }
+            }
+        }
+        if eligible {
+            for j in start..end - 2 {
+                let i = seq[j]
+                tones[i].release = tones[i].release.min(tones[seq[j + 2]].onset)
+            }
+        }
+        start = end
+    }
+}
+
+priv fn open_pitches(player: Player) -> Vec<u64> fails { roll.Error } {
+    match player.family {
+        "violin" => [55, 62, 69, 76],
+        "viola" => [48, 55, 62, 69],
+        "cello" => [36, 43, 50, 57],
+        "bass" | "contrabass" => if player.low_extension { [24, 28, 33, 38, 43] } else { [28, 33, 38, 43] },
+        _ => fail issue(roll.Site {}, "E0347", "unknown string family `${player.family}`"),
+    }
+}
+
+priv fn reach_for(family: str) -> f64 {
+    match family { "violin" => 31.0, "viola" => 28.0, "cello" => 30.0, _ => 26.0 }
+}
+
+@derive(Copy)
+priv struct Position { idx: u64, hand: f64, cost: f64 }
+
+priv fn options(t: Tone, m: Mark, opens: Vec<u64>, reach: f64) -> Vec<Position> needs { dsp.Math } fails { roll.Error } {
+    let pitch = t.pitch - 12.0 * dsp.Math.log2_64(m.partial)
+    let candidates = Vec.new<Position>()
+    for i in 0..opens.len() {
+        let pc = match opens[i] % 12 { 0 => "sul_c", 2 => "sul_d", 4 => "sul_e", 7 => "sul_g", _ => "sul_a" }
+        if m.string.starts_with("sul_") && m.string != pc { continue }
+        let pos = pitch - opens[i].to_f64()
+        let open = pos.abs() <= (if m.natural { 0.45 } else { 0.0001 })
+        if ((m.natural || m.string == "open") && !open) || (!m.natural && pos < -0.0001) || (m.string == "stopped" && open) { continue }
+        let hand = if m.natural { 0.0 } else { pos.max(0.0) }
+        let cost = if hand > reach { 200.0 + (hand - reach) * 20.0 }
+            else if hand <= 7.0 { hand * 0.08 }
+            else if hand <= 14.0 { 0.56 + (hand - 7.0) * 0.25 }
+            else { 2.31 + (hand - 14.0) * 0.65 }
+        if m.string == "open" { cost -= 2.0 }
+        if open && m.string.is_empty() && i > 0 { cost += 0.35 }
+        candidates.push(Position { idx: i, hand, cost })
+    }
+    if candidates.is_empty() { fail issue(t.written, "E0558", "no playable string for pitch ${t.pitch} with `${t.articulation}`") }
+    candidates
+}
+
+pub fn bow_direction(note: Fingering) -> str {
+    match note.bow_dir {
+        "up" => "Up", "down" => "Down", "retake" => "Retake", _ => "Auto",
+    }
+}
+
+priv fn variant(mut w: std.json.Writer, key: str, name: str, n: u64) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64(name, n)
+    w.end_object()
+}
+
+/// A resolved technique always requires the chosen physical string. The
+/// artificial harmonic is encoded by touch interval, not sounding partial.
+pub fn technique_json(mut w: std.json.Writer, note: Fingering) {
+    w.begin_object()
+    if note.stroke.is_empty() { w.field_null("stroke") }
+    else if note.stroke.starts_with("ricochet(") {
+        variant(mut w, "stroke", "Ricochet", std.num.parse_u64(note.stroke[9..note.stroke.len() - 1]) ?? 3)
+    } else {
+        let stroke = match note.stroke {
+            "legato" => "Legato", "detache" => "Detache", "martele" => "Martele", "marcato" => "Marcato",
+            "staccato" => "Staccato", "spiccato" => "Spiccato", "sautille" => "Sautille", "loure" => "Loure",
+            "tremolo(0)" => "TremoloUnmeasured", "col_legno" => "ColLegnoBattuto", "clt" => "ColLegnoTratto",
+            "pizz" => "Pizzicato", "snap_pizz" => "SnapPizzicato", "lh_pizz" => "LeftHandPizzicato",
+            _ => "TremoloMeasured",
+        }
+        w.field_str("stroke", stroke)
+    }
+    w.field_str("bow_dir", bow_direction(note))
+    let contact = match note.contact {
+        "ordinario" => "Ordinario", "pont" => "SulPonticello", "tasto" => "SulTasto", "flautando" => "Flautando", _ => "Auto",
+    }
+    w.field_str("contact_zone", contact)
+    variant(mut w, "string_constraint", "Required", note.string_idx)
+    if note.artificial != 0 { variant(mut w, "harmonic", "Artificial", note.artificial) }
+    else if note.harmonic > 1.0 { variant(mut w, "harmonic", "Natural", note.harmonic.to_u64()) }
+    else { w.field_str("harmonic", "None") }
+    let vibrato = match note.vibrato { "non_vib" => "Senza", "molto_vib" => "Molto", _ => "Auto" }
+    w.field_str("vibrato_mode", vibrato)
+    let mute = match note.mute { "" => "Inherit", "senza_sordino" => "Off", _ => "On" }
+    w.field_str("mute", mute)
+    w.field_u64("bow_span_id", note.bow_span_id)
+    w.end_object()
+}

@@ -1,0 +1,142 @@
+namespace gate
+
+/// Use the normal report on disk, not a second serialization of the rules.
+/// Provenance describes the saved run; editing sources must not erase deltas.
+pub fn baseline(report: Report, piece: str, source_sha256: str, engine_sha256: str) -> str {
+    "{\"piece\":${std.json.encode(piece)},\"source_sha256\":${std.json.encode(source_sha256)},\"engine_sha256\":${std.json.encode(engine_sha256)},\"metrics\":${json(report)}}"
+}
+
+// Decode only what identifies a measurement. The comparison does not depend
+// on the old diagnostic schema, source location, threshold, delta or verdict.
+@derive(std.Json)
+priv struct SavedRow {
+    gate_id: str, target: str
+    section: Option<str>
+    analysis: Option<Analysis>
+    value: std.json.Value
+    detail: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct Saved {
+    piece: str, source_sha256: str, engine_sha256: str
+    metrics: Vec<SavedRow>
+}
+
+priv fn comparable(id: str) -> bool {
+    id != "assert" && id != "target.unresolved" && !id.starts_with("compile.") && !id.starts_with("render.")
+}
+
+priv fn comparison_error(message: str) -> roll.Error {
+    muse.problem(roll.Site {}, "E0546", "$message. Regenerate the baseline with --save-baseline from the original piece.")
+}
+
+priv fn previous_run(piece: str, text: str) -> Vec<Reading> fails { roll.Error } {
+    let saved = try { std.json.decode<Saved>(text)? } catch {
+        std.json.Bad { at, .. } => fail comparison_error("Invalid gate baseline at byte $at; expected an object with piece identity and metrics")
+    }
+    if piece != saved.piece { fail comparison_error("Baseline is for piece `${saved.piece}`, checking `$piece`") }
+    let previous = Vec.with_capacity<Reading>(saved.metrics.len())
+    for row in move saved.metrics {
+        if !comparable(row.gate_id) { continue }
+        if row.detail is .Some(d) {
+            if d.get_view("Unevaluated").is_some() || d.get_view("Assertion").is_some() || d.get_view("Diagnostic").is_some() { continue }
+        }
+        if row.value.as_str_view() is .Some(s) && (s is "NaN" | "inf" | "+inf" | "-inf") { continue }
+        let .Some(value) = row.value.as_f64() else { fail comparison_error("Invalid baseline value for ${row.gate_id} on `${row.target}`") }
+        previous.push(Reading { gate_id: move row.gate_id, target: move row.target, section: move row.section,
+            analysis: move row.analysis, value, site: roll.Site {} })
+    }
+    previous
+}
+
+priv fn eligible(r: Reading) -> bool { r.reason.is_empty() && r.value.is_finite() && comparable(r.gate_id) }
+
+// A series is short even for large reports: one row per distinct measurement
+// setting. Keep source order in each chain, comparing the numeric settings
+// directly instead of relying on formatted frequencies or rounded keys.
+priv struct Index { heads: Map<str, u64>, next: Vec<u64> }
+
+priv fn series(r: Reading) -> str { "${r.gate_id.len()}:${r.gate_id}${r.target}" }
+
+priv fn same_scope(a: Reading, b: Reading) -> bool { a.section == b.section && a.analysis == b.analysis }
+
+priv fn observations(rows: [Reading], run: str) -> Index fails { roll.Error } {
+    let index = Index { heads: Map.new<str, u64>(), next: Vec.filled<u64>(rows.len(), rows.len()) }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !eligible(row) { continue }
+        let key = series(row)
+        let head = index.heads.lookup(key) ?? rows.len()
+        let j = head
+        while j < rows.len() {
+            if same_scope(row, rows[j]) {
+                if row.value != rows[j].value { fail comparison_error("conflicting $run values for ${row.gate_id} on `${row.target}`") }
+                break
+            }
+            j = index.next[j]
+        }
+        if j == rows.len() {
+            index.next[i] = head
+            index.heads.insert(move key, i)
+        }
+    }
+    index
+}
+
+priv fn difference(mut messages: Vec<str>, move message: str) {
+    if !messages.contains(message) { messages.push(move message) }
+}
+
+priv fn explain_scope(mut messages: Vec<str>, old: Reading, new: Reading) {
+    let .Some(b) = new.analysis else { return }
+    if old.section != new.section {
+        let before = old.section.clone() ?? "full"
+        let after = new.section.clone() ?? "full"
+        difference(mut messages, "section $before -> $after")
+    }
+    let .Some(a) = old.analysis else { difference(mut messages, "baseline lacks analysis scope"); return }
+    if a.sample_rate != b.sample_rate { difference(mut messages, "sample_rate ${a.sample_rate} -> ${b.sample_rate}") }
+    if a.start_frame != b.start_frame { difference(mut messages, "start_frame ${a.start_frame} -> ${b.start_frame}") }
+    if a.frames != b.frames { difference(mut messages, "frames ${a.frames} -> ${b.frames}") }
+    if a.settings != b.settings { difference(mut messages, "analysis settings changed") }
+}
+
+priv fn scope_distance(old: Reading, new: Reading) -> u64 {
+    let penalty = if old.section == new.section { 0u64 } else { 4u64 }
+    if old.analysis is .Some(a) && new.analysis is .Some(b) {
+        return if a.settings == b.settings { penalty } else { penalty + 1 }
+    }
+    penalty + 2
+}
+
+/// Reject ambiguity in either run before publishing any deltas. The returned
+/// informational notice belongs on stderr, never in the JSON report stream.
+pub fn compare(mut report: Report, piece: str, baseline_json: str) -> str fails { roll.Error } {
+    report.compared = false
+    for row in mut report.readings { row.baseline_delta = .None }
+    let previous = previous_run(piece, baseline_json)?
+    let _ = observations(report.readings, "current")?
+    let index = observations(previous, "baseline")?
+    let messages: Vec<str> = []
+    for row in mut report.readings {
+        if !eligible(row) { continue }
+        let .Some(head) = index.heads.lookup(series(row)) else { continue }
+        let nearest = head
+        let j = head
+        while j < previous.len() {
+            let old = previous[j]
+            if same_scope(old, row) {
+                let delta = row.value - old.value
+                if delta.is_finite() { row.baseline_delta = .Some(delta) }
+                break
+            }
+            if scope_distance(old, row) < scope_distance(previous[nearest], row) { nearest = j }
+            j = index.next[j]
+        }
+        if j == previous.len() { explain_scope(mut messages, previous[nearest], row) }
+    }
+    report.compared = true
+    if messages.is_empty() { return "" }
+    "note: audio baseline deltas omitted because analysis scope did not match (${std.text.join(messages, ", ")})"
+}

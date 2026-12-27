@@ -1,0 +1,122 @@
+namespace sketch
+
+priv fn two_bars() -> Scope {
+    Scope { part: "keys", track: "piano", occurrence: "verse#2", start: 0, end: 7680000, bars: [0, 3840000, 7680000] }
+}
+
+test "panning preserves triplet origin, cursor zoom, pitch extremes and exclusive hits" {
+    let s = open(two_bars(), [Note { start: 201, end: 599, midi: 0 }, Note { start: 6800000, end: 7680000, midi: 127 }])
+    assert s.view.low == 0 && s.view.high == 127
+    assert hit(s, 201, 0) == 1 && hit(s, 599, 0) == 0
+    assert hit(s, 7679999, 127) == 2
+    zoom(mut s, 1920000, 3840000)
+    assert s.view.start == 960000 && s.view.end == 4800000
+    pan(mut s, 123456, 5)
+    assert hit(s, 500, 0) == 0 && s.view.low == 0
+    s.grid = grid("1/8T")
+    assert s.grid * 3 == roll.PPQ && grid("1/4T") * 3 == 2 * roll.PPQ
+    let id = draw(mut s, Note { start: 655000, end: 931000, midi: 36 }, false)
+    assert hit(s, 640000, 36) == id && hit(s, 960000, 36) == 0
+    assert snap(160000, 320000, s.grid) == 0
+    assert snap(0, 50000, s.grid) == 50000
+}
+
+test "drag and resize retain free offsets, group voicing, one-step history and held entries" {
+    let s = open(two_bars(), [Note { start: 100, end: 500, midi: 1 }, Note { start: 103, end: 601, midi: 6 },
+        Note { start: 500, end: 700, midi: 3, held: true }])
+    select_all(mut s)
+    let ghost = drag_preview(s, 2, 850, 0, true)
+    assert drag(mut s, 2, 850, 0, true)
+    assert ghost[0] == s.notes[0] && ghost[1] == s.notes[1]
+    assert s.notes[0].start == 847 && s.notes[0].midi == 0 && s.notes[1].midi == 5
+    assert s.notes[2].midi == 3 && s.notes[2].start == 500
+    assert !resize(mut s, 3, 1234, true) && !drag(mut s, 3, 1200, 40, false)
+    assert resize(mut s, 1, 900, true) && s.notes[0].end == 900
+    assert undo(mut s) && s.notes[0].end == 1247
+    assert undo(mut s) && !s.dirty && s.notes[1].start == 103
+    assert redo(mut s) && s.notes[1].start == 850
+    assert erase(mut s) && s.notes.len() == 1 && s.notes[0].held
+    assert undo(mut s) && s.notes[1].midi == 5 && s.notes[2].held
+    assert velocity(mut s, 0.3) && !redo(mut s)
+    s.muted = true
+    let n = audition(s, 1) ?? fail std.Malformed { at: 0 }
+    assert n.pitch == 0 && n.dur == 400 && n.velocity == 0.3
+}
+
+test "selected capture transfer is reversible without consuming later releases" {
+    let s = open(two_bars(), [])
+    let captured: Vec<keys.Capture> = [
+        keys.Capture { id: 1, pitch: 64, start: 123, end: 345, selected: true },
+        keys.Capture { id: 3, pitch: 45, start: 125, end: 500 },
+        keys.Capture { id: 2, pitch: 50, start: 600, end: 700, selected: true }
+    ]
+    let saved = captured.clone()
+    let plan = landing(s, captured, 7679850, true)
+    assert plan.clipped == 1 && plan.skipped == 1
+    assert !transfer(mut s, mut captured, 7679850, true, false)
+    assert captured == saved && !s.dirty
+    assert transfer(mut s, mut captured, 301, true, false)
+    assert captured.len() == 1 && captured[0].id == 3 && s.notes[0].start == 301 && s.notes[1].start == 778
+    assert !undo(mut s) && s.dirty
+    captured.push(keys.Capture { id: 4, pitch: 38, start: 800, end: 900 })
+    assert undo_capture(mut s, mut captured) && s.notes.is_empty() && !s.dirty
+    assert captured[0] == saved[0] && captured[1] == saved[1] && captured[2] == saved[2] && captured[3].id == 4
+    captured[0].pitch = 61
+    assert !redo_capture(mut s, mut captured) && s.notes.is_empty()
+    captured[0].pitch = 64
+    assert redo_capture(mut s, mut captured) && captured.len() == 2 && captured[1].id == 4
+    assert s.notes.len() == 2 && s.notes[1].midi == 50
+}
+
+test "local NC masks global harmony without hiding rows or losing key fallback" {
+    let key = conductor.Key { root: 0, mode: "major" }
+    let c = conductor.Clock { end: 7680000, sections: [conductor.Section { id: "verse#2", end: 7680000, key }],
+        bars: [conductor.Bar { end: 3840000 }, conductor.Bar { number: 2, start: 3840000, end: 7680000 }],
+        harmony: [conductor.Chord { end: 7680000, root: 0, intervals: [0, 4, 7] }],
+        locals: [conductor.Scope { part: "keys", harmony: [conductor.Chord { start: 200, end: 400 }] }] }
+    let s = open(window(c, "keys", 0, 7680000, false)?, [])
+    configure(mut s, c)
+    s.guide = "chord"
+    assert tint(s, 199, 64) == 3 && tint(s, 200, 64) == 0 && tint(s, 400, 64) == 3
+    assert resolve(s, 200, 3, 4, 0).is_none()
+    assert resolve(s, 0, 7, 4, 0) == .Some(71)
+    s.guide = "scale"
+    assert resolve(s, 201, 7, 4, 1) == .Some(72) && tint(s, 201, 61) == 0
+    s.guide = "off"
+    assert tint(s, 0, 60) == 0 && s.view.high - s.view.low == 24
+}
+
+test "tie continuation across a scope is protected and the exit stays protected after deletion" {
+    let s = from_score(Scope { part: "keys", occurrence: "A#1", start: 960000, end: 1920000, bars: [960000, 1920000] },
+        [roll.Note { tie: true }, roll.Note { at: 960000 }])
+    assert s.incoming.len() == 1 && s.incoming[0].end == 1920000 && s.notes.is_empty()
+    assert (try render_bars(s, 3)).is_err()
+    s.boundary = "clip"
+    assert render_bars(s, 0)?[0] == "r:q"
+    let out = open(two_bars(), [Note { start: 0, end: 7680001, midi: 60 }])
+    select_all(mut out)
+    assert erase(mut out)
+    assert (try render_bars(out, 0)).is_err()
+}
+
+test "whole chords split at every barline and free notes have exact fractions" {
+    let s = open(two_bars(), [Note { start: 1920000, end: 5760000, midi: 64 }, Note { start: 1920000, end: 5760000, midi: 60 }])
+    let bars = render_bars(s, 0)?
+    assert bars[0] == "r:h [c4~ e4~]:h" && bars[1] == "[c4 e4]:h r:h"
+    assert draw(mut s, Note { start: 0, end: 1, midi: 0, velocity: 1.0 }, true) != 0
+    assert render_bars(s, 0)?[0].starts_with("c-1:1/60000/16@vel(100%) r:1999/1000 r:959/60000/16")
+    assert draw(mut s, Note { start: 1000000, end: 2000000, midi: 32 }, true) != 0
+    assert (try render_bars(s, 0)).is_err()
+}
+
+test "stack order cannot hide a tie across a rest or extend one through a fresh attack" {
+    let scope = Scope { part: "keys", occurrence: "A#1", start: 960000, end: 3840000, bars: [960000, 3840000] }
+    let s = from_score(scope, [
+        roll.Note { at: 1920000, pitch: 67 }, roll.Note { pitch: 60, tie: true, dur: 100 },
+        roll.Note { pitch: 67, tie: true, dur: 100 }, roll.Note { at: 2880000, pitch: 60 }
+    ])
+    assert s.incoming.len() == 2 && s.notes.len() == 1 && s.notes[0].start == 2880000
+    for n in s.incoming {
+        if n.midi == 60 { assert n.end == 1920000 } else { assert n.end == 2880000 }
+    }
+}

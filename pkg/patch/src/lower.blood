@@ -1,0 +1,291 @@
+namespace patch
+
+priv const NO_REG: u64 = std.u64.MAX
+
+// A fact describes the value in a register, not its storage. A parameter may
+// have a known instance value while still being a run-time input.
+priv struct Fact {
+    dim: str = ""
+    known: bool = false
+    parametric: bool = false
+    n: f64 = 0.0
+}
+priv struct Binding {
+    name: str
+    reg: u64 = NO_REG
+    list: Vec<u64> = []
+    table: Span = Span {}
+    delay: bool = false
+    element: bool = false
+    node: bool = false
+}
+priv struct Lower {
+    p: Program
+    facts: Vec<Fact> = []
+    bindings: Vec<Binding> = []
+    floor: u64 = 0
+    helpers: Vec<Span> = []
+    visits: u64 = 0
+    elements: u64 = 0
+    depth: u64 = 0
+    group: str = ""
+    zones: Vec<muse.Value> = []
+    zone_sites: Vec<roll.Site> = []
+    oversampled: bool = false
+    table_cache: Map<str, u64> = Map.new<str, u64>()
+    table_deps: Vec<Vec<u64>> = []
+    zone_cache: Map<str, u64> = Map.new<str, u64>()
+    zone_deps: Vec<Vec<u64>> = []
+    cells: u64 = 0
+    state_offset: u64 = 0
+}
+
+priv fn binding(c: Lower, name: str) -> Option<u64> {
+    let i = c.bindings.len()
+    while i > c.floor {
+        i -= 1
+        if c.bindings[i].name == name { return .Some(i) }
+    }
+    .None
+}
+priv fn subgroup(c: Lower, name: str) -> str {
+    if c.group == "" { return name.clone() }
+    "${c.group}/$name"
+}
+priv fn shown_dim(dim: str) -> str { if dim == "ratio" { return "Ratio" }; dim.clone() }
+
+// Reference state coordinates are part of the noise seed. Delay lines
+// occupy another arena, and some syntactic math operations lower to an
+// oscillator with zero frequency. Neither should change dense graph slots.
+priv fn state_width(op: Op) -> u64 {
+    match op {
+        .Adsr | .Mseg | .Bow | .ZoneReader => 4,
+        .Shape | .Resonator | .SvfLp | .SvfHp | .SvfBp | .Notch | .OnePoleHp | .Allpass | .Hold => 2,
+        .Sin | .Cos | .Lfo | .Osc | .Noise | .Wavetable | .OnePoleLp | .Slew => 1,
+        _ => 0,
+    }
+}
+
+// In a map, constant-only arithmetic on the current element is evaluated
+// in score precision, then narrowed once. Keep each authored graph edge
+// but don't replace guarded or cancellation-sensitive signal arithmetic.
+priv fn map_constant(c: Lower, i: Instruction, f: Fact, name: str) -> bool {
+    if c.group == "" || !c.helpers.is_empty() || !f.known || f.parametric { return false }
+    if !(i.op is .Neg | .Add | .Sub | .Mul | .Div | .Pow | .Sqrt | .Exp | .Exp2 | .DbToLin | .MidiToHz) { return false }
+    if i.op == .DbToLin && name != "db_to_lin" { return false }
+    let n = f.n.abs()
+    if n == 0.0 && (i.op is .Exp | .Exp2 | .DbToLin | .MidiToHz) { return false }
+    if n != 0.0 && (n < 1.0e-20 || n >= 1.0e20) { return false }
+    for k in 0..i.count {
+        let a = i.args[k]
+        if c.p.code[a].op != .Number { return false }
+        let size = c.facts[a].n.abs()
+        if size != 0.0 && (size < 1.0e-20 || size >= 1.0e20) { return false }
+        if n != 0.0 && (i.op is .Add | .Sub) && n < size * 0.001 { return false }
+    }
+    true
+}
+
+priv fn emit(mut c: Lower, m: Module, env: muse.Env, x: Span, i: Instruction, move f: Fact, move node: Node) -> u64 fails { roll.Error } {
+    let reg = c.p.code.len()
+    if reg >= 8192 { fail issue(m, x, "E0230", "patch exceeds 8192 instructions") }
+    let site = location(m, x)
+    node.site = site
+    node.start = site.start
+    node.end = site.end
+    node.expression = env.sources[site.file].text[site.start..site.end].clone()
+    node.group = c.group.clone()
+    node.slot = i.slot
+    node.unit = shown_dim(f.dim)
+    if node.name == "" { node.name = "${node.op}_$reg" }
+    if node.origin == "" { node.origin = "${c.p.graph.name} definition" }
+    if !c.helpers.is_empty() { node.caller = location(m, c.helpers[0]) }
+    if f.known && !f.parametric { node.fixed = true; node.value = f.n; node.default_value = f.n }
+    let ins = if map_constant(c, i, f, node.op) { Instruction { op: .Number, value: f.n } } else { i }
+    match ins.op {
+        .Expression => c.p.graph.expression_reads |= 1u64 << 2,
+        .Tuning => c.p.graph.expression_reads |= 1u64 << 3,
+        .Brightness => c.p.graph.expression_reads |= 1u64 << 6,
+        .Pressure => c.p.graph.expression_reads |= 1u64 << 7,
+        .Expr if ins.constants[0] < 8.0 => c.p.graph.expression_reads |= 1u64 << ins.constants[0].to_u64(),
+        _ => (),
+    }
+    if ins.op == .Noise || (ins.op == .Osc && ins.constants[0] == 4.0) { ins.index = c.state_offset }
+    c.state_offset += state_width(ins.op)
+    c.p.code.push(ins)
+    c.p.graph.nodes.push(move node)
+    c.facts.push(move f)
+    reg
+}
+
+priv fn number(mut c: Lower, m: Module, env: muse.Env, x: Span, n: f64, dim: str) -> u64 fails { roll.Error } {
+    if !n.is_finite() { fail issue(m, x, "E0246", "non-finite patch value") }
+    let ins = Instruction { op: .Number, value: n }
+    emit(mut c, m, env, x, ins, Fact { dim: dim.clone(), known: true, n }, Node { name: "", op: "literal" })?
+}
+
+priv fn param_dim(name: str, site: roll.Site) -> str fails { roll.Error } {
+    match name {
+        "Freq" | "Hz" => "Hz", "Seconds" | "Time" | "Duration" => "s",
+        "Db" | "Gain" | "Level" => "dB", "Ratio" | "Percent" => "ratio",
+        "Bpm" | "Tempo" => "bpm", "Semitones" | "Cents" | "Interval" => "st",
+        "ScoreTick" | "Ticks" | "Beats" => "beats", "Pitch" => "pitch", "Bool" => "bool",
+        "Float" | "Int" | "Scalar" | "Number" | "Signal" | "Audio" | "Any" | "" => "",
+        _ => fail muse.problem(site, "E0202", "`$name` is not a numeric patch type"),
+    }
+}
+priv fn domain(name: str, dim: str, v: muse.Value, site: roll.Site) fails { roll.Error } {
+    let unit = dimension(v)
+    if !(v.kind is "num" | "bool" | "pitch") || (unit != "" && unit != dim && !(unit == "ratio" && dim == "")) {
+        fail muse.problem(site, "E0202", "wrong dimension for `$name`: expected $dim, got $unit")
+    }
+    if !v.n.is_finite() || (dim == "ratio" && (v.n < 0.0 || v.n > 1.0)) || ((dim is "s" | "Hz") && v.n < 0.0) || (dim == "bool" && v.n != 0.0 && v.n != 1.0) {
+        fail muse.problem(site, "E0347", "`$name` is outside its declared $dim domain")
+    }
+}
+
+priv fn parameters(mut c: Lower, m: Module, mut env: muse.Env, device: muse.Value) needs { dsp.Math } fails { roll.Error } {
+    for arg in split(m, inside(m, 2), false) {
+        let name = word(m, arg.a).to_owned()
+        if binding(c, name).is_some() { fail issue(m, arg, "E0241", "duplicate patch parameter `$name`") }
+        let site = location(m, arg)
+        let typed = word(m, arg.a + 1) == ":"
+        let dim = if typed { param_dim(word(m, arg.a + 2), site)? } else { "" }
+        let eq = arg.a + (if typed { 3u64 } else { 1u64 })
+        let fallback = match dim { "Hz" => 1000.0, "s" => 0.1, "ratio" => 0.5, _ => 0.0 }
+        let deps = Vec.new<u64>()
+        let value = if eq < arg.b { evaluate_fixed(c, m, mut env, span(eq + 1, arg.b), false, mut deps)? } else { muse.num(fallback) }
+        domain(name, dim, value, site)?
+        let id = c.p.params.len()
+        let supplied = muse.field(device, name)
+        let overridden = supplied.kind != "null" && supplied.site != site
+        let caller = if supplied.site.end > 0 { supplied.site } else { device.site }
+        if overridden { domain(name, dim, supplied, caller)? }
+        let n = if overridden { supplied.n } else { value.n }
+        let node = Node {
+            name: name.clone(), op: "param", parameter: id.to_i64(), default_value: value.n, value: n,
+            overridden, caller: if overridden { caller } else { roll.Site {} },
+            origin: if overridden { "${c.p.graph.scope} call" } else { "${c.p.graph.name} definition" },
+        }
+        let ins = Instruction { op: .Param, index: id, value: n }
+        // The device spec stores f32 defaults. A dependent declaration
+        // reads that stored value, not an override or the original f64.
+        let scale = if dim == "beats" { roll.PPQ.to_f64() } else { 1.0 }
+        let declared = (value.n * scale).to_f32().to_f64() / scale
+        let reg = emit(mut c, m, env, arg, ins, Fact { dim, known: true, parametric: true, n: declared }, move node)?
+        c.p.params.push(n)
+        c.bindings.push(Binding { name: move name, reg })
+    }
+    for i in 0..c.p.params.len() { c.facts[i].n = c.p.params[i] }
+    for key in device.keys {
+        if key != "voice_mode" && key != muse.PATCH_INSTANCE_ID_KEY && !binding(c, key).is_some() {
+            fail muse.problem(device.site, "E0245", "unknown patch parameter `$key`")
+        }
+    }
+}
+
+priv fn oversample(mut c: Lower, m: Module, mut env: muse.Env, x: Span) needs { dsp.Math } fails { roll.Error } {
+    if c.group != "" || c.oversampled { fail issue(m, x, "E0243", "set oversampling once, outside map") }
+    let deps = Vec.new<u64>()
+    let v = evaluate_fixed(c, m, mut env, x, false, mut deps)?
+    if v.kind != "num" || v.dim != "" || (v.n != 1.0 && v.n != 2.0 && v.n != 4.0) { fail issue(m, x, "E0243", "oversample expects 1, 2 or 4") }
+    fix_inputs(mut c, deps)
+    c.oversampled = true
+    c.p.factor = v.n.to_u64()
+    c.p.graph.oversample = c.p.factor
+}
+
+priv fn outputs(mut c: Lower, m: Module, mut env: muse.Env, expr: Span) needs { dsp.Math } fails { roll.Error } {
+    let x = ungroup(m, expr)
+    let args: Vec<Span> = if call_name(m, x) == "stereo" { arguments(m, x) } else { [x] }
+    if args.is_empty() || args.len() > 2 { fail issue(m, x, "E0212", "stereo takes one or two signals") }
+    for arg in args { if named(m, arg) { fail issue(m, arg, "E0232", "stereo takes positional signals") } }
+    let l = signal(mut c, m, mut env, args[0], .Nested)?
+    let r = if args.len() == 2 { signal(mut c, m, mut env, args[1], .Nested)? } else { l }
+    for side in 0..2 {
+        let reg = if side == 0 { l } else { r }
+        let label = if side == 0 { "out_l" } else { "out_r" }
+        let ins = Instruction { op: .Output, count: 1 }
+        ins.args[0] = reg
+        let node = Node { name: label, op: "output", inputs: [reg], ports: ["input"] }
+        let id = emit(mut c, m, env, args[std.num.min(side, args.len() - 1)], ins, Fact {}, move node)?
+        if side == 0 { c.p.left = id } else { c.p.right = id }
+    }
+}
+
+priv fn identity(p: Program) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update("patch:2:${p.graph.instrument}:${p.factor}:${p.left}:${p.right}:")
+    h.update("${p.graph.name.len()}:${p.graph.name}${p.graph.scope.len()}:${p.graph.scope}${p.graph.revision.len()}:${p.graph.revision}")
+    for i in p.code {
+        h.update("${i.op}:${i.slot}:${i.index}:${i.second}:${i.fixed}:${i.value.to_bits()}:")
+        for n in 0..i.count { h.update("${i.args[n]},") }
+        h.update(";")
+        for k in i.constants { h.update("${k.to_bits()},") }
+    }
+    for t in p.tables {
+        h.update("table:${t.rows.len()}:")
+        for row in t.rows {
+            h.update("${row.len()}:")
+            for n in row { h.update("${n.to_bits()},") }
+        }
+    }
+    for bank in p.banks { h.update(bank.digest) }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn lower_patch(mut env: muse.Env, definition: roll.Site, device: muse.Value, scope: str, revision: str) -> Lower needs { dsp.Math } fails { roll.Error } {
+    let (m, body) = module(env, definition)?
+    let graph = Graph { name: m.words[1].text.clone(), site: definition, scope: scope.clone(), revision: revision.clone(), instrument: word(m, body.a - 2) != "Fx" }
+    let c = Lower { p: Program { graph } }
+    parameters(mut c, m, mut env, device)?
+    let found = false
+    for stmt in split(m, body, true) {
+        let head = word(m, stmt.a)
+        let explicit = head is "out" | "return"
+        let tail = stmt.b == body.b && !(head is "node" | "let") && !(call_name(m, stmt) is "delay.write" | "oversample")
+        if explicit || tail {
+            if found { fail issue(m, stmt, "E0242", "patch has more than one output") }
+            let result = if explicit { span(stmt.a + 1, stmt.b) } else { stmt }
+            if result.a >= result.b { fail issue(m, stmt, "E0211", "missing output value") }
+            outputs(mut c, m, mut env, result)?
+            found = true
+        } else { statement(mut c, m, mut env, stmt, true)? }
+    }
+    if !found { fail muse.problem(definition, "E0211", "patch is missing an out expression") }
+    for n in 0..c.p.code.len() {
+        if c.p.code[n].op == .DelayRead && c.p.graph.nodes[n].feedback.is_empty() {
+            let node = c.p.graph.nodes[n]
+            let path = if node.group == "" { node.name.clone() } else { "${node.group}/${node.name}" }
+            fail muse.problem(node.site, "E0239", "`$path` needs one delay.write")
+        }
+    }
+    move c
+}
+
+/// Validate and inspect even if external samples aren't installed. Never
+/// return a runnable state with a missing reader or a substituted waveform.
+pub fn analyze(mut env: muse.Env, definition: roll.Site, device: muse.Value, scope: str, revision: str) -> Graph needs { dsp.Math } fails { roll.Error } {
+    let c = lower_patch(mut env, definition, device, scope, revision)?
+    move c.p.graph
+}
+
+pub fn build(mut env: muse.Env, definition: roll.Site, device: muse.Value, root: str, scope: str, revision: str,
+             compact_pad: bool = false) -> Program needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let c = lower_patch(mut env, definition, device, scope, revision)?
+    let p = move c.p
+    if device.kind != "null" {
+        for i in 0..c.zones.len() { p.banks.push(sampling.load_reader(root, c.zones[i], c.zone_sites[i])?) }
+    }
+    // A compact kit embeds the lowered program, not an independently
+    // configured device. Ports baked into tables keep their call values;
+    // Param signal reads see the unconfigured bank, even on fixed ports.
+    if compact_pad {
+        for ins in mut p.code {
+            if ins.op == .Param { ins.value = 0.0; ins.fixed = true }
+        }
+    }
+    p.digest = identity(p)
+    p.assets = prepare_assets(p)?
+    move p
+}

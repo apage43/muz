@@ -1,0 +1,115 @@
+namespace voices
+
+priv fn str_player_silence(mut v: PlayerInstrument) {
+    for i in 0..v.strings.len() { str_wave_clear(mut v.strings[i]) }
+    str_bridge_clear(mut v.bridge)
+    str_decimator_clear(mut v.decimator)
+    str_corpus_clear(mut v.corpus)
+    v.performer.air_hp_in = [0.0; 2]
+    v.performer.air_hp_out = [0.0; 2]
+    v.performer.air_lp_out = [0.0; 2]
+    v.performer.air_env = 0.0
+    v.performer.air_bite = 0.0
+}
+
+priv fn str_player_rest(mut v: PlayerInstrument) {
+    if str_player_driven(v) || str_player_stored_energy(v) >= 1.0e-60 || !str_corpus_is_quiet(v.corpus, 1.0e-30) || v.performer.air_env >= 1.0e-7 { return }
+    for s in v.strings { if str_wave_any_non_finite(s) { return } }
+    str_player_silence(mut v)
+    v.performer.bridge_force = [0.0; 2]
+    v.performer.asleep = 1
+}
+
+// Grain radiated directly from the ribbon, in addition to the vibration
+// that actually travels through the bridge and the directional body.
+priv fn str_player_air(mut v: PlayerInstrument, l: f32, r: f32) -> (f32, f32) needs { dsp.Math } {
+    let engaged = v.performer.normal > 0.0 && v.performer.wood == 0 && v.performer.roughness > 0.0
+    if !engaged && v.performer.air_env < 1.0e-9 && v.performer.air_bite < 1.0e-9 {
+        v.performer.air_env = 0.0
+        v.performer.air_bite = 0.0
+        return (l, r)
+    }
+    let (speed_ref, normal_ref, base_gain) = match v.config.family {
+        0 => (0.28f64, 0.85f64, 0.0042f64), 1 => (0.28f64, 1.05f64, 0.0038f64),
+        2 => (0.26f64, 1.60f64, 0.0036f64), _ => (0.24f64, 2.80f64, 0.0028f64),
+    }
+    let target = 0.0f64
+    if engaged {
+        let speed = dsp.Math.pow64((v.performer.speed.abs() / speed_ref).clamp(0.0, 2.2), 0.8)
+        let force = (v.performer.normal / normal_ref).clamp(0.0, 2.4).sqrt()
+        let pos = (0.11 / v.performer.beta.clamp(0.04, 0.22)).sqrt().clamp(0.75, 1.45)
+        let mute = 1.0 / (1.0 + 0.08 * v.performer.mute_grams)
+        target = v.performer.roughness.min(2.0) * speed * force * pos * mute
+    }
+    let coef = if target > v.performer.air_env { v.air_attack } else { v.air_release }
+    v.performer.air_env += (target - v.performer.air_env) * coef
+    v.performer.air_bite *= v.air_decay
+    let amp = base_gain * v.performer.air_env * (1.0 + 1.55 * v.performer.air_bite)
+    if amp < 1.0e-10 { return (l, r) }
+    let c = string_draw(mut v.performer.air_rng)
+    for ch in 0..2 {
+        let x = 0.76 * c + 0.24 * string_draw(mut v.performer.air_rng)
+        let high = v.air_hp * (v.performer.air_hp_out[ch] + x - v.performer.air_hp_in[ch])
+        v.performer.air_hp_in[ch] = x
+        v.performer.air_hp_out[ch] = high
+        v.performer.air_lp_out[ch] += (high - v.performer.air_lp_out[ch]) * v.air_lp
+    }
+    (l + (amp * v.performer.air_lp_out[0]).to_f32(), r + (amp * v.performer.air_lp_out[1]).to_f32())
+}
+
+priv fn str_player_tick(mut v: PlayerInstrument) -> (f32, f32) needs { dsp.Math } {
+    if v.performer.ticks % v.interval == 0 { str_player_control(mut v) }
+    if v.performer.asleep == 1 {
+        v.performer.ticks += 1
+        return (0.0, 0.0)
+    }
+    let params = if v.performer.wood == 1 { str_friction_wood(v.rosin) } else { v.rosin }
+    params.roughness *= v.performer.roughness
+    let count = v.strings.len()
+    let os = v.oversampling
+    let lands = (v.performer.ticks + 1) % v.interval == 0
+    let coarse = str_coarse_nut(v.config.tier)
+    let weight = if coarse { os.to_f64() } else { 1.0 }
+    if !coarse {
+        for i in 0..count { str_wave_retension(mut v.strings[i], v.drives[i]) }
+    }
+    let frame = [0.0f64; 4]
+    for sub in 0..os {
+        let last = sub + 1 == os
+        for i in 0..count {
+            if v.pace[i] == 0 && str_wave_is_free(v.strings[i]) {
+                v.arriving[i] = str_wave_ring(mut v.strings[i], v.drives[i].dispersion)
+            } else {
+                if v.pace[i] == 2 {
+                    if lands && last { v.drives[i] = v.targets[i] }
+                    else { str_drive_glide(mut v.drives[i], v.rates[i]) }
+                }
+                v.arriving[i] = str_wave_excite(mut v.strings[i], v.drives[i], v.config.friction, params, mut v.diagnostics)
+            }
+        }
+        let out = str_bridge_step(mut v.bridge, v.arriving[0..count], mut v.leaving[0..count])
+        for i in 0..count {
+            str_wave_advance(mut v.strings[i], v.leaving[i])
+            if !coarse || last {
+                let sounding = if v.drives[i].finger_pressure > 0.0 { v.drives[i].stop_cells } else { str_wave_nut_cells(v.strings[i]) }
+                str_wave_weigh(mut v.strings[i], v.arriving[i], v.leaving[i], sounding, weight)
+            }
+        }
+        let x = [out.radiated[0], out.radiated[1], out.foot_force[0], out.foot_force[1]]
+        if str_decimator_push(mut v.decimator, x) is .Some(decimated) { frame = decimated }
+    }
+    v.performer.bridge_force = [frame[2], frame[3]]
+    v.performer.ticks += 1
+    let valid = frame[0].is_finite() && frame[1].is_finite() && frame[2].is_finite() && frame[3].is_finite()
+    if valid && v.performer.ticks % 64 == 0 {
+        for string in v.strings { if !str_wave_seems_finite(string) { valid = false; break } }
+    }
+    let (l, r) = if valid { str_corpus_tick(mut v.corpus, frame) } else {
+        v.diagnostics.non_finite_resets += 1
+        str_player_silence(mut v)
+        (0.0f32, 0.0f32)
+    }
+    let sample = str_player_air(mut v, l, r)
+    if v.performer.ticks % 4096 == 0 { str_player_rest(mut v) }
+    sample
+}

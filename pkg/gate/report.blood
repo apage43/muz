@@ -1,0 +1,319 @@
+namespace gate
+
+@derive(std.Json)
+pub struct Bound { op: str = "", low: f64 = 0.0, high: f64 = 0.0 }
+
+/// The acoustic parameters are lowered even on a score-only check. A named
+/// section and the keyword `section` do not denote the same set of windows.
+@derive(std.Json)
+pub struct Rule {
+    name: str
+    target: str
+    site: roll.Site
+    acoustic: bool = false
+    scope: str = "any"
+    section: str = ""
+    bound: Bound = Bound {}
+    band: Bound = Bound {}
+}
+
+@derive(Copy, std.Json)
+pub struct Span { start: u64, end: u64 }
+@derive(std.Json)
+pub struct Comparison { op: str, lhs: str, rhs: str }
+@derive(std.Json)
+pub struct Assertion {
+    passed: bool
+    message: Option<str> = .None
+    file: str
+    span: Span
+    line: u64
+    comparison: Option<Comparison> = .None
+    operands: Option<Vec<f64>> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Note { tick: u64, pitch_midi: f64, velocity: f64 }
+
+pub struct Reading {
+    gate_id: str
+    target: str
+    value: f64 = 0.0
+    threshold: Option<f64> = .None
+    severity: str = "Pass"
+    status: str = "Passed"
+    site: roll.Site
+    file: str = ""
+    line: u64 = 0
+    column: u64 = 0
+    reason: str = ""
+    notes: Vec<Note> = []
+    assertion: u64 = 0
+    diagnostic: str = ""
+    performance: Option<roll.PerformanceContext> = .None
+    previous_file: str = ""
+    comparator: str = ""
+    section: Option<str> = .None
+    analysis: Option<Analysis> = .None
+    baseline_delta: Option<f64> = .None
+    rendered_frames: u64 = 0
+    reference_frames: u64 = 0
+}
+
+pub struct Report {
+    rules: Vec<Rule> = []
+    assertions: Vec<Assertion> = []
+    readings: Vec<Reading> = []
+    warnings: Vec<roll.Error> = []
+    failed: bool = false
+    unverified: bool = false
+    audio: bool = false
+    compared: bool = false
+}
+
+priv fn position(text: str, at: u64) -> (u64, u64) {
+    let line = 1u64
+    let start = 0u64
+    for i in 0..std.num.min(at, text.len()) {
+        if text.byte(i) == '\n' { line += 1; start = i + 1 }
+    }
+    (line, at - start + 1)
+}
+
+priv fn add(mut result: Report, sources: [roll.Source], move r: Reading) {
+    if r.site.file < sources.len() {
+        let src = sources[r.site.file]
+        r.file = src.path.clone()
+        let (line, column) = position(src.text, r.site.start)
+        r.line = line
+        r.column = column
+    }
+    if r.gate_id.starts_with("compile.") {
+        let name = std.path.file_name(r.file) ?? r.file.clone()
+        r.target = "$name:${r.line}"
+        r.value = 1.0
+        r.threshold = .Some(0.0)
+    }
+    if r.severity == "Fail" { r.status = "Failed"; result.failed = true }
+    else if !r.reason.is_empty() || r.gate_id == "compile.W0350" { r.status = "Unverified"; r.severity = "Warn"; result.unverified = true }
+    else if r.severity == "Warn" { r.status = "Warned" }
+    else if r.severity == "Info" { r.status = "Measured" }
+    result.readings.push(move r)
+}
+
+pub fn include_warnings(mut report: Report, sources: [roll.Source], warnings: [roll.Error]) {
+    for w in warnings {
+        let row = Reading { gate_id: "compile.${w.code}", target: "", severity: "Warn", site: w.site, diagnostic: w.message.clone() }
+        if w.performance is .Some(context) {
+            row.section = context.section.clone()
+            row.performance = .Some(context.clone())
+            if context.previous_modifier is .Some(site) && site.file < sources.len() {
+                row.previous_file = sources[site.file].path.clone()
+            }
+        }
+        add(mut report, sources, move row)
+        report.warnings.push(w.clone())
+    }
+}
+
+/// Missing dependencies are portable scores, not broken devices. An installed
+/// but invalid recording or program must still fail the static check.
+pub fn device_issue(mut report: Report, sources: [roll.Source], site: roll.Site, path: str, id: str, e: roll.Error) {
+    let message = "`$path` (`$id`): ${e.message}"
+    if e.code == "E0374" {
+        // The sampler survey may already have reported this same dependency.
+        for w in report.warnings {
+            if w.code == "W0350" && w.site == site && w.message.starts_with("`$path`") { return }
+        }
+        include_warnings(mut report, sources, [muse.problem(site, "W0350", "$message; rendering this route requires the missing input")])
+    } else {
+        add(mut report, sources, Reading { gate_id: "compile.E0500", target: "", severity: "Fail", site, diagnostic: move message })
+    }
+}
+
+pub fn assertions_json(report: Report) -> str { std.json.encode(report.assertions) }
+
+priv fn detail_json(report: Report, r: Reading) -> str {
+    if r.gate_id == "assert" {
+        let a = report.assertions[r.assertion]
+        return "{\"Assertion\":{\"message\":${std.json.encode(a.message)},\"comparison\":${std.json.encode(a.comparison)}}}"
+    }
+    if r.reason == "ReferenceLengthMismatch" {
+        return "{\"Unevaluated\":{\"ReferenceLengthMismatch\":{\"rendered_frames\":${r.rendered_frames},\"reference_frames\":${r.reference_frames}}}}"
+    }
+    if !r.reason.is_empty() { return "{\"Unevaluated\":${std.json.encode(r.reason)}}" }
+    if !r.notes.is_empty() { return "{\"Notes\":${std.json.encode(r.notes)}}" }
+    if r.gate_id.starts_with("compile.") {
+        if r.performance is .Some(context) {
+            let previous = "null"
+            if context.previous_modifier is .Some(site) && !r.previous_file.is_empty() {
+                let span = Span { start: site.start, end: site.end }
+                previous = "{\"file\":${std.json.encode(r.previous_file)},\"span\":${std.json.encode(span)}}"
+            }
+            return "{\"Diagnostic\":{\"message\":${std.json.encode(r.diagnostic)},\"part\":${std.json.encode(context.part)},\"previous_modifier\":$previous,\"affected_notes\":${std.json.encode(context.affected_notes)}}}"
+        }
+        return "{\"Diagnostic\":{\"message\":${std.json.encode(r.diagnostic)},\"part\":null,\"previous_modifier\":null,\"affected_notes\":null}}"
+    }
+    "null"
+}
+
+pub fn json(report: Report) -> str {
+    rows_json(report, false)
+}
+
+pub fn failing_json(report: Report) -> str { rows_json(report, true) }
+
+priv fn rows_json(report: Report, failures: bool) -> str {
+    let out = "["
+    for i in 0..report.readings.len() {
+        let r = report.readings[i]
+        if failures && r.severity != "Fail" { continue }
+        if out.len() > 1 { out.push(",") }
+        let span = Span { start: r.site.start, end: r.site.end }
+        let value = if r.value.is_finite() { std.json.encode(r.value) } else { std.json.encode(special(r.value)) }
+        let location = if r.file.is_empty() { "null" } else { "{\"file\":${std.json.encode(r.file)},\"span\":${std.json.encode(span)}}" }
+        out.push("{\"gate_id\":${std.json.encode(r.gate_id)},\"target\":${std.json.encode(r.target)},\"section\":${std.json.encode(r.section)},\"value\":$value,\"baseline_delta\":${std.json.encode(r.baseline_delta)},\"threshold\":${std.json.encode(r.threshold)},")
+        out.push("\"severity\":\"${r.severity}\",\"status\":\"${r.status}\",\"location\":$location,\"detail\":${detail_json(report, r)},\"analysis\":${std.json.encode(r.analysis)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn special(n: f64) -> str {
+    if n == std.f64.NEG_INFINITY { return "-inf" }
+    if n == std.f64.INFINITY { return "inf" }
+    "NaN"
+}
+
+priv fn fixed_two(n: f64) -> str {
+    if n.abs() >= 1.0e15 { return std.json.encode(n) }
+    let cents = (n.abs() * 100.0).round().to_u64()
+    let sign = if n < 0.0 { "-" } else { "" }
+    let zero = if cents % 100 < 10 { "0" } else { "" }
+    "$sign${cents / 100}.$zero${cents % 100}"
+}
+
+priv fn label(r: Reading) -> str {
+    if r.analysis is .Some(a) && a.settings is .SubMono { cutoff_hz } {
+        return "sub_mono_corr(${decimal(cutoff_hz)} Hz)"
+    }
+    r.gate_id.clone()
+}
+
+priv fn decimal(n: f64) -> str {
+    if n.abs() >= 1.0e12 { return std.json.encode(n) }
+    let rounded = (n * 1000000.0).round() / 1000000.0
+    if rounded == rounded.trunc() { return "${rounded.to_i64()}" }
+    std.json.encode(rounded)
+}
+
+priv fn show_value(id: str, n: f64) -> str {
+    if !n.is_finite() { return if n == std.f64.NEG_INFINITY && (id is "lufs" | "telemetry.lufs") { "-inf LUFS" } else { special(n) } }
+    if id is "lufs" | "telemetry.lufs" { return "${fixed_two(n)} LUFS" }
+    if id is "lra" | "telemetry.lra" { return "${fixed_two(n)} LU" }
+    if id is "true_peak" | "telemetry.true_peak_dbtp" { return "${fixed_two(n)} dBTP" }
+    if (id is "crest" | "ms_ratio" | "stem_null") || id.starts_with("ltas.") || id.ends_with("_db") { return "${fixed_two(n)} dB" }
+    let s = decimal(n)
+    if id is "monophonic" | "prosody.max_phrase" | "prosody.consonant_cluster" { return "$s s" }
+    if id == "range" && n >= 0.0 && n <= 127.0 && (n - n.round()).abs() < 1.0e-9 {
+        let keys = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        let key = n.round().to_u64()
+        return "${keys[key % 12]}${(key / 12).to_i64() - 1} (MIDI $s)"
+    }
+    if id == "range" { return "MIDI $s" }
+    if id is "sample.overrun" | "zone_coverage" { return if n == 1.0 { "1 note" } else { "$s notes" } }
+    s
+}
+
+priv fn assertion_text(a: Assertion) -> str {
+    let text = ""
+    if a.message is .Some(msg) { text.push(msg); text.push(": ") }
+    else if !a.passed { text.push("assertion failed: ") }
+    if a.comparison is .Some(c) {
+        let symbol = match c.op { "Eq" => "==", "NotEq" => "!=", "Lt" => "<", "LtEq" => "<=", "Gt" => ">", _ => ">=" }
+        text.push("`${c.lhs} $symbol ${c.rhs}` is false")
+    } else { text.push(if a.passed { "assertion passed" } else { "assertion is false" }) }
+    text
+}
+
+priv fn limit_text(report: Report, r: Reading) -> str {
+    let .Some(n) = r.threshold else { return "-" }
+    if r.comparator == ".." {
+        for rule in report.rules {
+            if rule.site == r.site { return "${show_value(r.gate_id, rule.bound.low)} .. ${show_value(r.gate_id, rule.bound.high)}" }
+        }
+    }
+    let text = show_value(r.gate_id, n)
+    if r.comparator == "" { text } else { "${r.comparator} $text" }
+}
+
+priv fn explanation(report: Report, r: Reading) -> str {
+    if r.gate_id.starts_with("compile.") { return r.diagnostic.clone() }
+    if !r.reason.is_empty() {
+        let why = match r.reason {
+            "NotZoneSampler" => if r.gate_id == "zone_coverage" { "has no `sampler.zones` or `sampler.sfz` instrument" } else { "has no `sampler.zones` instrument" },
+            "NoNotes" => "has no performed notes",
+            "SfzUnreadable" => "has an unreadable SFZ region map",
+            "SampleUnreadable" => "has an unreadable sustaining sample",
+            "NoBoundPart" => "has no performed part",
+            "NoReference" => "needs --reference ${r.target}=WAV for stem_null",
+            "ReferenceLengthMismatch" => "rendered ${r.rendered_frames} frames but the reference has ${r.reference_frames}; use the same window and tail",
+            "PartNotOnOneTrack" => "has several tracks; name the track to measure",
+            "NotRendered" => "has no rendered signal; check its track or bus routing",
+            "InvalidAudio" => "has empty, incomplete or non-finite audio; check the signal chain",
+            "NotFinite" => "has no finite measurement; check for silence, a muted channel or a short analysis window",
+            _ => "has no usable measurement",
+        }
+        return "target `${r.target}` $why (${r.status.lower()})"
+    }
+    let msg = "target `${r.target}` ${r.status.lower()}: value ${show_value(r.gate_id, r.value)}"
+    if r.threshold.is_some() { msg.push(", limit ${limit_text(report, r)}") }
+    for n in r.notes {
+        let beat = decimal(n.tick.to_f64() / roll.PPQ.to_f64())
+        msg.push("\n  = note at beat $beat: ${show_value("range", n.pitch_midi)}, velocity ${decimal(n.velocity)}")
+    }
+    msg
+}
+
+pub fn human(report: Report) -> str {
+    rows_human(report, false)
+}
+
+pub fn failing_human(report: Report) -> str { rows_human(report, true) }
+
+priv fn rows_human(report: Report, failures: bool) -> str {
+    let out = ""
+    if !failures && !report.readings.is_empty() {
+        out.push(if report.compared { "| Status | Target | Check | Value | Delta | Threshold |\n| --- | --- | --- | --- | --- | --- |\n" } else { "| Status | Target | Check | Value | Threshold |\n| --- | --- | --- | --- | --- |\n" })
+        for status in ["Failed", "Unverified", "Warned", "Passed", "Measured"] {
+            let badge = match status { "Failed" => "FAIL", "Unverified" => "UNVERIFIED", "Warned" => "WARN", "Passed" => "PASS", _ => "MEASURED" }
+            for r in report.readings {
+                if r.status != status { continue }
+                let value = if r.reason.is_empty() && !r.gate_id.starts_with("compile.") { show_value(r.gate_id, r.value) } else { "-" }
+                out.push("| $badge | ${r.target} | ${label(r)} | $value | ")
+                if report.compared {
+                    if r.baseline_delta is .Some(delta) {
+                        if delta >= 0.0 { out.push("+") }
+                        out.push("${show_value(r.gate_id, delta)} | ")
+                    } else { out.push("- | ") }
+                }
+                out.push("${limit_text(report, r)} |\n")
+            }
+        }
+    }
+    for status in ["Failed", "Unverified", "Warned"] {
+        if failures && status != "Failed" { return out }
+        for r in report.readings {
+            if r.status != status { continue }
+            let level = if r.severity == "Fail" { "error" } else { "warning" }
+            let code = if r.gate_id.starts_with("compile.") { r.gate_id[8..].clone() } else { "check:${r.gate_id}" }
+            let msg = if r.gate_id == "assert" { assertion_text(report.assertions[r.assertion]) } else { explanation(report, r) }
+            out.push("$level[$code]: $msg\n")
+            if !r.file.is_empty() { out.push("  --> ${r.file}:${r.line}:${r.column}\n") }
+        }
+    }
+    let summary = if report.failed { "failed" } else if report.unverified { "unverified" } else { "complete" }
+    let phase = if report.audio { "audio" } else { "static" }
+    out.push("$phase check $summary (${report.rules.len() + report.assertions.len()} check rules)\n")
+    out
+}

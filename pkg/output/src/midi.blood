@@ -1,0 +1,143 @@
+namespace output
+
+priv const MIDI_BASE: u64 = 256
+
+@derive(Copy)
+pub struct Midi {
+    pitch: u64 = 0
+    velocity: u64 = 0
+    // Worker CLOCK_MONOTONIC; preserve ordering and timing across UI stalls.
+    time_ns: u64 = 0
+}
+
+priv struct MidiQueue {
+    events: [Midi; 256] = [Midi {}; 256]
+    held: [bool; 128] = [false; 128]
+    head: u64 = 0
+    len: u64 = 0
+}
+
+priv fn queue_midi(mut q: MidiQueue, packet: [u64]) -> u64 {
+    if packet[1] != 0 || packet[22] > 16384 || packet[23] == 0 { return PROTOCOL }
+    if q.len == q.events.len() { return MIDI_OVERFLOW }
+    let value = packet[22] - 1
+    q.events[(q.head + q.len) % q.events.len()] = Midi { pitch: value / 128, velocity: value % 128, time_ns: packet[23] }
+    q.len += 1
+    0
+}
+
+// Even when the worker dies before sending its releases the controller must
+// close every *delivered* capture, not replay attacks still in the queue.
+priv fn release_inbox(mut q: MidiQueue) {
+    q.head = 0; q.len = 0
+    for i in 0..q.held.len() {
+        if !q.held[i] { continue }
+        q.events[q.len] = Midi { pitch: i, time_ns: std.perf.now_ns() }
+        q.len += 1
+    }
+}
+
+pub fn midi(mut p: Player) -> Option<Midi> needs { Linux } {
+    if p.inbox.len == 0 { let _ = poll(mut p) }
+    if p.inbox.len == 0 { return .None }
+    let event = p.inbox.events[p.inbox.head]
+    p.inbox.head = (p.inbox.head + 1) % p.inbox.events.len()
+    p.inbox.len -= 1
+    p.inbox.held[event.pitch] = event.velocity != 0
+    .Some(event)
+}
+
+pub fn midi_lift(mut p: Player, key: u64) -> bool needs { Linux } {
+    lift_owner(mut p, key, MIDI_BASE)
+}
+
+pub fn midi_note(mut p: Player, key: u64, velocity: u64, mix: Monitor) -> bool needs { Linux } {
+    if velocity == 0 { return midi_lift(mut p, key) }
+    if !p.state.active || p.silent || p.device.source[0] == 0 || !ready_key(mut p, key, velocity, false) { return false }
+    control(mut p, key_packet(p.requested, MIDI_BASE + key, velocity, false, mix))
+}
+
+pub fn midi_prepared(mut p: Player, key: u64, velocity: u64, samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
+    if velocity == 0 { return midi_lift(mut p, key) }
+    if !p.state.active || p.silent || p.device.source[0] == 0 { return false }
+    send_take(mut p, key, velocity, MIDI_BASE, false, samples, hold, sustain)
+}
+
+// The monitor has one voice per MIDI pitch. Its lifetime is the union of
+// all channels' pressed and sustained owners. A pedal affects only its own
+// channel; a retrigger cancels its previous deferred release.
+priv struct Router {
+    down: [u64; 128] = [0; 128]
+    sounding: [u64; 128] = [0; 128]
+    pedal: u64 = 0
+    events: [u64; 128] = [0; 128]
+    count: u64 = 0
+}
+
+priv fn release_channels(mut r: Router, pitch: u64, channels: u64) {
+    let prev = r.sounding[pitch]
+    r.sounding[pitch] &= 65535 ^ channels
+    if prev != 0 && r.sounding[pitch] == 0 {
+        r.events[r.count] = pitch * 128 + 1
+        r.count += 1
+    }
+}
+
+priv fn pedal_up(mut r: Router, mask: u64, all: bool) {
+    r.pedal &= 65535 ^ mask
+    for i in 0..128 {
+        if all { r.down[i] &= 65535 ^ mask }
+        release_channels(mut r, i, mask & (65535 ^ r.down[i]))
+    }
+}
+
+priv fn route_midi(mut r: Router, value: u64) -> bool {
+    r.count = 0
+    if value > 0xffffff { return false }
+    let kind = value >> 20
+    let channel = 1u64 << ((value >> 16) & 15)
+    let key = (value >> 8) & 255
+    let velocity = value & 255
+    if key > 127 || velocity > 127 { return false }
+    if kind == 9 && velocity > 0 {
+        r.down[key] |= channel
+        r.sounding[key] |= channel
+        r.events[0] = key * 128 + velocity + 1
+        r.count = 1
+    } else if kind == 8 || kind == 9 {
+        r.down[key] &= 65535 ^ channel
+        if (r.pedal & channel) == 0 { release_channels(mut r, key, channel) }
+    } else if kind == 11 && key == 64 {
+        if velocity >= 64 { r.pedal |= channel } else { pedal_up(mut r, channel, false) }
+    } else if kind == 11 && (key == 120 || key == 123) {
+        pedal_up(mut r, channel, true)
+    } else { return false }
+    true
+}
+
+priv fn release_midi(mut voices: [LiveVoice], pitch: u64) {
+    let _ = key_event(mut voices, packet(0, (MIDI_BASE + pitch) * 128, KEY))
+}
+
+priv fn deliver_midi(mut t: Timeline, mut r: Router, mut voices: [LiveVoice], value: i64) -> bool needs { Worker } {
+    if value < 0 {
+        t.midi_connected = false
+        t.midi_lost = true
+        r.count = 0
+        pedal_up(mut r, 65535, true)
+    } else if !route_midi(mut r, value.to_u64()) {
+        t.unsupported += 1
+    }
+    if r.count == 0 { return true }
+    let packet = [0u64; 24]
+    packet[0] = WIRE
+    packet[23] = Worker.now()
+    for i in 0..r.count {
+        packet[22] = r.events[i]
+        let event = r.events[i] - 1
+        if event % 128 == 0 { release_midi(mut voices, event / 128) }
+        // Telemetry can coalesce. An unobservable note-off cannot.
+        if Worker.reply(packet) != 1 { return false }
+    }
+    true
+}

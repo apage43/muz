@@ -1,0 +1,375 @@
+namespace sound
+
+@derive(Copy, Eq)
+priv enum Tap { Input, Insert, Output }
+
+priv struct Link {
+    source: u64
+    tap: Tap
+    lag: Delay
+    gain: EdgeGain
+    offset: u64
+}
+
+priv struct Channel {
+    route: u64
+    cut: u64
+    feeds: Vec<Link> = []
+    player: Player = Player {}
+    compensate: Delay = Delay {}
+    effects: Vec<u64> = []
+    level: Fader
+    offset: u64 = 0
+    latency: u64 = 0
+}
+
+priv struct Reader { source: u64, lag: Delay, active: bool }
+
+/// Holds only mutable state. The immutable score, prepared assets and frozen
+/// audio are borrowed on each step, not cloned into the render job.
+pub struct Engine {
+    // Input clock, including priming and the full last processed block.
+    at: u64
+    first: u64
+    end: u64
+    done: bool = false
+    latency: u64 = 0
+    profiles: Vec<Profile> = []
+    signals: Vec<Signal> = []
+    priv rate: u64
+    priv block: u64
+    priv prime_end: u64 = 0
+    priv pre: bool
+    priv profiling: bool
+    priv auto_tail: bool
+    priv form: u64
+    priv quiet: u64 = 0
+    priv minimum: u64 = 0
+    priv channels: Vec<Channel> = []
+    priv stages: Vec<Processor> = []
+    priv buses: Vec<Bus> = []
+    priv readers: Vec<Reader> = []
+    priv kernels: Vec<patch.State> = []
+    priv hosts: Vec<Hosted> = []
+    priv cache_history: Vec<u64> = []
+    priv times: Vec<Time>
+    priv work: Planes
+    priv key_plan: Option<perform.Plan> = .None
+    priv key_track: u64 = std.u64.MAX
+}
+
+pub fn close(mut e: Engine) needs { patch.Jit, host.Worker } {
+    for h in mut e.hosts { host.close(mut h.session) }
+    e.hosts.clear()
+    for kernel in mut e.kernels { patch.finish(mut kernel) }
+    e.kernels.clear()
+}
+
+priv fn tap_of(edge: wire.Edge) -> Tap {
+    match edge.tap { "input" => .Input, "insert" => .Insert, _ => .Output }
+}
+
+priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choice: Selection,
+                     i: u64, offsets: [u64], latencies: [u64], cuts: [Cut]) -> Channel needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let r = p.routes[i]
+    let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, r) }
+    if e.key_plan.is_some() { c.level.windows = false }
+    if c.cut != std.u64.MAX { c.latency = cuts[c.cut].latency; return c }
+    if r.source != std.u64.MAX {
+        if e.key_plan is .Some(single) {
+            if r.track == e.key_track {
+                c.player = player(m, single, p, r, opts, e.at, true, mut e.kernels)?
+            }
+        } else { c.player = player(m, score.playing(m, r.track, r.id), p, r, opts, e.at, false, mut e.kernels)? }
+        if c.player.kind == .Hosted {
+            let d = p.devices[r.source]
+            for feed in choice.through[i] {
+                let edge = m.routing.edges[feed.edge]
+                if feed.key && edge.stage == d.path {
+                    c.player.detector = feed.source
+                    c.player.detector_gain = link_gain(edge.db)
+                    c.player.offset = latencies[feed.source]
+                    c.player.prime = c.player.offset
+                }
+            }
+            c.player.plugin = launch(mut e.hosts, d, opts, c.player.detector != std.u64.MAX, mut c.player.bank, mut e.profiles[r.source])?
+            c.player.latency = c.player.offset + e.profiles[r.source].latency
+        } else if c.player.kind == .Sung { e.profiles[r.source].backend = p.devices[r.source].realization.clone() }
+        c.offset = c.player.latency
+        if c.player.kind != .Hosted { e.profiles[r.source].latency = c.offset }
+        if c.player.kind == .Program { e.profiles[r.source].backend = if opts.interpreted { "interpreter" } else { "llvm" } }
+    }
+    for feed in choice.through[i] {
+        let edge = m.routing.edges[feed.edge]
+        let latency = if tap_of(edge) == .Input { offsets[feed.source] } else { latencies[feed.source] }
+        c.offset = std.num.max(c.offset, latency)
+    }
+    if c.player.kind != .Kit && c.player.kind != .None { c.compensate = delay(c.offset - c.player.latency) }
+    for feed in choice.through[i] {
+        if feed.key { continue }
+        let edge = m.routing.edges[feed.edge]
+        let tap = tap_of(edge)
+        let gain = edge_gain(m, opts, edge)
+        let offset = if tap == .Input { offsets[feed.source] } else { latencies[feed.source] }
+        c.feeds.push(Link { source: feed.source, tap, offset, lag: delay(c.offset - offset), gain: move gain })
+    }
+    c.latency = c.offset
+    for index in r.chain {
+        let slot = processor(m, p, opts, index, c.latency, choice.through[i], latencies, mut e.kernels, mut e.hosts, mut e.profiles, mut e.stages)?
+        c.latency += e.stages[slot].latency
+        c.effects.push(slot)
+    }
+    c
+}
+
+priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut]) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let choice = select(m.routing, p, opts, cuts)?
+    if choice.outputs.is_empty() { fail issue(roll.Site {}, "E0320", "Rendering requires an output route") }
+    let offsets = Vec.filled<u64>(p.routes.len(), 0)
+    let latencies = Vec.filled<u64>(p.routes.len(), 0)
+    let tails = Vec.filled<u64>(p.routes.len(), 0)
+    for d in p.devices { e.profiles.push(Profile { path: d.path.clone() }) }
+    for i in 0..p.routes.len() { e.buses.push(Bus {}) }
+    let last = 0u64
+    let history = 0u64
+    for i in p.order {
+        if !choice.active[i] { continue }
+        let c = wire_channel(mut e, m, p, opts, choice, i, offsets, latencies, cuts)?
+        offsets[i] = c.offset
+        latencies[i] = c.latency
+        e.latency = std.num.max(e.latency, c.latency)
+        let r = p.routes[i]
+        let cached = c.cut != std.u64.MAX && cuts[c.cut].cached
+        if cached {
+            last = std.num.max(last, cuts[c.cut].last)
+        } else if c.cut != std.u64.MAX && e.auto_tail {
+            let data = cuts[c.cut].pcm
+            let k = data.len() / 2
+            while k > e.form && data[2 * k - 2] == 0.0 && data[2 * k - 1] == 0.0 { k -= 1 }
+            last = std.num.max(last, k)
+        }
+        if r.source != std.u64.MAX && e.auto_tail && !cached {
+            if c.player.kind == .Sung {
+                last = std.num.max(last, (p.devices[r.source].sung.len() / 2 * e.rate + 47999) / 48000)
+            }
+            for t in score.playing(m, r.track, r.id).tones { last = std.num.max(last, sample_at(t.release, e.rate)) }
+        }
+        let tail = if cached { cuts[c.cut].history } else if r.source != std.u64.MAX { e.profiles[r.source].tail } else { 0u64 }
+        for feed in choice.through[i] {
+            tail = std.num.max(tail, tails[feed.source])
+            if tap_of(m.routing.edges[feed.edge]) == .Input && e.buses[feed.source].input.left.is_empty() {
+                e.buses[feed.source].input = planes(e.block)
+            }
+        }
+        for slot in c.effects { tail = tail.saturating_add(e.stages[slot].tail) }
+        tails[i] = tail
+        history = std.num.max(history, tail)
+        e.buses[i].insert = planes(e.block)
+        e.buses[i].output = planes(e.block)
+        e.channels.push(move c)
+    }
+    e.cache_history = move tails
+    e.minimum = std.num.min(e.end, std.num.max(e.form, last.saturating_add(history)))
+    for i in choice.outputs {
+        e.readers.push(Reader { source: i, active: choice.active[i], lag: delay(e.latency - latencies[i]) })
+        e.signals.push(Signal { id: p.routes[i].id.clone(), pcm: Vec.with_capacity<f32>(e.block * 2) })
+    }
+}
+
+/// Preview reconstructs the preceding second on the original executor's
+/// 256-frame grid, independent of the export chunk or device period.
+pub fn preview_origin(first: u64, rate: u64) -> u64 {
+    first.saturating_sub(rate) / 256 * 256
+}
+
+priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track: u64, move note: Option<perform.Plan>)
+        -> Engine needs { patch.Jit, host.Worker } fails { roll.Error } {
+    if opts.rate < 8000 || opts.rate > 384000 || opts.block == 0 || opts.block > 8192 {
+        fail issue(roll.Site {}, "E0381", "Choose 8000–384000 Hz and blocks of 1–8192 frames")
+    }
+    let clock = m.env.clock
+    let form = conductor.frame(clock, clock.end, opts.rate)
+    let seconds = opts.tail ?? clock.tail
+    if !seconds.is_finite() || seconds < 0.0 || seconds > 86400.0 { fail issue(clock.tail_site, "E0381", "Invalid export tail") }
+    let end = if opts.end == 0 { form + sample_at(seconds, opts.rate) } else { opts.end }
+    if opts.first >= end { fail issue(roll.Site {}, "E0381", "The render range is empty") }
+    let at = if note.is_some() { opts.first } else if opts.live_seek { behind(opts.first, 4 * opts.rate) }
+        else if opts.preview { preview_origin(opts.first, opts.rate) } else { 0u64 }
+    let e = Engine { at, first: opts.first, end, form, rate: opts.rate, block: opts.block,
+        auto_tail: opts.end == 0 && opts.tail.is_none() && !clock.tail_explicit,
+        pre: opts.pre, profiling: opts.profile, times: Vec.filled<Time>(opts.block, Time {}), work: planes(opts.block),
+        key_track: track, key_plan: move note }
+    try { configure(mut e, m, p, opts, cuts)? } catch { err => { close(mut e); fail err } }
+    e.prime_end = at + e.latency
+    move e
+}
+
+pub fn begin(m: score.Score, p: Plan, move options: Options, cuts: [Cut]) -> Engine needs { patch.Jit, host.Worker } fails { roll.Error } {
+    start_engine(m, p, options, cuts, std.u64.MAX, .None)?
+}
+
+priv fn signal(src: Bus, tap: Tap) -> view Planes from { src } {
+    match tap { .Input => src.input, .Insert => src.insert, .Output => src.output }
+}
+
+priv fn sum_inputs(mut dest: Planes, mut c: Channel, buses: [Bus], clock: conductor.Clock, times: [Time],
+                   rate: u64, n: u64, elapsed: u64) needs { dsp.Math } {
+    for i in 0..n { dest.left[i] = 0.0; dest.right[i] = 0.0 }
+    for input in mut c.feeds {
+        let src = signal(buses[input.source], input.tap)
+        let lead = input.offset.saturating_sub(elapsed)
+        let base = input.gain.base
+        for i in 0..n {
+            let level = if input.gain.moving && i >= lead {
+                edge_level(mut input.gain, clock_at(clock, times, i, input.offset, rate))
+            } else { base }
+            let sample = Pair { l: src.left[i] * level, r: src.right[i] * level }
+            let step = aligned(mut input.lag, sample)
+            dest.left[i] += step.l
+            dest.right[i] += step.r
+        }
+    }
+}
+
+priv fn check_sample(route: Route, at: u64) -> roll.Error {
+    roll.Error { site: route.site, path: route.id.clone(), code: "E0399", message: "Non-finite audio from `${route.id}` at frame $at" }
+}
+
+priv fn run_channel(m: score.Score, p: Plan, mut e: Engine, j: u64, cuts: [Cut], n: u64) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let index = e.channels[j].route
+    let r = p.routes[index]
+    let frozen = e.channels[j].cut
+    // Pre-ringing can reach a send or fader before its local frame zero.
+    // Use the authored controls until the route's own latency has elapsed,
+    // including when the graph starts at a nonzero preview origin.
+    let elapsed = e.at - (e.prime_end - e.latency)
+    if frozen != std.u64.MAX {
+        let audio = cuts[frozen].pcm
+        for i in 0..n {
+            let k = 2 * (e.at + i)
+            e.work.left[i] = if k < audio.len() { audio[k] } else { 0.0 }
+            e.work.right[i] = if k < audio.len() { audio[k + 1] } else { 0.0 }
+        }
+    } else {
+        sum_inputs(mut e.work, mut e.channels[j], e.buses, m.env.clock, e.times, e.rate, n, elapsed)
+        if !e.buses[index].input.left.is_empty() { copy_block(mut e.buses[index].input, e.work, n) }
+        if e.channels[j].player.kind != .None {
+            let start = if e.profiling { std.perf.now_ns() } else { 0u64 }
+            let plan: view perform.Plan = if e.key_plan is .Some(k) { k } else { score.playing(m, r.track, r.id) }
+            if e.channels[j].player.kind == .Hosted {
+                let slot = e.channels[j].player.plugin
+                plugin_play(mut e.hosts[slot], mut e.channels[j].player, p.devices[r.source], plan, m.env.clock,
+                    e.buses, mut e.work, e.times, n, mut e.profiles[r.source])?
+            } else { play_block(mut e.channels[j].player, p, plan, mut e.kernels, mut e.work, e.times, n) }
+            if e.profiling { e.profiles[r.source].ns += std.perf.now_ns() - start }
+            e.profiles[r.source].frames += n
+            if !e.channels[j].compensate.ring.is_empty() {
+                for k in 0..n {
+                    let x = aligned(mut e.channels[j].compensate, Pair { l: e.work.left[k], r: e.work.right[k] })
+                    e.work.left[k] = x.l; e.work.right[k] = x.r
+                }
+            }
+        }
+        for slot in e.channels[j].effects {
+            run_insert(mut e.stages, slot, p, m.env.clock, mut e.kernels, mut e.hosts, e.buses, mut e.work, e.times, e.rate, n, mut e.profiles, e.profiling)?
+        }
+    }
+    std.mem.swap(mut e.buses[index].insert, mut e.work)
+    let pre = e.buses[index].insert
+    let latency = e.channels[j].latency
+    let lead = latency.saturating_sub(elapsed)
+    let fixed = e.channels[j].level.fixed && !e.channels[j].level.windows
+    for i in 0..n {
+        let t = if fixed || i < lead { e.times[i] } else { clock_at(m.env.clock, e.times, i, latency, e.rate) }
+        let y = fade(mut e.channels[j].level, t, Pair { l: pre.left[i], r: pre.right[i] }, i < lead)
+        if !y.l.is_finite() || !y.r.is_finite() { fail check_sample(r, behind(e.times[i].frame, latency)) }
+        e.buses[index].output.left[i] = y.l
+        e.buses[index].output.right[i] = y.r
+    }
+}
+
+/// At most one quantum of work even during prefix replay. Zero emitted frames
+/// before the requested start is not EOF. Latency drains *after* the tail.
+pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64 needs { patch.Jit, host.Worker } fails { roll.Error } {
+    for out in mut e.signals { out.pcm.clear() }
+    if e.done { return 0 }
+    // Prime the graph separately, including a possible short last block.
+    // The following block grid starts at the first aligned output. Merely
+    // trimming the PCM would advance silent spans and their LFOs differently.
+    let boundary = if e.at < e.prime_end { e.prime_end } else { e.end + e.latency }
+    let n = std.num.min(e.block, boundary - e.at)
+    for i in 0..n { e.times[i] = position(m.env.clock, e.at + i, e.rate) }
+    // Recursive tails must decay to digital silence on the interpreter,
+    // native patch and insert paths alike. Never leak DSP mode to the UI.
+    let changed = patch.NativeCode.audio_begin()
+    defer patch.NativeCode.audio_end(changed)
+    for j in 0..e.channels.len() { run_channel(m, p, mut e, j, cuts, n)? }
+    if e.auto_tail {
+        for h in e.hosts {
+            if h.session.tail > h.initial_tail { e.minimum = e.end; break }
+        }
+    }
+    let count = 0u64
+    for i in 0..n {
+        let at = e.at + i
+        let emit = at >= e.first + e.latency
+        let loud = false
+        for j in 0..e.readers.len() {
+            let x = Pair {}
+            if e.readers[j].active {
+                let bus = e.buses[e.readers[j].source]
+                let src = if e.pre { bus.insert } else { bus.output }
+                x = aligned(mut e.readers[j].lag, Pair { l: src.left[i], r: src.right[i] })
+            }
+            if emit { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
+            if x.l.abs() > 0.00001 || x.r.abs() > 0.00001 { loud = true }
+        }
+        if emit { count += 1 }
+        if e.auto_tail && at >= e.latency {
+            e.quiet = if loud { 0u64 } else { e.quiet + 1 }
+            let next = at + 1 - e.latency
+            if next > e.first && next >= e.minimum && e.quiet >= e.rate / 8 {
+                e.end = next
+                break
+            }
+        }
+    }
+    e.at += n
+    e.done = e.at >= e.end + e.latency
+    count
+}
+
+/// Fresh isolated attack for Keys. Keep the score's tuning, player, routing,
+/// controls and beat clock, but never inject written notes into the monitor.
+pub fn key(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity: u64,
+           hold: u64, release: u64, changes: [Change]) -> Vec<f32> needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let opts = Options {}
+    for edit in changes { opts.changes.push(edit.clone()) }
+    key_with_options(m, p, track, frame, pitch, velocity, hold, release, move opts)?
+}
+
+pub fn key_with_options(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity: u64,
+                        hold: u64, release: u64, move opts: Options) -> Vec<f32> needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let base = m.tracks[track]
+    let start = conductor.tick(m.env.clock, frame.to_f64() / 48000.0)
+    let end = conductor.tick(m.env.clock, (frame + hold).to_f64() / 48000.0)
+    let pattern = roll.Pattern { span: end, notes: [roll.Note { pitch: pitch.to_i32(), velocity: velocity.to_f64() / 127.0,
+        at: start, dur: std.num.max(1u64, end - start) }] }
+    let performance = perform.configured(base.part, base.mode, base.instrument, m.env.clock, pattern, base.player)?
+    for t in mut performance.tones { t.onset = frame.to_f64() / 48000.0; t.release = (frame + hold).to_f64() / 48000.0 }
+    opts.first = frame
+    opts.end = frame + hold + release
+    opts.rate = 48000
+    opts.live = true
+    opts.interpreted = true
+    opts.only = [p.routes[track].id.clone()]
+    opts.outputs = ["master"]
+    let e: Engine = start_engine(m, p, opts, [], track, .Some(move performance))?
+    defer close(mut e)
+    let pcm = Vec.with_capacity<f32>((hold + release) * 2)
+    while !e.done {
+        let _ = step(m, p, mut e, [])?
+        for x in e.signals[0].pcm { pcm.push(x) }
+    }
+    pcm
+}

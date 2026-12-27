@@ -1,0 +1,316 @@
+namespace session
+
+priv fn take_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
+        needs { patch.Jit, host.Worker } fails { Error } {
+    try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail invalid(e) }
+}
+
+priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, patch.Jit, host.Worker } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("Score closed before recording") }
+    let opts = live_options(s)
+    opts.first = s.recorder.request.span.first
+    opts.end = s.recorder.request.span.end
+    opts.profile = true
+    w.block = opts.block
+    if s.supervised { take_launch(mut w, s, move opts)?; return }
+    plugin_options(s, mut opts)
+    opts.live = !opts.plugin_path.is_empty()
+    let engine = take_engine(p, move opts, s.cuts)?
+    w.samples.reserve(2 * std.num.min(MAX_FRAMES, engine.end.saturating_sub(engine.first)))
+    w.engine = .Some(move engine)
+    w.stage = .Render
+}
+
+priv fn take_check(mut s: Desk, mut w: TakeWork)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let r = s.recorder
+    let pinned = !r.request.id.is_empty()
+    let found: Option<u64> = if pinned { r.history.find_index({ row => row.id == r.request.id }) }
+        else if r.request.force { .None } else { take_match(r, r.request.span) }
+    if !pinned && !s.unsaved && (!s.supervised || found.is_some()) {
+        // A cached current-mix performance is eligible only after resolving
+        // files again. Historical playback intentionally needs no live assets.
+        let p = fresh(s)?
+        let .Some(saved) = s.saved else { fail conflict("No recording source") }
+        if p.engine != saved.engine || p.rig.digest != saved.rig.digest {
+            fail conflict("Recording inputs changed · reopen before recording this mix")
+        }
+    }
+    if found is .Some(i) {
+        w.index = i
+        w.stage = .Load
+        if r.history[i].stored { w.samples.reserve(r.history[i].frames * 2) }
+        s.recorder.notice = "Verifying original audio"
+        return
+    }
+    if pinned { fail conflict("Recording no longer available · select another take") }
+    take_begin(mut w, s)?
+    s.recorder.notice = "Rendering exact mix"
+}
+
+priv fn take_playback(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux } fails { Error } {
+    if s.worker_failed { fail conflict("Restart playback before playing a recording") }
+    let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
+    let row = s.recorder.history[i]
+    let first = row.first
+    let end = first + row.frames
+    let id = row.id.clone()
+    let offset = if s.recorder.request.resume && s.frame >= first && s.frame < end { s.frame - first } else { 0u64 }
+    review_leave(mut s)
+    let ok = if row.stored { output.play(mut s.player, samples, offset, silent) }
+        else { output.play(mut s.player, row.samples, offset, silent) }
+    if !ok { refresh(mut s); fail conflict(s.status) }
+    s.frame = first + offset
+    s.origin = first
+    s.loop_start = first; s.loop_end = end
+    for j in 0..s.sections.len() {
+        if s.sections[j].start <= s.frame && s.frame < s.sections[j].end { s.section = j; break }
+    }
+    s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
+    s.preview = false; s.trial = false; s.comparing = false
+    s.history_playing = move id
+    s.cached_loop = .None
+    submitted(mut s, "Take ${s.history_playing[0..12]}")
+    s.meters.clear()
+    for t in mut s.tracks { t.peak = 0.0 }
+    for t in mut s.strips { t.peak = 0.0 }
+    for d in mut s.devices { d.live_ns = 0 }
+    s.status = "Recording ${s.history_playing[0..12]} · original audio"
+}
+
+priv fn take_activate(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux } fails { Error } {
+    s.recorder.selected = i
+    if s.recorder.request.play && !s.comparing {
+        // If only the sink fails, Retry must not perform the piece again.
+        s.recorder.request.id = s.recorder.history[i].id.clone()
+        take_playback(mut s, i, samples)?
+    }
+    // Finishing a job is not permission to replace another playing take.
+    if s.history_playing.is_empty() || s.history_playing == s.recorder.history[i].id {
+        s.recorder.active = s.recorder.history[i].id.clone()
+        s.recorder.stale = s.recorder.history[i].stale
+    }
+}
+
+priv fn take_current(s: Desk) needs { journal.Os } fails { Error } {
+    if !s.recorder.request.id.is_empty() { return }
+    let .Some(p) = s.saved else { fail conflict("Score closed during recording") }
+    if s.revision != p.revision || s.recorder.mix != take_mix(p, live_options(s), s.cuts, take_capture(s)) {
+        fail conflict("Mix changed during recording · Retry to use the new mix")
+    }
+    if !s.unsaved {
+        try { journal.check_sources(p.root, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+    }
+}
+
+priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, journal.Os, relay.Os, patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let i = w.index
+    let row = s.recorder.history[i]
+    if row.stored {
+        let path = take_path(s.recorder.dir, s.recorder.workspace, row.id)
+        let complete: Option<bool> = try take_read(path, row, mut w.samples, mut w.bytes, mut w.hash)
+        match complete {
+            .Some(false) => {
+                s.recorder.progress = w.samples.len().to_f32() / (row.frames * 2).to_f32()
+                return false
+            }
+            .Some(true) => {}
+            .None => {
+                s.recorder.history[i].verified = false
+                s.recorder.history[i].hit = false
+                if !s.recorder.request.id.is_empty() {
+                    fail conflict("Original audio missing or damaged · Retry or re-render the selected scope")
+                }
+                // Only an unpinned request for the current mix may recover
+                // from a miss by rendering again. Never bless damaged bytes.
+                w.samples.clear(); w.hash.reset()
+                take_begin(mut w, s)?
+                s.recorder.progress = 0.0
+                s.recorder.notice = "Cache damaged · rendering from start"
+                return false
+            }
+        }
+    }
+    take_current(s)?
+    s.recorder.history[i].verified = true
+    s.recorder.history[i].hit = true
+    s.recorder.notice = "Original recording · receipt unchanged"
+    take_activate(mut s, i, w.samples)?
+    true
+}
+
+priv fn take_measure(samples: [f32], mut peak: f32, mut bytes: std.bytes.Bytes, mut hash: std.hash.Blake3) fails { Error } {
+    for x in samples {
+        if !x.is_finite() { fail conflict("Recording contains non-finite audio · nothing saved") }
+        peak = peak.max(x.abs())
+    }
+    take_pack(mut bytes, samples)
+    hash.update(bytes)
+}
+
+priv fn take_step(p: Project, cuts: [sound.Cut], mut w: TakeWork, mut e: sound.Engine) needs { patch.Jit, host.Worker, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    // Yield even on a cold exact prefix (step may return zero output). The
+    // limit also bounds work with a frozen/coarse clock and cheap devices.
+    for _ in 0..128 {
+        if e.done { break }
+        let n = try { sound.step(p.music, p.rig, mut e, cuts)? } catch { err => fail invalid(err) }
+        if n > 0 {
+            if w.frames + n > MAX_FRAMES { fail conflict("Desk playback holds five minutes · record a smaller loop or use Render") }
+            let pcm = e.signals[0].pcm
+            take_measure(pcm, mut w.peak, mut w.bytes, mut w.hash)?
+            w.frames += n
+            w.samples.append_copy(pcm)
+        }
+        if std.sys.Clock.now() - start >= 4000000 { break }
+    }
+}
+
+priv fn take_result(w: TakeWork, mut e: sound.Engine, mix: str) -> TakeRendered fails { Error } {
+    if e.profiles.any({ d => d.lost != 0 }) { fail conflict("Plugin dropped events · take was not saved") }
+    if w.frames == 0 || e.end - e.first != w.frames { fail conflict("Recording did not produce the full requested span") }
+    TakeRendered { mix: mix.clone(), first: e.first, frames: w.frames, latency: e.latency,
+        pcm: std.enc.hex_32(w.hash.finish()), profiles: std.mem.take(mut e.profiles) }
+}
+
+priv fn take_render(mut s: Desk, mut w: TakeWork) -> bool needs { patch.Jit, host.Worker, std.sys.Clock } fails { Error } {
+    let .Some(e) = w.engine.take() else { fail conflict("Recording engine is closed") }
+    let .Some(p) = s.saved else { sound.close(mut e); fail conflict("Score closed during recording") }
+    try { take_step(p, s.cuts, mut w, mut e)? } catch { err => { sound.close(mut e); fail move err } }
+    if !e.done {
+        s.recorder.progress = 0.9 * e.at.to_f32() / std.num.max(1u64, e.end + e.latency).to_f32()
+        w.engine = .Some(move e)
+        return false
+    }
+    defer sound.close(mut e)
+    let result = take_result(w, mut e, s.recorder.mix)?
+    take_receipt(mut s, mut w, move result)?
+    false
+}
+
+priv fn take_receipt(mut s: Desk, mut w: TakeWork, move result: TakeRendered) needs { std.sys.Clock } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("Recording source is no longer available") }
+    let req = s.recorder.request
+    let proof = TakeProof { workspace: s.recorder.workspace.clone(), piece: s.piece.clone(), revision: p.revision.clone(),
+        engine: p.engine.clone(), rig: p.rig.digest.clone(), mix: s.recorder.mix.clone(), rate: RATE, block: w.block,
+        first: result.first, frames: result.frames, looped: req.span.end != 0, latency: result.latency, capture: take_capture(s),
+        created_ns: std.sys.Clock.wall().ns.to_u64(), pcm_blake3: result.pcm.clone(), peak: w.peak }
+    let opts = live_options(s)
+    proof.muted = std.mem.take(mut opts.muted)
+    proof.only = std.mem.take(mut opts.only)
+    for c in opts.changes { proof.controls.push("${c.path} = ${c.value} at frame ${c.at}") }
+    for d in p.rig.devices {
+        if !d.digest.is_empty() { proof.external_inputs.push("${d.path}: ${d.digest}") }
+    }
+    for cut in s.cuts { proof.frozen.push("${cut.id}: ${cut.digest}") }
+    for warning in p.checks.warnings { proof.warnings.push("${warning.code}: ${warning.message}") }
+    if req.force { proof.cache = "forced re-render" }
+    w.memory = s.unsaved || proof.capture.is_some()
+    w.rendered = .Some(move result)
+    w.row = .Some(take_row(proof, std.json.encode_pretty(proof)))
+    w.stage = .Publish
+    s.recorder.progress = 0.9
+    s.recorder.notice = if w.memory { "Preparing memory-only recording" } else { "Saving and checking audio" }
+}
+
+priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std.sys.Env, journal.Os, output.Linux } fails { Error } {
+    let row = match w.row.take() { .Some(row) => move row, .None => fail conflict("Recording receipt is missing") }
+    // Reject changed inputs before reserving space, and again on the exact
+    // tick that can promote the partial file to a visible history entry.
+    if w.write.is_none() || (w.write is .Some(part) && part.offset + TAKE_CHUNK >= row.frames * 8) { take_current(s)? }
+    if w.write.is_none() && !w.memory {
+        let dir = take_dir(take_base(), true) ?? ""
+        if !dir.is_empty() {
+            w.write = take_reserve(dir, s.recorder.workspace, row) ?? .None
+            s.recorder.dir = move dir
+        }
+    }
+    match w.write.take() {
+        .Some(write) => {
+            let complete: Option<bool> = try take_publish(mut write, row, w.samples, mut w.bytes)
+            match complete {
+                .Some(false) => {
+                    s.recorder.progress = 0.9 + 0.1 * write.offset.to_f32() / (row.frames * 8).to_f32()
+                    w.write = .Some(move write)
+                    w.row = .Some(move row)
+                    return false
+                }
+                .Some(true) => { row.stored = true }
+                .None => { take_abort(write); take_current(s)? }
+            }
+        }
+        .None => {}
+    }
+    if w.rendered is .Some(result) {
+        for i in 0..s.devices.len() {
+            s.devices[i].offline_ns = if i < result.profiles.len() && s.devices[i].path == result.profiles[i].path {
+                result.profiles[i].ns
+            } else { 0u64 }
+        }
+    }
+    row.verified = true
+    if row.stored { s.recorder.notice = "Recording saved · audio verified" }
+    else {
+        row.samples = std.mem.take(mut w.samples)
+        s.recorder.notice = if take_capture(s).is_some() { "Memory only · includes session plug-in capture" }
+            else if s.unsaved { "Memory only · unsaved score" } else { "Memory only · render again to keep in history" }
+    }
+    // Keep newest memory-only takes within the same five-minute budget.
+    // A currently playing historical take always survives a background job.
+    let keep = s.history_playing.clone()
+    s.recorder.history.retain({ old => old.id != row.id })
+    s.recorder.history.push(move row)
+    let i = s.recorder.history.len() - 1
+    while i > 0 { s.recorder.history.swap(i, i - 1); i -= 1 }
+    let left = MAX_FRAMES
+    let retained = 0u64
+    for j in 0..s.recorder.history.len() {
+        let old = s.recorder.history[j]
+        if !old.stored && old.id != keep {
+            if old.frames > left { continue }
+            left -= old.frames
+        }
+        if retained != j { s.recorder.history.swap(retained, j) }
+        retained += 1
+    }
+    s.recorder.history.truncate(retained)
+    if s.recorder.history.len() > TAKE_HISTORY {
+        if s.recorder.history[TAKE_HISTORY].id == keep { s.recorder.history.swap(TAKE_HISTORY, TAKE_HISTORY - 1) }
+        s.recorder.history.truncate(TAKE_HISTORY)
+    }
+    take_activate(mut s, 0, w.samples)?
+    true
+}
+
+priv fn take_pump(mut s: Desk, mut w: TakeWork) -> bool
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    if s.recorder.invalidated { fail conflict("Mix changed during recording · Retry to use the new mix") }
+    match w.stage {
+        .Check => { take_check(mut s, mut w)?; false }
+        .Load => take_load(mut s, mut w)?
+        .Render => take_render(mut s, mut w)?
+        .Worker => { take_poll(mut s, mut w)?; false }
+        .Receive => { take_receive(mut s, mut w)?; false }
+        .Publish => take_store(mut s, mut w)?
+    }
+}
+
+pub fn record_pump(mut s: Desk)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    let live = s.playing && s.history_playing.is_empty() && !s.comparing && s.recorder.mode != .Bounce
+    if !live || s.missing != s.recorder.missing {
+        take_gaps(mut s.recorder, s.missing, live, if live { std.sys.Clock.now() } else { 0 })
+    }
+    let w = match s.recorder.work.take() { .Some(w) => move w, .None => return }
+    let done = try { take_pump(mut s, mut w)? } catch { e => {
+        take_release(mut w)
+        s.recorder.busy = false
+        s.recorder.retry = true
+        s.recorder.progress = 0.0
+        s.recorder.notice = e.message.clone()
+        fail move e
+    } }
+    if !done { s.recorder.work = .Some(move w); return }
+    s.recorder.busy = false
+    s.recorder.progress = 1.0
+}

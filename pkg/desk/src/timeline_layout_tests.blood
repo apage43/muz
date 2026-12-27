@@ -1,0 +1,33 @@
+namespace desk
+
+test "timeline manual resize shares remaining space without hiding a fitting lyric lane" {
+    let t = Timeline {
+        groups: [TimelineGroup { members: [0, 1, 2] }, TimelineGroup { members: [3] }],
+        lanes: [TimelineLane { group: 0 }, TimelineLane { group: 0, height: 96.0 },
+            TimelineLane { group: 0 }, TimelineLane { group: 1, vocal: true }]
+    }
+    tl_reorder(mut t)
+    for selected in 0..4u64 {
+        let page = tl_layout(t, selected, 284.0)
+        assert page.first == 0 && page.last == 4
+        assert tl_height(t, page, 1) == 96.0
+        assert tl_height(t, page, 3) > tl_height(t, page, 0)
+        let used = 0.0f32
+        for i in 0..4u64 { used += tl_height(t, page, i) }
+        assert used == page.room
+    }
+}
+
+test "timeline compact curves leave the selected vocal and its neighbour fully visible" {
+    let t = Timeline {
+        details: true, groups: [TimelineGroup { members: [0, 1, 2, 3] }],
+        lanes: [TimelineLane { group: 0 }, TimelineLane { group: 0 },
+            TimelineLane { group: 0, height: 72.0 }, TimelineLane { group: 0, vocal: true }]
+    }
+    tl_reorder(mut t)
+    let page = tl_layout(t, 3, 224.0)
+    assert page.first == 2 && page.last == 4
+    assert tl_height(t, page, 2) == 72.0 + page.extra
+    assert tl_height(t, page, 2) + tl_height(t, page, 3) == page.room
+    assert tl_height(t, page, 3) - page.extra >= 56.0
+}

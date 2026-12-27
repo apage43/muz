@@ -1,0 +1,103 @@
+namespace desk
+
+@derive(Copy)
+priv enum SketchReply {
+    None
+    Locked
+    Pitch { midi: u64 }
+    Attack { id: u64 }
+}
+
+priv fn sk_pick(view: sketch.View, notes: [sketch.Note], pencil: Pencil, ink: [session.ContourPoint],
+        point: SketchPoint, tick: u64, pitch: u64, incoming: bool) -> Option<u64> {
+    for offset in 0..notes.len() {
+        let i = notes.len() - 1 - offset
+        let n = notes[i]
+        if tick < n.start || tick >= n.end { continue }
+        if sk_contour(pencil, n) is .Some(link) {
+            let r = sk_ribbon(view, ui.Size { w: point.width, h: point.height }, n, link.pitch, incoming, false)
+            if ink_hit(r, sk_points(pencil, ink, link), point.x, point.y) { return .Some(i) }
+        } else if n.midi == pitch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sk_press(mut pad: sketch.Sketch, mut pencil: Pencil, point: SketchPoint, button: ui.Button,
+        ink: [session.ContourPoint]) -> SketchReply {
+    pencil.hover = .Some(point)
+    pencil.stroke = .None
+    let view = pad.view
+    let pitch = sk_midi(view, point)
+    let tick = sk_tick(view, point)
+    let stroke = SketchStroke { from: point, to: point, view, tool: .Pan }
+    if button == .Middle || point.y < 0.0 {
+        pencil.stroke = .Some(stroke)
+        return .None
+    }
+    if point.x < 0.0 {
+        stroke.tool = .Piano
+        pencil.stroke = .Some(stroke)
+        return .Pitch(pitch)
+    }
+    let hit = sk_pick(view, pad.notes, pencil, ink, point, tick, pitch, false)
+    let extend = point.mods.shift || point.mods.cmd || point.mods.ctrl
+    let .Some(i) = hit else {
+        if pad.boundary != "clip" && (button == .Right || (pad.draw && !extend)) &&
+                sk_pick(view, pad.incoming, pencil, ink, point, tick, pitch, true).is_some() { return .Locked }
+        if button == .Right { return .None }
+        stroke.tool = if pad.draw && !extend { .Draw } else { .Box }
+        pencil.stroke = .Some(stroke)
+        return .None
+    }
+    let id = pad.notes[i].id
+    let n = pad.notes[i]
+    if n.held { return .Locked }
+    if button == .Right {
+        sketch.select(mut pad, id, false)
+        let _ = sketch.erase(mut pad)
+        return .None
+    }
+    if extend || !n.selected { sketch.select(mut pad, id, extend) }
+    if !pad.notes[i].selected { return .None }
+    stroke.tool = if sk_resize_zone(view, point, n) { .Edge(n) } else { .Move(n) }
+    pencil.stroke = .Some(stroke)
+    if pencil.listen { .Attack(id) } else { .None }
+}
+
+priv fn sk_motion(mut pad: sketch.Sketch, mut pencil: Pencil, point: SketchPoint, finish: bool,
+        ink: [session.ContourPoint]) -> SketchReply {
+    pencil.hover = .Some(point)
+    let .Some(stroke) = pencil.stroke else { return .None }
+    let previous = stroke.to
+    stroke.to = point
+    pencil.stroke = if finish { .None } else { .Some(stroke) }
+    if stroke.tool is .Piano {
+        let midi = sk_midi(stroke.view, point)
+        if midi != sk_midi(stroke.view, previous) && !finish { return .Pitch(midi) }
+    } else if stroke.tool is .Pan { sk_pan_stroke(mut pad, stroke) }
+    else if finish {
+        let id = sk_release(mut pad, stroke, pencil, ink)
+        if pencil.listen && id != 0 { return .Attack(id) }
+    }
+    .None
+}
+
+priv fn sk_cancel(mut pad: sketch.Sketch, mut pencil: Pencil) {
+    if pencil.stroke is .Some(stroke) && stroke.tool is .Pan { pad.view = stroke.view }
+    pencil.stroke = .None
+    pencil.hover = .None
+}
+
+priv fn sk_input(e: ui.InputEvent) -> Option<SketchAction> {
+    let point = SketchPoint { x: e.x - SK_KEYS, y: e.y - SK_RULER, width: e.rect.w - SK_KEYS,
+        height: e.rect.h - SK_RULER, mods: e.mods }
+    match e.kind {
+        .Down { button, .. } => .Some(.Press { point, button })
+        .Move => .Some(.Motion { point, finish: false })
+        .Up { .. } => .Some(.Motion { point, finish: true })
+        .Wheel { dx, dy, .. } if dx != 0.0 || dy != 0.0 => .Some(.Scroll { point, dx, dy })
+        .Leave => .Some(.Leave)
+        .Cancel => .Some(.Cancel)
+        _ => .None
+    }
+}

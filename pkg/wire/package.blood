@@ -1,0 +1,13 @@
+Package {
+    name: "wire"
+    caps: []
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "roll" }
+        Dep { name: "syntax" }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "muse", allow_ffi: true }
+        Dep { name: "notate" }
+        Dep { name: "device" }
+    ]
+}

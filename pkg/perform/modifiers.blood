@@ -1,0 +1,490 @@
+namespace perform
+
+pub fn validate_modifier(m: roll.Modifier) fails { roll.Error } {
+    if m.name.starts_with("fn:") { verify(m)? } else { let _ = params(m)? }
+}
+
+priv struct Params {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    direction: str = "down"
+    anchor: str = "bar"
+    timing: Vec<f64> = []
+    velocities: Vec<f64> = []
+    only: Vec<str> = []
+    except: Vec<str> = []
+}
+
+priv fn defaults(m: roll.Modifier) -> Params fails { roll.Error } {
+    match m.name {
+        "gate" => Params { a: 0.92 },
+        "strum" => Params { a: 0.004 },
+        "humanize" => Params { a: 0.008, b: 0.06, c: 1.0 },
+        "swing" => Params { a: 0.6, b: 0.5 },
+        "groove" => Params { c: 0.25 },
+        "displace" | "pocket" => Params {},
+        "rubato" => Params { a: 0.025, b: 8.0 },
+        "flam" => Params { a: 0.025, b: 0.55 },
+        "roll" => Params { a: 4.0, b: 0.5, c: 1.0 },
+        "dynamics" => Params { a: 0.7, b: 1.0 },
+        "pedal" => Params { a: 0.04, b: 1.0, c: 64.0 },
+        "releases" => Params { b: 0.45, c: 0.08 },
+        "vibrato" => Params { a: 5.5, b: 25.0, c: 0.18 },
+        "slur" => Params { a: 0.035 },
+        "accent_bar_start" => Params { a: 0.12 },
+        "smooth_velocity" => Params { a: 0.5 },
+        _ => fail issue(m.site, "E0353", "unknown performance modifier `${m.name}`"),
+    }
+}
+
+priv fn keys(name: str) -> str {
+    match name {
+        "gate" => "ratio",
+        "strum" => "step direction",
+        "humanize" => "timing velocity seed",
+        "swing" => "ratio grid phase anchor",
+        "groove" => "timing velocities grid",
+        "displace" | "pocket" => "offset",
+        "rubato" => "amount period",
+        "flam" => "offset velocity",
+        "roll" => "subdivisions start end",
+        "dynamics" => "start end",
+        "pedal" => "gap level cc",
+        "releases" => "offset velocity dur",
+        "vibrato" => "rate depth delay",
+        "slur" => "glide",
+        "accent_bar_start" => "boost",
+        _ => "weight",
+    }
+}
+
+priv fn canonical(name: str, key: str) -> str {
+    match key {
+        "dir" => "direction",
+        "time" => if name == "strum" { "step" } else { "timing" },
+        "vel" => if name == "groove" { "velocities" } else { "velocity" },
+        "offsets" => "timing",
+        "amount" if name == "swing" => "ratio",
+        "depth" if name == "pedal" => "level",
+        "count" => "subdivisions",
+        "duration" => "dur",
+        "from" => "start",
+        "to" => "end",
+        _ => key.clone(),
+    }
+}
+
+priv fn unit_for(name: str, key: str) -> str {
+    match key {
+        "grid" | "phase" | "period" => "beats",
+        "rate" => "Hz",
+        "depth" => "st",
+        "offset" if name == "releases" => "st",
+        "timing" | "offset" | "step" | "amount" | "delay" | "dur" | "gap" | "glide" => "s",
+        "seed" | "cc" | "subdivisions" => "",
+        _ => "ratio",
+    }
+}
+
+priv fn valid(name: str, key: str, v: f64) -> bool {
+    if !v.is_finite() { return false }
+    match key {
+        "grid" | "period" => v >= 1.0 / 960000.0 && v <= 1000000000.0,
+        "phase" => v.abs() <= 1000000000.0,
+        "ratio" if name == "gate" => v >= 0.01 && v <= 2.0,
+        "ratio" | "weight" | "level" => v >= 0.0 && v <= 1.0,
+        "velocity" if name == "humanize" => v >= 0.0 && v <= 1.0,
+        "velocity" | "velocities" | "start" | "end" => v >= 0.0 && v <= 3.4028234663852886e38,
+        "boost" => v >= -1.0 && v <= 1.0,
+        "seed" => v >= 0.0 && v <= 4294967295.0 && v == v.floor(),
+        "cc" => v >= 0.0 && v <= 127.0 && v == v.floor(),
+        "subdivisions" => v >= 2.0 && v <= 256.0 && v == v.floor(),
+        "rate" => v >= 0.01,
+        "dur" => v >= 0.001,
+        "offset" if name != "flam" => true,
+        "timing" if name == "groove" => true,
+        "amount" => true,
+        _ => v >= 0.0,
+    }
+}
+
+priv fn params(m: roll.Modifier) -> Params fails { roll.Error } {
+    if m.name.starts_with("fn:") {
+        verify(m)?
+        let p = Params {}
+        for arg in m.args {
+            if arg.name == "except" { p.except = std.text.ascii_lower_str(arg.text).split(",") }
+            if arg.name == "only" { p.only = std.text.ascii_lower_str(arg.text).split(",") }
+        }
+        return p
+    }
+    let p = defaults(m)?
+    let fields = keys(m.name).split(" ")
+    let used = Set.new<str>()
+    let pos: u64 = 0
+    for arg in m.args {
+        let key = canonical(m.name, arg.name)
+        if key.is_empty() {
+            if m.name == "strum" && !arg.text.is_empty() { key = "direction" }
+            else {
+                if pos >= fields.len() { fail issue(m.site, "E0323", "too many arguments to ${m.name}") }
+                key = fields[pos].clone()
+                pos += 1
+            }
+        }
+        if !used.insert(key.clone()) { fail issue(m.site, "E0324", "duplicate `${key}` for ${m.name}") }
+        if key == "only" || key == "except" {
+            let filters = std.text.ascii_lower_str(arg.text).split(",")
+            if key == "only" { p.only = move filters } else { p.except = move filters }
+            continue
+        }
+        if !fields.contains(key) { fail issue(m.site, "E0323", "unknown `${key}` for ${m.name}") }
+        if key == "direction" {
+            if arg.text != "down" && arg.text != "up" { fail issue(m.site, "E0325", "strum direction must be up or down") }
+            p.direction = arg.text.clone()
+            continue
+        }
+        if key == "anchor" {
+            if arg.text != "beat" && arg.text != "bar" && arg.text != "section" { fail issue(m.site, "E0325", "swing anchor must be beat, bar or section") }
+            p.anchor = arg.text.clone()
+            continue
+        }
+        let unit = unit_for(m.name, key)
+        if (!arg.unit.is_empty() && arg.unit != unit) || !arg.text.is_empty() {
+            fail issue(m.site, "E0346", "`${key}` of ${m.name} expects $unit")
+        }
+        if m.name == "groove" && key != "grid" {
+            for value in arg.list {
+                if !valid(m.name, key, value) { fail issue(m.site, "E0347", "invalid groove $key element") }
+            }
+            if key == "timing" { p.timing = arg.list.clone() } else { p.velocities = arg.list.clone() }
+            continue
+        }
+        let value = if key == "depth" && arg.unit == "st" { arg.value * 100.0 } else { arg.value }
+        if !arg.list.is_empty() || !valid(m.name, key, value) { fail issue(m.site, "E0347", "`${key}` of ${m.name} is outside its domain") }
+        if key == fields[0] { p.a = value } else if key == fields[1] { p.b = value } else { p.c = value }
+    }
+    p
+}
+
+priv fn class_name(name: str) -> str {
+    match name {
+        "mutes" | "muted" => "mute",
+        "graces" => "grace",
+        "ghosts" => "ghost",
+        "releases" => "release",
+        _ => name.clone(),
+    }
+}
+
+priv fn matches(n: roll.Note, filters: Vec<str>, extra: str) -> bool {
+    if !extra.is_empty() { return false }
+    for f in filters {
+        let name = class_name(f.trim())
+        if (name == "grace" && n.grace) || (name == "mute" && n.muted) { return true }
+        for tag in n.tags {
+            if class_name(std.text.ascii_lower_str(tag)) == name { return true }
+        }
+        for mark in std.text.split_views(n.articulation, "+") {
+            let base = mark.find("(") ?? mark.len()
+            if class_name(std.text.ascii_lower_str(mark[0..base].trim())) == name { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Location { within: u64, length: u64, section: u64, run: u64, occurrence: u64 }
+
+priv fn locate(clock: conductor.Clock, part: str, at: u64, count_run: bool) -> Location {
+    let b = conductor.bar(clock, part, at)
+    let start = if b.section < clock.sections.len() { clock.sections[b.section].start } else { 0u64 }
+    let first = b.start
+    if clock.bars.is_empty() { first = 0 }
+    while count_run && first > start {
+        let prior = conductor.bar(clock, part, first - 1)
+        if prior.start >= first || prior.num != b.num || prior.den != b.den || prior.section != b.section { break }
+        first = prior.start
+    }
+    let length = b.end - b.start
+    let elapsed = at - b.start
+    Location { within: elapsed % length, length, section: at - start, run: (b.start - first + elapsed) / length, occurrence: b.section }
+}
+
+priv fn groove_index(location: Location, grid: u64, count: u64) -> u64 {
+    let steps = (location.length + grid - 1) / grid
+    let base = if count > steps { location.run * steps } else { 0u64 }
+    (base + location.within / grid) % count
+}
+
+priv fn nudge(mut t: Tone, amount: f64, site: roll.Site, mut warnings: Vec<roll.Error>) fails { roll.Error } {
+    let moved = onset_or_zero(t.onset + amount, site, t.written, mut warnings)?
+    t.release += moved - t.onset
+    t.onset = moved
+}
+
+priv fn modify(mut t: Tone, part: str, clock: conductor.Clock, m: roll.Modifier, p: Params, mut warnings: Vec<roll.Error>) needs { dsp.Math } fails { roll.Error } {
+    match m.name {
+        "gate" => { t.release = t.onset + (t.release - t.onset).max(0.0) * p.a / 0.92 },
+        "displace" | "pocket" => nudge(mut t, p.a, m.site, mut warnings)?,
+        "humanize" => {
+            let seed = p.c.to_u64()
+            let delta = noise(t, seed) * p.a.min(t.onset)
+            t.onset += delta
+            t.release += delta
+            if p.b > 0.0 {
+                t.velocity = (t.velocity.to_f32() + p.b.to_f32() * noise(t, seed + 17).to_f32()).clamp(0.0, 1.0).to_f64()
+            }
+        },
+        "rubato" | "swing" | "accent_bar_start" | "groove" => {
+            let l = locate(clock, part, t.at, m.name == "groove")
+            if m.name == "accent_bar_start" {
+                if l.within == 0 { t.velocity = (t.velocity.to_f32() + p.a.to_f32()).clamp(0.0, 1.0).to_f64() }
+            } else if m.name == "rubato" {
+                let beats = l.section.to_f64() / roll.PPQ.to_f64()
+                let amount = p.a * dsp.Math.sin64(std.f64.TAU * beats / p.b)
+                nudge(mut t, amount, m.site, mut warnings)?
+            } else if m.name == "swing" {
+                let origin = if p.anchor == "section" { l.section } else if p.anchor == "beat" { t.at } else { l.within }
+                let grid = (p.b * 960000.0).round()
+                let phase = (origin.to_f64() - (p.c * 960000.0).round()).rem_euclid(2.0 * grid)
+                if phase == grid {
+                    let shifted = t.at.to_f64() + ((2.0 * grid * p.a).round() - grid)
+                    let shifted_s = conductor.seconds(clock, shifted.max(0.0).to_u64())
+                    let delta = shifted_s - conductor.seconds(clock, t.at)
+                    nudge(mut t, delta, m.site, mut warnings)?
+                }
+            } else {
+                let grid = (p.c * 960000.0).round().to_u64()
+                if !p.timing.is_empty() { nudge(mut t, p.timing[groove_index(l, grid, p.timing.len())], m.site, mut warnings)? }
+                if !p.velocities.is_empty() { t.velocity = (t.velocity.to_f32() * p.velocities[groove_index(l, grid, p.velocities.len())].to_f32()).clamp(0.0, 1.0).to_f64() }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn extra(t: Tone, name: str, ordinal: u64, copy: u64) -> Tone {
+    let hit = t.clone()
+    hit.derived_from = t.id
+    let role = match name { "flam" => 1u64, "roll" => 3u64, _ => 5u64 }
+    let index = if name == "roll" { copy } else { 0u64 }
+    hit.id = derived_id(t.id, ordinal, role, index)
+    hit.group = derived_id(t.id, ordinal, role + 1, index)
+    hit.extra = name.clone()
+    hit.tie_from = 0
+    hit.glide_s = 0.0
+    hit.lyric = ""
+    hit.articulation = ""
+    hit.strummed = false
+    hit.vibrato_rate = 0.0
+    hit.vibrato_depth = 0.0
+    hit.vibrato_delay = 0.0
+    hit
+}
+
+priv fn expand(mut out: Plan, m: roll.Modifier, p: Params, ordinal: u64, available: u64, mut budget: u64) fails { roll.Error } {
+    let count = if m.name == "roll" { p.a.to_u64() } else { 2u64 }
+    let size = out.tones.len()
+    let added = (count - 1) * size
+    if added > available - size { fail issue(m.site, "E0550", "${m.name} would exceed the performance expansion limit") }
+    charge(mut budget, added * 16, m.site)?
+    if m.name == "releases" {
+        out.tones.reserve(added)
+        for i in 0..size {
+            let hit = extra(out.tones[i], m.name, ordinal, 0)
+            hit.onset = hit.release
+            hit.release += p.c
+            hit.pitch += p.a
+            hit.velocity = (hit.velocity.to_f32() * p.b.to_f32()).clamp(0.05, 1.0).to_f64()
+            check_time(hit.release, m.site)?
+            if !hit.pitch.is_finite() { fail issue(m.site, "E0358", "release pitch is not finite") }
+            out.tones.push(move hit)
+        }
+        chronological(mut out.tones)
+        return
+    }
+    let source = std.mem.take(mut out.tones)
+    out.tones.reserve(size + added)
+    for t in move source {
+        let row = out.tones.len()
+        out.tones.push(move t)
+        for copy in 1..count {
+            let hit = extra(out.tones[row], m.name, ordinal, copy)
+            let factor = p.b.to_f32()
+            if m.name == "flam" {
+                let early = onset_or_zero(hit.onset - p.a, m.site, hit.written, mut out.warnings)?
+                hit.release = hit.onset.max(early + 0.01)
+                hit.onset = early
+            } else {
+                let step = (hit.release - hit.onset).max(0.01) / p.a
+                hit.release = hit.onset + (copy + 1).to_f64() * step * 0.9
+                hit.onset += step * copy.to_f64()
+                factor += (p.c.to_f32() - factor) * (copy.to_f32() / (p.a - 1.0).to_f32())
+            }
+            hit.velocity = (hit.velocity.to_f32() * factor).clamp(0.05, 1.0).to_f64()
+            check_time(hit.release, m.site)?
+            out.tones.push(move hit)
+        }
+        if m.name == "flam" { out.tones.swap(row, row + 1) }
+        if m.name == "roll" {
+            let step = (out.tones[row].release - out.tones[row].onset).max(0.01) / p.a
+            out.tones[row].release = out.tones[row].onset + 0.9 * step
+            out.tones[row].velocity = (out.tones[row].velocity.to_f32() * p.b.to_f32()).clamp(0.05, 1.0).to_f64()
+        }
+    }
+}
+
+priv fn selected(mut out: Plan, clock: conductor.Clock, modifiers: [roll.Modifier], op: u64, p: Params, ordinal: u64,
+                 available: u64, mut budget: u64, mut vibratos: Vibratos) needs { dsp.Math } fails { roll.Error } {
+    if out.tones.is_empty() { return }
+    let m = modifiers[op]
+    record_vibrato(mut out, mut vibratos, clock, modifiers, op)
+    charge(mut budget, out.tones.len() * 8, m.site)?
+    for t in mut out.tones { t.modifiers.push(m.site) }
+    if m.name is "roll" | "flam" | "releases" {
+        return expand(mut out, m, p, ordinal, available, mut budget)?
+    }
+    if m.name == "strum" {
+        let groups = Map.new<u64, u64>()
+        for t in out.tones {
+            if !groups.contains(t.group) { groups.insert(t.group, groups.len()) }
+        }
+        out.tones.sort_by { a, b =>
+            if a.group != b.group { (groups.lookup(a.group) ?? 0).cmp(groups.lookup(b.group) ?? 0) }
+            else if p.direction == "up" { order(b.pitch, a.pitch) } else { order(a.pitch, b.pitch) }
+        }
+        let rank = 0u64
+        let group = 0u64
+        for i in 0..out.tones.len() {
+            if out.tones[i].group != group { group = out.tones[i].group; rank = 0 }
+            out.tones[i].onset += p.a * rank.to_f64()
+            if p.a > 0.0 { out.tones[i].strummed = true }
+            check_time(out.tones[i].onset, m.site)?
+            rank += 1
+        }
+        chronological(mut out.tones)
+        return
+    }
+    if m.name is "slur" | "smooth_velocity" | "pedal" { chronological(mut out.tones) }
+    if m.name.starts_with("fn:") || m.name is "pedal" | "vibrato" {
+        let indices = Vec.with_capacity<u64>(out.tones.len())
+        for i in 0..out.tones.len() { indices.push(i) }
+        if m.name.starts_with("fn:") { return execute(mut out, indices, m, clock, mut budget)? }
+        return gestures(mut out, indices, m, p, mut budget)?
+    }
+    let first = out.tones[0].onset
+    let last = first
+    if m.name == "dynamics" {
+        for t in out.tones { first = first.min(t.onset); last = last.max(t.onset) }
+    }
+    let previous = 0.0f32
+    for i in 0..out.tones.len() {
+        let velocity = out.tones[i].velocity.to_f32()
+        if m.name == "smooth_velocity" && out.tones.len() > 1 {
+            let next = if i + 1 < out.tones.len() { out.tones[i + 1].velocity.to_f32() } else { previous }
+            let mean = if i == 0 { next } else { (previous + next) / 2.0 }
+            out.tones[i].velocity = (velocity + p.a.to_f32() * (mean - velocity)).to_f64()
+        } else if m.name == "slur" && i > 0 {
+            let before = i - 1
+            let a = out.tones[before]
+            let b = out.tones[i]
+            if b.tie_from == 0 && a.group != b.group && b.at.to_f64() - (a.at + a.dur).to_f64() <= 120000.0 {
+                out.tones[i].tie_from = a.id
+                out.tones[i].glide_s = p.a
+            }
+        } else if m.name == "dynamics" && out.tones.len() > 1 {
+            let u = ((out.tones[i].onset - first) / (last - first).max(0.000001)).to_f32()
+            let scale = p.a.to_f32() + u * (p.b.to_f32() - p.a.to_f32())
+            out.tones[i].velocity = (velocity * scale).clamp(0.0, 1.0).to_f64()
+        } else { modify(mut out.tones[i], out.part, clock, m, p, mut out.warnings)? }
+        previous = velocity
+        check_time(out.tones[i].release, m.site)?
+    }
+}
+
+// A filtered operation receives its own dense table. Matched rows precede
+// exempt rows on equal onsets; that order feeds subsequent neighbor reads.
+priv fn apply(mut out: Plan, clock: conductor.Clock, pattern: roll.Pattern, op: u64, ordinal: u64, available: u64,
+              mut budget: u64, mut vibratos: Vibratos) needs { dsp.Math } fails { roll.Error } {
+    let m = pattern.modifiers[op]
+    let p = params(m)?
+    charge(mut budget, out.tones.len() + 1, m.site)?
+    let filter = !p.only.is_empty() || !p.except.is_empty()
+    if !filter && (m.start == 0 && m.end == std.u64.MAX || !out.tones.any({ t => t.at < m.start || t.at >= m.end })) {
+        return selected(mut out, clock, pattern.modifiers, op, p, ordinal, available, mut budget, mut vibratos)?
+    }
+    let rows = std.mem.take(mut out.tones)
+    let exempt = Vec.new<Tone>()
+    for t in move rows {
+        let n = pattern.notes[t.index]
+        if t.at < m.start || t.at >= m.end || matches(n, p.except, t.extra) || (!p.only.is_empty() && !matches(n, p.only, t.extra)) {
+            exempt.push(move t)
+        } else { out.tones.push(move t) }
+    }
+    selected(mut out, clock, pattern.modifiers, op, p, ordinal, available - exempt.len(), mut budget, mut vibratos)?
+    out.tones.append_move(move exempt)
+    chronological(mut out.tones)
+}
+
+priv struct Clause {
+    ops: Vec<u64> = []
+    own: Vec<Tone> = []
+    children: Vec<Tone> = []
+    parent: u64
+}
+
+// Clauses are written children first. A nested performance hands its rows
+// to its parent ahead of the parent's own notes; part-wide ops run last.
+priv fn clauses(mut out: Plan, clock: conductor.Clock, pattern: roll.Pattern, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    if pattern.modifiers.is_empty() { return }
+    let ids = Map.new<u64, u64>()
+    let vibratos = Vibratos {}
+    for m in pattern.modifiers {
+        if m.name == "vibrato" { vibratos.clauses += 1 }
+        if m.scope != 0 && !ids.contains(m.scope) { ids.insert(m.scope, ids.len()) }
+    }
+    let root = ids.len()
+    ids.insert(0, root)
+    let stages = Vec.filled<Clause>(root + 1, Clause { parent: root })
+    for i in 0..pattern.modifiers.len() { stages[ids.lookup(pattern.modifiers[i].scope) ?? root].ops.push(i) }
+    if root != 0 {
+        let rows = std.mem.take(mut out.tones)
+        for t in move rows {
+            let next = root
+            let scopes = pattern.notes[t.index].scopes
+            let k = scopes.len()
+            while k > 0 {
+                k -= 1
+                if ids.lookup(scopes[k]) is .Some(j) && j < next {
+                    stages[j].parent = next
+                    next = j
+                }
+            }
+            stages[next].own.push(move t)
+        }
+    }
+    let available = ROWS - pattern.notes.len()
+    for i in 0..=root {
+        if root != 0 {
+            out.tones = std.mem.take(mut stages[i].children)
+            let own = std.mem.take(mut stages[i].own)
+            if out.tones.is_empty() { out.tones = move own }
+            else { out.tones.append_move(move own) }
+        }
+        available += out.tones.len()
+        let ordinal = if i == root { 4294967296u64 } else { 0u64 }
+        for op in stages[i].ops {
+            apply(mut out, clock, pattern, op, ordinal, available, mut budget, mut vibratos)?
+            ordinal += 1
+        }
+        available -= out.tones.len()
+        if i != root {
+            let parent = stages[i].parent
+            let rows = std.mem.take(mut out.tones)
+            if stages[parent].children.is_empty() { stages[parent].children = move rows }
+            else { stages[parent].children.append_move(move rows) }
+        }
+    }
+}

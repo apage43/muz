@@ -1,0 +1,67 @@
+namespace dsp
+
+// One last-note-wins voice per stream. No heap state or dependency on a
+// transport: the caller splits blocks at events (including equal-time events).
+@repr(C) @derive(Copy)
+pub struct Voice {
+    priv rate: f64,
+    priv phase: f64 = 0.0,
+    priv step: f64 = 0.0,
+    priv key: i32 = -1,
+    priv level: f32 = 0.0,
+    priv target: f32 = 0.0,
+    priv slope: f32 = 0.0,
+}
+
+pub fn prepare(rate: f64) -> Voice {
+    assert rate >= 32000.0 && rate <= 384000.0
+    Voice { rate }
+}
+
+pub fn reset(mut v: Voice) {
+    v = prepare(v.rate)
+}
+
+priv fn start(mut v: Voice, key: i32, velocity: f32) {
+    v.key = key
+    v.phase = 0.0
+    v.step = 440.0 * ((key.to_f64() - 69.0) / 12.0).exp2() / v.rate
+    v.level = 0.0
+    v.target = velocity
+    v.slope = velocity * (500.0 / v.rate).to_f32()
+}
+
+/// MIDI key, linear velocity in [0, 1]. Zero releases the matching key;
+/// -1 releases any key. Two millisecond attack and five millisecond release.
+pub fn note(mut v: Voice, key: i32, velocity: f32) {
+    assert key >= -1 && key <= 127 && velocity >= 0.0 && velocity <= 1.0
+    if velocity == 0.0 || key == -1 {
+        if key == -1 || key == v.key {
+            v.target = 0.0
+            v.slope = -v.level * (200.0 / v.rate).to_f32()
+        }
+    } else {
+        start(mut v, key, velocity)
+    }
+}
+
+/// Add into two disjoint, equally sized stereo planes. A bipolar parabola
+/// gives continuous phase and slope across both half-cycle boundaries.
+pub fn block(mut v: Voice, mut left: [f32], mut right: [f32], gain_l: f32, gain_r: f32) {
+    assert left.len() == right.len()
+    for i in 0..left.len() {
+        if v.level < v.target {
+            v.level = (v.level + v.slope).min(v.target)
+        } else if v.level > v.target {
+            v.level = (v.level + v.slope).max(v.target)
+        } else if v.target == 0.0 {
+            break
+        }
+        let x = (v.phase * 2.0 - 1.0).to_f32()
+        let sample = -4.0 * x * (1.0 - x.abs()) * v.level
+        left[i] = left[i] + sample * gain_l
+        right[i] = right[i] + sample * gain_r
+        v.phase = v.phase + v.step
+        if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+    }
+}

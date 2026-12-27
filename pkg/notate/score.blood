@@ -1,0 +1,215 @@
+namespace notate
+
+@derive(Copy)
+priv struct Duration { numerator: u64 = 1, denominator: u64 = 1 }
+priv struct Rhythm { last: Duration = Duration {}, position: u64 = 0 }
+
+priv fn positive(text: str, site: roll.Site, limit: u64) -> u64 fails { roll.Error } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > limit { fail issue(site, "E0138", "expected a whole number in 1..$limit, found `$text`") }
+    n
+}
+
+priv fn repeat_count(s: Sheet, mut i: u64) -> u64 fails { roll.Error } {
+    if word(s, i) != "*" { return 1 }
+    i += 1
+    let count = word(s, i)
+    let n = if count.contains("_") { positive(std.text.replace(count.to_owned(), "_", ""), spot(s, i), 4294967295)? }
+        else { positive(count, spot(s, i), 4294967295)? }
+    if n > 100000 { fail issue(spot(s, i), "E0347", "notation repeat exceeds 100000 passes") }
+    i += 1
+    n
+}
+
+priv fn digits(raw: str, mut i: u64, site: roll.Site) -> u64 fails { roll.Error } {
+    let start = i
+    while i < raw.len() && std.text.is_ascii_digit(raw.byte(i)) { i += 1 }
+    positive(raw[start..i], site, 65535)?
+}
+
+priv fn duration(raw: str, site: roll.Site) -> Duration fails { roll.Error } {
+    if raw.len() < 2 || !raw.starts_with(":") { fail issue(site, "E0110", "expected a duration after `:`") }
+    let d = Duration {}
+    let i: u64 = 1
+    if std.text.is_ascii_digit(raw.byte(1)) {
+        d.numerator = digits(raw, mut i, site)?
+        if i < raw.len() && raw.byte(i) == '/' {
+            i += 1
+            d.denominator = digits(raw, mut i, site)?
+        }
+    } else {
+        match raw.byte(1) {
+            'w' => { d.numerator = 4 }, 'h' => { d.numerator = 2 }, 'q' => {},
+            'e' => { d.denominator = 2 }, 's' => { d.denominator = 4 }, 't' => { d.denominator = 8 },
+            _ => { fail issue(site, "E0110", "unknown duration `$raw`; separate a muted `:x` with a space") },
+        }
+        i += 1
+    }
+    if i < raw.len() && raw.byte(i) == '.' {
+        i += 1
+        if i < raw.len() && raw.byte(i) == '.' {
+            i += 1
+            d.numerator *= 7
+            d.denominator *= 4
+        } else {
+            d.numerator *= 3
+            d.denominator *= 2
+        }
+    }
+    if i < raw.len() && raw.byte(i) == '/' {
+        i += 1
+        d.denominator *= digits(raw, mut i, site)?
+    }
+    if i != raw.len() { fail issue(site, "E0110", "invalid duration `$raw`") }
+    if d.numerator * roll.PPQ < d.denominator { fail issue(site, "E0347", "a written duration must last at least one tick") }
+    d
+}
+
+// Hold the residue in the current denominator. Both boundaries are rounded
+// from the same origin, even when adjacent numerators differ.
+priv fn advance(mut rhythm: Rhythm, written: Option<Duration>) -> u64 {
+    if written is .Some(d) {
+        if d.denominator != rhythm.last.denominator { rhythm.position = 0 }
+        rhythm.last = d
+    }
+    let den = rhythm.last.denominator
+    let end = rhythm.position + rhythm.last.numerator
+    let ticks = (end * roll.PPQ + den / 2) / den - (rhythm.position * roll.PPQ + den / 2) / den
+    rhythm.position = end % den
+    ticks
+}
+
+@derive(Copy)
+priv struct Pitch {
+    site: roll.Site
+    midi: i32 = 40
+    muted: bool = false
+    degree: bool = false
+    n: i64 = 0
+    octave: i64 = 4
+    accidental: i64 = 0
+}
+
+priv fn read_pitch(s: Sheet, mut i: u64, clock: conductor.Clock) -> Pitch fails { roll.Error } {
+    let p = spot(s, i)
+    let raw = word(s, i)
+    if raw == ":x" && glued(s, i) && word(s, i - 1) != "|" && word(s, i - 1) != "[" && word(s, i - 1) != "(" && word(s, i - 1) != "{" {
+        fail issue(p, "E0110", "separate muted notes with a space")
+    }
+    i += 1
+    if raw == "x" || raw == ":x" { return Pitch { site: p, muted: true } }
+    if raw.starts_with("^") || raw.starts_with("#^") || raw.starts_with("b^") {
+        let accidental: i64 = if raw.starts_with("#") { 1 } else if raw.starts_with("b") { -1 } else { 0 }
+        let k: u64 = if accidental == 0 { 1 } else { 2 }
+        let split = raw.find("_") ?? raw.len()
+        let n = std.num.parse_i64(raw[k..split]) ?? 128
+        let octave = if split < raw.len() { std.num.parse_i64(raw[split + 1..raw.len()]) ?? 128 } else { 4 }
+        if n < -128 || n > 127 { fail issue(p, "E0138", "chord degree out of range in `$raw`") }
+        if octave < -2 || octave > 10 { fail issue(p, "E0138", "degree octave must be in -2..10") }
+        let midi = conductor.key_degree(clock, n, accidental, octave).to_i32()
+        return Pitch { site: p, degree: true, n, octave, accidental, midi }
+    }
+    if raw.is_empty() || !std.text.is_ascii_alpha(raw.byte(0)) { fail issue(p, "E0110", "expected a pitch, found `$raw`") }
+    Pitch { site: p, midi: conductor.pitch(raw, p)?.to_i32() }
+}
+
+priv struct Tone {
+    site: roll.Site
+    pitch: Pitch
+    target: Option<Pitch> = .None
+    tie: bool = false
+    onset: bool = false
+    annotations: Vec<Annotation> = []
+}
+
+priv fn read_tone(s: Sheet, mut i: u64, clock: conductor.Clock, chord: bool) -> Tone fails { roll.Error } {
+    let begin = i
+    let pitch = read_pitch(s, mut i, clock)?
+    let t = Tone { pitch, site: pitch.site }
+    if glued(s, i) && (word(s, i) == "~>" || word(s, i) == "~>>") {
+        t.onset = word(s, i) == "~>>"
+        i += 1
+        if !glued(s, i) { fail issue(spot(s, i), "E0110", "expected a target pitch after glide") }
+        t.target = .Some(read_pitch(s, mut i, clock)?)
+    } else if glued(s, i) && word(s, i) == "~" { t.tie = true; i += 1 }
+    if chord {
+        while glued(s, i) && word(s, i) == "@" { t.annotations.push(annotation(s, mut i)?) }
+        if glued(s, i) && word(s, i) == "~" && !t.tie && t.target.is_none() { t.tie = true; i += 1 }
+    }
+    t.site = range_site(s, begin, i)
+    t
+}
+
+priv struct Item {
+    site: roll.Site
+    tones: Vec<Tone> = []
+    annotations: Vec<Annotation> = []
+    duration: Option<Duration> = .None
+    grace: bool = false
+    rest: bool = false
+    splice: bool = false
+    open: bool = false
+    close: bool = false
+}
+priv struct Measure { site: roll.Site, passes: Vec<u64> = [], items: Vec<Item> = [] }
+
+priv fn read_item(s: Sheet, mut i: u64, clock: conductor.Clock) -> Item fails { roll.Error } {
+    let begin = i
+    if in_splice(s, i) { return Item { site: interpolation(s, mut i)?, splice: true } }
+    let item = Item { site: spot(s, i) }
+    if word(s, i) == "r" { item.rest = true; i += 1 }
+    else if word(s, i) == "[" {
+        i += 1
+        while i < s.sites.len() && word(s, i) != "]" {
+            if newline(s, i) || word(s, i) == "|" || word(s, i) == "}" { fail issue(spot(s, i), "E0110", "expected `]` to close chord") }
+            item.tones.push(read_tone(s, mut i, clock, true)?)
+        }
+        expect(s, mut i, "]")?
+        if item.tones.is_empty() { fail issue(range_site(s, begin, i), "E0110", "empty chord; use a rest instead") }
+    } else { item.tones.push(read_tone(s, mut i, clock, false)?) }
+    if glued(s, i) && word(s, i).starts_with(":") {
+        if word(s, i) == ":g" && !item.rest { item.grace = true }
+        else { item.duration = .Some(duration(word(s, i), spot(s, i))?) }
+        i += 1
+    }
+    while !item.rest && glued(s, i) {
+        if word(s, i) == "@" { item.annotations.push(annotation(s, mut i)?) }
+        else if word(s, i) == "(" { item.open = true; i += 1 }
+        else if word(s, i) == ")" { item.close = true; i += 1 }
+        else { break }
+    }
+    item.site = range_site(s, begin, i)
+    item
+}
+
+priv fn measures(s: Sheet, mut i: u64, clock: conductor.Clock) -> Vec<Measure> fails { roll.Error } {
+    let bars = Vec.new<Measure>()
+    while i < s.sites.len() && word(s, i) != "*" && word(s, i) != "}" {
+        if word(s, i) == "|" { i += 1 }
+        let begin = i
+        let bar = Measure { site: spot(s, i) }
+        if glued(s, i) && word(s, i - 1) == "|" && !word(s, i).is_empty() && std.text.is_ascii_digit(word(s, i).byte(0)) {
+            let ending = word(s, i).to_owned()
+            for pass in std.text.split_views(ending, ",") { bar.passes.push(positive(pass, spot(s, i), 4294967295)?) }
+            i += 1
+        }
+        let open = false
+        while i < s.sites.len() && word(s, i) != "|" && word(s, i) != "*" && word(s, i) != "}" {
+            if word(s, i) == "(" { open = true; i += 1; continue }
+            if word(s, i) == ")" {
+                let n = bar.items.len()
+                if n > 0 { bar.items[n - 1].close = true }
+                i += 1
+                continue
+            }
+            let item = read_item(s, mut i, clock)?
+            if open && !item.tones.is_empty() { item.open = true; open = false }
+            bar.items.push(move item)
+        }
+        if !bar.items.is_empty() || !bar.passes.is_empty() {
+            bar.site = range_site(s, begin, i)
+            bars.push(move bar)
+        }
+    }
+    bars
+}

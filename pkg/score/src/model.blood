@@ -1,0 +1,71 @@
+namespace score
+
+/// All musical positions below refer to a single compiled snapshot. `parts`
+/// is the unrouted reading, `tracks` is parallel to `routing.tracks`. A plan
+/// points back into its raw pattern, never to a renumbered copy of the notes.
+pub struct Score {
+    piece: str
+    entry: u64
+    isolated: bool
+    env: muse.Env
+    routing: wire.Routing
+    parts: Vec<perform.Plan>
+    // Written events, indexed by pattern row and shared by all routes.
+    writing: Map<str, Vec<perform.Atom>> = Map.new<str, Vec<perform.Atom>>()
+    tracks: Vec<perform.Plan>
+    // Expanded kits have a separate performed plan per pad route.
+    pads: Map<str, perform.Plan> = Map.new<str, perform.Plan>()
+    imported_by: Vec<Vec<u64>> = []
+    assumed_tracks: Vec<str> = []
+    assumed_parts: Vec<str> = []
+    assumed_buses: Vec<str> = []
+    bus: str = ""
+    patch_path: str = ""
+    patch_name: str = ""
+    tone_hz: f64 = 0.0
+    tone: roll.Site = roll.Site {}
+    reused: u64 = 0
+    priv index: Index
+}
+
+/// An expanded pad has its own performed part. Ordinary routes and the
+/// compact kit use the plan parallel to the original track.
+pub fn playing(s: Score, track: u64, route: str) -> view perform.Plan from { s } {
+    if !s.pads.is_empty() && s.pads.get_view(route) is .Some(pad) { return pad }
+    s.tracks[track]
+}
+
+pub fn pattern(s: Score, part: str) -> view roll.Pattern from { s } fails { roll.Error } {
+    let .Some(value) = s.env.parts.get_view(part) else {
+        fail roll.problem(s.entry, 0, "E0362", "no pattern named '$part'")
+    }
+    s.env.patterns[value.id]
+}
+
+/// A lyrics line assigns performed syllables, not note-local vocal options.
+pub fn note_lyric(s: Score, part: str, n: roll.Note) -> view str from { s, n } {
+    if s.index.reads.get_view(part) is .Some(r) && r.lyrics.get_view(n.identity) is .Some(text) { return text }
+    n.lyric
+}
+
+priv fn issue(site: roll.Site, code: str, msg: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message: msg.clone() }
+}
+
+priv fn area(file: u64, d: roll.Decl) -> roll.Site {
+    roll.Site { file, start: d.start, end: d.end }
+}
+
+priv fn trivia(kind: str) -> bool {
+    kind == "Whitespace" || kind == "Newline" || kind == "LineComment" || kind == "BlockComment"
+}
+
+pub fn occurrence(clock: conductor.Clock, at: u64) -> u64 {
+    let lo = 0u64
+    let hi = clock.sections.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if clock.sections[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}

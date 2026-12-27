@@ -1,0 +1,91 @@
+namespace session
+
+priv fn freeze_test_routes(text: str) -> wire.Routing needs { dsp.Math } fails { roll.Error } {
+    let files: Vec<roll.Source> = [roll.Source { path: "song.mz", text: text.clone(), decls: syntax.declarations(text, 0)? }]
+    let clock = conductor.build(files, [], 0)?
+    let env = muse.initialize(move files, move clock)?
+    wire.build(mut env)?
+}
+
+priv fn freeze_test_reason(r: wire.Routing, id: str) -> str {
+    let g = freeze_graph(r)
+    let i = g.index.lookup(id) ?? std.u64.MAX
+    assert i < r.order.len()
+    freeze_reason(g, r.order, i, freeze_scope(g, i))
+}
+
+test "freeze follows nested inputs and detector controls, not the cut fader or an unrelated send return" {
+    provide { dsp.Math } {
+        let r = freeze_test_routes(r#"track bass = note(C3) -> synth.studio() -> rhythm, sends = {air: -20dB}
+track hit = note(C4) -> synth.studio() -> master
+track key = note(C5) -> synth.studio() -> master
+bus rhythm = [] -> band
+bus band = [comp(sidechain = hit)] -> master
+bus air = [] -> master
+bus empty = [comp(sidechain = key)] -> master
+"#)?
+        let g = freeze_graph(r)
+        let target = g.index.lookup("band") ?? std.u64.MAX
+        let scope = freeze_scope(g, target)
+        assert freeze_reason(g, r.order, target, scope).is_empty()
+        assert freeze_control(g, scope, target, "rhythm.pan")
+        assert freeze_control(g, scope, target, "bass.instrument.level")
+        assert freeze_control(g, scope, target, "hit.gain_db")
+        assert freeze_control(g, scope, target, "band.comp.threshold")
+        assert !freeze_control(g, scope, target, "band.pan")
+        assert !freeze_control(g, scope, target, "band.gain_db")
+        assert !freeze_control(g, scope, target, "air.gain_db")
+        assert freeze_test_reason(r, "master").contains("Master")
+        assert freeze_test_reason(r, "empty").contains("Empty")
+    }
+}
+
+test "outside detector and pre-fader sends block only unsafe cuts; an internal tap is safe" {
+    provide { dsp.Math } {
+        let r = freeze_test_routes(r#"track lead = note(C4) -> synth.studio() -> band, sends = {air: {gain: -12dB, pre: true}}
+bus band = [] -> both
+bus air = [] -> both
+bus both = [] -> master
+"#)?
+        assert freeze_test_reason(r, "band").contains("Pre-fader send from lead to air")
+        assert freeze_test_reason(r, "lead").is_empty()
+        assert freeze_test_reason(r, "both").is_empty()
+        let side = freeze_test_routes(r#"track lead = note(C4) -> synth.studio() -> band
+bus band = [] -> master
+bus other = [comp(sidechain = lead)] -> master
+"#)?
+        assert freeze_test_reason(side, "band").contains("Sidechain from lead to other")
+        assert freeze_test_reason(side, "lead").is_empty()
+    }
+}
+
+test "a nested freeze restores its previous owner on release and only bakes audible upstream solos" {
+    provide { dsp.Math } {
+        let r = freeze_test_routes(r#"track lead = note(C4) -> synth.studio() -> group
+track key = note(C3) -> synth.studio() -> master
+bus group = [] -> band
+bus band = [comp(sidechain = key)] -> master
+"#)?
+        let g = freeze_graph(r)
+        let target = g.index.lookup("band") ?? std.u64.MAX
+        let scope = freeze_scope(g, target)
+        let strips: Vec<StripView> = [
+            StripView { id: "lead", kind: "track" }, StripView { id: "key", kind: "track" },
+            StripView { id: "group", kind: "bus" }, StripView { id: "band", kind: "bus" }
+        ]
+        let cuts: Vec<sound.Cut> = [
+            sound.Cut { id: "band", digest: "", pcm: [] }, sound.Cut { id: "group", digest: "", pcm: [] }
+        ]
+        freeze_flags(mut strips, cuts, g)
+        assert strips[0].captured == "band" && strips[1].captured == "band"
+        assert strips[2].captured == "band" && strips[2].frozen
+        freeze_flags(mut strips, cuts[1..2], g)
+        assert strips[0].captured == "group" && strips[1].captured.is_empty()
+        assert strips[2].captured.is_empty() && strips[2].frozen && !strips[3].frozen
+        let mix = sound.Options { only: ["lead", "key"], muted: ["group", "band", "master"] }
+        let masked = freeze_options(move mix, g, target, scope, "band")
+        assert masked.only == ["lead"] && masked.muted == ["group"]
+        let together = sound.Options { only: ["lead", "band", "key"] }
+        assert freeze_options(move together, g, target, scope, "band").only.is_empty()
+    }
+}

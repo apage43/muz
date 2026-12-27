@@ -1,0 +1,280 @@
+namespace voices
+
+@derive(Copy)
+priv enum FrictionLawKind { Hyperbolic, ThermalRateState, ElastoPlastic, ElastoPlasticThermal }
+
+@derive(Copy)
+priv struct FrictionParams {
+    mu_static: f64
+    mu_dynamic: f64
+    hyperbolic_v0: f64 = 0.05
+    viscous_speed: f64 = 1e-2
+    heat_gain: [f64; 2] = [4e5, 1e3]
+    cool_time_s: [f64; 2] = [1.5e-5, 5e-4]
+    contact_length_m: f64 = 5e-4
+    bristle_stiffness: f64 = 2e4
+    bristle_damping: f64 = 0.3
+    stribeck_speed: f64 = 0.1
+    breakaway: f64 = 0.2
+    roughness: f64 = 0.07
+    roughness_length_m: f64 = 6e-5
+}
+
+priv fn str_friction_rosin(mu_static: f64, mu_dynamic: f64) -> FrictionParams {
+    FrictionParams { mu_static, mu_dynamic }
+}
+
+priv fn str_friction_wood(params: FrictionParams) -> FrictionParams {
+    let wood = params
+    wood.mu_static = 0.45 * params.mu_static
+    wood.mu_dynamic = 0.8 * params.mu_dynamic
+    wood.roughness = 2.0 * params.roughness
+    wood
+}
+
+@derive(Copy)
+priv struct ContactState {
+    sliding: u64 = 0
+    rel_velocity: f64 = 0.0
+    bristle: f64 = 0.0
+    heat: [f64; 2] = [0.0; 2]
+    slide_m: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct ContactInput {
+    v_free: f64
+    admittance: f64
+    v_bow: f64
+    normal_force: f64
+    dt: f64
+    roughness_seed: u64
+}
+
+priv const STR_RESIDUAL_TOLERANCE: f64 = 1e-9
+
+priv fn str_roughness_seed(player_seed: u64, string: u64) -> u64 {
+    let stream = string_stream(player_seed, 64 + string)
+    string_next(mut stream)
+}
+
+@overflow(wrap)
+priv fn str_friction_lattice(seed: u64, cell: u64) -> f64 {
+    let z = string_mix_bits(seed ^ (cell * 0x9e3779b97f4a7c15))
+    (z >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+// Sample the slope of the hair's cubic relief, not its height. Negative
+// travel visits negative cells, hashed as their two's-complement bits.
+@overflow(wrap)
+priv fn str_roughness_at(params: FrictionParams, seed: u64, slide_m: f64) -> f64 {
+    if params.roughness == 0.0 { return 0.0 }
+    let at = slide_m / params.roughness_length_m
+    let cell = at.to_i64()
+    if cell.to_f64() > at { cell -= 1 }
+    let t = at - cell.to_f64()
+    let bits = if cell < 0 { std.u64.MAX - (-(cell + 1)).to_u64() } else { cell.to_u64() }
+    let a = str_friction_lattice(seed, bits)
+    let b = str_friction_lattice(seed, bits + 1)
+    params.roughness * (b - a) * 6.0 * t * (1.0 - t)
+}
+
+priv fn str_contact_cool(params: FrictionParams, mut state: ContactState, input: ContactInput, power: f64) {
+    let renew = input.v_bow.abs() / params.contact_length_m
+    for layer in 0..2 {
+        let rate = 1.0 / params.cool_time_s[layer] + renew
+        state.heat[layer] = (state.heat[layer] + input.dt * params.heat_gain[layer] * power) / (1.0 + input.dt * rate)
+    }
+}
+
+priv fn str_contact_hyperbolic(params: FrictionParams, mut state: ContactState, d: f64, a: f64, mu_s: f64, mu_d: f64) -> f64 {
+    let v0 = params.hyperbolic_v0
+    let sign = if d >= 0.0 { 1.0 } else { -1.0 }
+    let reach = d.abs()
+    let b = v0 - reach + a * mu_d
+    let c = v0 * (a * mu_s - reach)
+    let can_stick = reach <= a * mu_s
+    let disc = b * b - 4.0 * c
+    let rel = 0.0f64
+    if disc >= 0.0 {
+        // The larger root is stable. Where both solutions exist, keep the
+        // sliding branch only if the previous slip went the same way.
+        let x = 0.5 * (-b + disc.sqrt())
+        if x > 0.0 && (!can_stick || (state.sliding == 1 && state.rel_velocity * sign > 0.0)) {
+            rel = sign * x
+        }
+    }
+    state.sliding = if rel != 0.0 { 1u64 } else { 0 }
+    rel
+}
+
+// The thermal law has one root. Track the lower bracket so even the
+// iteration-limit fallback cannot drive the sliding motion.
+priv fn str_contact_viscous(params: FrictionParams, d: f64, a: f64, mu: f64, mut diagnostics: Diagnostics) -> f64 {
+    let ve = params.viscous_speed
+    let reach = d.abs()
+    let grip = a * mu
+    let ratio = reach / grip
+    let x = if ratio < 0.999 { (ve * ratio / (1.0 - ratio * ratio).sqrt()).min(reach) } else { reach }
+    let tolerance = STR_RESIDUAL_TOLERANCE * (reach + grip + 1e-12)
+    let settled = false
+    let low = (reach - grip).max(0.0)
+    for _ in 0..16 {
+        let h = x * x + ve * ve
+        let root = h.sqrt()
+        let g = x + grip * x / root - reach
+        if g.abs() <= tolerance { settled = true; break }
+        if g < 0.0 { low = low.max(x) }
+        let slope = 1.0 + grip * ve * ve / (h * root)
+        x = (x - g / slope).max(low).min(reach)
+    }
+    if !settled && (x + grip * x / (x * x + ve * ve).sqrt() - reach).abs() > tolerance {
+        diagnostics.residual_violations += 1
+        diagnostics.fallback_activations += 1
+        x = low
+    }
+    if (d.to_bits() >> 63) != 0 { -x.abs() } else { x.abs() }
+}
+
+// One backward-Euler step of a Kelvin-Voigt bristle in series with plastic
+// slip. These terms stay fixed through the nonlinear root search.
+priv struct BristleEquation {
+    d: f64
+    a: f64
+    dt: f64
+    z0: f64
+    s0_z0: f64
+    held: f64
+    s1: f64
+    kv: f64
+    inv_speed: f64
+    lift: f64
+    mu_d: f64
+    breakaway: f64
+}
+
+// Return the midpoint residual and the deflection left by this trial. The
+// scaled form does not divide by friction level when the hair loses grip.
+priv fn str_bristle_residual(e: BristleEquation, rel: f64) -> (f64, f64) {
+    let free = e.z0 + e.dt * rel
+    let elastic = e.s0_z0 + e.kv * rel
+    if e.z0 * rel <= 0.0 { return ((rel - e.d) + e.a * elastic, free) }
+    let x = (rel * e.inv_speed).abs()
+    let fall = 1.0 + x * x.sqrt()
+    let level = e.mu_d * fall + e.lift
+    let held = e.held * fall
+    if held <= e.breakaway * level { return ((rel - e.d) + e.a * elastic, free) }
+    let yielding = if held >= level {
+        1.0
+    } else {
+        let t = (held - e.breakaway * level) / ((1.0 - e.breakaway) * level)
+        t * t * (3.0 - 2.0 * t)
+    }
+    let plastic = yielding * rel.abs() * fall
+    let denominator = level + plastic * e.kv
+    let z = (e.z0 * (level + plastic * e.s1) + e.dt * rel * level) / denominator
+    let coefficient = elastic * level / denominator
+    ((rel - e.d) + e.a * coefficient, z)
+}
+
+priv fn str_bristle_root(e: BristleEquation, elastic: f64, tolerance: f64, mut diagnostics: Diagnostics) -> (f64, f64) {
+    let (g0, z0) = str_bristle_residual(e, elastic)
+    if g0.abs() <= tolerance { return (elastic, z0) }
+
+    // Elastic and zero-force velocities bracket a root even when the
+    // falling friction curve makes the residual nonmonotone.
+    let low = elastic.min(e.d)
+    let high = elastic.max(e.d)
+    let (free, _) = str_bristle_residual(e, e.d)
+    let g_low = if elastic <= e.d { g0 } else { free }
+    let g_high = if elastic <= e.d { free } else { g0 }
+    if g_low <= 0.0 && g_high >= 0.0 {
+        let side = 0i64
+        for iteration in 0..60 {
+            // Illinois for the first twelve trials; reserve 48 bisections
+            // independent of slope, and bisect any out-of-bracket step.
+            let x = if iteration < 12 {
+                let secant = (low * g_high - high * g_low) / (g_high - g_low)
+                if secant > low && secant < high { secant } else { low + 0.5 * (high - low) }
+            } else {
+                low + 0.5 * (high - low)
+            }
+            let (g, z) = str_bristle_residual(e, x)
+            if g.abs() <= tolerance { return (x, z) }
+            if g > 0.0 {
+                high = x
+                g_high = g
+                if side == 1 { g_low *= 0.5 }
+                side = 1
+            } else {
+                low = x
+                g_low = g
+                if side == -1 { g_high *= 0.5 }
+                side = -1
+            }
+        }
+    }
+    // A spring and damper alone remain passive for any step size.
+    diagnostics.residual_violations += 1
+    diagnostics.fallback_activations += 1
+    (elastic, e.z0 + e.dt * elastic)
+}
+
+priv fn str_contact_bristle(params: FrictionParams, mut state: ContactState, input: ContactInput, d: f64, a: f64, mu_top: f64, mu_d: f64, mut diagnostics: Diagnostics) -> f64 {
+    let s0 = params.bristle_stiffness
+    let s1 = params.bristle_damping
+    let dt = input.dt
+    let z0 = state.bristle
+    let equation = BristleEquation { d, a, dt, z0, s0_z0: s0 * z0, held: z0.abs() * s0, s1,
+        kv: dt * s0 + s1, inv_speed: 1.0 / params.stribeck_speed, lift: mu_top - mu_d, mu_d, breakaway: params.breakaway }
+    let tolerance = STR_RESIDUAL_TOLERANCE * (d.abs() + a * mu_top + 1e-12)
+    let stiff = a * (s0 * dt + s1)
+    let elastic = (d - a * s0 * z0) / (1.0 + stiff)
+    let (rel, z) = str_bristle_root(equation, elastic, tolerance, mut diagnostics)
+    state.bristle = z
+    state.sliding = if (z - z0).abs() < 0.5 * (dt * rel).abs() { 1u64 } else { 0 }
+    rel
+}
+
+// The string surface velocity at the contact midpoint is v_free + k*force.
+// Elastic displacement can return energy; only plastic slip moves along the
+// rough hair and heats the two layers of rosin.
+priv fn str_solve_contact(law: FrictionLawKind, params: FrictionParams, mut state: ContactState, input: ContactInput, mut diagnostics: Diagnostics) -> f64 {
+    if input.normal_force <= 0.0 {
+        state.sliding = 1
+        state.rel_velocity = input.v_free - input.v_bow
+        state.bristle = 0.0
+        str_contact_cool(params, mut state, input, 0.0)
+        return 0.0
+    }
+    let rough = (1.0 + str_roughness_at(params, input.roughness_seed, state.slide_m)).max(0.0)
+    let mu_s = params.mu_static * rough
+    let mu_d = params.mu_dynamic * rough
+    let d = input.v_free - input.v_bow
+    let a = input.admittance * input.normal_force
+    let held = state.bristle
+    let rel = match law {
+        .Hyperbolic => str_contact_hyperbolic(params, mut state, d, a, mu_s, mu_d)
+        .ThermalRateState => {
+            let soft = 1.0 / (1.0 + state.heat[0] + state.heat[1])
+            let mu = mu_d + (mu_s - mu_d) * soft
+            let slip = str_contact_viscous(params, d, a, mu, mut diagnostics)
+            let coefficient = (d - slip) / a
+            str_contact_cool(params, mut state, input, coefficient.abs() * slip.abs())
+            slip
+        }
+        .ElastoPlastic => str_contact_bristle(params, mut state, input, d, a, mu_s, mu_d, mut diagnostics)
+        .ElastoPlasticThermal => {
+            let soft = 1.0 / (1.0 + state.heat[0] + state.heat[1])
+            let level = mu_d + (mu_s - mu_d) * soft
+            let slip = str_contact_bristle(params, mut state, input, d, a, level, mu_d, mut diagnostics)
+            let plastic = slip - (state.bristle - held) / input.dt
+            let coefficient = (d - slip) / a
+            str_contact_cool(params, mut state, input, coefficient.abs() * plastic.abs())
+            slip
+        }
+    }
+    state.rel_velocity = rel
+    state.slide_m += rel * input.dt - (state.bristle - held)
+    (rel - d) / input.admittance
+}

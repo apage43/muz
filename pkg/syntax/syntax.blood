@@ -1,0 +1,123 @@
+namespace syntax
+
+priv fn blanks(k: str) -> bool { k == "Whitespace" || k == "Newline" }
+priv fn comment(k: str) -> bool { k == "BlockComment" || k == "LineComment" }
+priv fn ignored(k: str) -> bool { blanks(k) || comment(k) }
+
+priv fn pitch_number(text: str) -> i64 {
+    let base: i64 = match std.text.ascii_lower(text.byte(0)) {
+        'c' => 0, 'd' => 2, 'e' => 4, 'f' => 5, 'g' => 7, 'a' => 9, _ => 11,
+    }
+    let i = accidental_end(text, 1)
+    let accidental = (i - 1).to_i64()
+    if text.byte(1) == 'b' { accidental = -accidental }
+    let octave = std.num.parse_i64(text[i..]) ?? 0i64
+    (octave + 1) * 12 + base + accidental
+}
+
+// Bindings are file-wide. Delay pitch classification until the last forward
+// reference is resolved, and never reinterpret a pitch inside written music.
+priv fn resolve(mut p: Parser) {
+    for i in 0..p.tokens.len() {
+        if p.tokens[i].kind != "PitchLit" { continue }
+        let role = p.roles[i]
+        let start = p.tokens[i].start
+        let end = p.tokens[i].end
+        if !(role is .Note | .Suffix) && p.names.contains(p.src[start..end]) {
+            p.tokens[i].kind = "Ident"
+        } else if role != .Label {
+            let midi = pitch_number(p.src[start..end])
+            if midi < 0 || midi > 127 {
+                let msg = "Pitch `${p.src[start..end]}` is outside MIDI 0 to 127 (c-1 to g9)."
+                problem(mut p, start, end, "E0143", msg)
+            }
+        }
+    }
+}
+
+priv fn legacy(mut p: Parser) {
+    if !p.src.contains("phrase") && !p.src.contains("drum_grid") { return }
+    let phrase = false
+    let grid = false
+    let prev = p.tokens.len()
+    let callee = prev
+    let before = prev
+    let phrase_site = roll.Site { file: p.file, start: p.src.len() }
+    let grid_site = phrase_site
+    for i in 0..p.tokens.len() {
+        if ignored(p.tokens[i].kind) { continue }
+        if prev < i && p.tokens[prev].kind is "KwLet" | "KwFn" {
+            let id = p.src[p.tokens[i].start..p.tokens[i].end]
+            if id == "phrase" { phrase = true }
+            if id == "drum_grid" { grid = true }
+        }
+        if p.tokens[i].kind == "StringLit" && callee < i && p.tokens[prev].kind == "LParen" && p.tokens[callee].kind == "Ident" && (before > i || p.tokens[before].kind != "Dot") {
+            let start = p.tokens[callee].start
+            let end = p.tokens[i].start + 1
+            let id = p.src[start..p.tokens[callee].end]
+            if id == "phrase" && phrase_site.end == 0 { phrase_site = roll.Site { file: p.file, start, end } }
+            if id == "drum_grid" && grid_site.end == 0 { grid_site = roll.Site { file: p.file, start, end } }
+        }
+        before = callee
+        callee = prev
+        prev = i
+    }
+    if !phrase && phrase_site.end != 0 && (grid || phrase_site.start < grid_site.start) {
+        p.issue = .Some(diagnostic(p, phrase_site.start, phrase_site.end, "E0002", "Replace `phrase(...)` with a `score { | ... | }` block."))
+    } else if !grid && grid_site.end != 0 {
+        p.issue = .Some(diagnostic(p, grid_site.start, grid_site.end, "E0002", "Replace `drum_grid(...)` with a `drums { | ... | }` block."))
+    }
+}
+
+priv fn parse(source: str, file: u64) -> Parser {
+    let p = Parser { src: source, file }
+    trivia(mut p)
+    while p.at < source.len() {
+        if eat(mut p, ";") { continue }
+        let start = p.at
+        // Editor clients also ask for isolated notation blocks. Classify them
+        // modally, but don't accept a loose expression as a declaration.
+        let result = if (peek(p) is "score" | "drums") && after_trivia(p) == "{" {
+            problem(mut p, start, start + 5, "E0102", "Bind the pattern or place it inside a part.")
+            let drums = peek(p) == "drums"
+            try music(mut p, drums)
+        } else { try declaration(mut p) }
+        if move result is .Err(e) { remember(mut p, move e) }
+        // Recovery never drops bytes, even when an incomplete expression has
+        // consumed its opener or a bad token is followed by a declaration.
+        if p.at == start { bump(mut p, .Plain) }
+    }
+    resolve(mut p)
+    legacy(mut p)
+    p
+}
+
+pub fn lex(source: str) -> Vec<Token> {
+    let p = parse(source, 0)
+    move p.tokens
+}
+pub fn tokens_json(source: str) -> str { std.json.encode(lex(source)) }
+
+/// Complete declarations for compilation, excluding leading/trailing trivia
+/// and statement separators. Embedded comments and line breaks stay in span.
+pub fn declarations(source: str, file: u64) -> Vec<roll.Decl> fails { roll.Error } {
+    let p = parse(source, file)
+    if move p.issue is .Some(e) { fail move e }
+    move p.decls
+}
+
+/// Partial discovery is for editor/library navigation, never compilation.
+pub fn discover(source: str) -> Vec<roll.Decl> {
+    let p = parse(source, 0)
+    move p.decls
+}
+
+pub fn expression_tokens(src: str, file: u64) -> Vec<Token> fails { roll.Error } {
+    let p = Parser { src, file }
+    trivia(mut p)
+    expr(mut p, true, 1)?
+    resolve(mut p)
+    if p.at < src.len() { fail unexpected(p, "E0102") }
+    if move p.issue is .Some(e) { fail move e }
+    move p.tokens
+}

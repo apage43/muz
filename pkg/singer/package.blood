@@ -1,0 +1,19 @@
+Package {
+    name: "singer"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "gate", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "muse", allow_ffi: true }
+        Dep { name: "perform", allow_ffi: true }
+        Dep { name: "roll" }
+        Dep { name: "score", allow_ffi: true }
+        Dep { name: "syntax" }
+        Dep { name: "waves", caps: [.Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bmz_singer_*"]
+        linux: Link { c_sources: ["native/process.c"] }
+    }
+}

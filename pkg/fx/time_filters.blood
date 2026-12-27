@@ -1,0 +1,190 @@
+namespace fx
+
+@derive(Copy)
+priv struct TimeStage {
+    state: [f64; 2] = [0.0, 0.0]
+    current: f64 = 0.0
+    target: f64 = 0.0
+    gain: f64 = 0.0
+}
+
+priv struct TimeTuning {
+    count: u64 = 0
+    hz: f64 = 0.0
+    pinch: f64 = 0.0
+    settled: bool = false
+    glide: f64 = 0.0
+    feedback: [f64; 2] = [0.0, 0.0]
+    decay: f32 = 0.0
+    damping: f32 = 0.0
+    db: f32 = 0.0
+    gain: f32 = 1.0
+    low: f32 = 0.0
+    low_step: f32 = 0.0
+}
+
+// Trapezoidal one-pole filters give a unit-magnitude allpass as 2*LP - x.
+priv fn time_cascade(mut stages: [TimeStage], ch: u64, input: f64) -> f64 {
+    let x = input
+    for stage in mut stages {
+        let z = stage.state[ch]
+        let v = (x - z) * stage.gain
+        let low = z + v
+        stage.state[ch] = low + v
+        x = 2.0 * low - x
+    }
+    x
+}
+
+priv fn time_tune(mut t: TimeTuning, mut stages: [TimeStage], count: u64, hz: f64, pinch: f64, rate: f64) needs { dsp.Math } {
+    if t.count != count || t.hz != hz || t.pinch != pinch {
+        for i in 0..count {
+            let octave = (2.0 * i.to_f64() / (count - 1).to_f64().max(1.0) - 1.0) * pinch
+            let normalized = (hz * dsp.Math.exp2_64(octave) / rate).clamp(0.00001, 0.49)
+            let target = dsp.Math.tan64(std.f64.PI * normalized)
+            stages[i].target = target
+            if i >= t.count { stages[i].current = target }
+        }
+        if count < t.count {
+            for i in count..t.count { stages[i] = TimeStage {} }
+        }
+        t.hz = hz
+        t.pinch = pinch
+        t.count = count
+        t.settled = false
+    }
+    if !t.settled {
+        t.settled = true
+        for i in 0..count {
+            let target = stages[i].target
+            let current = stages[i].current + (target - stages[i].current) * t.glide
+            if (current - target).abs() <= target * 0.000000001 { current = target }
+            else { t.settled = false }
+            stages[i].current = current
+            stages[i].gain = current / (1.0 + current)
+        }
+    }
+}
+
+priv fn time_allpass(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    let count = p[1].to_f32().round().clamp(1.0, 32.0).to_u64()
+    time_tune(mut s.tuning, mut s.stages, count, p[0].to_f32().to_f64(), p[4].to_f32().clamp(-4.0, 4.0).to_f64(), s.rate)
+    let f = p[2].to_f32().clamp(-0.95, 0.95).to_f64()
+    let l = time_cascade(mut s.stages[..count], 0, x.l.to_f64() + f * s.tuning.feedback[0])
+    let r = time_cascade(mut s.stages[..count], 1, x.r.to_f64() + f * s.tuning.feedback[1])
+    s.tuning.feedback = [l, r]
+    time_blend(x, TimePair { l: l.to_f32(), r: r.to_f32() }, p[3].to_f32().clamp(0.0, 1.0))
+}
+
+// Design an equal-ripple Hilbert pair once at construction. Prewarp the
+// audio band, obtain K by arithmetic/geometric means, then use the same
+// descending Landen ladder to evaluate cn/sn at the twelve pole locations.
+priv fn time_quadrature(mut stages: [TimeStage], rate: f64) needs { dsp.Math } {
+    let low = dsp.Math.tan64(std.f64.PI * 20.0f64.min(rate * 0.05) / rate)
+    let high = dsp.Math.tan64(std.f64.PI * 20000.0f64.min(rate * 0.47) / rate)
+    let a: [f64; 32] = [0.0; 32]
+    let c: [f64; 32] = [0.0; 32]
+    a[0] = 1.0
+    let kp = (low / high).clamp(0.000000001, 0.999)
+    let m = 1.0 - kp * kp
+    let b = (1.0 - m).max(1e-30).sqrt()
+    c[0] = m.sqrt()
+    let n = 0u64
+    let scale = 1.0f64
+    let mean = 0.0f64
+    while n + 1 < a.len() && c[n].abs() > 1.0e-15 {
+        let prev = a[n]
+        n += 1
+        a[n] = 0.5 * (prev + b)
+        c[n] = 0.5 * (prev - b)
+        b = (prev * b).sqrt()
+        if mean == 0.0 && (a[n] - b).abs() <= 1.0e-15 * a[n] { mean = a[n] }
+        scale *= 2.0
+    }
+    let integral = std.f64.PI / (2.0 * mean)
+    for i in 0..12 {
+        let u = (2.0 * i.to_f64() + 1.0) * integral / 24.0
+        let phi = scale * a[n] * u
+        let k = n
+        while k > 0 {
+            let r = (c[k] / a[k] * dsp.Math.sin64(phi)).clamp(-1.0, 1.0)
+            phi = 0.5 * (phi + r.asin())
+            k -= 1
+        }
+        let g = high * (dsp.Math.cos64(phi) / dsp.Math.sin64(phi))
+        stages[(i % 2) * 6 + i / 2].gain = g / (1.0 + g)
+    }
+}
+
+priv fn time_sideband(mut stages: [TimeStage], ch: u64, input: f32, phase: f64) -> f32 needs { dsp.Math } {
+    let a = time_cascade(mut stages[..6], ch, input.to_f64())
+    let b = time_cascade(mut stages[6..], ch, input.to_f64())
+    let angle = std.f64.TAU * phase.to_f32().to_f64()
+    time_safe((a * dsp.Math.cos64(angle) - b * dsp.Math.sin64(angle)).to_f32())
+}
+
+priv fn time_frequency(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    let shift = p[0].to_f32()
+    let offset = p[1].to_f32()
+    let limit = s.rate.to_f32() * 0.49
+    let f = p[2].to_f32().clamp(-0.95, 0.95)
+    let phase_l = time_phase(mut s.phase, (shift + offset).clamp(-limit, limit).to_f64() / s.rate)
+    let phase_r = time_phase(mut s.phase_r, (shift - offset).clamp(-limit, limit).to_f64() / s.rate)
+    let l = time_sideband(mut s.stages, 0, x.l + f * s.last.l, phase_l)
+    let r = time_sideband(mut s.stages, 1, x.r + f * s.last.r, phase_r)
+    s.last = TimePair { l, r }
+    time_blend(x, s.last, p[3].to_f32().clamp(0.0, 1.0))
+}
+
+@derive(Copy)
+priv struct TimeMode {
+    sin: f32
+    cos: f32
+    pole: f32 = 0.0
+    re: f32 = 0.0
+    im: f32 = 0.0
+}
+
+priv fn time_modes(mut s: TimeFx) needs { dsp.Math } {
+    let rate = s.rate.to_f32()
+    s.tuning.low_step = -dsp.Math.expm1(-std.f32.TAU * (1800.0 / rate).clamp(0.0, 0.49))
+    for i in 0..24 {
+        let hz = 82.4069f32 * dsp.Math.exp2(i.to_f32() / 12.0)
+        if hz >= rate * 0.45 { break }
+        let theta = std.f32.TAU * hz / rate
+        s.modes.push(TimeMode { sin: dsp.Math.sin(theta), cos: dsp.Math.cos(theta) })
+    }
+}
+
+priv fn time_sympathetic(mut s: TimeFx, p: [f64], x: TimePair) -> TimePair needs { dsp.Math } {
+    let decay = p[0].to_f32().clamp(0.01, 30.0)
+    let damping = p[1].to_f32().clamp(0.0, 1.0)
+    if decay != s.tuning.decay || damping != s.tuning.damping {
+        let frames = decay * s.rate.to_f32()
+        for i in 0..s.modes.len() {
+            s.modes[i].pole = dsp.Math.exp(-6.907755 * (1.0 + damping * i.to_f32() / 6.0) / frames)
+        }
+        s.tuning.decay = decay
+        s.tuning.damping = damping
+    }
+    let db = p[3].to_f32().clamp(-96.0, 36.0)
+    if db != s.tuning.db {
+        s.tuning.gain = dynamics_db(db)
+        s.tuning.db = db
+    }
+    let mono = 0.5f32 * (x.l + x.r)
+    s.tuning.low += s.tuning.low_step * (mono - s.tuning.low)
+    let input = mono + damping * (s.tuning.low - mono)
+    let bank: [f32; 2] = [0.0, 0.0]
+    for i in 0..s.modes.len() {
+        let z = s.modes[i]
+        let re = z.pole * (z.cos * z.re - z.sin * z.im) + (1.0 - z.pole) * input
+        s.modes[i].im = z.pole * (z.sin * z.re + z.cos * z.im)
+        s.modes[i].re = re
+        let ch = i % 2
+        bank[ch] += re * 0.5
+        bank[1 - ch] += re * 0.2
+    }
+    let wet = TimePair { l: bank[0] * s.tuning.gain, r: bank[1] * s.tuning.gain }
+    time_blend(x, wet, p[2].to_f32().clamp(0.0, 1.0))
+}

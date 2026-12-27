@@ -1,0 +1,48 @@
+namespace sampling
+
+test "patch one-shot selection checks all ranges and keeps the original reader through pitch changes" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("reader-key")?
+        defer dir.close_quiet()
+        player_wave(dir.join("zone.wav")?, 8000, [0.0, 1.0, -1.0, 0.0])?
+        let zone = player_zone("zone.wav")
+        muse.put(mut zone, "lokey", muse.num(60.0))
+        muse.put(mut zone, "hikey", muse.num(60.0))
+        muse.put(mut zone, "stretch", muse.num(2.0))
+        let shot = zone.clone()
+        muse.put(mut shot, "lovel", muse.num(64.0))
+        muse.put(mut shot, "one_shot", muse.num(1.0))
+        let bank = load_reader(dir.path(), muse.list([move zone, move shot]), roll.Site {})?
+        assert one_shot(bank, 60.0, 0.5) && !one_shot(bank, 60.0, 0.49)
+        assert !one_shot(bank, 59.49, 1.0) && !one_shot(bank, 60.5, 1.0)
+        let r = Reader {}
+        assert !playing(bank, r)
+        assert read_zone(mut r, bank, 8000.0, 60.0, 0.5, 1.0, true, 0) == 0.0
+        assert playing(bank, r) && r.zone == 0
+        assert read_zone(mut r, bank, 8000.0, 72.0, 0.5, 1.0, false, 0) == 0.5
+        assert read_zone(mut r, bank, 8000.0, 72.0, 0.5, 1.0, false, 0) == 0.0
+        assert playing(bank, r)
+        assert read_zone(mut r, bank, 8000.0, 72.0, 0.5, 1.0, false, 0) == -0.5
+        assert read_zone(mut r, bank, 8000.0, 72.0, 0.5, 1.0, false, 0) == 0.0
+        assert !playing(bank, r)
+    }
+}
+
+test "reversed patch one-shot exits at the start, not on a silent sample or a stationary cursor" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("reader-reverse")?
+        defer dir.close_quiet()
+        player_wave(dir.join("zone.wav")?, 8000, [0.5, 0.0, 0.0])?
+        let zone = player_zone("zone.wav")
+        muse.put(mut zone, "reverse", muse.num(1.0))
+        muse.put(mut zone, "one_shot", muse.num(1.0))
+        let b = load_reader(dir.path(), muse.list([move zone]), roll.Site {})?
+        let r = Reader {}
+        for speed in [0.0f64, 1.0, 1.0] {
+            assert read_zone(mut r, b, 8000.0, 60.0, 1.0, speed, false, 2) == 0.0
+            assert playing(b, r)
+        }
+        assert read_zone(mut r, b, 8000.0, 60.0, 1.0, 1.0, false, 1) == 0.5
+        assert !playing(b, r)
+    }
+}

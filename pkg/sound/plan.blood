@@ -1,0 +1,140 @@
+namespace sound
+
+/// Dense route and device indices live for one resolved score only. Persistent
+/// decisions use canonical paths; a display label is never a routing address.
+pub struct Plan {
+    routes: Vec<Route> = []
+    devices: Vec<Device> = []
+    order: Vec<u64> = []
+    master: u64 = std.u64.MAX
+    digest: str = ""
+}
+
+pub struct Route {
+    id: str
+    kind: str
+    track: u64 = std.u64.MAX
+    note: u64 = std.u64.MAX
+    choke: u64 = 0
+    site: roll.Site
+    db: f64 = 0.0
+    pan: f64 = 0.0
+    output: str = ""
+    devices: Vec<u64> = []
+    source: u64 = std.u64.MAX
+    chain: Vec<u64> = []
+    gain: Vec<u64> = []
+    balance: Vec<u64> = []
+    windows: bool = false
+}
+
+pub struct Knob {
+    id: str
+    unit: str
+    min: f64
+    max: f64
+    stepped: bool = false
+    fixed: bool = false
+    lanes: Vec<u64> = []
+}
+
+priv struct Branch { chain: Vec<u64>, db: f64, pan: f64 }
+
+pub struct Device {
+    id: str
+    path: str
+    strip: u64
+    site: roll.Site
+    origin: roll.Site
+    instrument: bool
+    priv compact_pad: bool = false
+    definition: bool = false
+    unavailable: Option<roll.Error> = .None
+    digest: str = ""
+    hosted: bool = false
+    authorized: bool = false
+    realization: str = ""
+    fallback: bool = false
+    warnings: Vec<str> = []
+    sung: Vec<f32> = []
+    singing_key: str = ""
+    vocal_phrases: u64 = 0
+    vocal_hits: u64 = 0
+    vocal_stored: u64 = 0
+    vocal_aligned: u64 = 0
+    priv plugin: plugs.Resolved = plugs.Resolved { reference: "", path: "", format: "" }
+    priv module: host.Image = host.Image {}
+    priv state: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv state_class: str = ""
+    priv legato_notes: bool = false
+    priv offline: Option<bool> = .None
+    knobs: Vec<Knob> = []
+    values: Vec<f64> = []
+    graph: Option<patch.Graph> = .None
+    program: Option<patch.Program> = .None
+    bank: Option<sampling.Bank> = .None
+    ir: waves.Clip = waves.Clip {}
+    call: muse.Value = muse.Value {}
+    synced: bool = false
+    branches: Vec<Branch> = []
+    mods: Vec<wire.Modulation> = []
+}
+
+/// Scheduled changes are indexed by the score. Live changes start at `at`
+/// (absolute frame) and glide; rebuilding a loop never smooths a score lane.
+@derive(std.Json)
+pub struct Change { path: str, value: f64, at: u64 = 0, previous: Option<f64> = .None }
+
+/// Interleaved, time-aligned pre-fader audio. Cut data stays with its owner;
+/// neither the engine nor a transport block copies a whole recording.
+pub struct Cut {
+    id: str
+    digest: str
+    pcm: Vec<f32>
+    cached: bool = false
+    latency: u64 = 0
+    history: u64 = 0
+    last: u64 = 0
+}
+
+pub struct Options {
+    rate: u64 = 48000
+    block: u64 = 256
+    first: u64 = 0
+    end: u64 = 0
+    tail: Option<f64> = .None
+    only: Vec<str> = []
+    outputs: Vec<str> = ["master"]
+    pre: bool = false
+    preview: bool = false
+    live_seek: bool = false
+    live: bool = false
+    trust: bool = false
+    plugin_path: str = ""
+    plugin_class: str = ""
+    plugin_state: Vec<u8> = []
+    interpreted: bool = false
+    profile: bool = false
+    changes: Vec<Change> = []
+    muted: Vec<str> = []
+}
+
+pub struct Signal { id: str, pcm: Vec<f32> = [] }
+
+@derive(std.Json)
+pub struct Profile {
+    path: str
+    frames: u64 = 0
+    ns: u64 = 0
+    latency: u64 = 0
+    tail: u64 = 0
+    backend: str = "blood"
+    lost: u64 = 0
+    restarts: u64 = 0
+}
+
+pub fn route(p: Plan, id: str) -> Option<u64> { p.routes.find_index({ r => r.id == id }) }
+
+priv fn issue(site: roll.Site, code: str, move message: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message }
+}

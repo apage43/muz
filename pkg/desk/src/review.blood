@@ -1,0 +1,303 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum ReviewTab { Edits, Drafts, Listen, Answers, Notes, Ask, Lab }
+
+@derive(Copy)
+priv enum ReviewField { Comment, Note, Prompt, Candidate { index: u64 } }
+
+priv enum Discuss {
+    Tab { tab: ReviewTab }
+    Refresh
+    Archive { page: u64 }
+    Focus { index: u64 }
+    Slot { a: bool, index: u64 }
+    Pair
+    Run { cmd: session.ReviewAction }
+    Text { field: ReviewField, value: str }
+    Add
+    Remove { index: u64 }
+    Blind
+    External
+    Submit
+    History
+    Inspect { index: u64 }
+    Include
+    All
+    Draft { action: str }
+    Link { id: str }
+}
+
+priv struct Question {
+    prompt: str = ""
+    candidates: Vec<str> = ["", ""]
+    blind: bool = false
+    external: bool = false
+}
+
+priv struct Discussion {
+    tab: ReviewTab = .Edits
+    archive: u64 = 0
+    question: Question = Question {}
+    note: str = ""
+    comments: Map<str, str> = Map.new<str, str>()
+    a: Option<u64> = .None
+    b: Option<u64> = .None
+    drafts: DraftList = DraftList {}
+}
+
+priv fn discussion_tick(mut s: Studio) -> bool
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    if !session.comparison_pending(s.live) { return false }
+    if s.disconnected || !s.library.pending.is_empty() {
+        session.cancel_comparison(mut s.live)
+        return true
+    }
+    match session.poll_comparison(mut s.live, mut s.client) {
+        .Idle => return false
+        .Changed => ()
+        .Applied => {
+            cancel_open(mut s)
+            pin_scope(mut s)
+            bind_score(mut s)
+            let _ = relay.release(mut s.client, false)
+        }
+        .Created => {
+            s.discussion.question = Question {}
+            s.discussion.tab = .Listen
+            review_slots(mut s.discussion, s.live.review)
+        }
+    }
+    true
+}
+
+// Slots are a prospective assignment. Voting and playback always address the
+// installed pair, never these indices, even when loading a replacement fails.
+priv fn review_slots(mut d: Discussion, r: session.Review) {
+    d.a = .None; d.b = .None
+    if r.selected >= r.requests.len() { return }
+    let rows = r.requests[r.selected].candidates
+    if r.ready && !r.staged {
+        d.a = rows.find_index({ c => c.id == r.a })
+        d.b = rows.find_index({ c => c.id == r.b })
+        return
+    }
+    for i in 0..rows.len() {
+        if rows[i].audio_path.is_none() { continue }
+        if d.a.is_none() { d.a = .Some(i) }
+        else { d.b = .Some(i); break }
+    }
+}
+
+priv fn review_slot(mut d: Discussion, a: bool, index: u64) {
+    if a {
+        if d.b == .Some(index) { d.b = d.a }
+        d.a = .Some(index)
+    } else {
+        if d.a == .Some(index) { d.a = d.b }
+        d.b = .Some(index)
+    }
+}
+
+priv fn discussion_play(s: Studio) -> Msg {
+    let r = s.live.review
+    if s.page == .Review && (s.discussion.tab is .Listen | .Lab) && r.ready && !r.active &&
+            !s.live.requested && (s.discussion.tab == .Lab) == r.staged {
+        return .Discuss(.Run(.Play(r.side.clone())))
+    }
+    .Act(.Play)
+}
+
+priv fn discussion_pending(s: Studio) -> bool {
+    let d = s.discussion
+    session.comparison_pending(s.live) || s.live.review.ready || s.live.review.active || !s.live.review.choice.is_empty() ||
+        !d.note.is_empty() || d.comments.len() != 0 || !d.question.prompt.is_empty() ||
+        d.question.candidates.any({ row => !row.is_empty() }) || !d.drafts.included.is_empty()
+}
+
+priv fn review_comment(d: Discussion, id: str) -> view str from { d } {
+    if d.comments.get_view(id) is .Some(text) { return text }
+    ""
+}
+
+priv fn review_text(mut s: Studio, field: ReviewField, move value: str) {
+    match field {
+        .Note => s.discussion.note = move value
+        .Prompt => s.discussion.question.prompt = move value
+        .Candidate(i) => s.discussion.question.candidates[i] = move value
+        .Comment => {
+            let r = s.live.review
+            if r.selected < r.requests.len() {
+                let id = r.requests[r.selected].ulid
+                if value.is_empty() { let _ = s.discussion.comments.remove(id) }
+                else { s.discussion.comments.insert(id.clone(), move value) }
+            }
+        }
+    }
+}
+
+priv fn discussion_reload(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if s.live.unsaved { return }
+    if session.review(mut s.live, .Reload) { review_slots(mut s.discussion, s.live.review) }
+    if s.discussion.tab == .Drafts { review_draft_list(mut s) }
+}
+
+priv fn discussion_open(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if s.live.staged || s.live.writing.is_some() || s.discussion.tab == .Lab { s.discussion.tab = .Edits }
+    s.discussion.drafts.discard = ""
+    if s.live.unsaved { s.discussion.tab = .Edits; return }
+    let status = std.mem.take(mut s.live.status)
+    if session.review(mut s.live, .Reload) {
+        s.live.status = move status
+        review_slots(mut s.discussion, s.live.review)
+    }
+    if s.discussion.tab == .Drafts { review_draft_list(mut s) }
+}
+
+// Inspection may select slots, but must not decode user recordings, render
+// a candidate, invoke processors or mint an X assignment.
+priv fn discussion_scene(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    s.page = .Review
+    s.discussion.tab = .Listen
+    discussion_reload(mut s)
+    for i in 0..s.live.review.requests.len() {
+        let count = 0u64
+        for c in s.live.review.requests[i].candidates { if c.audio_path.is_some() { count += 1 } }
+        if count < 2 { continue }
+        if !session.review(mut s.live, .Focus(i)) { return }
+        review_slots(mut s.discussion, s.live.review)
+        return
+    }
+}
+
+priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if s.disconnected { s.live.status = "Reconnect before adding feedback"; return }
+    if session.comparison_pending(s.live) { s.live.status = "Finish or cancel the current job before sending"; return }
+    match s.discussion.tab {
+        .Notes => {
+            let body = s.discussion.note.clone()
+            if session.review(mut s.live, .Note(move body)) { s.discussion.note = ""; s.discussion.archive = 0 }
+        }
+        .Ask => {
+            let candidates: Vec<str> = []
+            for row in s.discussion.question.candidates { if !row.trim().is_empty() { candidates.push(row.trim().clone()) } }
+            let prompt = s.discussion.question.prompt.clone()
+            let blind = s.discussion.question.blind
+            let cmd = if blind && s.discussion.question.external {
+                session.ReviewAction.External { prompt, candidates, blind }
+            } else { session.ReviewAction.New { prompt, candidates, blind } }
+            if session.review(mut s.live, move cmd) && !session.comparison_pending(s.live) {
+                s.discussion.question = Question {}
+                s.discussion.tab = .Listen
+                review_slots(mut s.discussion, s.live.review)
+            }
+        }
+        .Listen => {
+            let i = s.live.review.selected
+            if i >= s.live.review.requests.len() { return }
+            let id = s.live.review.requests[i].ulid.clone()
+            let text = review_comment(s.discussion, id).to_owned()
+            if session.review(mut s.live, .Send(move text)) { let _ = s.discussion.comments.remove(id) }
+        }
+        _ => ()
+    }
+}
+
+priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    if !(action is .Draft(_)) { s.discussion.drafts.discard = "" }
+    if s.disconnected && (action is .Pair | .Tab(.Lab)) { s.live.status = "Reconnect before comparing"; return }
+    if session.comparison_pending(s.live) && (action is .Slot { .. } | .Link(_) | .Tab(_)) {
+        session.cancel_comparison(mut s.live)
+    }
+    match move action {
+        .Refresh => discussion_reload(mut s)
+        .Archive(page) => s.discussion.archive = page
+        .Tab(tab) => {
+            if tab == s.discussion.tab { return }
+            s.discussion.archive = 0
+            if s.live.review.active { let _ = session.review(mut s.live, .Stop) }
+            if tab == .Lab {
+                if !session.review(mut s.live, .Staged) { return }
+            } else if s.live.review.staged {
+                let _ = session.review(mut s.live, .Invalidate)
+                review_slots(mut s.discussion, s.live.review)
+            }
+            if tab == .Drafts { review_draft_list(mut s) }
+            s.discussion.tab = tab
+        }
+        .Focus(index) => {
+            if session.review(mut s.live, .Focus(index)) {
+                s.discussion.tab = .Listen
+                review_slots(mut s.discussion, s.live.review)
+            }
+        }
+        .Slot { a, index } => review_slot(mut s.discussion, a, index)
+        .Pair => {
+            if s.discussion.a is .Some(a) && s.discussion.b is .Some(b) {
+                let _ = session.review(mut s.live, .Pair { a, b })
+            }
+        }
+        .Run(cmd) => {
+            if cmd is .Play(_) && !claim_transport(mut s) { return }
+            let _ = session.review(mut s.live, move cmd)
+        }
+        .Text { field, value } => review_text(mut s, field, move value)
+        .Add => s.discussion.question.candidates.push("")
+        .Remove(i) => { let _ = s.discussion.question.candidates.remove(i) ?? return }
+        .Blind => s.discussion.question.blind = !s.discussion.question.blind
+        .External => s.discussion.question.external = !s.discussion.question.external
+        .Submit => discussion_submit(mut s)
+        .History => {
+            s.discussion.drafts.history = !s.discussion.drafts.history
+            review_draft_list(mut s)
+        }
+        .Inspect(i) => review_inspect(mut s.discussion.drafts, i)
+        .Include => review_include(mut s.discussion.drafts)
+        .All => review_all(mut s.discussion.drafts)
+        .Draft(action) => review_draft_action(mut s, action)
+        .Link(id) => review_link(mut s, id)
+    }
+}
+
+priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
+    if session.comparison_pending(s.live) {
+        v.key(.Char('c'), ui.Mods {}, .Discuss(.Run(.Stop)))
+        return true
+    }
+    if s.live.unsaved && s.discussion.tab != .Lab { return false }
+    let m = ui.Mods {}
+    let tab = s.discussion.tab
+    let r = s.live.review
+    v.key(.Char('e'), m, .Discuss(.Tab(.Edits)))
+    if !s.live.unsaved {
+        v.key(.Char('d'), m, .Discuss(.Tab(.Drafts)))
+        v.key(.Char('i'), m, .Discuss(.Tab(.Listen)))
+        v.key(.Char('n'), m, .Discuss(.Tab(.Notes)))
+        v.key(.Char('q'), m, .Discuss(.Tab(.Ask)))
+        v.key(.Char('y'), m, .Discuss(.Tab(.Answers)))
+    }
+    if tab == .Edits { return false }
+    v.key(.Char('o'), m, .Reopen)
+    // Scene fields own plain text/Space and editing chords before scope keys.
+    // Never bind Enter globally: it activates the tab-focused control.
+    if tab is .Notes | .Ask | .Listen { v.key(.Enter, ui.Mods { cmd: true }, .Discuss(.Submit)) }
+    if tab == .Listen {
+        if r.selected > 0 { v.key(.PageUp, m, .Discuss(.Focus(r.selected - 1))) }
+        if r.selected + 1 < r.requests.len() { v.key(.PageDown, m, .Discuss(.Focus(r.selected + 1))) }
+        if s.discussion.a.is_some() && s.discussion.b.is_some() { v.key(.Char('l'), m, .Discuss(.Pair)) }
+    }
+    if tab == .Drafts {
+        let d = s.discussion.drafts
+        if d.index > 0 { v.key(.Up, m, .Discuss(.Inspect(d.index - 1))) }
+        if d.index + 1 < d.rows.len() { v.key(.Down, m, .Discuss(.Inspect(d.index + 1))) }
+        v.key(.Char('h'), m, .Discuss(.History))
+        v.key(.Char('m'), m, .Discuss(.Include))
+    }
+    if (tab is .Listen | .Lab) && r.ready && (tab == .Lab) == r.staged {
+        v.key(.Char('a'), m, .Discuss(.Run(.Play("A"))))
+        v.key(.Char('b'), m, .Discuss(.Run(.Play("B"))))
+        v.key(.Char('x'), m, .Discuss(.Run(.Play("X"))))
+        v.key(.Char('f'), m, .Discuss(.Run(.Fresh)))
+    }
+    true
+}

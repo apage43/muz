@@ -1,0 +1,241 @@
+namespace sketch
+
+priv struct Updated { index: u64, before: Note, after: Note }
+@derive(Copy)
+priv struct Removed { index: u64, note: Note }
+@derive(Copy)
+priv struct Taken { index: u64, note: keys.Capture }
+
+// One history item per gesture. A drag stores only the affected notes, and
+// transfer stores the original capture values, before placement or snapping.
+priv struct Edit {
+    changed: Vec<Updated> = []
+    added: Vec<Note> = []
+    removed: Vec<Removed> = []
+    taken: Vec<Taken> = []
+}
+
+priv fn apply(mut notes: Vec<Note>, action: Edit) {
+    for c in action.changed { notes[c.index] = c.after }
+    if !action.removed.is_empty() {
+        let removed: u64 = 0
+        for i in 0..notes.len() {
+            if removed < action.removed.len() && action.removed[removed].index == i { removed += 1 }
+            else if removed != 0 { notes[i - removed] = notes[i] }
+        }
+        notes.truncate(notes.len() - removed)
+    }
+    notes.append_copy(action.added)
+}
+
+priv fn revert(mut notes: Vec<Note>, action: Edit) {
+    notes.truncate(notes.len() - action.added.len())
+    if !action.removed.is_empty() {
+        let count = action.removed.len()
+        for r in action.removed { notes.push(r.note) }
+        for offset in 0..notes.len() {
+            let i = notes.len() - 1 - offset
+            if count == 0 { break }
+            if action.removed[count - 1].index == i {
+                count -= 1
+                notes[i] = action.removed[count].note
+            } else { notes[i] = notes[i - count] }
+        }
+    }
+    for c in action.changed { notes[c.index] = c.before }
+}
+
+priv fn commit(mut s: Sketch, move action: Edit) -> bool {
+    if action.changed.is_empty() && action.added.is_empty() && action.removed.is_empty() { return false }
+    apply(mut s.notes, action)
+    s.next += action.added.len()
+    s.history.push(move action)
+    s.future.clear()
+    s.dirty = true
+    true
+}
+
+priv fn previous(mut s: Sketch) -> bool {
+    let action = s.history.pop() ?? return false
+    revert(mut s.notes, action)
+    s.future.push(move action)
+    s.dirty = !s.history.is_empty()
+    true
+}
+
+priv fn following(mut s: Sketch) -> bool {
+    let action = s.future.pop() ?? return false
+    apply(mut s.notes, action)
+    s.history.push(move action)
+    s.dirty = true
+    true
+}
+
+/// Without the capture buffer a transfer cannot be undone or redone safely.
+pub fn undo(mut s: Sketch) -> bool {
+    if s.history.is_empty() || !s.history[s.history.len() - 1].taken.is_empty() { return false }
+    previous(mut s)
+}
+
+pub fn redo(mut s: Sketch) -> bool {
+    if s.future.is_empty() || !s.future[s.future.len() - 1].taken.is_empty() { return false }
+    following(mut s)
+}
+
+pub fn select(mut s: Sketch, id: u64, extend: bool) {
+    for n in mut s.notes {
+        if n.id == id { n.selected = !n.held && (!extend || !n.selected) }
+        else if !extend { n.selected = false }
+    }
+}
+
+pub fn clear(mut s: Sketch) {
+    for n in mut s.notes { n.selected = false }
+}
+
+pub fn select_all(mut s: Sketch) {
+    for n in mut s.notes { n.selected = !n.held }
+}
+
+pub fn marquee(mut s: Sketch, area: View, extend: bool) {
+    for n in mut s.notes {
+        let inside = n.start < area.end && n.end > area.start && n.midi >= area.low && n.midi <= area.high
+        n.selected = !n.held && (inside || (extend && n.selected))
+    }
+}
+
+pub fn erase(mut s: Sketch) -> bool {
+    let action = Edit {}
+    for i in 0..s.notes.len() {
+        let n = s.notes[i]
+        if n.selected && !n.held { action.removed.push(Removed { index: i, note: n }) }
+    }
+    commit(mut s, move action)
+}
+
+priv fn deselect(s: Sketch, mut action: Edit) {
+    for i in 0..s.notes.len() {
+        let before = s.notes[i]
+        if before.selected {
+            action.changed.push(Updated { index: i, before, after: Note { selected: false, ..before } })
+        }
+    }
+}
+
+priv fn valid(n: Note) -> bool {
+    !n.held && n.start < n.end && n.midi <= 127 && n.velocity >= 0.0 && n.velocity <= 1.0
+}
+
+priv fn snapped(s: Sketch, n: Note, free: bool) -> Note {
+    if free || s.grid == 0 { return n }
+    let start = snap(n.start, s.scope.start, s.grid)
+    let end = std.num.max(snap(n.end, s.scope.start, s.grid), start.saturating_add(s.grid))
+    Note { start, end, ..n }
+}
+
+pub fn draw_preview(s: Sketch, n: Note, free: bool) -> Option<Note> {
+    if !valid(n) || n.start < s.scope.start || n.start >= s.scope.end { return .None }
+    let p = snapped(s, n, free)
+    if p.start >= s.scope.end { return .None }
+    .Some(Note { id: s.next, source: std.u64.MAX, end: std.num.min(p.end, s.scope.end), selected: true, ..p })
+}
+
+pub fn draw(mut s: Sketch, n: Note, free: bool) -> u64 {
+    let .Some(p) = draw_preview(s, n, free) else { return 0 }
+    let action = Edit {}
+    deselect(s, mut action)
+    action.added.push(p)
+    commit(mut s, move action)
+    p.id
+}
+
+/// Snap only the anchor; constrain the displacement once for the whole group.
+/// This preserves loose relative onsets, chord intervals, and every duration.
+priv fn displacement(s: Sketch, id: u64, at: u64, midi: u64, free: bool) -> Option<(i64, i64, bool)> {
+    let .Some(index) = s.notes.find_index { n => n.id == id && !n.held } else { return .None }
+    let anchor = s.notes[index]
+    let target = if free { at } else { snap(at, s.scope.start, s.grid) }
+    let dt = std.num.clamp(target, s.scope.start, s.scope.end).to_i64() - anchor.start.to_i64()
+    let dp = std.num.min(midi, 127).to_i64() - anchor.midi.to_i64()
+    for n in s.notes {
+        if n.held || (n.id != id && !(anchor.selected && n.selected)) { continue }
+        if n.end > s.scope.end { return .None }
+        dt = std.num.clamp(dt, s.scope.start.to_i64() - n.start.to_i64(), s.scope.end.to_i64() - n.end.to_i64())
+        dp = std.num.clamp(dp, -n.midi.to_i64(), 127 - n.midi.to_i64())
+    }
+    if dt == 0 && dp == 0 { return .None }
+    .Some((dt, dp, anchor.selected))
+}
+
+priv fn displaced(n: Note, offset: (i64, i64, bool)) -> Note {
+    Note { start: (n.start.to_i64() + offset.0).to_u64(), end: (n.end.to_i64() + offset.0).to_u64(),
+        midi: (n.midi.to_i64() + offset.1).to_u64(), ..n }
+}
+
+pub fn drag_preview(s: Sketch, id: u64, at: u64, midi: u64, free: bool) -> Vec<Note> {
+    let .Some(offset) = displacement(s, id, at, midi, free) else { return [] }
+    let notes = Vec.new<Note>()
+    for n in s.notes {
+        if !n.held && (n.id == id || (offset.2 && n.selected)) { notes.push(displaced(n, offset)) }
+    }
+    notes
+}
+
+pub fn drag(mut s: Sketch, id: u64, at: u64, midi: u64, free: bool) -> bool {
+    let .Some(offset) = displacement(s, id, at, midi, free) else { return false }
+    let action = Edit {}
+    for i in 0..s.notes.len() {
+        let before = s.notes[i]
+        if !before.held && (before.id == id || (offset.2 && before.selected)) {
+            action.changed.push(Updated { index: i, before, after: displaced(before, offset) })
+        }
+    }
+    commit(mut s, move action)
+}
+
+priv fn resizing(s: Sketch, id: u64, end: u64, free: bool) -> Option<Updated> {
+    let .Some(index) = s.notes.find_index { n => n.id == id && !n.held } else { return .None }
+    let before = s.notes[index]
+    if before.start >= end { return .None }
+    let edge = if free || s.grid == 0 { end }
+        else { before.start.saturating_add(std.num.max(s.grid, snap(end - before.start, 0, s.grid))) }
+    let bounded = std.num.min(s.scope.end, edge)
+    if bounded == before.end || bounded <= before.start { return .None }
+    let after = Note { end: bounded, ..before }
+    .Some(Updated { index, before, after })
+}
+
+pub fn resize_preview(s: Sketch, id: u64, end: u64, free: bool) -> Option<Note> {
+    let .Some(change) = resizing(s, id, end, free) else { return .None }
+    .Some(change.after)
+}
+
+pub fn resize(mut s: Sketch, id: u64, end: u64, free: bool) -> bool {
+    let .Some(change) = resizing(s, id, end, free) else { return false }
+    commit(mut s, Edit { changed: [change] })
+}
+
+pub fn velocity(mut s: Sketch, value: f64) -> bool {
+    if !value.is_finite() { return false }
+    let level = value.clamp(0.01, 1.0)
+    let action = Edit {}
+    for i in 0..s.notes.len() {
+        let before = s.notes[i]
+        if !before.held && before.selected && before.velocity != level {
+            action.changed.push(Updated { index: i, before, after: Note { velocity: level, ..before } })
+        }
+    }
+    commit(mut s, move action)
+}
+
+pub fn quantize(mut s: Sketch) -> bool {
+    let action = Edit {}
+    for i in 0..s.notes.len() {
+        let before = s.notes[i]
+        if !before.selected || before.held { continue }
+        let after = snapped(s, before, false)
+        if after.end > s.scope.end { return false }
+        if before != after { action.changed.push(Updated { index: i, before, after }) }
+    }
+    commit(mut s, move action)
+}

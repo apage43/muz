@@ -1,0 +1,255 @@
+namespace voices
+
+// A contact samples and pushes through the same footprint. Its squared norm
+// determines its midpoint admittance; propagation itself never interpolates.
+@derive(Copy)
+priv struct Stencil {
+    first: u64 = 0
+    len: u64 = 1
+    weights: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    norm: f64 = 1.0
+}
+
+priv const WAVE_SCALE4: [f64; 4] = [-1.0 / 6.0, 0.5, -0.5, 1.0 / 6.0]
+priv const WAVE_SCALE6: [f64; 6] = [-1.0 / 120.0, 1.0 / 24.0, -1.0 / 12.0, 1.0 / 12.0, -1.0 / 24.0, 1.0 / 120.0]
+
+priv fn str_stencil_lagrange(cell: u64, frac: f64, points: u64) -> Stencil {
+    let half = points / 2 - 1
+    let d = frac + half.to_f64()
+    let below = [1.0f64; 6]
+    let above = [1.0f64; 6]
+    for k in 1..points {
+        below[k] = below[k - 1] * (d - (k - 1).to_f64())
+        above[points - 1 - k] = above[points - k] * (d - (points - k).to_f64())
+    }
+    let st = Stencil { first: cell - half, len: points, norm: 0.0 }
+    for k in 0..points {
+        let scale = if points == 4 { WAVE_SCALE4[k] } else { WAVE_SCALE6[k] }
+        let w = below[k] * above[k] * scale
+        st.weights[k] = w
+        st.norm += w * w
+    }
+    st
+}
+
+priv fn str_stencil_self_lag(st: Stencil) -> f64 {
+    let lag = 0.0f64
+    for j in 0..st.len {
+        for m in 0..st.len {
+            let distance = if j >= m { j - m } else { m - j }
+            lag += st.weights[j] * st.weights[m] * distance.to_f64()
+        }
+    }
+    lag
+}
+
+// Reflection referred to the bridge. The denominator includes the waves
+// the contact sends back into its own footprint.
+priv fn str_stencil_reflection(st: Stencil, theta: f64, stiffness: Complex64) -> Complex64 needs { dsp.Math } {
+    let direct = Complex64 {}
+    let own = Complex64 {}
+    for j in 0..st.len {
+        direct = sc_add(direct, sc_scale(sc_polar(1.0, -theta * (st.first + j).to_f64()), st.weights[j]))
+        for m in 0..st.len {
+            let distance = if j >= m { j - m } else { m - j }
+            own = sc_add(own, sc_scale(sc_polar(1.0, -theta * distance.to_f64()), st.weights[j] * st.weights[m]))
+        }
+    }
+    let numerator = sc_mul(sc_mul(sc_scale(stiffness, -1.0), direct), direct)
+    let rest = Complex64 { re: 1.0 - stiffness.re, im: -stiffness.im }
+    sc_div(numerator, sc_add(sc_mul(stiffness, own), sc_scale(rest, st.norm)))
+}
+
+priv struct StencilMap {
+    points: u64
+    inverse: [f64; 257] = [0.0; 257]
+}
+
+// Invert the low-frequency displacement of the reflected wave. The two
+// endpoint fractions are exact; only the interior needs bisection.
+priv fn str_stencil_map(points: u64) -> StencilMap {
+    let table = StencilMap { points }
+    for i in 1..256 {
+        let want = i.to_f64() / 256.0
+        let low = 0.0f64
+        let high = 1.0f64
+        for _ in 0..48 {
+            let mid = 0.5 * (low + high)
+            let effective = mid - 0.5 * str_stencil_self_lag(str_stencil_lagrange(points, mid, points))
+            if effective < want { low = mid } else { high = mid }
+        }
+        table.inverse[i] = 0.5 * (low + high)
+    }
+    table.inverse[256] = 1.0
+    move table
+}
+
+priv fn str_stencil_at(table: StencilMap, position: f64) -> Stencil {
+    let cell = position.to_u64()
+    let at = (position - cell.to_f64()) * 256.0
+    let i = std.num.min(at.to_u64(), 255u64)
+    let t = at - i.to_f64()
+    let frac = table.inverse[i] + t * (table.inverse[i + 1] - table.inverse[i])
+    str_stencil_lagrange(cell, frac, table.points)
+}
+
+@derive(Copy)
+priv struct Placed { position: f64 = 0.0, stencil: Stencil = Stencil {} }
+
+priv fn str_placed_lagrange(mut p: Placed, position: f64, table: StencilMap) -> Stencil {
+    if position != p.position {
+        p.position = position
+        p.stencil = str_stencil_at(table, position)
+    }
+    p.stencil
+}
+
+@derive(Copy)
+priv struct Pair {
+    first: u64 = 0
+    weights: [f64; 2] = [1.0, 0.0]
+    norm: f64 = 1.0
+}
+
+@derive(Copy)
+priv struct PlacedPair { position: f64 = 0.0, pair: Pair = Pair {} }
+
+priv fn str_placed_linear(mut p: PlacedPair, position: f64) -> Pair {
+    if position != p.position {
+        let cell = position.to_u64()
+        let t = position - cell.to_f64()
+        p.position = position
+        p.pair = Pair { first: cell, weights: [1.0 - t, t], norm: (1.0 - t) * (1.0 - t) + t * t }
+    }
+    p.pair
+}
+
+// Clipping the hair against a stop can make otherwise disjoint sites
+// overlap. Count the cross-terms of the aggregate footprint in that case.
+priv fn str_wave_ribbon_norm(places: [Pair; 3], shares: [f64; 3], sites: u64) -> f64 {
+    let norm = 0.0f64
+    for site in 0..sites {
+        let pair = places[site]
+        norm += shares[site] * shares[site] * pair.norm
+        let previous = site
+        while previous > 0 {
+            previous -= 1
+            let other = places[previous]
+            if pair.first >= other.first + 2 { break }
+            let overlap = if pair.first == other.first {
+                pair.weights[0] * other.weights[0] + pair.weights[1] * other.weights[1]
+            } else { pair.weights[0] * other.weights[1] }
+            norm += 2.0 * shares[site] * shares[previous] * overlap
+        }
+    }
+    norm
+}
+
+// Two counter-propagating velocity waves on integer cells, bridge at zero.
+// The same head advances both rings; nutward cell offsets run backwards.
+priv struct WaveLine {
+    toward_bridge: Vec<f64>
+    toward_nut: Vec<f64>
+    head: u64 = 0
+    mask: u64
+    cells: u64
+}
+
+priv fn str_line_new(cells: u64) -> WaveLine {
+    let size = 1u64
+    while size < cells + 2 { size *= 2 }
+    WaveLine { toward_bridge: Vec.filled<f64>(size, 0.0), toward_nut: Vec.filled<f64>(size, 0.0), mask: size - 1, cells }
+}
+
+priv fn str_line_clear(mut line: WaveLine) {
+    for i in 0..line.toward_bridge.len() {
+        line.toward_bridge[i] = 0.0
+        line.toward_nut[i] = 0.0
+    }
+    line.head = 0
+}
+
+@overflow(wrap)
+priv fn str_line_read(line: WaveLine, st: Stencil) -> f64 {
+    let up = line.head + st.first
+    let down = line.head - st.first
+    let v = 0.0f64
+    for k in 0..st.len {
+        v += st.weights[k] * (line.toward_bridge[(up + k) & line.mask] + line.toward_nut[(down - k) & line.mask])
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn str_line_inject(mut line: WaveLine, st: Stencil, amount: f64) {
+    let up = line.head + st.first
+    let down = line.head - st.first
+    for k in 0..st.len {
+        let push = amount * st.weights[k]
+        line.toward_bridge[(up + k) & line.mask] += push
+        line.toward_nut[(down - k) & line.mask] += push
+    }
+}
+
+@overflow(wrap)
+priv fn str_line_read_pair(line: WaveLine, pair: Pair) -> f64 {
+    let up = line.head + pair.first
+    let down = line.head - pair.first
+    let near = pair.weights[0] * (line.toward_bridge[up & line.mask] + line.toward_nut[down & line.mask])
+    near + pair.weights[1] * (line.toward_bridge[(up + 1) & line.mask] + line.toward_nut[(down - 1) & line.mask])
+}
+
+@overflow(wrap)
+priv fn str_line_inject_pair(mut line: WaveLine, pair: Pair, amount: f64) {
+    let up = line.head + pair.first
+    let down = line.head - pair.first
+    let near = amount * pair.weights[0]
+    let far = amount * pair.weights[1]
+    line.toward_bridge[up & line.mask] += near
+    line.toward_nut[down & line.mask] += near
+    line.toward_bridge[(up + 1) & line.mask] += far
+    line.toward_nut[(down - 1) & line.mask] += far
+}
+
+@overflow(wrap)
+priv fn str_line_take_toward_nut(mut line: WaveLine, cell: u64) -> f64 {
+    let at = (line.head - cell) & line.mask
+    let x = line.toward_nut[at]
+    line.toward_nut[at] = 0.0
+    x
+}
+
+@overflow(wrap)
+priv fn str_line_add_toward_bridge(mut line: WaveLine, cell: u64, amount: f64) {
+    line.toward_bridge[(line.head + cell) & line.mask] += amount
+}
+
+priv fn str_line_arriving(line: WaveLine) -> f64 { line.toward_bridge[line.head & line.mask] }
+
+@overflow(wrap)
+priv fn str_line_advance(mut line: WaveLine, leaving: f64) {
+    line.head += 1
+    line.toward_bridge[(line.head + line.cells - 1) & line.mask] = 0.0
+    line.toward_nut[line.head & line.mask] = leaving
+}
+
+@overflow(wrap)
+priv fn str_line_square_sum(line: WaveLine) -> f64 {
+    let sum = 0.0f64
+    for j in 0..line.cells {
+        let b = line.toward_bridge[(line.head + j) & line.mask]
+        let n = line.toward_nut[(line.head - j) & line.mask]
+        sum += b * b + n * n
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn str_line_any_non_finite(line: WaveLine) -> bool {
+    for j in 0..line.cells {
+        let b = line.toward_bridge[(line.head + j) & line.mask]
+        let n = line.toward_nut[(line.head - j) & line.mask]
+        if !(b + n).is_finite() { return true }
+    }
+    false
+}

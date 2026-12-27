@@ -1,0 +1,47 @@
+namespace desk
+
+test "invalid X11 targets never fall through to a floating editor or wrap onto a different window" {
+    assert plugin_xid("  ") == .Some(0)
+    assert plugin_xid(" 0x10Ea ") == plugin_xid("4330")
+    for input in ["0", "0x", "0x100000001", "4294967297", "-1", "12p", "0x12 q"] {
+        assert plugin_xid(input).is_none()
+    }
+}
+
+test "an editor fault does not grant permission to discard, and closing cannot confirm another action" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        let s = Studio { live: session.open(""), page: .Plugin }
+        s.plugin.editor.failed = true
+        s.plugin.editor.uncertain = true
+        assert !plugin_guard(mut s, .Close)
+        assert !plugin_leave(mut s)
+        assert session.editor_dirty(s.plugin.editor) && s.live.status.contains("Uncaptured")
+        assert plugin_leave(mut s)
+        assert !session.editor_dirty(s.plugin.editor)
+    }
+}
+
+test "an unresolved external call is inspectable without execution or source changes" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-interface")?
+        defer dir.close_quiet()
+        let path = dir.join("loop.mz")?
+        let source = "form a:1\ntrack lead = note(C4) -> plugin(\"./missing.clap\") -> master\n"
+        std.sys.write_text(path, source)?
+        let original = std.sys.Fs.read(path)?
+        let s = studio(session.open(path), false)
+        assert s.live.playable
+        let i = s.live.strips[0].devices[0]
+        open_device(mut s, i)
+        assert s.page == .Plugin && !plugin_active(s)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+        let panel = ui.key("desk").child("body").child("plugin")
+        assert scene.rect_of(panel.child("worker").child("score")).is_none()
+        plugin_action(mut s, .Exit(.Score))
+        assert s.live.status.contains("--trust-external") && !plugin_active(s)
+        assert plugin_leave(mut s)
+        assert !s.live.requested && !s.live.staged && std.sys.Fs.read(path)? == original
+    }
+}

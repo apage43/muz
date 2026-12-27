@@ -1,0 +1,321 @@
+namespace score
+
+// Lex the compiler-selected expression, not the file text around a numeric
+// value. Offsets stay in the original UTF-8 buffer, including through aliases.
+priv struct Tape { text: view str, file: u64, tokens: Vec<syntax.Token> }
+
+priv fn tape(s: Score, site: roll.Site) -> Tape from { s } {
+    let text = s.env.sources[site.file].text
+    let tokens = syntax.lex(text[site.start..site.end])
+    tokens.retain { t => !(t.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment") }
+    for t in mut tokens { t.start += site.start; t.end += site.start }
+    Tape { text, file: site.file, tokens }
+}
+
+priv fn lexeme(t: Tape, i: u64) -> view str from { t } {
+    if i >= t.tokens.len() { return "" }
+    t.text[t.tokens[i].start..t.tokens[i].end]
+}
+
+priv fn slice_site(t: Tape, a: u64, b: u64) -> roll.Site {
+    roll.Site { file: t.file, start: t.tokens[a].start, end: t.tokens[b - 1].end }
+}
+
+priv fn inside(parent: roll.Site, child: roll.Site) -> bool {
+    parent.file == child.file && child.end > child.start && child.start >= parent.start && child.end <= parent.end
+}
+
+priv fn enclosing(s: Score, at: roll.Site) -> roll.Site {
+    for d in s.env.sources[at.file].decls {
+        if d.start <= at.start && d.end >= at.end { return area(at.file, d) }
+    }
+    at
+}
+
+priv fn boundary(t: Tape, start: u64, stop: str) -> u64 {
+    let depth = 0u64
+    for i in start..t.tokens.len() {
+        let w = lexeme(t, i)
+        if depth == 0 && (w == stop || w is ")" | "]" | "}" | ";") { return i }
+        if w is "(" | "[" | "{" | "#{" { depth += 1 }
+        if w is ")" | "]" | "}" { depth -= 1 }
+    }
+    t.tokens.len()
+}
+
+priv fn named(t: Tape, first: u64, key: str) -> Option<roll.Site> {
+    let i = first
+    while i < t.tokens.len() {
+        let end = boundary(t, i, ",")
+        if end > i + 2 && lexeme(t, i) == key && lexeme(t, i + 1) is ":" | "=" { return .Some(slice_site(t, i + 2, end)) }
+        if lexeme(t, end) != "," { break }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn pan_site(s: Score, k: Knob) -> roll.Site {
+    let t = tape(s, k.route)
+    for i in 0..t.tokens.len() {
+        if t.tokens[i].start < k.site.end || lexeme(t, i) != "pan" || lexeme(t, i + 1) != "=" { continue }
+        let j = i + 2
+        let depth = 0u64
+        while j < t.tokens.len() {
+            let w = lexeme(t, j)
+            if depth == 0 && (w is "," | ";" | "with" || w == "sends" && lexeme(t, j + 1) == "=") { break }
+            if w is "(" | "[" | "{" { depth += 1 }
+            if w is ")" | "]" | "}" { depth -= 1 }
+            j += 1
+        }
+        if j > i + 2 { return slice_site(t, i + 2, j) }
+    }
+    roll.Site { file: k.site.file, start: k.site.end, end: k.site.end }
+}
+
+priv fn lhs(s: Score, declaration: roll.Site) -> Option<roll.Site> {
+    let t = tape(s, declaration)
+    if lexeme(t, 0) != "let" { return .None }
+    let i = boundary(t, 0, "=") + 1
+    let end = boundary(t, i, ";")
+    if i >= end { return .None }
+    .Some(slice_site(t, i, end))
+}
+
+priv fn unsafe_value(site: roll.Site) -> roll.Error {
+    issue(site, "E0347", "computed or non-invertible value; edit the expression or supply a literal control")
+}
+
+priv fn bare_literal(t: Tape) -> bool {
+    let n = t.tokens.len()
+    if n != 1 && !(n == 2 && lexeme(t, 0) is "-" | "+") { return false }
+    t.tokens[n - 1].kind is "IntLit" | "FloatLit" | "UnitLit"
+}
+
+// Consult the linker's declaration edges rather than looking up the nearest
+// matching name. Only project an explicit field, never a call or index.
+priv fn literal(s: Score, at: roll.Site, mut path: str, depth: u64) -> roll.Site fails { roll.Error } {
+    if depth > 128 { fail unsafe_value(at) }
+    let t = tape(s, at)
+    let n = t.tokens.len()
+    if bare_literal(t) { return at }
+    if n >= 3 && lexeme(t, 0) == "(" && boundary(t, 1, ")") == n - 1 {
+        return literal(s, slice_site(t, 1, n - 1), mut path, depth + 1)?
+    }
+    for dep in s.env.dependencies {
+        let u = dep.use_site
+        if u.file != at.file || u.start != at.start || u.end > at.end { continue }
+        let .Some(rhs) = lhs(s, dep.declaration) else { continue }
+        let i = 0u64
+        while i < n && t.tokens[i].end <= u.end { i += 1 }
+        let field = rhs
+        while i < n {
+            if lexeme(t, i) != "." || i + 1 >= n { fail unsafe_value(at) }
+            let rec = tape(s, field)
+            if lexeme(rec, 0) != "{" { fail unsafe_value(field) }
+            let .Some(projected) = named(rec, 1, lexeme(t, i + 1)) else { fail unsafe_value(field) }
+            field = projected
+            i += 2
+        }
+        for token in t.tokens { path.push(t.text[token.start..token.end]) }
+        path.push("/")
+        return literal(s, field, mut path, depth + 1)?
+    }
+    fail unsafe_value(at)
+}
+
+// A .with() replaces, rather than adds to, an earlier argument. The evaluated
+// value keeps its own source site even when a method follows .id().
+priv fn override_arg(s: Score, k: Knob, scope: roll.Site) -> Option<roll.Site> {
+    if scope.end == 0 { return .None }
+    let t = tape(s, scope)
+    let result: Option<roll.Site> = .None
+    for i in 0..t.tokens.len() {
+        if lexeme(t, i) != "." || lexeme(t, i + 1) != "with" || lexeme(t, i + 2) != "(" { continue }
+        let .Some(arg) = named(t, i + 3, k.key) else { continue }
+        if inside(arg, k.site) { return .Some(arg) }
+        if k.site.end == 0 { continue }
+        let refs = ""
+        if (try literal(s, arg, mut refs, 0)) is .Ok(site) && site == k.site { result = .Some(arg) }
+    }
+    result
+}
+
+priv struct Address {
+    at: roll.Site
+    prefix: str = ""
+    options: roll.Site = roll.Site {}
+}
+
+// An options record is a single positional argument but can initialize
+// many slots. The positional argument ordinal is not the parameter index.
+priv fn option_field(s: Score, call: Tape, open: u64, key: str) -> Option<Address> {
+    let i = open + 1
+    while i < call.tokens.len() {
+        let end = boundary(call, i, ",")
+        if end == i { break }
+        if lexeme(call, i) == "{" {
+            if named(call, i + 1, key) is .Some(at) { return .Some(Address { at }) }
+        } else if !(lexeme(call, i + 1) is "=" | ":") {
+            let options = slice_site(call, i, end)
+            for dep in s.env.dependencies {
+                if dep.use_site != options { continue }
+                let .Some(rhs) = lhs(s, dep.declaration) else { continue }
+                let rec = tape(s, rhs)
+                if lexeme(rec, 0) == "{" && named(rec, 1, key) is .Some(at) { return .Some(Address { at, options }) }
+            }
+        }
+        if lexeme(call, end) != "," { break }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn argument(s: Score, k: Knob) -> Address fails { roll.Error } {
+    if k.fader {
+        if k.route.end == 0 { fail issue(k.site, "E0347", "give this channel an explicit source declaration before editing it") }
+        let at = if k.param == "pan" { pan_site(s, k) } else { k.site }
+        if at.start != at.end { return Address { at } }
+        return Address { at, prefix: if k.param == "pan" { " pan = " } else { " @ " } }
+    }
+    if k.call.end == 0 {
+        if !k.node.starts_with("${k.owner}.send.") { fail unsafe_value(k.route) }
+        // The send record has one writable gain literal. Runtime-only slots
+        // must never be mistaken for that decibel value on a round trip.
+        if k.param != "gain_db" { fail unsafe_value(k.site) }
+        let t = tape(s, k.site)
+        let bus = k.node[k.owner.len() + 6..]
+        if lexeme(t, 0) == "{" && named(t, 1, bus) is .Some(send) {
+            let record = tape(s, send)
+            if lexeme(record, 0) != "{" { return Address { at: send } }
+            for key in ["gain_db", "gain"] { if named(record, 1, key) is .Some(gain) { return Address { at: gain } } }
+        }
+        fail unsafe_value(k.site)
+    }
+    if k.schema == "fx.drive" && k.key == "drive_db" || k.schema == "fx.reverb" && k.key is "decay" | "decay_s" | "damping_hz" {
+        fail unsafe_value(k.site)
+    }
+    let call = tape(s, k.call)
+    let open = boundary(call, 0, "(")
+    if !k.key.is_empty() {
+        if override_arg(s, k, k.route) is .Some(site) { return Address { at: site } }
+        if !inside(k.route, k.call) && override_arg(s, k, enclosing(s, k.call)) is .Some(site) { return Address { at: site } }
+        if option_field(s, call, open, k.key) is .Some(field) { return field }
+        if k.argument.end > k.argument.start { return Address { at: k.argument } }
+        if !k.patch { fail unsafe_value(k.site) }
+    }
+    let close = boundary(call, open + 1, ")")
+    if open == 0 || close >= call.tokens.len() { fail unsafe_value(k.call) }
+    let at = call.tokens[close].start
+    let separator = if close == open + 1 { "" } else if lexeme(call, close - 1) == "," { " " } else { ", " }
+    Address { at: roll.Site { file: k.call.file, start: at, end: at }, prefix: "$separator${k.param} = " }
+}
+
+priv fn native_text(k: Knob, value: f64, suffix: str) -> str {
+    let n = value
+    if !suffix.is_empty() {
+        if k.unit == "ms" { n /= 1000.0 }
+        if k.unit == "c" { n /= 100.0 }
+        if suffix == "ms" { n *= 1000.0 }
+        if suffix == "c" || suffix == "%" { n *= 100.0 }
+        if suffix == "kHz" { n /= 1000.0 }
+        if suffix == "ticks" { n *= roll.PPQ.to_f64() }
+    } else if k.schema == "sampler.zones" && k.key == "release_ms" { n *= 1000.0 }
+    let out = ""
+    std.text.push_f64_trimmed(mut out, n, 12)
+    out.push(suffix)
+    out
+}
+
+// A shared device constructor is not local even when its argument is a
+// literal. Detach at the unambiguous reference, before any .id() call.
+priv fn device_reference(s: Score, k: Knob) -> Option<roll.Site> {
+    if k.call.end == 0 || inside(k.route, k.call) { return .None }
+    let declaration = enclosing(s, k.call)
+    let .Some(rhs) = lhs(s, declaration) else { return .None }
+    if rhs.start != k.call.start { return .None }
+    let result: Option<roll.Site> = .None
+    for dep in s.env.dependencies {
+        if dep.declaration != declaration || !inside(k.route, dep.use_site) { continue }
+        if result is .Some(previous) && previous != dep.use_site { return .None }
+        result = .Some(dep.use_site)
+    }
+    result
+}
+
+pub struct Splice { file: u64, source: str, binding: str, site: roll.Site }
+
+pub fn splice(s: Score, k: Knob, value: f64, linked: bool) -> Splice fails { roll.Error } {
+    if !value.is_finite() || k.fader && k.param == "gain_db" && (value < -120.0 || value > 24.0) {
+        fail issue(k.route, "E0347", "expected a finite control value (level -120..24dB)")
+    }
+    let a = argument(s, k)?
+    let at = a.at
+    let binding = ""
+    let unit = if k.unit == "ratio" { "%" } else { k.unit.clone() }
+    let sign_gap = ""
+    if a.at.start != a.at.end {
+        let origin = literal(s, a.at, mut binding, 0)?
+        let t = tape(s, origin)
+        let last = t.tokens.len() - 1
+        let raw = lexeme(t, last)
+        let end = raw.len()
+        while end > 0 && (raw.byte(end - 1) == '%' || raw.byte(end - 1) >= 'A' && raw.byte(end - 1) <= 'z') { end -= 1 }
+        unit = raw[end..].clone()
+        if linked || binding.is_empty() {
+            at = origin
+            if last == 1 { sign_gap = t.text[t.tokens[0].end..t.tokens[1].start].clone() }
+        }
+    }
+    let receiver = roll.Site {}
+    if a.options.end > 0 {
+        let name = s.env.sources[a.options.file].text[a.options.start..a.options.end]
+        binding = "$name.${k.key}/$binding"
+        receiver = k.call
+    }
+    if device_reference(s, k) is .Some(ref_site) && !inside(k.route, a.at) {
+        let name = s.env.sources[ref_site.file].text[ref_site.start..ref_site.end]
+        binding = "$name/$binding"
+        receiver = ref_site
+    }
+    let close = !linked && receiver.end > 0
+    if close {
+        at = roll.Site { file: receiver.file, start: receiver.end, end: receiver.end }
+        a.prefix = ".with(${k.param} = "
+        sign_gap = ""
+    }
+    let trivia = ""
+    if !linked && !close && !binding.is_empty() {
+        // Parentheses and trivia around a field access are not the reference.
+        let t = tape(s, at)
+        let lo = 0u64
+        let hi = t.tokens.len()
+        while hi > lo + 2 && lexeme(t, lo) == "(" && lexeme(t, hi - 1) == ")" {
+            lo += 1; hi -= 1
+        }
+        at = slice_site(t, lo, hi)
+        for i in lo + 1..hi { trivia.push(t.text[t.tokens[i - 1].end..t.tokens[i].start]) }
+    }
+    let src = s.env.sources[at.file].text
+    if k.value == value { return Splice { file: at.file, source: src.clone(), binding, site: at } }
+    let out = src[..at.start].clone()
+    out.push(a.prefix)
+    let number = native_text(k, value, unit)
+    if !sign_gap.is_empty() && number.starts_with("-") {
+        out.push("-"); out.push(sign_gap); out.push(number[1..])
+    } else { out.push(sign_gap); out.push(number) }
+    if close { out.push(")") }
+    out.push(trivia)
+    out.push(src[at.end..])
+    Splice { file: at.file, source: move out, binding, site: at }
+}
+
+/// Evidence for review survives trivia and byte shifts, but not switching
+/// references (even two different bindings with exactly the same value).
+/// A derived reader can be observed without being safe to edit directly.
+pub fn origin(s: Score, k: Knob) -> str {
+    let at = match try argument(s, k) { .Ok(a) => a.at, .Err(_) => k.site }
+    let t = tape(s, at)
+    let key = "${k.key}:"
+    for token in t.tokens { key.push(t.text[token.start..token.end]) }
+    key
+}

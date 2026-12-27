@@ -1,0 +1,103 @@
+namespace book
+
+priv fn location(file: u64, d: roll.Decl) -> roll.Site {
+    roll.Site { file, start: d.start, end: d.end }
+}
+
+priv fn path_error(path: str, why: str) -> roll.Error {
+    roll.problem(0, 0, "E0001", "$path: $why")
+}
+
+// Open only the resolved file, and verify the descriptor as well as the path.
+// Never block waiting for a writer if a sibling has become a named pipe.
+priv fn read_disk(path: str) -> str needs { std.sys.Fs } fails { roll.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { fail path_error(path, "expected a regular source file") }
+    if stat.len > 64 * 1024 * 1024 { fail path_error(path, "source exceeds 64 MiB") }
+    let bytes = std.bytes.Bytes.with_capacity(stat.len + 1)
+    let count = std.sys.Fs.read_at(fd, 0, stat.len + 1, mut bytes)?
+    if count != stat.len { fail path_error(path, "source changed while reading; try again") }
+    try { std.bytes.Bytes.into_str(move bytes)? } catch {
+        std.Malformed { at } => fail roll.problem(0, at, "E0001", "$path: invalid UTF-8 at byte $at")
+    }
+}
+
+/// Read a resolved module without enabling links at the final component.
+pub fn read_module(path: str) -> str needs { std.sys.Fs } fails { roll.Error } {
+    if path.starts_with("embedded:") {
+        if embedded(path[9..path.len()]) is .Some(text) { return text }
+        fail path_error(path, "not an embedded module")
+    }
+    try { read_disk(path)? } catch {
+        std.sys.IoError { .. } => fail path_error(path, "cannot read source file"),
+        _ => ?
+    }
+}
+
+priv fn parse_module(path: str, role: str) -> roll.Source needs { std.sys.Fs } fails { roll.Error } {
+    let text = read_module(path)?
+    let decls = try { syntax.declarations(text, 0)? } catch {
+        e => fail roll.Error { code: e.code.clone(), path: path.clone(), message: "$path: ${e.message}", site: e.site, related: e.related.clone() }
+    }
+    roll.Source { path: path.clone(), role: role.clone(), text, decls }
+}
+
+priv fn files_in(root: str) -> Vec<str> needs { std.sys.Fs } fails { roll.Error } {
+    let entries = try { std.sys.Fs.list(root)? } catch { _ => fail path_error(root, "cannot list source directory") }
+    let names: Vec<str> = []
+    let spine = ""
+    let piece = ""
+    for entry in entries {
+        if !entry.name.ends_with(".mz") || (entry.kind != .File && entry.kind != .Symlink) { continue }
+        let candidate = std.path.join(root, entry.name)
+        let path = if entry.kind == .Symlink { regular(candidate) } else { move candidate }
+        if path == "" { continue }
+        if entry.name == "spine.mz" { spine = move path }
+        else if entry.name == "piece.mz" { piece = move path }
+        else { names.push(move path) }
+    }
+    names.sort()
+    let result: Vec<str> = []
+    if spine != "" { result.push(move spine) }
+    if piece != "" { result.push(move piece) }
+    for name in mut names { result.push(std.mem.take(mut name)) }
+    result
+}
+
+priv fn trivia(k: str) -> bool {
+    k == "Whitespace" || k == "Newline" || k == "LineComment" || k == "BlockComment"
+}
+
+priv fn words(src: str, d: roll.Decl) -> Vec<view str> from { src } {
+    let items: Vec<view str> = []
+    let text = src[d.start..d.end]
+    for t in syntax.lex(text) {
+        if !trivia(t.kind) {
+            let field: view str = src[d.start + t.start..d.start + t.end]
+            items.push(field)
+        }
+    }
+    items
+}
+
+priv fn literal(source: str, d: roll.Decl) -> str fails { roll.Error } {
+    let text = source[d.start..d.end]
+    for token in syntax.lex(text) {
+        if token.kind == "StringLit" {
+            let raw = text[token.start..token.end].clone()
+            return syntax.unquote(raw)
+        }
+    }
+    fail roll.Error { code: "E0301", site: location(0, d), message: "Expected a quoted module or asset path" }
+}
+
+pub fn use_path(source: str, d: roll.Decl) -> str fails { roll.Error } {
+    literal(source, d)?
+}
+
+priv fn asset_value(ctx: Search, src: str, d: roll.Decl) -> roll.Asset needs { std.sys.Fs } fails { roll.Error } {
+    let raw = literal(src, d)?
+    roll.Asset { name: d.name.clone(), path: asset_in(ctx.root, raw, ctx.data, false) }
+}

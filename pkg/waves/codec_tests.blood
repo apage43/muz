@@ -1,0 +1,240 @@
+namespace waves
+
+priv fn loop_sample() -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(0)
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(1)
+    bytes.push_u32_le(22050)
+    bytes.push_u32_le(66150)
+    bytes.push_u16_le(3)
+    bytes.push_u16_le(24)
+    bytes.push_str("data")
+    bytes.push_u32_le(10)
+    bytes.push_u24_le(0x800000)
+    bytes.push_u24_le(0x400000)
+    bytes.push_u24_le(0x200000)
+    bytes.push(0)
+    bytes.push_str("JUNK")
+    bytes.push_u32_le(1)
+    bytes.push_u16_le(7)
+    bytes.push_str("smpl")
+    bytes.push_u32_le(60)
+    for word in [0u32, 0, 0, 60, 0x80000000, 0, 0, 1, 0, 7, 0, 1, 2, 0, 0] {
+        bytes.push_u32_le(word)
+    }
+    let n = bytes.len()
+    bytes.put_u32_le(4, (n - 8).to_u32())
+    bytes
+}
+
+test "mono PCM counted pad, trailing smpl fraction, inclusive loop and byte identity" {
+    provide { std.sys.MemFs, Codec } {
+        let path = "/asset.wav"
+        let data = loop_sample()
+        std.sys.Fs.write(path, data)?
+        let clip = read(path)?
+        assert clip.rate == 22050 && clip.channels == 1 && clip.frames == 3
+        assert clip.root == 60.5 && clip.loop_start == 1 && clip.loop_end == 3
+        assert clip.pcm == [-1.0f32, -1.0, 0.5, 0.5, 0.25, 0.25]
+        assert clip.digest == std.enc.hex_32(std.crypto.sha256(data))
+        data[62] = 8
+        std.sys.Fs.write(path, data)?
+        let changed = read(path)?
+        assert changed.digest != clip.digest && changed.pcm == clip.pcm
+        data[53] = 1
+        assert (try decode(path, data, .Stereo)).is_err()
+        data[53] = 0
+        data.put_u32_le(120, 3)
+        assert (try decode(path, data, .Stereo)).is_err()
+        assert (try read("/missing.wav")).is_err()
+    }
+}
+
+test "PCM16 dither is deterministic across tiles; PCM24 has silent zero and clamps only over-range" {
+    provide { std.sys.Host, Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-pcm")?
+        defer dir.close_quiet()
+        let signal = Vec.filled(130, 0.0f32)
+        signal[0] = 1.5
+        signal[1] = -1.5
+        signal[2] = 1.0
+        signal[3] = -1.0
+        signal[4] = 0.125
+        signal[5] = -0.125
+        let a = dir.join("a.wav")?
+        let b = dir.join("b.wav")?
+        let c = dir.join("c.wav")?
+        let first = begin(a, 8000, 16, false)?
+        defer cancel(mut first)
+        append(mut first, signal)?
+        let m = finish(mut first)?
+        let second = begin(b, 8000, 16, false)?
+        defer cancel(mut second)
+        append(mut second, signal[0..10])?
+        append(mut second, signal[10..130])?
+        let n = finish(mut second)?
+        assert m.file_sha256 == n.file_sha256 && m.frames == 65 && m.clipped == 2
+        let quantized = read(a)?
+        assert quantized.rate == 8000 && quantized.pcm[0] == 32767.0 / 32768.0 && quantized.pcm[1] == -1.0
+        let nonzero = 0u64
+        for x in quantized.pcm[6..130] {
+            assert x.abs() <= 1.0 / 32768.0
+            if x != 0.0 { nonzero += 1 }
+        }
+        assert nonzero > 0 && nonzero < 124
+        let third = begin(c, 384000, 24, false)?
+        defer cancel(mut third)
+        append(mut third, signal)?
+        let p = finish(mut third)?
+        assert p.clipped == 2 && p.pcm_sha256 == m.pcm_sha256 && p.file_sha256 != m.file_sha256
+        let wide = read(c)?
+        assert wide.rate == 384000 && wide.pcm[0] == 8388607.0 / 8388608.0 && wide.pcm[1] == -1.0
+        assert wide.pcm[4..130] == signal[4..130]
+        let raw = std.sys.Fs.read(c)?
+        assert raw.len() == 44 + 130 * 3 && std.bytes.load_u16_le(raw, 34) == 24
+    }
+}
+
+test "IEEE and compressed WavPack preserve signed zero, precision, levels and untiled evidence" {
+    provide { std.sys.Host, Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-float")?
+        defer dir.close_quiet()
+        let wav = dir.join("float.wav")?
+        let wv = dir.join("float.wv")?
+        let pcm = Vec.new<f32>()
+        for i in 0..24579u64 {
+            pcm.push(i.to_f32() / 9713.0)
+            pcm.push(-i.to_f32() / 32345.0)
+        }
+        pcm[5] = std.f32.from_bits(1)
+        let plain = begin(wav, 44100, 32, false)?
+        defer cancel(mut plain)
+        append(mut plain, pcm)?
+        let a = finish(mut plain)?
+        let pack = begin(wv, 44100, 16, true)?
+        defer cancel(mut pack)
+        append(mut pack, pcm[0..2])?
+        append(mut pack, pcm[2..pcm.len()])?
+        let b = finish(mut pack)?
+        assert a.frames == 24579 && a.clipped == 0 && b.clipped == 0
+        let bytes = std.sys.Fs.read(wav)?
+        assert std.bytes.load_u32_be(bytes, 36) == 0x66616374 && std.bytes.load_u32_le(bytes, 44) == 24579
+        assert std.bytes.load_u16_le(bytes, 20) == 3 && bytes.len() == pcm.len() * 4 + 56
+        assert a.pcm_sha256 == std.enc.hex_32(std.crypto.sha256(bytes[56..bytes.len()]))
+        assert a.file_blake3 == std.enc.hex_32(std.hash.blake3(bytes))
+        assert a.pcm_sha256 == b.pcm_sha256 && a.pcm_blake3 == b.pcm_blake3
+        let clip = read(wv)?
+        let original = read(wav)?
+        assert clip.digest == b.file_sha256 && original.digest == a.file_sha256 && a.file_sha256 != b.file_sha256
+        assert clip.frames == 24579 && clip.rate == 44100 && clip.channels == 2
+        for i in 0..pcm.len() {
+            assert clip.pcm[i].to_bits() == pcm[i].to_bits()
+            assert original.pcm[i].to_bits() == pcm[i].to_bits()
+        }
+        let compressed = std.sys.Fs.read(wv)?
+        assert std.bytes.load_u32_be(compressed, 0) == 0x7776706b && std.bytes.load_u32_le(compressed, 12) == 24579
+        let last = compressed.len() - 1
+        compressed[last] = compressed[last] ^ 0x80
+        assert (try decode(wv, compressed, .Stereo)).is_err()
+    }
+}
+
+test "output reservation, losing a publication race, cancellation and invalid samples never clobber" {
+    provide { std.sys.Host, Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-publish")?
+        defer dir.close_quiet()
+        let path = dir.join("take.wav")?
+        let stage = "$path.partial"
+        assert (try begin(path, 7999, 32, false)).is_err()
+        assert (try begin(path, 384001, 32, false)).is_err()
+        assert (try begin(path, 44100, 20, false)).is_err()
+        let w = begin(path, 48000, 32, false)?
+        defer cancel(mut w)
+        assert (try begin(path, 48000, 32, false)).is_err()
+        append(mut w, [0.2f32, 0.3])?
+        assert std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("other"))?
+        assert (try finish(mut w)).is_err()
+        assert !std.sys.Fs.exists(stage)? && std.sys.Fs.read_text(path)? == "other"
+        assert (try begin(path, 48000, 32, false)).is_err()
+        std.sys.Fs.remove(path)?
+        let partial = begin(path, 48000, 24, false)?
+        assert (try append(mut partial, [0.0f32])).is_err()
+        assert (try finish(mut partial)).is_err() && !std.sys.Fs.exists(stage)?
+        let invalid = begin(path, 48000, 32, false)?
+        assert (try append(mut invalid, [std.f32.from_bits(0x7fc00000), 1.0f32])).is_err()
+        assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(stage)?
+        let abandoned = begin(path, 48000, 32, true)?
+        cancel(mut abandoned)
+        cancel(mut abandoned)
+        assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(path)?
+        let replaced = begin(path, 48000, 32, false)?
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.write(stage, std.bytes.of_str("external file"))?
+        assert (try finish(mut replaced)).is_err()
+        assert std.sys.Fs.read_text(stage)? == "external file" && !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(stage)?
+        let truncated = begin(path, 48000, 32, false)?
+        append(mut truncated, [0.5f32, -0.5])?
+        let fd = std.sys.Fs.open(stage, .Truncate)?
+        std.sys.Fs.close(move fd)?
+        assert (try finish(mut truncated)).is_err()
+        assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(path)?
+        std.sys.Fs.symlink("nowhere", path)?
+        assert (try begin(path, 48000, 32, false)).is_err()
+    }
+}
+
+test "private float-framed recording validates header, block checksums and exact length" {
+    provide { Codec } {
+        let bytes = Vec.new<u8>()
+        bytes.push_str("wvpkMZF1")
+        bytes.push_u32_le(32000)
+        bytes.push_u64_le(1)
+        let header_crc = std.hash.crc32(bytes[8..20])
+        bytes.push_u32_le(header_crc)
+        bytes.push_u32_le(0)
+        bytes.push_u32_le(0x3f000000)
+        bytes.push_u32_le(0xbf800000)
+        let block_crc = std.hash.crc32(bytes[28..36])
+        bytes.put_u32_le(24, block_crc)
+        let clip = decode("legacy.wv", bytes, .Stereo)?
+        assert clip.pcm == [0.5f32, -1.0] && clip.rate == 32000
+        bytes[29] = 1
+        assert (try decode("legacy.wv", bytes, .Stereo)).is_err()
+        bytes[29] = 0
+        bytes.push(0)
+        assert (try decode("legacy.wv", bytes, .Stereo)).is_err()
+    }
+}
+
+test "extensible 24-bit PCM tolerates an included RIFF pad, not an unknown GUID" {
+    provide { Codec } {
+        let bytes = Vec.new<u8>()
+        bytes.push_str("RIFF")
+        bytes.push_u32_le(64)
+        bytes.push_str("WAVEfmt ")
+        bytes.push_u32_le(40)
+        bytes.push_u16_le(65534)
+        bytes.push_u16_le(1)
+        bytes.push_u32_le(8000)
+        bytes.push_u32_le(24000)
+        bytes.push_u16_le(3)
+        bytes.push_u16_le(24)
+        bytes.push_u16_le(22)
+        bytes.push_u16_le(24)
+        bytes.push_u32_le(0)
+        let _ = bytes.push_hex_decoded("0100000000001000800000aa00389b71")?
+        bytes.push_str("data")
+        bytes.push_u32_le(4)
+        bytes.push_u32_le(0x400000)
+        let clip = decode("padded.wav", bytes, .Stereo)?
+        assert clip.rate == 8000 && clip.frames == 1 && clip.pcm == [0.5f32, 0.5]
+        bytes[59] = 0
+        assert (try decode("bad.wav", bytes, .Stereo)).is_err()
+    }
+}

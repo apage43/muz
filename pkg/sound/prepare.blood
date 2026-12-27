@@ -1,0 +1,271 @@
+namespace sound
+
+priv fn lanes(r: wire.Routing, path: str) -> Vec<u64> {
+    let lo = 0u64
+    let hi = r.automation.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(r.automation[mid].name, path) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let found: Vec<u64> = []
+    while lo < r.automation.len() && r.automation[lo].name == path { found.push(lo); lo += 1 }
+    found
+}
+
+priv fn patch_knobs(mut d: Device, move graph: patch.Graph, r: wire.Routing) fails { roll.Error } {
+    for node in mut graph.nodes {
+        if node.parameter < 0 { continue }
+        let path = "${d.path}.${node.name}"
+        let ids = if d.definition { Vec.new<u64>() } else { lanes(r, path) }
+        node.automated = !ids.is_empty()
+        if node.fixed && node.automated {
+            fail issue(r.automation[ids[0]].site, "E0244", "`$path` is fixed at preparation; remove the automation")
+        }
+        let (low, high): (f64, f64) = match node.unit {
+            "Freq" | "Hz" => (0.0, 24000.0)
+            "Ratio" | "%" => (0.0, 1.0)
+            "Gain" | "dB" => (-96.0, 24.0)
+            "Time" | "s" => (0.0, 10.0)
+            _ => (-2.0, 2.0)
+        }
+        d.knobs.push(Knob { id: node.name.clone(), unit: node.unit.clone(),
+            min: low.min(node.value).min(node.default_value), max: high.max(node.value).max(node.default_value),
+            fixed: node.fixed, lanes: move ids })
+        d.values.push(node.value)
+    }
+    d.graph = .Some(move graph)
+}
+
+priv fn attach(mut p: Plan, mut env: muse.Env, r: wire.Routing, revision: str, strip: u64, path: str,
+               call: muse.Value, site: roll.Site, instrument: bool) -> u64 needs { dsp.Math } fails { roll.Error } {
+    let d = Device { id: call.text.clone(), path: path.clone(), strip, call: call.clone(), site, origin: site, instrument }
+    if muse.patch_site(env, call) is .Some(origin) {
+        d.origin = origin
+        let route = p.routes[strip]
+        d.compact_pad = instrument && route.kind == "pad" && !r.tracks[route.track].expanded
+        let graph = patch.analyze(mut env, origin, call, path, revision)?
+        if graph.instrument != instrument { fail issue(site, "E0242", "`$path` is the wrong kind of patch for this port") }
+        patch_knobs(mut d, move graph, r)?
+    } else if call.text is "plugin" | "clap" | "vst3" {
+        d.hosted = true
+        plugin_controls(mut d, r)
+    } else if device.CATALOGUE.find_index({ row => row.id == call.text }) is .Some(spec) {
+        let bound = device.bind(call.text, muse.device_args(call), conductor.bpm(env.clock, 0), site)?
+        d.synced = bound.beats
+        d.values = move bound.values
+        for slot in device.CATALOGUE[spec].params {
+            let beat = slot.synced && d.synced
+            d.knobs.push(Knob { id: slot.id.clone(), unit: if beat { "beats" } else { slot.unit.clone() },
+                min: slot.min, max: if beat { slot.max.max(d.values[slot.index]).max(8.0) } else { slot.max },
+                stepped: slot.scale is "stepped" | "boolean", fixed: !slot.automatable,
+                lanes: lanes(r, "$path.${slot.id}") })
+        }
+    } else {
+        d.unavailable = .Some(issue(site, "E0374", "${call.text} at $path requires an external audio engine"))
+    }
+    let index = p.devices.len()
+    p.routes[strip].devices.push(index)
+    p.devices.push(move d)
+    index
+}
+
+priv fn inserts(mut p: Plan, mut env: muse.Env, r: wire.Routing, revision: str, strip: u64, items: [wire.Stage]) -> Vec<u64> needs { dsp.Math } fails { roll.Error } {
+    let chain = Vec.with_capacity<u64>(items.len())
+    for item in items {
+        let index = attach(mut p, mut env, r, revision, strip, item.path, item.device, item.site, false)?
+        chain.push(index)
+        for b in item.branches {
+            let nested = inserts(mut p, mut env, r, revision, strip, b.effects)?
+            p.devices[index].branches.push(Branch { chain: move nested, db: b.db, pan: b.pan })
+        }
+        for control in item.mods {
+            if control.device != 65535 {
+                let target = p.devices[index].branches[control.branch].chain[control.device]
+                if p.devices[target].hosted { plugin_knob(mut p.devices[target], control.param, control.base, []) }
+                let d = p.devices[target]
+                let .Some(i) = d.knobs.find_index({ k => k.id == control.param }) else {
+                    fail issue(item.site, "E0244", "No `${control.param}` control at `${d.path}`")
+                }
+                if d.knobs[i].fixed { fail issue(item.site, "E0244", "`${d.path}.${control.param}` is fixed at preparation") }
+            }
+            p.devices[index].mods.push(control.clone())
+        }
+    }
+    chain
+}
+
+priv fn bind_routes(mut env: muse.Env, r: wire.Routing, revision: str) -> Plan needs { dsp.Math } fails { roll.Error } {
+    let p = Plan {}
+    for i in 0..r.tracks.len() {
+        let t = r.tracks[i]
+        p.routes.push(Route { id: t.id.clone(), kind: "track", track: i, site: t.site, db: t.db, pan: t.pan, output: t.output.clone() })
+        let source = attach(mut p, mut env, r, revision, i, wire.instrument_path(t), t.instrument, t.device_site, true)?
+        let chain = inserts(mut p, mut env, r, revision, i, t.effects)?
+        p.routes[i].source = source
+        p.routes[i].chain = move chain
+    }
+    for i in 0..r.tracks.len() {
+        let t = r.tracks[i]
+        for pad in t.pads {
+            let j = p.routes.len()
+            p.routes.push(Route { id: pad.id.clone(), kind: "pad", track: i, note: pad.midi_note, choke: pad.choke_group,
+                site: pad.site, db: pad.db, pan: pad.pan, output: t.id.clone() })
+            let source = attach(mut p, mut env, r, revision, j, "${pad.id}.instrument", pad.source, pad.site, true)?
+            let chain = inserts(mut p, mut env, r, revision, j, pad.effects)?
+            p.routes[j].source = source
+            p.routes[j].chain = move chain
+        }
+    }
+    for b in r.buses {
+        let i = p.routes.len()
+        if b.id == "master" { p.master = i }
+        p.routes.push(Route { id: b.id.clone(), kind: if b.id == "master" { "master" } else { "bus" },
+            site: b.site, db: b.db, pan: b.pan, output: b.output.clone() })
+        let chain = inserts(mut p, mut env, r, revision, i, b.effects)?
+        p.routes[i].chain = move chain
+    }
+    for id in r.order {
+        let .Some(i) = route(p, id) else { fail issue(roll.Site {}, "E0320", "Unscheduled route `$id`") }
+        p.order.push(i)
+        p.routes[i].gain = lanes(r, "$id.gain_db")
+        p.routes[i].balance = lanes(r, "$id.pan")
+        p.routes[i].windows = r.mutes.any({ cut => cut.target == id })
+    }
+    p
+}
+
+/// Structural validation never opens a recording. A definition is a separate
+/// view with its own defaults; it cannot inherit a caller's knobs or lanes.
+pub fn prepare(mut m: score.Score, revision: str) -> Plan needs { dsp.Math } fails { roll.Error } {
+    let p = bind_routes(mut m.env, m.routing, revision)?
+    let definitions: Vec<roll.Site> = []
+    for i in 0..m.env.sources.len() {
+        let file = m.env.sources[i]
+        if file.role == "embedded_library" { continue }
+        for decl in file.decls {
+            if decl.kind != "patch" { continue }
+            let site = roll.Site { file: i, start: decl.start, end: decl.end }
+            if p.devices.find_index({ d => d.graph.is_some() && d.origin == site }).is_none() { definitions.push(site) }
+        }
+    }
+    for site in definitions {
+        let graph = patch.analyze(mut m.env, site, muse.Value {}, "Definition", revision)?
+        let d = Device { id: graph.name.clone(), path: "${m.env.sources[site.file].path} / ${graph.name}",
+            strip: std.u64.MAX, site, origin: site, definition: true, instrument: graph.instrument }
+        patch_knobs(mut d, move graph, m.routing)?
+        p.devices.push(move d)
+    }
+    p
+}
+
+priv fn resources(mut d: Device, mut env: muse.Env, root: str, revision: str, retain: bool)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    if d.hosted {
+        try { resolve_plugin(mut d, root, retain)? } catch {
+            plugs.Error { message } => fail issue(d.site, "E0374", "Plugin `${d.path}`: $message")
+        }
+        return
+    }
+    if d.id == "vocal.synth" {
+        if d.realization.is_empty() { d.realization = "formant" }
+        d.digest = vocal_digest(d)
+        return
+    }
+    if d.graph is .Some(graph) {
+        if !retain && graph.nodes.find_index({ n => n.op == "zone_reader" }).is_none() { return }
+        let program = patch.build(mut env, d.origin, d.call, root, d.path, revision, d.compact_pad)?
+        if !retain { return }
+        d.digest = program.digest.clone()
+        d.program = .Some(move program)
+    } else if d.id is "sampler.sfz" | "sampler.dir" | "sampler.zones" ||
+              (d.id == "sampler.clean_strat" && (muse.has_field(d.call, "path") || muse.has_field(d.call, "asset"))) {
+        let bank = sampling.load(root, d.call, d.site)?
+        if !retain { return }
+        d.digest = bank.digest.clone()
+        d.bank = .Some(move bank)
+    } else if d.id == "fx.convolution" {
+        let path = muse.field(d.call, "path")
+        if path.kind != "str" { path = muse.field(d.call, "ir") }
+        if path.kind == "str" {
+            let clip = waves.read(book.recording(root, path.text))?
+            if clip.frames == 0 { fail issue(d.site, "E0363", "`${path.text}` is an empty impulse response") }
+            if !retain { return }
+            d.digest = clip.digest.clone()
+            d.ir = move clip
+        }
+    }
+}
+
+priv fn load_device(mut d: Device, mut env: muse.Env, root: str, revision: str, retain: bool)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } {
+    if d.unavailable.is_some() { return }
+    try { resources(mut d, mut env, root, revision, retain)? } catch {
+        e => { if e.site.end == 0 { e.site = d.site }; d.unavailable = .Some(move e) }
+    }
+}
+
+/// Check every instantiated device without running a plugin, compiling a JIT
+/// kernel, or retaining a whole project's decoded sample banks at once.
+pub fn preflight(mut m: score.Score, mut p: Plan, root: str, revision: str)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } {
+    for d in mut p.devices {
+        if !d.definition { load_device(mut d, mut m.env, root, revision, false) }
+    }
+}
+
+priv fn resource_identity(d: Device, mut sha: std.crypto.Sha256) {
+    sha.update("${d.path.len()}:${d.path}:${d.digest}")
+    if d.unavailable is .Some(e) { sha.update("unavailable:${e.code}:${e.message}") }
+}
+
+priv fn pressure_warning(mut d: Device, r: Route, m: score.Score) {
+    if !d.instrument || d.plugin.format != "Vst3" { return }
+    let plan = score.playing(m, r.track, r.id)
+    if plan.controls.any({ c => c.kind == "expression" && c.lane == "pressure" }) {
+        let message = "Per-note pressure is not delivered through the VST3 bridge."
+        if !d.warnings.contains(message) { d.warnings.push(message) }
+    }
+}
+
+/// Dependency errors attach to the exact owner. Editing, static analysis and
+/// rendering an unrelated stem remain possible when one instrument is absent.
+pub fn load(mut m: score.Score, mut p: Plan, root: str, revision: str, options: Options)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let selection = select(m.routing, p, options, [])?
+    let sha = std.crypto.Sha256.new()
+    sha.update(revision)
+    for d in mut p.devices {
+        if d.definition || !selection.active[d.strip] { continue }
+        if d.hosted { d.authorized = options.trust }
+        load_device(mut d, mut m.env, root, revision, true)
+        if d.hosted { pressure_warning(mut d, p.routes[d.strip], m) }
+        resource_identity(d, mut sha)
+    }
+    p.digest = std.enc.hex_32(sha.finish())
+}
+
+/// Reuse a staged native rig. Re-resolve external dependencies before granting
+/// permission, rejecting a changed binary, alias or preset under a pinned plan.
+pub fn authorize(mut m: score.Score, mut p: Plan, root: str, revision: str, opts: Options)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+    let active = active_routes(m.routing, p, opts)?
+    let sha = std.crypto.Sha256.new()
+    sha.update(revision)
+    for d in mut p.devices {
+        if d.definition || !active[d.strip] { continue }
+        if d.hosted {
+            d.authorized = false
+            let pinned = d.digest.clone()
+            load_device(mut d, mut m.env, root, revision, true)
+            pressure_warning(mut d, p.routes[d.strip], m)
+            if d.unavailable.is_none() && !pinned.is_empty() && d.digest != pinned {
+                d.unavailable = .Some(issue(d.site, "E0374", "Plugin inputs changed for `${d.path}`; reopen the project"))
+            }
+            d.authorized = opts.trust && d.unavailable.is_none()
+        } else if d.id == "vocal.synth" || d.digest.is_empty() {
+            load_device(mut d, mut m.env, root, revision, true)
+        }
+        resource_identity(d, mut sha)
+    }
+    p.digest = std.enc.hex_32(sha.finish())
+}

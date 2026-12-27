@@ -1,0 +1,49 @@
+namespace samples
+
+priv fn kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind }
+    catch { std.sys.IoError { .. } => .Other }
+}
+
+/// Project assets take precedence over installed pack files. Do not turn an
+/// absent asset name into a directory (which can itself be an SFZ program).
+pub fn resolve(root: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.path.is_abs(path) || path.trim().is_empty() { return path.clone() }
+    let local = std.path.join(root, path)
+    if kind(local) is .File | .Dir { return local }
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? (if std.sys.Env.var("HOME") is .Some(home) {
+        std.path.join(home, ".local/share")
+    } else { "" })
+    std.path.join(std.path.join(data, "mz/packs"), path)
+}
+
+// SFZ packs authored on case-insensitive filesystems can spell each path
+// component differently. Prefer an exact match even when siblings collide.
+priv fn case_path(path: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { return path.clone() }
+    let current = if std.path.is_abs(path) { "/" } else { "." }
+    for component in path.split("/") {
+        if component == "" || component == "." { continue }
+        let exact = std.path.join(current, component)
+        if std.sys.Fs.exists(exact) ?? false { current = exact; continue }
+        let entries = std.sys.Fs.list(current) ?? []
+        let found = for entry in entries {
+            if std.text.eq_ignore_ascii_case(entry.name, component) {
+                current = std.path.join(current, entry.name)
+                break true
+            }
+        } else { false }
+        if !found { return path.clone() }
+    }
+    std.path.normalize(current)
+}
+
+priv fn relative_name(root: str, path: str) -> str {
+    let rel = std.path.relative(root, path)
+    if rel == ".." || rel.starts_with("../") || rel.is_empty() { return path.clone() }
+    rel
+}
+
+priv fn sfz_path(base: str, child: str) -> str {
+    std.path.normalize(std.path.join(base, child.replace("\\", "/")))
+}

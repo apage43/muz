@@ -1,0 +1,10 @@
+Package {
+    name: "catalog"
+    caps: [.Fs]
+    test_caps: [.Env, .Process]
+    deps: [
+        Dep { name: "roll" }
+        Dep { name: "syntax" }
+        Dep { name: "book" }
+    ]
+}

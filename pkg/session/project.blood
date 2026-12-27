@@ -1,0 +1,208 @@
+namespace session
+
+priv fn relative(root: str, path: str) -> str {
+    if path.starts_with("embedded:") { return path.clone() }
+    std.path.relative(root, path)
+}
+
+// The revision covers the *closure*, not just the file that was opened. A
+// directory and its spine may name the same closure, even in another checkout.
+priv fn identity(root: str, sources: [roll.Source], media: [roll.Audio]) -> str {
+    let hash = std.hash.Blake3.new()
+    for file in sources {
+        let key = relative(root, file.path)
+        hash.update("source:${key.len()}:$key:${file.text.len()}:")
+        hash.update(file.text)
+    }
+    for a in media {
+        hash.update("audio:${a.path.len()}:${a.path}:${a.rate}:${a.channels}:${a.frames}:")
+        if !a.mono.is_empty() {
+            let samples = std.bytes.Bytes.with_capacity(a.mono.len() * 4)
+            for n in a.mono { samples.push_u32_le(n.to_bits()) }
+            hash.update(samples)
+        }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
+    if e.site.file >= sources.len() { return invalid(e) }
+    let source = sources[e.site.file]
+    let row = line_at(source.text, std.num.min(e.site.start, source.text.len()))
+    let message = "${source.path}:$row: ${e.code} ${e.message} [bytes ${e.site.start}..${e.site.end}]"
+    for site in e.related {
+        if site.file < sources.len() {
+            let other = sources[site.file]
+            message.push("\n  related: ${other.path}:${line_at(other.text, std.num.min(site.start, other.text.len()))}")
+        }
+    }
+    let detail = "{\"file\":${std.json.encode(source.path)},\"line\":$row,\"severity\":\"error\",\"code\":${std.json.encode(e.code)},\"site\":${std.json.encode(e.site)},\"related\":${std.json.encode(e.related)}}"
+    Error { code: 3, message, detail, path: source.path.clone() }
+}
+
+priv fn recover(path: str) -> u64 needs { journal.Os } fails { Error } {
+    try { journal.recover(path)? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+}
+
+priv fn materialize(root: str, mut inputs: Vec<roll.Audio>, e: roll.Error) needs { std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let path = book.recording(root, e.recording)
+    let item = try { samples.read(path, e.mono)? } catch {
+        roll.Error { code, message, .. } => fail invalid(roll.Error {
+            code: move code, message: move message, path: path.clone(), site: e.site, related: e.related.clone()
+        })
+    }
+    item.path = e.recording.clone()
+    for a in mut inputs {
+        if a.path != e.recording { continue }
+        // Advancing from header to decoded samples is the only valid second
+        // demand on the same resource. An unsatisfied demand is a real error.
+        if !e.mono || !a.mono.is_empty() { fail invalid(e) }
+        a = move item
+        return
+    }
+    inputs.push(move item)
+}
+
+priv fn resolve_probe(mut p: Project, expr: str) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    loop {
+        try {
+            let v = muse.probe(mut p.music.env, p.music.entry, expr)?
+            return Reply { text: muse.render(p.music.env, v), json: muse.json(p.music.env, v) }
+        } catch {
+            e => {
+                if e.recording.is_empty() { fail invalid(e) }
+                materialize(p.root, mut p.music.env.audio, e)?
+            }
+        }
+    }
+}
+
+priv fn structural(move snap: book.Snapshot, generation: u64, prior: Option<view score.Score>) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let inputs: Vec<roll.Audio> = []
+    let (music, checks, revision, rig) = loop {
+        try {
+            let m = score.compile(snap.files.clone(), snap.entry, snap.isolated, inputs.clone(), prior)?
+            let revision = identity(snap.root, m.env.sources, m.env.audio)
+            let rig = sound.prepare(mut m, revision)?
+            // Reuse the structural patch lowering. Coverage needs only the
+            // expression reads, never a runnable kernel or plug-in instance.
+            let patches = Map.new<str, u64>()
+            for d in rig.devices {
+                if d.instrument && !d.definition && d.graph is .Some(graph) {
+                    patches.insert(rig.routes[d.strip].id.clone(), graph.expression_reads)
+                }
+            }
+            let report = gate.inspect(mut m.env, snap.root, m.routing, m.parts, m.tracks, patches, m.pads, m.entry)?
+            break (move m, move report, move revision, move rig)
+        } catch {
+            e => {
+                if e.recording.is_empty() { fail error_at(snap.files, book.explain(snap, e)) }
+                materialize(snap.root, mut inputs, e)?
+            }
+        }
+    }
+    music.imported_by = std.mem.take(mut snap.imported_by)
+    while music.imported_by.len() < music.env.sources.len() { music.imported_by.push([]) }
+    music.assumed_tracks = std.mem.take(mut snap.assumed_tracks)
+    music.assumed_parts = std.mem.take(mut snap.assumed_parts)
+    music.assumed_buses = std.mem.take(mut snap.assumed_buses)
+    for warning in move snap.warnings { music.env.warnings.push(move warning) }
+    gate.include_warnings(mut checks, music.env.sources, music.env.warnings)
+    let entry = music.env.sources[snap.entry]
+    let file = relative(snap.root, entry.path)
+    let source = entry.text.clone()
+    Project { root: snap.root.clone(), file, generation, source, revision, music, rig, checks, engine: sound.BUILD.clone(),
+        members: snap.members.take(), siblings: std.mem.take(mut snap.siblings) }
+}
+
+// Only consumers of a playable graph get default instruments. Keep the
+// author's track inventory untouched during ordinary inspection and checks.
+priv fn playable(mut p: Project) needs { dsp.Math } fails { Error } {
+    if !p.music.routing.tracks.is_empty() || p.music.parts.is_empty() { return }
+    try {
+        score.auto_route(mut p.music)?
+        p.rig = sound.prepare(mut p.music, p.revision)?
+    } catch { e => fail error_at(p.music.env.sources, e) }
+    p.checks.warnings.push(roll.Error { code: "AutoInstrumented", site: p.music.routing.tracks[0].site,
+        message: "No tracks declared; playing each part on synth.studio at -3 dB." })
+}
+
+priv fn prepare_audio(mut p: Project, opts: sound.Options) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    playable(mut p)?
+    if !p.rig.digest.is_empty() { return }
+    try { sound.load(mut p.music, mut p.rig, p.root, p.revision, opts)? } catch { e => fail error_at(p.music.env.sources, e) }
+}
+
+priv fn from_snapshot(move snap: book.Snapshot, generation: u64, prior: Option<view score.Score>) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let p = structural(move snap, generation, prior)?
+    cached_singing(mut p)
+    prepare_audio(mut p, sound.Options {})?
+    p
+}
+
+// Use the directory the resolver and relay will open, even if `path` names
+// a symlink to a directory. A file alias still belongs to the selected leaf's
+// parent; following it must not expand this project's write boundary.
+priv fn project_root(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let info = try { std.sys.Fs.stat(path)? } catch { e => fail io_error(e) }
+    let dir = if info.kind == .Dir { path.clone() } else { std.path.parent(path) ?? "" }
+    try { std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir })? } catch { e => fail io_error(e) }
+}
+
+// Source closures and log projections can span many files. Re-enter the
+// lock after the last read; never install a mixture of two publications or
+// keep a project locked during an expensive compile/render.
+priv fn consistent(root: str, generation: u64) needs { journal.Os } fails { Error } {
+    if recover(root)? != generation { fail conflict("Project changed while reading · reopen a consistent revision") }
+}
+
+priv fn read_project(path: str, prior: Option<view score.Score>) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if path.ends_with(".muz") { fail Error { code: 3, message: "E0001: rename $path to .mz" } }
+    let root = project_root(path)?
+    let generation = recover(root)?
+    let snap = try { book.load(path)? } catch { e => fail invalid(e) }
+    if snap.root != root { fail conflict("The selected project moved while opening") }
+    consistent(root, generation)?
+    structural(move snap, generation, prior)?
+}
+
+priv fn load_project(path: str, prior: Option<view score.Score>) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    let p = read_project(path, prior)?
+    cached_singing(mut p)
+    prepare_audio(mut p, sound.Options {})?
+    p
+}
+
+priv fn project(path: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    load_project(path, .None)?
+}
+
+priv fn writable(p: Project, i: u64) -> str fails { Error } {
+    let member = p.music.env.sources[i]
+    let name = relative(p.root, member.path)
+    if name.starts_with("embedded:") || name.starts_with("../") || name.starts_with("/") || member.role == "library" {
+        fail conflict("${member.path} is a read-only dependency · detach the value in this piece")
+    }
+    name
+}
+
+// Only rewrite operations that cannot change imports or membership enter this
+// path. They are re-parsed and re-bound before any candidate becomes audible.
+priv fn revise(p: Project, i: u64, source: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let _ = writable(p, i)?
+    let decls = try { syntax.declarations(source, i)? } catch { e => fail invalid(e) }
+    let files = p.music.env.sources.clone()
+    files[i].text = source.clone()
+    files[i].decls = move decls
+    let snap = book.Snapshot {
+        root: p.root.clone(), entry: p.music.entry, isolated: p.music.isolated, files,
+        imported_by: p.music.imported_by.clone(), assumed_buses: p.music.assumed_buses.clone(),
+        assumed_tracks: p.music.assumed_tracks.clone(), assumed_parts: p.music.assumed_parts.clone(),
+        members: p.members.clone(), siblings: p.siblings.clone()
+    }
+    from_snapshot(move snap, p.generation, .Some(p.music))?
+}

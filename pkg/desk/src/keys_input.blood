@@ -1,0 +1,97 @@
+namespace desk
+
+@derive(Copy)
+priv enum KeysAction {
+    Arm
+    Panic
+    Layout
+    Octave { delta: i64 }
+    Velocity { up: bool }
+    Sustain
+    Latch
+    Scale
+    Chord
+    Strike
+    Pointer { index: Option<u64>, down: bool }
+    Begin { x: f32, id: u64, add: bool, range: KeysRange }
+    Drag { x: f32 }
+    End { x: f32, w: f32 }
+    Cancel
+    Focus { next: bool }
+    Toggle
+    All { select: bool }
+    Zoom { span: u64 }
+    Scroll { right: bool }
+    Grid
+    Edit { edit: KeysEdit }
+    History { redo: bool }
+    Replay
+    Move { clip: bool }
+}
+
+priv fn keys_bed_input(k: Keyboard, caps: Vec<keys.Cap>, e: ui.InputEvent) -> Option<KeysAction> {
+    match e.kind {
+        .Down { button: .Left, .. } => .Some(.Pointer { index: keys.hit(caps, e.x, e.y), down: true })
+        .Move if k.mouse => {
+            let index = keys.hit(caps, e.x, e.y)
+            if index == k.mouse_index { .None } else { .Some(.Pointer { index, down: true }) }
+        }
+        .Up { button: .Left } | .Cancel => .Some(.Pointer { index: .None, down: false })
+        _ => .None
+    }
+}
+
+priv fn keys_gesture(mut k: Keyboard, mut state: keys.State, action: KeysAction, now: u64) -> Vec<keys.Event> {
+    k.now = now
+    match action {
+        .Pointer { index, down } => {
+            k.mouse = down
+            k.mouse_index = index
+            keys.pointer(mut state, index, now)
+        }
+        .Sustain => {
+            let on = !state.sustain
+            keys.pedal(mut state, on, now)
+        }
+        .Latch => {
+            let on = !state.latch
+            keys.set_latch(mut state, on, now)
+        }
+        .Strike => keys.trigger_chord(mut state, 0, now)
+        .Arm => {
+            let on = !state.armed
+            if !on { k.mouse = false }
+            keys.arm(mut state, on, now)
+        }
+        .Panic => {
+            k.mouse = false
+            keys.panic(mut state, now)
+        }
+        .Layout => {
+            k.mouse = false
+            let iso = !state.iso
+            keys.set_iso(mut state, iso, now)
+        }
+        _ => []
+    }
+}
+
+priv fn keys_roll_input(k: Keyboard, notes: Vec<keys.Capture>, r: KeysRange, e: ui.InputEvent) -> Option<KeysAction> {
+    match e.kind {
+        .Down { button: .Left, .. } => {
+            let id = keys_pick(notes, r, e.rect.w, e.rect.h, e.x, e.y)
+            .Some(.Begin { x: e.x, id, add: e.mods.shift, range: r })
+        }
+        .Move if k.drag is .Some(_) => .Some(.Drag(e.x))
+        .Up { button: .Left } => .Some(.End { x: e.x, w: e.rect.w })
+        .Cancel => .Some(.Cancel)
+        .Wheel { dy, .. } if dy != 0.0 => {
+            if e.mods.cmd || e.mods.ctrl {
+                let span = if dy < 0.0 { std.num.max(roll.PPQ, r.span / 2) } else { r.span.saturating_mul(2) }
+                .Some(.Zoom(span))
+            } else if k.span != 0 { .Some(.Scroll(dy > 0.0)) }
+            else { .None }
+        }
+        _ => .None
+    }
+}

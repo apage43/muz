@@ -1,0 +1,222 @@
+namespace fx
+
+@derive(Copy, Eq)
+priv enum DynamicsKind { Bus, Gain, High, Low, Band, Eq, DynamicEq, Comp, Limiter, Gate, Transient }
+
+@derive(Copy)
+priv struct DynamicsPair { l: f32 = 0.0, r: f32 = 0.0 }
+
+priv struct DynamicsDb { db: f32 = 0.0, linear: f32 = 1.0 }
+priv struct DynamicsTime { ms: f64 = -1.0, coefficient: f64 = 0.0 }
+priv struct DynamicsEnvelope {
+    value: f64 = 0.0
+    attack: DynamicsTime = DynamicsTime {}
+    release: DynamicsTime = DynamicsTime {}
+}
+priv struct DynamicsSmoothing { ms: f32 = -1.0, coefficient: f32 = 0.0 }
+
+/// A device owns both detector and audio histories. Only a limiter reserves
+/// variable-length storage, sized at construction rather than on first use.
+pub struct Dynamics {
+    priv kind: DynamicsKind
+    priv rate: f32
+    priv gain: DynamicsDb = DynamicsDb {}
+    priv envelope: DynamicsEnvelope = DynamicsEnvelope {}
+    priv medium: DynamicsEnvelope = DynamicsEnvelope {}
+    priv slow: DynamicsEnvelope = DynamicsEnvelope {}
+    priv smooth: DynamicsTime = DynamicsTime {}
+    priv shape_db: f64 = 0.0
+    priv detector_level: f32 = 0.0
+    priv attack: DynamicsSmoothing = DynamicsSmoothing {}
+    priv release: DynamicsSmoothing = DynamicsSmoothing {}
+    priv hold: u64 = 0
+    priv initialized: bool = false
+    priv filter: DynamicsFilter = DynamicsFilter {}
+    priv detector: DynamicsFilter = DynamicsFilter {}
+    priv limiter: DynamicsLimiter = DynamicsLimiter {}
+}
+
+pub fn dynamics_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: waves.Clip) -> Dynamics needs { dsp.Math } fails { roll.Error } {
+    let kind: DynamicsKind = match id {
+        "bus.stereo" => .Bus
+        "fx.gain" => .Gain
+        "fx.hp" => .High
+        "fx.lp" => .Low
+        "fx.bp" => .Band
+        "fx.eq" => .Eq
+        "fx.dynamic_eq" => .DynamicEq
+        "fx.comp" => .Comp
+        "fx.limiter" => .Limiter
+        "fx.gate" => .Gate
+        "fx.transient" => .Transient
+        _ => fail muse.problem(dev.site, "E0340", "Unknown dynamics processor `$id`.")
+    }
+    let state = Dynamics { kind, rate: rate.to_f32() }
+    match kind {
+        .Limiter => dynamics_delay(mut state.limiter, state.rate, values[2].to_f32())
+        .Low | .High | .Band | .Eq | .DynamicEq => dynamics_tune(mut state, values, 0.0)
+        _ => {}
+    }
+    state
+}
+
+pub fn dynamics_latency(state: Dynamics) -> u64 { state.limiter.line.len() }
+
+pub fn dynamics_tail(state: Dynamics) -> u64 needs { dsp.Math } {
+    match state.kind {
+        .Low | .High | .Band | .Eq | .DynamicEq => dynamics_decay(state.filter)
+        _ => 0
+    }
+}
+
+priv fn dynamics_linear(db: f64) -> f64 needs { dsp.Math } { dsp.Math.pow64(10.0, db / 20.0) }
+priv fn dynamics_db(db: f32) -> f32 needs { dsp.Math } { dsp.Math.pow(10.0, db.clamp(-160.0, 60.0) * 0.05) }
+
+priv fn dynamics_gain(mut cache: DynamicsDb, db: f32) -> f32 needs { dsp.Math } {
+    if cache.db != db {
+        cache.linear = dynamics_db(db)
+        cache.db = db
+    }
+    cache.linear
+}
+
+priv fn dynamics_level(x: f64) -> f64 needs { dsp.Math } { 20.0 * dsp.Math.log10_64(x.max(1e-12)) }
+priv fn dynamics_peak(x: DynamicsPair) -> f32 { x.l.abs().max(x.r.abs()) }
+priv fn dynamics_safe_pair(x: DynamicsPair) -> DynamicsPair { DynamicsPair { l: time_safe(x.l), r: time_safe(x.r) } }
+
+priv fn dynamics_key(x: Frame, main: DynamicsPair) -> DynamicsPair {
+    if !x.keyed { return main }
+    DynamicsPair { l: x.key_left, r: x.key_right }
+}
+
+// The dynamic EQ and transient shaper keep their control envelopes in f64.
+priv fn dynamics_step(mut time: DynamicsTime, rate: f32, ms: f64, previous: f64, target: f64) -> f64 needs { dsp.Math } {
+    if time.ms != ms {
+        time.ms = ms
+        time.coefficient = dsp.Math.exp64(-1.0 / (ms.max(0.05) * 0.001 * rate.to_f64()))
+    }
+    let y = target + time.coefficient * (previous - target)
+    if y.abs() < 1e-24 { 0.0 } else { y }
+}
+
+priv fn dynamics_follow(mut env: DynamicsEnvelope, rate: f32, attack: f64, release: f64, x: f64) -> f64 needs { dsp.Math } {
+    env.value = if x > env.value { dynamics_step(mut env.attack, rate, attack, env.value, x) }
+                else { dynamics_step(mut env.release, rate, release, env.value, x) }
+    env.value
+}
+
+priv fn dynamics_smoothing(mut time: DynamicsSmoothing, rate: f32, ms: f32) -> f32 needs { dsp.Math } {
+    if time.ms != ms {
+        time.ms = ms
+        time.coefficient = -dsp.Math.expm1(-1.0 / (ms.clamp(0.001, 60000.0) * 0.001 * rate))
+    }
+    time.coefficient
+}
+
+priv fn dynamics_knee(over: f32, width: f32) -> f32 {
+    if over.abs() >= width * 0.5 { return over.max(0.0) }
+    let t = over + width * 0.5
+    t * t / (2.0 * width)
+}
+
+priv fn dynamics_comp(mut s: Dynamics, p: [f64], key: DynamicsPair) -> f32 needs { dsp.Math } {
+    let peak = dynamics_peak(key)
+    let attack = p[2].to_f32()
+    let release = p[3].to_f32()
+    if s.attack.ms != attack || s.release.ms != release {
+        s.attack.ms = attack
+        s.release.ms = release
+        s.attack.coefficient = dsp.Math.exp(-1.0 / (attack.max(0.01) * 0.001 * s.rate))
+        s.release.coefficient = dsp.Math.exp(-1.0 / (release.max(0.01) * 0.001 * s.rate))
+    }
+    let coeff = if peak > s.detector_level { s.attack.coefficient } else { s.release.coefficient }
+    s.detector_level = peak + coeff * (s.detector_level - peak)
+    let level = 20.0 * dsp.Math.log10(s.detector_level.max(1e-20))
+    let width = p[8].to_f32().clamp(0.0, 60.0)
+    let down = dynamics_knee(level - p[0].to_f32(), width) * (1.0 - 1.0 / p[1].to_f32().max(1.0))
+    let taper = ((level + 78.0) / 6.0).clamp(0.0, 1.0)
+    let up = 0.0f32
+    if p[5].to_f32() >= 0.5 && taper > 0.0 {
+        let lift = dynamics_knee(p[6].to_f32() - level, width) * (1.0 - 1.0 / p[7].to_f32().max(1.0))
+        up = lift.min(p[10].to_f32().clamp(0.0, 36.0)) * taper * taper * (3.0 - 2.0 * taper)
+    }
+    let mix = p[9].to_f32().clamp(0.0, 1.0)
+    (1.0 - mix) + dynamics_db(up - down) * dynamics_gain(mut s.gain, p[4].to_f32()) * mix
+}
+
+priv fn dynamics_gate(mut s: Dynamics, p: [f64], peak: f32) -> f32 needs { dsp.Math } {
+    let floor = -p[5].to_f32().abs().min(120.0)
+    if !s.initialized {
+        s.detector_level = dynamics_gain(mut s.gain, floor)
+        s.initialized = true
+    }
+    let delta = 20.0 * dsp.Math.log10(peak.max(1e-12)) - p[0].to_f32()
+    if delta >= 0.0 { s.hold = (p[3].to_f32().clamp(0.0, 5000.0) * 0.001 * s.rate).to_u64() }
+    let target = 1.0f32
+    if s.hold > 0 { s.hold -= 1 }
+    else { target = dynamics_gain(mut s.gain, (delta.min(0.0) * (p[1].to_f32().clamp(1.0, 40.0) - 1.0)).max(floor)) }
+    let step = if target > s.detector_level { dynamics_smoothing(mut s.attack, s.rate, p[2].to_f32()) }
+               else { dynamics_smoothing(mut s.release, s.rate, p[4].to_f32()) }
+    s.detector_level += step * (target - s.detector_level)
+    s.detector_level
+}
+
+priv fn dynamics_soft(x: f64) -> f32 needs { dsp.Math } {
+    if x > 2.0 { return (2.0 + dsp.Math.tanh64(x - 2.0)).to_f32() }
+    if x < -2.0 { return (-2.0 + dsp.Math.tanh64(x + 2.0)).to_f32() }
+    x.to_f32()
+}
+
+priv fn dynamics_transient(mut s: Dynamics, p: [f64], x: DynamicsPair) -> (f32, f32) needs { dsp.Math } {
+    let peak = dynamics_peak(x).to_f64()
+    let short = p[2].to_f32().clamp(0.5, 50.0).to_f64()
+    let long = p[3].to_f32().clamp(10.0, 300.0).to_f64()
+    let fast = dynamics_level(dynamics_follow(mut s.envelope, s.rate, 0.15, short, peak))
+    let medium = dynamics_level(dynamics_follow(mut s.medium, s.rate, short * 3.5, long, peak))
+    let slow = dynamics_level(dynamics_follow(mut s.slow, s.rate, long * 0.45, long * 3.2, peak))
+    let attack = dsp.Math.tanh64((fast - medium).max(0.0) / 10.0)
+    let sustain = dsp.Math.tanh64((slow - fast).max(0.0) / 14.0)
+    let t = ((fast.max(slow) + 78.0) / 6.0).clamp(0.0, 1.0)
+    let db = t * t * (3.0 - 2.0 * t) * (attack * p[0].to_f32().clamp(-36.0, 36.0).to_f64() + sustain * p[1].to_f32().clamp(-36.0, 36.0).to_f64())
+    s.shape_db = dynamics_step(mut s.smooth, s.rate, 3.0, s.shape_db, db.clamp(-24.0, 24.0))
+    let gain = dynamics_linear(s.shape_db)
+    let mix = p[4].to_f32().clamp(0.0, 1.0)
+    let l = x.l + mix * (dynamics_soft(x.l.to_f64() * gain) - x.l)
+    let r = x.r + mix * (dynamics_soft(x.r.to_f64() * gain) - x.r)
+    (time_safe(l), time_safe(r))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn dynamics_tick(mut state: Dynamics, values: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    let input = DynamicsPair { l: x.left, r: x.right }
+    match state.kind {
+        .Bus => {
+            let gain = dynamics_gain(mut state.gain, values[0].to_f32())
+            let pan = values[1].to_f32().clamp(-1.0, 1.0)
+            (input.l * gain * (1.0 - pan.max(0.0)), input.r * gain * (1.0 + pan.min(0.0)))
+        }
+        .Gain => {
+            let gain = dynamics_gain(mut state.gain, values[0].to_f32()) * values[2].to_f32().clamp(0.0, 1.0)
+            if values[1].to_f32() >= 0.5 { gain = -gain }
+            // Canonical positive zero on muted and inverted lanes.
+            (0.0 + input.l * gain, 0.0 + input.r * gain)
+        }
+        .Low | .High | .Band | .Eq => {
+            dynamics_tune(mut state, values, 0.0)
+            let y = dynamics_filter(mut state.filter, input)
+            (y.l, y.r)
+        }
+        .DynamicEq => dynamics_dynamic_eq(mut state, values, input, dynamics_key(x, input))
+        .Comp => {
+            let gain = dynamics_comp(mut state, values, dynamics_key(x, input))
+            (input.l * gain, input.r * gain)
+        }
+        .Gate => {
+            let safe = dynamics_safe_pair(input)
+            let gain = dynamics_gate(mut state, values, dynamics_peak(safe))
+            (time_safe(safe.l * gain), time_safe(safe.r * gain))
+        }
+        .Transient => dynamics_transient(mut state, values, dynamics_safe_pair(input))
+        .Limiter => dynamics_limit(mut state.limiter, state.rate, values, dynamics_safe_pair(input))
+    }
+}

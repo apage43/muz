@@ -1,0 +1,167 @@
+namespace plugs
+
+priv fn rooted(base: str, path: str) -> str {
+    if base == "" || base == "." || path == "" || std.path.is_abs(path) { return path.clone() }
+    std.path.join(base, path)
+}
+
+priv fn config_paths(root: str) -> Vec<str> needs { std.sys.Env } {
+    // An explicit override names the *only* file, even if it is missing.
+    for key in ["BMZ_PLUGIN_CONFIG", "MZ_PLUGIN_CONFIG"] {
+        let path = std.sys.Env.var(key) ?? ""
+        if !path.is_empty() { return [move path] }
+    }
+    let paths: Vec<str> = []
+    if root != "" { paths.push(rooted(root, "plugins.json")) }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !std.path.is_abs(base) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !std.path.is_abs(home) { return paths }
+        base = std.path.join(home, ".config")
+    }
+    paths.push(std.path.join(base, "bmz/plugins.json"))
+    paths.push(std.path.join(base, "mz/plugins.json"))
+    paths
+}
+
+// Pin the descriptor, reject devices/FIFOs, and bound the read itself, not
+// just the stat. A concurrent append must not turn the prefix into valid JSON.
+priv fn bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { fail Error { message: "not a regular file: $path" } }
+    if info.len > limit { fail Error { message: "$path exceeds $limit bytes" } }
+    let data = std.bytes.Bytes.with_capacity(info.len + 1)
+    while std.sys.Fs.read_some_max(fd, mut data, info.len + 1 - data.len())? != 0 {
+        if data.len() > info.len { fail Error { message: "file grew while reading $path" } }
+    }
+    if data.len() != info.len { fail Error { message: "truncated file: $path" } }
+    data
+}
+
+priv fn extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+
+priv fn canonical(name: str) -> str {
+    match name { "clap" => "Clap", "vst3" => "Vst3", _ => "" }
+}
+
+priv fn text(entry: std.json.Cursor, keys: [str]) -> str fails { std.json.Bad, Error } {
+    for key in keys {
+        if entry.opt_field(key)? is .Some(value) {
+            let result = value.as_str()?
+            if result.contains("\0") { fail Error { message: "NUL in $key" } }
+            return result
+        }
+    }
+    ""
+}
+
+priv fn bend(value: std.json.Cursor) -> f64 fails { std.json.Bad, Error } {
+    let n = value.as_f64()?
+    if !n.is_finite() || n < 0.0 || n > 127.0 { fail Error { message: "bend_range must be within 0..127 semitones" } }
+    n
+}
+
+priv fn parse_entry(name: str, base: str, entry: std.json.Cursor) -> Resolved fails { std.json.Bad, Error } {
+    let file = text(entry, ["path"])?
+    if file.is_empty() { fail Error { message: "missing plugin path" } }
+    let path = rooted(base, file)
+    let hint = text(entry, ["format"])?
+    let format = canonical(if hint == "" { extension(file) } else { std.text.ascii_lower_str(hint) })
+    if format.is_empty() { fail Error { message: "expected a CLAP or VST3 format or file extension" } }
+    let r = Resolved { reference: name.clone(), path, format,
+        plugin_id: text(entry, ["plugin_id", "class", "class_id"])?,
+        default_state_path: rooted(base, text(entry, ["default_state_path", "state"])?) }
+    if entry.opt_field("params")? is .Some(params) {
+        let iter = params
+        while iter.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key.is_empty() || key.contains("\0") { fail Error { message: "invalid parameter name" } }
+            let value = if field.value.kind()? == .Bool {
+                if field.value.as_bool()? { 1.0 } else { 0.0 }
+            } else { field.value.as_f64()? }
+            if !value.is_finite() { fail Error { message: "non-finite parameter $key" } }
+            r.params.push(Param { key, value })
+        }
+    }
+    if entry.opt_field("extra_args")? is .Some(args) {
+        let iter = args
+        while iter.next_elem()? is .Some(arg) { r.extra_args.push(arg.as_str()?) }
+    }
+    if entry.opt_field("bend_range")? is .Some(range) {
+        if range.kind()? == .Object {
+            r.bend_up = bend(range.field("up")?)?
+            r.bend_down = bend(range.field("down")?)?
+        } else {
+            r.bend_up = bend(range)?
+            r.bend_down = r.bend_up
+        }
+    }
+    let mode = text(entry, ["keyswitch_mode"])?
+    if mode != "" {
+        if !(mode is "transient" | "latched") { fail Error { message: "invalid keyswitch_mode" } }
+        r.keyswitch_mode = move mode
+    }
+    r
+}
+
+priv fn lookup(data: [u8], file: str, name: str) -> Option<Resolved> fails { Error, std.json.Bad } {
+    let .Some(doc) = json_document(data) else { fail Error { message: "expected one JSON alias object" } }
+    if doc.kind()? != .Object { fail Error { message: "expected a JSON alias object" } }
+    let .Some(entry) = doc.get_field(name)? else { return .None }
+    .Some(parse_entry(name, std.path.parent(file) ?? "", entry)?)
+}
+
+/// Explicit path references bypass alias files. A bare filename can also be
+/// an alias; look it up first, then interpret it relative to the project.
+pub fn resolve(root: str, reference: str) -> Resolved needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if reference.is_empty() || reference.contains("\0") { fail Error { message: "invalid plugin reference" } }
+    let format = canonical(extension(reference))
+    if format == "" || !reference.contains("/") {
+        for file in config_paths(root) {
+            let data = try { bounded(file, MAX_CONFIG)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => fail Error { message: "cannot read plugin configuration $file ($kind)" },
+                _ => ?
+            }
+            let found = try { lookup(data, file, reference)? } catch {
+                std.json.Bad { at, expected, .. } => fail Error { message: "invalid plugin configuration $file for '$reference' at byte $at: expected $expected" },
+                Error { message } => fail Error { message: "invalid plugin configuration $file for '$reference': $message" }
+            }
+            if found is .Some(r) { return r }
+        }
+    }
+    if format == "" { fail Error { message: "unknown external plugin alias '$reference'; check plugins.json or BMZ_PLUGIN_CONFIG" } }
+    Resolved { reference: reference.clone(), path: rooted(root, reference), format }
+}
+
+priv fn module_path(r: Resolved) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.path))?
+    if st.kind == .File { return r.path.clone() }
+    if r.format != "Vst3" || st.kind != .Dir { fail Error { message: "expected a plugin file or VST3 bundle" } }
+    let dir = std.path.join(r.path, "Contents/x86_64-linux")
+    let leaf = std.path.file_name(r.path) ?? ""
+    let stem = if extension(leaf) == "vst3" { leaf[..leaf.len() - 5].clone() } else { leaf.clone() }
+    let expected = "$stem.so"
+    let candidate = ""
+    let count = 0u64
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".so") { continue }
+        let path = std.path.join(dir, entry.name)
+        if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind != .File { continue }
+        if entry.name == expected { return path }
+        candidate = move path
+        count += 1
+    }
+    if count != 1 { fail Error { message: "VST3 bundle ${r.path} has no unambiguous module" } }
+    candidate
+}
+
+/// Locate the host's Linux module for a resource inventory, without dlopen.
+pub fn binary(r: Resolved) -> str needs { std.sys.Fs } fails { Error } {
+    try { module_path(r)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cannot locate plugin module ${r.path} ($kind)" },
+        _ => ?
+    }
+}

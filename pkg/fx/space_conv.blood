@@ -1,0 +1,178 @@
+namespace fx
+
+@derive(Copy)
+priv struct SpaceBin { re: f64 = 0.0, im: f64 = 0.0 }
+
+priv fn space_mul(a: SpaceBin, b: SpaceBin) -> SpaceBin {
+    SpaceBin { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+priv fn space_roots(n: u64) -> Vec<SpaceBin> needs { dsp.Math } {
+    let roots = Vec.with_capacity<SpaceBin>(n / 2)
+    for i in 0..(n / 2) {
+        let angle = -std.f64.TAU * i.to_f64() / n.to_f64()
+        roots.push(SpaceBin { re: dsp.Math.cos64(angle), im: dsp.Math.sin64(angle) })
+    }
+    roots
+}
+
+// Double precision is only for generating and calibrating impulses. The
+// forward transform leaves its bins in bit-reversed order for the inverse.
+priv fn space_butterflies(mut x: [SpaceBin], roots: [SpaceBin], half: u64, inverse: bool) {
+    let stride = roots.len() / half
+    let mask = half - 1
+    for k in 0..roots.len() {
+        let col = k & mask
+        let i = 2 * k - col
+        let j = i + half
+        let a = x[i]
+        let b = x[j]
+        let w = roots[col * stride]
+        if inverse {
+            let t = space_mul(b, SpaceBin { re: w.re, im: -w.im })
+            x[i] = SpaceBin { re: a.re + t.re, im: a.im + t.im }
+            x[j] = SpaceBin { re: a.re - t.re, im: a.im - t.im }
+        } else {
+            x[i] = SpaceBin { re: a.re + b.re, im: a.im + b.im }
+            x[j] = space_mul(SpaceBin { re: a.re - b.re, im: a.im - b.im }, w)
+        }
+    }
+}
+
+priv fn space_fft(mut x: [SpaceBin], roots: [SpaceBin], inverse: bool) {
+    let half = 1u64
+    while half < x.len() {
+        let width = if inverse { half } else { roots.len() / half }
+        space_butterflies(mut x, roots, width, inverse)
+        half *= 2
+    }
+}
+
+// Each 64-frame hop supplies exactly the next hop's tail. Keep the same
+// single-precision partition boundaries and reduction order as the mixer:
+// changing either can move a downstream filter's feedback by many ULPs.
+priv struct SpaceChannel {
+    ir: Vec<dsp.Complex32>
+    spectra: Vec<dsp.Complex32>
+    overlap: [f32; 64] = [0.0; 64]
+    work: [dsp.Complex32; 128] = [dsp.Complex32 {}; 128]
+}
+
+priv struct SpaceConv {
+    frames: u64
+    head: Vec<f32>
+    history: Vec<f32>
+    pos: u64 = 0
+    tail: [f32; 128] = [0.0; 128]
+    roots: Vec<dsp.Complex32> = []
+    channels: Vec<SpaceChannel> = []
+    slot: u64 = 0
+    filled: u64 = 0
+    gain: DynamicsDb = DynamicsDb {}
+}
+
+priv fn space_plan(pcm: [f32]) -> SpaceConv needs { dsp.Math } {
+    let frames = pcm.len() / 2
+    let count = std.num.min(frames, 64) * 2
+    let c = SpaceConv { frames, head: pcm[..count].to_vec(), history: Vec.filled<f32>(count, 0.0) }
+    if frames <= 64 { return c }
+    let parts = (frames - 1) / 64
+    c.roots = dsp.fft_roots(128)
+    for side in 0..2 {
+        let ir = Vec.filled<dsp.Complex32>(parts * 128, dsp.Complex32 {})
+        for j in 0..parts {
+            let first = (j + 1) * 64
+            let offset = j * 128
+            for i in 0..std.num.min(64u64, frames - first) { ir[offset + i].re = pcm[(first + i) * 2 + side] }
+            dsp.fft(mut ir[offset..offset + 128], c.roots, false)
+        }
+        c.channels.push(SpaceChannel { ir: move ir, spectra: Vec.filled<dsp.Complex32>(parts * 128, dsp.Complex32 {}) })
+    }
+    c
+}
+
+priv fn space_convolution(rate: u64, dev: muse.Value, ir: waves.Clip) -> SpaceConv needs { dsp.Math } fails { roll.Error } {
+    for option in dev.items {
+        if option.kind == "ir" {
+            let pcm = space_generate(option, rate.to_f64())?
+            return space_plan(pcm)
+        }
+    }
+    if ir.pcm.is_empty() || ir.rate == 0 || ir.frames * 2 != ir.pcm.len() {
+        fail muse.problem(dev.site, "E0301", "Convolution needs a non-empty impulse recording or generated IR")
+    }
+    if rate == ir.rate { return space_plan(ir.pcm) }
+    let frames = (ir.frames * rate + ir.rate - 1) / ir.rate
+    let pcm = Vec.with_capacity<f32>(frames * 2)
+    for i in 0..frames {
+        let pos = i.to_f64() * ir.rate.to_f64() / rate.to_f64()
+        let j = pos.to_u64()
+        let k = std.num.min(j + 1, ir.frames - 1)
+        let fraction = (pos - j.to_f64()).to_f32()
+        for ch in 0..2 {
+            let a = ir.pcm[2 * j + ch]
+            pcm.push(a + fraction * (ir.pcm[2 * k + ch] - a))
+        }
+    }
+    space_plan(pcm)
+}
+
+priv fn space_tail_block(mut c: SpaceChannel, roots: [dsp.Complex32], history: [f32], mut tail: [f32],
+                         side: u64, slot: u64, filled: u64) needs { dsp.Math } {
+    let offset = slot * 128
+    for i in 0..64 {
+        c.spectra[offset + i] = dsp.Complex32 { re: history[i * 2 + side] }
+        c.spectra[offset + 64 + i] = dsp.Complex32 {}
+    }
+    dsp.fft(mut c.spectra[offset..offset + 128], roots, false)
+    for i in 0..128 { c.work[i] = dsp.Complex32 {} }
+    let input = offset
+    for j in 0..filled {
+        let kernel = j * 128
+        for i in 0..128 {
+            let z = dsp.complex_product(c.spectra[input + i], c.ir[kernel + i])
+            c.work[i].re += z.re
+            c.work[i].im += z.im
+        }
+        if input == 0 { input = c.spectra.len() }
+        input -= 128
+    }
+    dsp.fft(mut c.work, roots, true)
+    for i in 0..64 {
+        tail[i * 2 + side] = c.work[i].re / 128.0 + c.overlap[i]
+        c.overlap[i] = c.work[i + 64].re / 128.0
+    }
+}
+
+priv fn space_conv_tick(mut c: SpaceConv, p: [f64], l: f32, r: f32) -> (f32, f32) needs { dsp.Math } {
+    // Complete the spectral tail first. Each direct tap then rounds into
+    // this sample in order; a separate head sum changes cancellation.
+    let a = c.tail[c.pos]
+    let b = c.tail[c.pos + 1]
+    c.history[c.pos] = l
+    c.history[c.pos + 1] = r
+    let j = c.pos
+    let i = 0u64
+    while i < c.head.len() {
+        a += c.history[j] * c.head[i]
+        b += c.history[j + 1] * c.head[i + 1]
+        if j == 0 { j = c.history.len() }
+        j -= 2
+        i += 2
+    }
+    c.pos += 2
+    if c.pos == c.history.len() {
+        c.pos = 0
+        if !c.channels.is_empty() {
+            let parts = c.channels[0].ir.len() / 128
+            c.filled = std.num.min(parts, c.filled + 1)
+            for side in 0..2 {
+                space_tail_block(mut c.channels[side], c.roots, c.history, mut c.tail, side, c.slot, c.filled)
+            }
+            c.slot = if c.slot + 1 == parts { 0u64 } else { c.slot + 1 }
+        }
+    }
+    let gain = dynamics_gain(mut c.gain, p[1].to_f32())
+    let mix = p[0].to_f32().clamp(0.0, 1.0)
+    (l + mix * (a * gain - l), r + mix * (b * gain - r))
+}

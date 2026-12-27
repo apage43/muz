@@ -1,0 +1,131 @@
+namespace keys
+
+priv const PIANO: str = "AWSEDFTGYHUJKOLP;'"
+priv const FOURTHS: str = "ASDFGHJKQWERTYUI23456789"
+
+/// Linux input-event code, not an XKB keycode (which has an offset of 8).
+pub fn evdev(key: u64) -> str {
+    if key == 1 { return "Escape" }
+    if key == 15 { return "Tab" }
+    if key >= 2 && key <= 11 { return "1234567890"[key - 2..key - 1].clone() }
+    if key >= 16 && key <= 25 { return "QWERTYUIOP"[key - 16..key - 15].clone() }
+    if key >= 30 && key <= 40 { return "ASDFGHJKL;'"[key - 30..key - 29].clone() }
+    if key >= 44 && key <= 50 { return "ZXCVBNM"[key - 44..key - 43].clone() }
+    ""
+}
+
+priv fn binding(code: str) -> u8 {
+    if code.len() == 1 { return std.text.ascii_upper(code.byte(0)) }
+    if code.len() == 4 && code.starts_with("Key") { return std.text.ascii_upper(code.byte(3)) }
+    if code.len() == 6 && code.starts_with("Digit") { return code.byte(5) }
+    if code == "Semicolon" { return 59 }
+    if code == "Quote" { return 39 }
+    0
+}
+
+priv fn index_for(iso: bool, source: u8) -> Option<u64> {
+    let row = if iso { FOURTHS } else { PIANO }
+    for i in 0..row.len() {
+        if row.byte(i) == source { return .Some(i) }
+    }
+    .None
+}
+
+priv fn base(s: State) -> u64 { (std.num.clamp(s.octave, -1, 8) + 1).to_u64() * 12 }
+
+pub fn pitch_at(s: State, index: u64) -> Option<u64> {
+    if s.iso {
+        if index >= FOURTHS.len() { return .None }
+        return .Some(base(s) + index % 8 + (index / 8) * 5)
+    }
+    if index >= PIANO.len() { return .None }
+    .Some(base(s) + index)
+}
+
+pub fn note_name(pitch: u64) -> str {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    "${names[pitch % 12]}${(pitch / 12).to_i64() - 1}"
+}
+
+pub struct Cap {
+    index: u64
+    pitch: u64
+    label: str
+    name: str
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    black: bool
+    active: bool = false
+    sustained: bool = false
+    latched: bool = false
+    in_scale: bool = false
+    in_chord: bool = false
+    root: bool = false
+}
+
+priv fn cap(s: State, index: u64, x: f32, y: f32, w: f32, h: f32) -> Cap {
+    let pitch = pitch_at(s, index) ?? 0
+    let pc = pitch % 12
+    let row = if s.iso { FOURTHS } else { PIANO }
+    let key = Cap {
+        index, pitch, x, y, w, h, label: row[index..index + 1].clone(), name: note_name(pitch),
+        black: pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10,
+        in_scale: s.guide.scale.bit(pc), root: !s.guide.intervals.is_empty() && pc == s.guide.root % 12
+    }
+    for iv in s.guide.intervals {
+        if (s.guide.root % 12 + iv % 12) % 12 == pc { key.in_chord = true }
+    }
+    for v in s.voices {
+        if v.attack.pitch == pitch {
+            key.active = true
+            if v.attack.preview { continue }
+            key.sustained = v.sustained
+            key.latched = v.latched
+            break
+        }
+    }
+    if !key.active { key.active = s.midi.any({ a => a.pitch == pitch }) }
+    key
+}
+
+/// Draw in returned order. Piano black keys cover parts of white keys;
+/// isomorphic gaps are not playable. All coordinates are local to the bed.
+pub fn layout(s: State, w: f32, h: f32) -> Vec<Cap> {
+    if w <= 0.0 || h <= 0.0 { return [] }
+    if s.iso {
+        let caps = Vec.with_capacity<Cap>(24)
+        let gap = (w / 16.0).min(h / 6.0).min(3.0)
+        let dx = (w + gap) / 8.0
+        let dy = (h + gap) / 3.0
+        for i in 0..24 {
+            let x = (i % 8).to_f32() * dx
+            let y = (2 - i / 8).to_f32() * dy
+            caps.push(cap(s, i, x, y, (dx - gap).min(w - x), (dy - gap).min(h - y)))
+        }
+        return move caps
+    }
+    let caps = Vec.with_capacity<Cap>(18)
+    let unit = w / 11.0
+    let whites: [u64; 11] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17]
+    let blacks: [u64; 7] = [1, 3, 6, 8, 10, 13, 15]
+    let boundaries: [u64; 7] = [1, 2, 4, 5, 6, 8, 9]
+    let inset = (unit / 8.0).min(1.0)
+    for i in 0..whites.len() {
+        caps.push(cap(s, whites[i], unit * i.to_f32() + inset, 0.0, unit - 2.0 * inset, h))
+    }
+    for i in 0..blacks.len() {
+        let x = unit * (boundaries[i].to_f32() - 0.295)
+        caps.push(cap(s, blacks[i], x, 0.0, unit * 0.59, h * 3.0 / 5.0))
+    }
+    move caps
+}
+
+pub fn hit(caps: Vec<Cap>, x: f32, y: f32) -> Option<u64> {
+    for i in 0..caps.len() {
+        let c = caps[caps.len() - i - 1]
+        if x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h { return .Some(c.index) }
+    }
+    .None
+}

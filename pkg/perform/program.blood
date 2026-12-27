@@ -1,0 +1,170 @@
+namespace perform
+
+@derive(Copy)
+priv struct Values { onset: f64, release: f64, pitch: f64, velocity: f64 }
+
+priv fn value(t: Tone, field: str, row: u64, clock: conductor.Clock, part: str) -> f64 {
+    match field {
+        "onset" => t.onset,
+        "release" => t.release,
+        "pitch" => t.pitch,
+        "velocity" => t.velocity,
+        "index" => row.to_f64(),
+        "at" => t.at.to_f64() / 960000.0,
+        "dur" => t.dur.to_f64() / 960000.0,
+        "end" => (t.at + t.dur).to_f64() / 960000.0,
+        "tied" => if t.tie_from != 0 { 1.0 } else { 0.0 },
+        _ => {
+            let l = locate(clock, part, t.at, field == "bar")
+            match field {
+                "in_bar" => l.within.to_f64() / 960000.0,
+                "bar_len" => l.length.to_f64() / 960000.0,
+                "in_section" => l.section.to_f64() / 960000.0,
+                "bar" => l.run.to_f64(),
+                _ => l.occurrence.to_f64(),
+            }
+        },
+    }
+}
+
+priv fn unary(op: str, x: f64, site: roll.Site) -> f64 needs { dsp.Math } fails { roll.Error } {
+    match op {
+        "-" => -x,
+        "!" | "not" => if x == 0.0 { 1.0 } else { 0.0 },
+        "abs" => x.abs(), "floor" => x.floor(), "ceil" => x.ceil(),
+        "round" => x.round(), "trunc" => x.trunc(), "sqrt" => x.sqrt(),
+        "exp" => dsp.Math.exp64(x), "exp2" => dsp.Math.exp2_64(x), "ln" | "log" => dsp.Math.log64(x), "log2" => dsp.Math.log2_64(x),
+        "sin" => dsp.Math.sin64(x), "cos" => dsp.Math.cos64(x), "tan" => dsp.Math.tan64(x), "tanh" => dsp.Math.tanh64(x), "atan" => dsp.Math.atan64(x),
+        _ => fail issue(site, "E0516", "unknown unary operation `$op`"),
+    }
+}
+
+priv fn boolean(x: bool) -> f64 { if x { 1.0 } else { 0.0 } }
+
+priv fn binary(op: str, x: f64, y: f64, site: roll.Site) -> f64 needs { dsp.Math } fails { roll.Error } {
+    if (op == "/" || op == "%") && y.abs() <= 0.000000000000001 { fail issue(site, "E0555", "performance function divides by zero") }
+    match op {
+        "+" => x + y, "-" => x - y, "*" => x * y, "/" => x / y,
+        "%" => x.rem_euclid(y), "pow" | "^" | "**" => dsp.Math.pow64(x, y), "atan2" => dsp.Math.atan2(x, y),
+        "min" => x.min(y), "max" => x.max(y),
+        "==" => boolean((x - y).abs() < 0.000001), "!=" => boolean((x - y).abs() >= 0.000001),
+        "<" => boolean(x < y), ">" => boolean(x > y), "<=" => boolean(x <= y), ">=" => boolean(x >= y),
+        _ => fail issue(site, "E0516", "unknown binary operation `$op`"),
+    }
+}
+
+priv fn verify(m: roll.Modifier) fails { roll.Error } {
+    if m.args.len() > 4096 { fail issue(m.site, "E0550", "performance function exceeds 4096 instructions") }
+    for i in 0..m.args.len() {
+        let a = m.args[i]
+        let n = a.value
+        if !n.is_finite() { fail issue(m.site, "E0516", "non-finite operand") }
+        if a.name == "const" { continue }
+        if n != n.trunc() { fail issue(m.site, "E0516", "expected an integer operand") }
+        if a.name == "load" || a.name == "require" {
+            if n.abs() > 8.0 { fail issue(m.site, "E0553", "neighbor exceeds the eight-note radius") }
+            if a.name == "load" { let _ = field_unit(a.text, m.site)? }
+        } else if a.name == "save" || a.name == "get" {
+            if n < 0.0 || n >= 64.0 { fail issue(m.site, "E0550", "performance register limit exceeded") }
+        } else if a.name == "jump" || a.name == "false" || a.name == "or" || a.name == "and" {
+            if n <= i.to_f64() || n > m.args.len().to_f64() { fail issue(m.site, "E0516", "invalid forward branch") }
+        }
+    }
+}
+
+priv fn run(out: Plan, indices: Vec<u64>, row: u64, m: roll.Modifier, clock: conductor.Clock, mut stack: Vec<f64>, mut locals: Vec<f64>) -> Values needs { dsp.Math } fails { roll.Error } {
+    let t = out.tones[indices[row]]
+    let result = Values { onset: t.onset, release: t.release, pitch: t.pitch, velocity: t.velocity }
+    let pc = 0u64
+    let sp = 0u64
+    let bound = 0u64
+    while pc < m.args.len() {
+        let a = m.args[pc]
+        pc += 1
+        if a.name == "only" || a.name == "except" { continue }
+        let needed = match a.name {
+            "false" | "and" | "or" | "save" | "write" | "unary" => 1u64,
+            "binary" => 2u64, "clamp" => 3u64, _ => 0u64,
+        }
+        if needed > sp { fail issue(m.site, "E0516", "empty performance register") }
+        sp -= needed
+        let v = 0.0
+        match a.name {
+            "const" => { v = a.value },
+            "index" => { v = row.to_f64() },
+            "count" => { v = indices.len().to_f64() },
+            "get" => {
+                if a.value.to_u64() >= bound { fail issue(m.site, "E0516", "uninitialized performance local") }
+                v = locals[a.value.to_u64()]
+            },
+            "save" => {
+                let slot = a.value.to_u64()
+                if slot != bound { fail issue(m.site, "E0516", "invalid performance local") }
+                locals[slot] = stack[sp]
+                bound += 1
+                continue
+            },
+            "require" | "load" => {
+                let k = row.to_i64() + a.value.to_i64()
+                if k < 0 { fail issue(m.site, "E0555", "neighbor is before the first note") }
+                if k.to_u64() >= indices.len() { fail issue(m.site, "E0555", "neighbor is past the last note") }
+                if a.name == "require" { continue }
+                v = value(out.tones[indices[k.to_u64()]], a.text, k.to_u64(), clock, out.part)
+            },
+            "jump" => { pc = a.value.to_u64(); continue },
+            "false" => { if stack[sp] == 0.0 { pc = a.value.to_u64() }; continue },
+            "and" | "or" => {
+                if (stack[sp] == 0.0) == (a.name == "and") { sp += 1; pc = a.value.to_u64() }
+                continue
+            },
+            "unary" => { v = unary(a.text, stack[sp], m.site)? },
+            "binary" => { v = binary(a.text, stack[sp], stack[sp + 1], m.site)? },
+            "clamp" => {
+                if stack[sp + 1] > stack[sp + 2] { fail issue(m.site, "E0555", "clamp lower bound exceeds its upper bound") }
+                v = stack[sp].clamp(stack[sp + 1], stack[sp + 2])
+            },
+            "write" => {
+                match a.text {
+                    "velocity" => { result.velocity = stack[sp] },
+                    "onset" => { result.onset = stack[sp] },
+                    "release" => { result.release = stack[sp] },
+                    "pitch" => { result.pitch = stack[sp] },
+                    _ => fail issue(m.site, "E0554", "invalid performance write"),
+                }
+                continue
+            },
+            _ => fail issue(m.site, "E0516", "invalid performance instruction"),
+        }
+        if !v.is_finite() { fail issue(m.site, "E0555", "performance function produced a non-finite number") }
+        if sp + bound >= 64 { fail issue(m.site, "E0550", "too many live values in performance function") }
+        stack[sp] = v
+        sp += 1
+    }
+    if sp != 0 { fail issue(m.site, "E0516", "incomplete performance expression") }
+    if result.velocity < 0.0 || result.velocity > 1.0 { fail issue(m.site, "E0555", "performance velocity is outside 0..1") }
+    result
+}
+
+/// Evaluate all rows against one immutable input, then commit the writes. A
+/// failed read or an exhausted budget cannot expose a partially modified table.
+priv fn execute(mut out: Plan, indices: Vec<u64>, m: roll.Modifier, clock: conductor.Clock, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    charge(mut budget, indices.len() * m.args.len(), m.site)?
+    let changes = Vec.with_capacity<Values>(indices.len())
+    let stack = Vec.filled<f64>(64, 0.0)
+    let locals = Vec.filled<f64>(64, 0.0)
+    for k in 0..indices.len() {
+        let next = run(out, indices, k, m, clock, mut stack, mut locals)?
+        next.onset = onset_or_zero(next.onset, m.site, out.tones[indices[k]].written, mut out.warnings)?
+        check_time(next.release, m.site)?
+        if next.release < next.onset { fail issue(m.site, "E0555", "performance note-off is before its onset") }
+        changes.push(next)
+    }
+    for k in 0..indices.len() {
+        let i = indices[k]
+        let v = changes[k]
+        out.tones[i].onset = v.onset
+        out.tones[i].release = v.release
+        out.tones[i].velocity = v.velocity.to_f32().to_f64()
+        out.tones[i].pitch = v.pitch
+    }
+}

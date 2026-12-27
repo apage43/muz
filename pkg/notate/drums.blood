@@ -1,0 +1,166 @@
+namespace notate
+
+/// General MIDI mapping shared by `drums {}` and the functional constructor.
+pub fn drum_pitch(name: str) -> i32 {
+    match std.text.ascii_lower_str(name) {
+        "kick" | "bd" | "bass_drum" => 36,
+        "rim" | "sidestick" | "rimshot" => 37,
+        "snare" | "sd" => 38, "clap" | "handclap" => 39,
+        "low_tom" | "tom_low" | "floor_tom" | "ftom" => 41,
+        "hat" | "hh" | "chh" | "closed_hat" | "hihat" => 42,
+        "mid_tom" | "tom_mid" | "tom2" => 45,
+        "open_hat" | "ohh" | "open_hihat" => 46,
+        "high_tom" | "tom_high" | "tom1" => 48,
+        "crash" | "crash1" => 49, "ride" | "ride1" => 51,
+        "bell" | "ride_bell" => 53, "splash" => 55, "cowbell" => 56,
+        _ => -1,
+    }
+}
+
+priv struct Hit { site: roll.Site, pitch: i32, velocity: f64, ghost: bool, flam: bool, step: u64 }
+priv struct Row { steps: u64 = 0, hits: Vec<Hit> = [] }
+priv struct DrumLane { name: str, site: roll.Site, rows: Vec<Row> = [] }
+
+priv fn drum_symbol(w: str) -> bool { w is "x" | "X" | "o" | "O" | "g" | "G" | "." | "-" }
+
+priv fn read_lane(s: Sheet, mut i: u64, values: Vec<Splice>) -> DrumLane fails { roll.Error } {
+    let begin = i
+    let name = word(s, i)
+    let midi = drum_pitch(name)
+    if midi < 0 { fail issue(spot(s, i), "E0379", "unknown drum lane `$name`") }
+    let lane = DrumLane { name: name.to_owned(), site: spot(s, i) }
+    i += 1
+    if word(s, i) != ":" { fail issue(spot(s, i), "E0112", "expected `:` after drum lane `$name`") }
+    i += 1
+    loop {
+        let row = Row {}
+        while i < s.sites.len() && !newline(s, i) && !(word(s, i) is "|" | "*" | "}") {
+            let step = word(s, i)
+            let site = spot(s, i)
+            if !drum_symbol(step) { fail issue(site, "E0112", "invalid drum step `$step`; use x, X, o, g, . or -") }
+            let ghost = step is "g" | "G"
+            let open = step is "o" | "O"
+            let vel = if ghost { 0.35 } else if step == "X" { 0.96 } else if open { 0.78 } else { 0.8 }
+            let m = Marks { velocity: vel }
+            i += 1
+            while glued(s, i) && word(s, i) == "@" {
+                let a = annotation(s, mut i)?
+                mark(s, mut m, a, values, true)?
+            }
+            if step != "." && step != "-" {
+                let pitch = if open && name.contains("hat") { 46i32 } else { midi }
+                row.hits.push(Hit { site, pitch, velocity: m.velocity, flam: m.flam, ghost, step: row.steps })
+            }
+            row.steps += 1
+        }
+        lane.rows.push(move row)
+        if word(s, i) != "|" || newline(s, i + 1) || !drum_symbol(word(s, i + 1)) || word(s, i + 2) == ":" { break }
+        i += 1
+    }
+    lane.site = range_site(s, begin, i)
+    lane
+}
+
+priv fn fits(steps: u64, num: u64) -> bool { steps % num == 0 || num % steps == 0 }
+priv fn other_grid(clock: conductor.Clock, steps: u64) -> bool {
+    for bar in clock.bars { if fits(steps, bar.num) { return true } }
+    for scope in clock.locals {
+        if !scope.bars.is_empty() && fits(steps, scope.bars[0].num) { return true }
+    }
+    false
+}
+
+priv fn boundary(width: u64, step: u64, steps: u64) -> u64 {
+    (width / steps) * step + ((width % steps) * step + steps / 2) / steps
+}
+
+// Reused at placement: never round an already rounded onset a second time.
+priv fn set_step(mut n: roll.Note, start: u64, width: u64) {
+    let offset = boundary(width, n.step, n.steps)
+    let dur = boundary(width, n.step + 1, n.steps) - offset
+    let at = start + offset
+    if !n.flam { n.at = at; n.dur = dur; return }
+    let gap = std.num.max(1u64, std.num.min(roll.PPQ / 25, dur / 2))
+    let grace = std.num.max(at, gap) - gap
+    n.at = if n.grace { grace } else { grace + gap }
+    n.dur = if n.grace { gap } else { dur }
+}
+
+priv fn order_notes(mut notes: Vec<roll.Note>) {
+    notes.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+@derive(Eq, Hash)
+priv struct DrumCell { at: u64, dur: u64 }
+
+priv fn drums(s: Sheet, clock: conductor.Clock, part: str, start: u64, values: Vec<Splice>, mut warnings: Vec<roll.Error>, mut next_group: u64) -> roll.Pattern fails { roll.Error } {
+    let i: u64 = 1
+    expect(s, mut i, "{")?
+    let p = roll.Pattern { drums: true }
+    let groups = Map.new<DrumCell, u64>()
+    while i < s.sites.len() && word(s, i) != "}" {
+        let lanes = Vec.new<DrumLane>()
+        let bars: u64 = 0
+        let names = Set.new<str>()
+        while i < s.sites.len() && word(s, i) != "*" && word(s, i) != "}" {
+            if word(s, i) == "|" { i += 1; continue }
+            let lane = read_lane(s, mut i, values)?
+            if !names.insert(lane.name.clone()) { warn(mut warnings, lane.site, "W0313", "drum lane `${lane.name}` appears twice in this group") }
+            bars = std.num.max(bars, lane.rows.len())
+            lanes.push(move lane)
+        }
+        let repeat = repeat_count(s, mut i)?
+        if bars == 0 { continue }
+        if repeat > (MAX_BARS - p.bars.len()) / bars { fail expansion(lanes[0].site) }
+        for lane in lanes {
+            if lane.rows.len() != bars {
+                fail issue(lane.site, "E0148", "drum lane `${lane.name}` has ${lane.rows.len()} bars; its group has $bars")
+            }
+        }
+        for pass in 0..repeat {
+            for bar in 0..bars {
+                let meter = grid_bar(clock, part, start + p.span)
+                let length = meter.end - meter.start
+                groups.clear()
+                for lane in lanes {
+                    let row = lane.rows[bar]
+                    let steps = std.num.max(1u64, row.steps)
+                    if steps > length { fail issue(lane.site, "E0347", "drum subdivisions need at least one tick each") }
+                    if !fits(steps, meter.num) && (!part.is_empty() || !other_grid(clock, steps)) {
+                        warn(mut warnings, lane.site, "W0314", "${lane.name}: $steps steps do not divide a ${meter.num}/${meter.den} bar evenly")
+                    }
+                    for h in row.hits {
+                        if p.notes.len() >= MAX_NOTES { fail expansion(h.site) }
+                        let n = roll.Note { pitch: h.pitch, step: h.step, steps, velocity: h.velocity, flam: h.flam,
+                            gate: 0.9, written: h.site, pitch_site: h.site, tags: [lane.name.clone()] }
+                        if h.ghost { n.tags.push("ghost") }
+                        if h.flam {
+                            let grace = n.clone()
+                            grace.grace = true
+                            grace.tags.push("grace")
+                            grace.velocity *= 0.5
+                            set_step(mut grace, p.span, length)
+                            grace.group = next_group
+                            next_group += 1
+                            p.notes.push(move grace)
+                        }
+                        set_step(mut n, p.span, length)
+                        // Allocate in lane order, before sorting the output
+                        // by time. Only the same step length shares a chord.
+                        let cell = DrumCell { at: n.at, dur: n.dur }
+                        if groups.lookup(cell) is .Some(id) { n.group = id }
+                        else { n.group = next_group; groups.insert(move cell, next_group); next_group += 1 }
+                        p.notes.push(move n)
+                    }
+                }
+                p.bars.push(p.span)
+                p.music.push(length)
+                p.span += length
+            }
+        }
+    }
+    expect(s, mut i, "}")?
+    if i != s.sites.len() { fail issue(spot(s, i), "E0112", "unexpected text after drum block") }
+    order_notes(mut p.notes)
+    p
+}

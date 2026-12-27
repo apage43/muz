@@ -1,0 +1,259 @@
+namespace muse
+
+priv fn numeric(v: Value) -> bool { v.kind == "num" || v.kind == "pitch" }
+priv fn scalar_unit(dim: str) -> bool { dim == "" || dim == "ratio" }
+
+priv fn quantity_error(op: str, a: Value, b: Value, site: roll.Site) -> roll.Error {
+    if op == "/" && a.dim == "" && b.dim == "beats" {
+        return problem(site, "E0342", "cannot divide a scalar by score time; write `1beats / 4` or `1/4beats` for a quarter beat")
+    }
+    problem(site, "E0342", "incompatible dimensions for `$op`: ${data_kind(a)} and ${data_kind(b)}")
+}
+
+priv fn compatible(op: str, a: Value, b: Value, site: roll.Site) fails { roll.Error } {
+    if a.dim != b.dim && !(scalar_unit(a.dim) && scalar_unit(b.dim)) {
+        fail quantity_error(op, a, b, site)
+    }
+}
+
+/// Check corresponding elements even after the first unequal element. A
+/// mismatch must not hide a physical dimension error elsewhere in a record.
+priv fn equivalent(a: Value, b: Value, site: roll.Site) -> bool fails { roll.Error } {
+    if numeric(a) && numeric(b) {
+        compatible("==", a, b, site)?
+        let scale = if a.dim == "beats" { roll.PPQ.to_f64() } else { 1.0 }
+        return (a.n - b.n).abs() * scale < 0.000001
+    }
+    if a.kind != b.kind { return false }
+    if a.kind == "null" { return true }
+    if a.kind == "bool" { return a.n == b.n }
+    if a.kind == "str" { return a.text == b.text }
+    if a.kind != "record" && a.kind != "list" { return false }
+    let same = a.items.len() == b.items.len()
+    for i in 0..a.items.len() {
+        let j = if a.kind == "record" { field_slot(b, a.keys[i]) } else { i }
+        if j >= b.items.len() || !equivalent(a.items[i], b.items[j], site)? { same = false }
+    }
+    same
+}
+
+priv fn arithmetic_unit(op: str, a: Value, b: Value, site: roll.Site) -> str fails { roll.Error } {
+    let x = a.dim
+    let y = b.dim
+    if op == "+" || op == "-" {
+        if (a.kind == "pitch" && y == "st") || (op == "+" && x == "st" && b.kind == "pitch") { return "pitch" }
+        if a.kind == "pitch" || b.kind == "pitch" {
+            if x == "" && y == "" { return "" }
+            fail quantity_error(op, a, b, site)
+        }
+    }
+    if op == "+" || op == "-" || op == "%" {
+        compatible(op, a, b, site)?
+        if x == y { return x.clone() }
+        return ""
+    }
+    if op == "*" {
+        if x == "" { return y.clone() }
+        if y == "" { return x.clone() }
+        if x == "ratio" { return y.clone() }
+        if y == "ratio" { return x.clone() }
+        if (x == "s" && y == "Hz") || (x == "Hz" && y == "s") { return "" }
+    }
+    if op == "/" {
+        if x == y { return "" }
+        if scalar_unit(y) { return x.clone() }
+        if scalar_unit(x) && y == "Hz" { return "s" }
+        if scalar_unit(x) && y == "s" { return "Hz" }
+    }
+    fail quantity_error(op, a, b, site)
+}
+
+// The evaluator exposes beats, but .mz combines score times in ticks.
+// Recover whole and half ticks only if they map back to exactly the same
+// beat. Rounding a tied release or using a tick as a seed then stays exact.
+priv fn score_ticks(beats: f64) -> f64 {
+    let ticks = beats * roll.PPQ.to_f64()
+    let half = (ticks * 2.0).round() * 0.5
+    if half / roll.PPQ.to_f64() == beats { half } else { ticks }
+}
+
+pub fn binary(mut env: Env, op: str, a: Value, b: Value, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if op == "==" || op == "!=" { return boolean(equivalent(a, b, site)? == (op == "==")) }
+    if op == "+" || op == "*" {
+        if a.kind == "curve" { return curve_combine(mut env, op, a, b, site)? }
+        if b.kind == "curve" { return curve_combine(mut env, op, b, a, site)? }
+    }
+    if op == "+" && a.kind == "str" && (b.kind == "str" || numeric(b)) {
+        return Value { kind: "str", text: "${a.text}${display(env, b)}", site }
+    }
+    if op == "+" && a.kind == "list" && b.kind == "list" {
+        if a.items.len() + b.items.len() > 1000000 { fail problem(site, "E0357", "list expansion exceeds one million entries") }
+        let items = Vec.with_capacity<Value>(a.items.len() + b.items.len())
+        for v in a.items { items.push(v.clone()) }
+        for v in b.items { items.push(v.clone()) }
+        return list(move items)
+    }
+    if op == "*" && a.kind == "pattern" {
+        return pattern_call(mut env, "repeat", a, [Arg { value: b.clone(), site: b.site }], site)?
+    }
+    if op == "@" && (a.kind == "str" || (a.kind == "pattern" && a.text != "")) && b.kind == "num" {
+        if b.dim != "" && b.dim != "dB" { fail problem(site, "E0346", "send gain must be in dB") }
+        return Value { kind: "send", text: a.text.clone(), n: b.n, site }
+    }
+    let both = numeric(a) && numeric(b)
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        if both { compatible(op, a, b, site)? }
+        else if a.kind != "str" || b.kind != "str" { fail problem(site, "E0333", "`$op` needs numbers or strings") }
+        let less = if both { a.n < b.n } else { a.text < b.text }
+        let equal = if both { a.n == b.n } else { a.text == b.text }
+        return boolean(match op { "<" => less, ">" => !less && !equal, "<=" => less || equal, _ => !less })
+    }
+    if !both { fail problem(site, "E0333", "cannot use `$op` with ${a.kind} and ${b.kind}") }
+    if op == ".." || op == "->" {
+        compatible(op, a, b, site)?
+        return Value { kind: "range", dim: a.dim.clone(), items: [a.clone(), b.clone()], site }
+    }
+    let dim = arithmetic_unit(op, a, b, site)?
+    if (op == "/" || op == "%") && b.n.abs() <= 1.0e-15 { fail problem(site, "E0334", "division or modulo by zero") }
+    let n = if a.dim == "beats" && b.dim == "beats" {
+        let x = score_ticks(a.n)
+        let y = score_ticks(b.n)
+        match op {
+            "/" => x / y,
+            "+" => (x + y) / roll.PPQ.to_f64(),
+            "-" => (x - y) / roll.PPQ.to_f64(),
+            _ => x.rem_euclid(y) / roll.PPQ.to_f64(),
+        }
+    } else {
+        match op {
+            "+" => a.n + b.n, "-" => a.n - b.n, "*" => a.n * b.n,
+            "/" => a.n / b.n, _ => a.n.rem_euclid(b.n),
+        }
+    }
+    if !n.is_finite() { fail problem(site, "E0335", "`$op` produced a non-finite number") }
+    if dim == "pitch" { return Value { kind: "pitch", n, site } }
+    Value { kind: "num", n, dim: move dim, site }
+}
+
+priv fn char_length(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n = n + 1 }
+    n
+}
+
+priv fn index_length(v: Value) -> u64 { if v.kind == "str" { char_length(v.text) } else { v.items.len() } }
+
+priv fn at_index(v: Value, index: u64) -> Value {
+    let start: u64 = 0
+    let i: u64 = 0
+    for end in 1..=v.text.len() {
+        if v.text.is_char_boundary(end) {
+            if i == index { return Value { kind: "str", text: v.text[start..end].clone() } }
+            i = i + 1
+            start = end
+        }
+    }
+    Value {}
+}
+
+priv fn whole_index(key: Value) -> bool { key.kind == "num" && key.dim == "" && key.n.trunc() == key.n }
+
+priv fn member_slot(v: Value, key: Value) -> u64 {
+    if key.kind == "str" && (v.kind is "record" | "device" | "modifier") {
+        let patch = v.kind == "device" && v.id > 0
+        if patch && key.text == PATCH_INSTANCE_ID_KEY { return v.items.len() }
+        let i = field_slot(v, key.text)
+        if i < v.keys.len() { return i }
+        if patch && key.text == "id" { return field_slot(v, PATCH_INSTANCE_ID_KEY) }
+    }
+    if v.kind == "list" && whole_index(key) {
+        let n = v.items.len().to_f64()
+        let i = if key.n < 0.0 { n + key.n } else { key.n }
+        if i >= 0.0 && i < n { return i.to_u64() }
+    }
+    v.items.len()
+}
+
+priv fn string_lookup(env: Env, v: Value, key: Value) -> Option<Value> {
+    if key.kind == "str" && env.routes.contains(v.text) { return .Some(string("${v.text}.${key.text}")) }
+    if whole_index(key) {
+        let n = index_length(v).to_f64()
+        let i = if key.n < 0.0 { n + key.n } else { key.n }
+        if i >= 0.0 && i < n { return .Some(at_index(v, i.to_u64())) }
+    }
+    .None
+}
+
+priv struct SliceBounds { start: u64, end: u64 }
+
+priv fn slice_bounds(size: u64, key: Value, site: roll.Site) -> SliceBounds fails { roll.Error } {
+    let lo = key.items[0]
+    let hi = key.items[1]
+    if !whole_index(lo) || !whole_index(hi) { fail problem(site, "E0330", "slice needs whole, unitless bounds") }
+    if lo.n < 0.0 || hi.n < lo.n || hi.n > size.to_f64() {
+        fail problem(site, "E0329", "slice must satisfy 0 <= start <= end <= $size")
+    }
+    SliceBounds { start: lo.n.to_u64(), end: hi.n.to_u64() }
+}
+
+priv fn slice_cost(items: [Value], bounds: SliceBounds, limit: u64) -> u64 {
+    let cost = bounds.end - bounds.start
+    for i in bounds.start..bounds.end {
+        if cost > limit { break }
+        cost += copy_cost(items[i], limit - cost)
+    }
+    cost
+}
+
+pub fn lookup(mut env: Env, v: Value, key: Value, site: roll.Site) -> Option<Value> needs { dsp.Math } fails { roll.Error } {
+    let i = member_slot(v, key)
+    if i < v.items.len() { return .Some(own_value(mut env, v.items[i], site)?) }
+    if v.kind == "str" { return string_lookup(env, v, key) }
+    if key.kind == "str" {
+        if v.kind == "module" {
+            if env.scopes[v.id].own.lookup(key.text) is .Some(i) {
+                return .Some(read_global(mut env, i, site)?)
+            }
+            if key.text == "tracks" || key.text == "buses" { return .Some(Value { kind: "routes", id: v.id, text: key.text.clone(), site }) }
+            if env.routes.lookup(key.text) is .Some(route) && route.file == v.id {
+                if env.parts.lookup(key.text) is .Some(part) { return .Some(move part) }
+                return .Some(string(key.text))
+            }
+        } else if v.kind == "routes" {
+            let found = if v.text == "tracks" { env.tracks.lookup(key.text) } else { env.buses.lookup(key.text) }
+            if found is .Some(route) && (v.id == std.u64.MAX || v.id == route.file) {
+                if route.end > route.start { env.dependencies.push(Dependency { use_site: site, declaration: route }) }
+                return .Some(string(key.text))
+            }
+        } else if v.kind == "pattern" {
+            let result = pattern_field(mut env, v, key.text)?
+            if result.is_some() { return move result }
+        } else if v.kind == "curve" { return curve_field(v, key.text) }
+        if v.kind == "pattern" && env.routes.contains(v.text) {
+            return .Some(string("${v.text}.${key.text}"))
+        }
+    }
+    .None
+}
+
+priv fn access(mut env: Env, v: Value, key: Value, dot: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if key.kind == "range" && v.kind == "list" {
+        let bounds = slice_bounds(v.items.len(), key, site)?
+        let cost = slice_cost(v.items, bounds, env.limit - env.steps)
+        check_cost(mut env, cost, site)?
+        return list(v.items.slice(bounds.start, bounds.end))
+    }
+    if lookup(mut env, v, key, site)? is .Some(found) { return move found }
+    fail access_error(env, v, key, dot, site)
+}
+
+priv fn access_error(env: Env, v: Value, key: Value, dot: bool, site: roll.Site) -> roll.Error {
+    if key.kind == "str" && (v.kind is "record" | "module" | "pattern" | "curve" | "device" | "modifier" | "routes") {
+        return problem(site, "E0331", "${v.kind} has no field `${key.text}`")
+    }
+    if dot { return problem(site, "E0332", "${v.kind} has no fields; cannot read `${key.text}`") }
+    if (v.kind == "list" || v.kind == "str") && whole_index(key) {
+        return problem(site, "E0329", "index ${decimal(key.n)} is outside a ${v.kind} of length ${index_length(v)}")
+    }
+    problem(site, "E0330", "cannot index ${v.kind} by ${display(env, key)}; use a whole list index or a record key")
+}

@@ -1,0 +1,74 @@
+namespace desk
+
+priv fn review_test_request() -> session.RequestRecord {
+    session.RequestRecord { ulid: "rq", target_file: "spine.mz", base_revision: "base", prompt: "Which take?", blind: true,
+        candidates: [
+            session.RequestCandidate { id: "dry", label: "Original", audio_path: .Some("a.wav") },
+            session.RequestCandidate { id: "absent", label: "No file" },
+            session.RequestCandidate { id: "wet", label: "With insert", audio_path: .Some("c.wav") }
+        ] }
+}
+
+priv fn review_test_desk() -> session.Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+    let live = session.open("")
+    live.review.requests.push(review_test_request())
+    live
+}
+
+test "blind answers and slots stay anonymous and follow stored identities after a candidate reorder" {
+    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } { review_test_desk() }
+    let r = move live.review
+    let d = Discussion {}
+    review_slots(mut d, r)
+    assert d.a == .Some(0) && d.b == .Some(2)
+    review_slot(mut d, true, 2)
+    assert d.a == .Some(2) && d.b == .Some(0)
+    r.a = "wet"; r.b = "dry"; r.ready = true
+    r.requests[0].candidates.swap(0, 2)
+    review_slots(mut d, r)
+    assert d.a == .Some(0) && d.b == .Some(2)
+    assert review_pick(r.requests[0], r.b) == "File 3"
+    assert review_pick(r.requests[0], "deleted-secret") == "Unavailable choice"
+}
+
+priv fn review_test_draw(s: Studio, mut v: ui.View<Msg>) {
+    v.col("review", ui.Box { h: .Fill }) { mut v =>
+        let _ = discussion_keys(mut v, s)
+        discussion_view(mut v, s, v.width(), v.height())
+    }
+}
+
+test "narrow listening panel keeps confirmation reachable; typing comparison letters never starts playback" {
+    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } { review_test_desk() }
+    let s = Studio { live: move live, page: .Review, discussion: Discussion { tab: .Listen } }
+    s.live.review.ready = true
+    s.live.review.a = "dry"; s.live.review.b = "wet"
+    s.live.review.choice = "wet"; s.live.review.confirm = true
+    s.live.review.label_a = "Candidate 1"; s.live.review.label_b = "Candidate 3"
+    s.live.review.alignment = "Unverified alignment · duration only"
+    review_slots(mut s.discussion, s.live.review)
+    let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, review_test_draw)
+    assert geometry_ok(scene)
+    let reply = ui.key("review").child("listen").child("decision").child("respond")
+    let .Some(send) = scene.rect_of(reply.child("submit")) else { assert false; return }
+    assert send.w > 0.0 && send.h > 0.0 && send.x + send.w <= 800.0 && send.y + send.h <= 364.0
+    scene.input_with(mut s, .Key { key: .Char('x') }, review_test_draw, enqueue)
+    assert s.pending.take() is .Some(.Discuss(.Run(.Play("X"))))
+    scene.input_with(mut s, .Focus { id: reply.child("commentrq") }, review_test_draw, enqueue)
+    scene.input_with(mut s, .Key { key: .Char('x') }, review_test_draw, enqueue)
+    let .Some(.Discuss(.Text { field: .Comment, value: key })) = s.pending.take() else { assert false; return }
+    assert key == "x"
+    review_text(mut s, .Comment, move key)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, review_test_draw)
+    scene.input_with(mut s, .Commit { text: " a b" }, review_test_draw, enqueue)
+    let .Some(.Discuss(.Text { field: .Comment, value })) = s.pending.take() else { assert false; return }
+    assert value == "x a b"
+    let x = send.x + send.w * 0.5
+    let y = send.y + send.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, review_test_draw, enqueue)
+    scene.input_with(mut s, .Up { x, y }, review_test_draw, enqueue)
+    assert s.pending.take() is .Some(.Discuss(.Submit))
+}

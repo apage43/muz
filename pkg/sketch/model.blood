@@ -1,0 +1,307 @@
+namespace sketch
+
+/// Absolute written ticks. first is the one-based bar in occurrence, not in the piece.
+pub struct Scope {
+    target: str = ""
+    revision: str = ""
+    track: str = ""
+    part: str
+    occurrence: str = ""
+    first: u64 = 1
+    global_first: u64 = 1
+    start: u64
+    end: u64
+    bars: Vec<u64> = []
+    direct: bool = false
+    whole: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Note {
+    id: u64 = 0
+    // Row in the original track, before scope filtering, tie folding or
+    // editor ID assignment. New and transferred attacks have no source.
+    source: u64 = std.u64.MAX
+    start: u64
+    end: u64
+    midi: u64
+    velocity: f64 = 0.8
+    selected: bool = false
+    held: bool = false
+}
+
+/// Pitch bounds are inclusive; time bounds are half-open, including for hit testing.
+@derive(Copy, Eq, Show)
+pub struct View { start: u64, end: u64, low: u64, high: u64 }
+
+/// Each entry describes a resolved harmonic region in this part. Degrees are
+/// ordered semitones above the tonic/root, including tensions above the octave.
+pub struct Guide {
+    start: u64
+    end: u64
+    tonic: u64 = 0
+    scale: Vec<u64> = []
+    root: u64 = 0
+    chord: Vec<u64> = []
+    degrees: Vec<u64> = []
+}
+
+pub struct Sketch {
+    scope: Scope
+    view: View
+    notes: Vec<Note> = []
+    incoming: Vec<Note> = []
+    // Original continuation rows in written order, keyed by their editable
+    // attack. A tie can cross a rest, a scope boundary or an unrelated voice.
+    ties: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    outgoing: u64 = 0
+    unrepresented: u64 = 0
+    grid: u64 = 240000
+    guide: str = "off"
+    guides: Vec<Guide> = []
+    boundary: str = "protect"
+    muted: bool = false
+    draw: bool = true
+    dirty: bool = false
+    priv next: u64 = 1
+    priv history: Vec<Edit> = []
+    priv future: Vec<Edit> = []
+    priv base: Option<[u8; 32]> = .None
+}
+
+pub fn open(scope: Scope, notes: [Note]) -> Sketch {
+    let s = Sketch { scope: scope.clone(), view: View { start: scope.start, end: scope.end, low: 48, high: 72 } }
+    for n in notes { load(mut s, n) }
+    fit(mut s)
+    s
+}
+
+priv fn load(mut s: Sketch, n: Note) {
+    if n.start >= s.scope.end { return }
+    if n.start < s.scope.start {
+        if n.end > s.scope.start || n.held { s.incoming.push(n) }
+        return
+    }
+    if n.end > s.scope.end { s.outgoing += 1 }
+    s.notes.push(Note { id: s.next, selected: false, ..n })
+    s.next = s.next + 1
+}
+
+priv fn written(n: roll.Note, source: u64) -> Note {
+    Note { id: n.identity, source, start: n.at, end: n.at + n.dur, midi: n.pitch.to_u64(), velocity: n.velocity }
+}
+
+/// A tie follows the next voicing, which may be separated by a written rest.
+/// Match pitches before cropping to the requested window; an incoming attack
+/// is not an editable note even if its continuation begins inside the window.
+pub fn from_score(scope: Scope, notes: [roll.Note]) -> Sketch {
+    let s = open(scope, [])
+    let tied = false
+    let sorted = true
+    let last: u64 = 0
+    for index in 0..notes.len() {
+        let n = notes[index]
+        if n.at >= scope.start && n.at < scope.end && (n.muted || n.detune != 0.0 || n.steps != 0 || n.has_take) {
+            s.unrepresented += 1
+        }
+        // A gate above 100% can cross a barline even when the written
+        // value fits. Keep the written duration in the roll, not the gate.
+        if !n.muted && !n.tie && n.gate > 1.0 && n.at < scope.end {
+            let line = if n.at < scope.start { scope.start } else { scope.end }
+            let gated = (n.dur.to_f64() * n.gate).round().to_u64()
+            if n.dur <= line - n.at && gated > line - n.at {
+                if line == scope.start { s.incoming.push(Note { end: n.at.saturating_add(gated), ..written(n, index) }) }
+                else { s.outgoing += 1 }
+            }
+        }
+        if n.tie { tied = true }
+        if n.at < last { sorted = false }
+        last = n.at
+    }
+    if !tied {
+        for i in 0..notes.len() { if !notes[i].muted { load(mut s, written(notes[i], i)) } }
+        fit(mut s)
+        return s
+    }
+    let order = Vec.new<u64>()
+    if !sorted {
+        for i in 0..notes.len() { order.push(i) }
+        order.sort_by { a, b => notes[a].at.cmp(notes[b].at) }
+    }
+    let pending = Vec.new<Note>()
+    let next = Vec.new<Note>()
+    let i: u64 = 0
+    while i < notes.len() {
+        let at = notes[if sorted { i } else { order[i] }].at
+        while i < notes.len() {
+            let index = if sorted { i } else { order[i] }
+            let n = notes[index]
+            if n.at != at { break }
+            i += 1
+            if n.muted { continue }
+            let note = written(n, index)
+            if pending.find_index({ p => p.end <= at && p.midi == note.midi }) is .Some(k) {
+                let prior = pending[k]
+                if prior.start < scope.end { s.ties.push_entry(prior.source, index) }
+                note = Note { end: note.end, ..prior }
+                pending[k] = pending[pending.len() - 1]
+                pending.truncate(pending.len() - 1)
+            }
+            if n.tie { next.push(note) }
+            else { load(mut s, note) }
+        }
+        for n in pending {
+            // A shorter independent voice can begin before this tie ends.
+            if n.end > at { next.push(n); continue }
+            if n.end == at && at == scope.end && n.start >= scope.start { s.outgoing += 1 }
+            load(mut s, Note { end: at, held: n.end == at && at == scope.start, ..n })
+        }
+        pending.clear()
+        std.mem.swap(mut pending, mut next)
+    }
+    for n in pending { load(mut s, Note { held: true, ..n }) }
+    fit(mut s)
+    s
+}
+
+pub fn grid(label: str) -> u64 {
+    match label {
+        "1/1" => roll.PPQ * 4
+        "1/2" => roll.PPQ * 2
+        "1/4" => roll.PPQ
+        "1/8" => roll.PPQ / 2
+        "1/16" => roll.PPQ / 4
+        "1/32" => roll.PPQ / 8
+        "1/4T" => roll.PPQ * 2 / 3
+        "1/8T" => roll.PPQ / 3
+        "1/16T" => roll.PPQ / 6
+        _ => 0
+    }
+}
+
+/// Snap relative to the original musical origin, never the panned viewport.
+pub fn snap(tick: u64, origin: u64, step: u64) -> u64 {
+    if step == 0 { return tick }
+    let distance = if tick >= origin { tick - origin } else { origin - tick }
+    let remainder = distance % step
+    let delta = if remainder < step - remainder { distance - remainder }
+        else { distance.saturating_add(step - remainder) }
+    if tick < origin { origin.saturating_sub(delta) } else { origin.saturating_add(delta) }
+}
+
+pub fn fit(mut s: Sketch) {
+    let low: u64 = 127
+    let high: u64 = 0
+    for n in s.notes {
+        if n.midi > 127 { continue }
+        low = std.num.min(low, n.midi)
+        high = std.num.max(high, n.midi)
+    }
+    for n in s.incoming {
+        if n.midi > 127 { continue }
+        low = std.num.min(low, n.midi)
+        high = std.num.max(high, n.midi)
+    }
+    if low > high { low = 60; high = 60 }
+    let height = std.num.clamp(high - low + 4, 24, 127)
+    let bottom = std.num.min((low + high).saturating_sub(height) / 2, 127 - height)
+    s.view = View { start: s.scope.start, end: s.scope.end, low: bottom, high: bottom + height }
+}
+
+pub fn pan(mut s: Sketch, start: u64, low: u64) {
+    let span = s.view.end - s.view.start
+    let height = s.view.high - s.view.low
+    let left = std.num.clamp(start, s.scope.start, s.scope.end - span)
+    let bottom = std.num.min(low, 127 - height)
+    s.view = View { start: left, end: left + span, low: bottom, high: bottom + height }
+}
+
+/// Keep the tick under the pointer fixed unless the viewport reaches an edge.
+pub fn zoom(mut s: Sketch, at: u64, span: u64) {
+    let width = s.view.end - s.view.start
+    if width == 0 { return }
+    let anchor = std.num.clamp(at, s.view.start, s.view.end)
+    let next = std.num.clamp(span, 1, s.scope.end - s.scope.start)
+    let offset = ((anchor - s.view.start).to_f64() / width.to_f64() * next.to_f64()).round().to_u64()
+    let left = std.num.clamp(anchor.saturating_sub(offset), s.scope.start, s.scope.end - next)
+    s.view.start = left
+    s.view.end = left + next
+}
+
+pub fn hit(s: Sketch, tick: u64, midi: u64) -> u64 {
+    if tick < s.view.start || tick >= s.view.end || midi < s.view.low || midi > s.view.high { return 0 }
+    for i in 0..s.notes.len() {
+        let n = s.notes[s.notes.len() - 1 - i]
+        if n.midi == midi && n.start <= tick && tick < n.end { return n.id }
+    }
+    0
+}
+
+pub fn pitch(midi: u64) -> str {
+    let names = ["c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b"]
+    "${names[midi % 12]}${(midi / 12).to_i64() - 1}"
+}
+
+/// Scale degrees are one-based. Chord labels use their musical interval,
+/// not their ordinal within the voicing (a triad reads 1, 3, 5).
+priv fn interval(semitones: u64) -> u64 {
+    let degrees = [1u64, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 7]
+    degrees[semitones % 12] + 7 * (semitones / 12)
+}
+
+pub fn tint_in(g: Guide, guide: str, midi: u64) -> u64 {
+    if guide == "scale" {
+        for i in 0..g.scale.len() {
+            if (g.tonic + g.scale[i]) % 12 == midi % 12 { return i + 1 }
+        }
+    } else if guide == "chord" {
+        for iv in g.chord {
+            if (g.root + iv) % 12 == midi % 12 { return interval(iv) }
+        }
+    }
+    0
+}
+
+pub fn tint(s: Sketch, tick: u64, midi: u64) -> u64 {
+    if s.guide == "off" { return 0 }
+    for g in s.guides {
+        if tick >= g.start && tick < g.end { return tint_in(g, s.guide, midi) }
+    }
+    0
+}
+
+/// Resolve a one-based degree. Unlike tint, chromatic accidentals cross octaves.
+pub fn resolve(s: Sketch, tick: u64, degree: u64, octave: i32, accidental: i32) -> Option<u64> {
+    if degree == 0 || degree > 127 || octave < -1 || octave > 9 { return .None }
+    for g in s.guides {
+        if tick < g.start || tick >= g.end { continue }
+        let base = (octave.to_i64() + 1) * 12 + accidental.to_i64()
+        let midi = if s.guide == "scale" && !g.scale.is_empty() {
+            let i = degree - 1
+            base + g.tonic.to_i64() + g.scale[i % g.scale.len()].to_i64() + (i / g.scale.len()).to_i64() * 12
+        } else if s.guide == "chord" && g.degrees.len() == 7 {
+            let i = degree - 1
+            base + g.root.to_i64() + g.degrees[i % 7].to_i64() + (i / 7).to_i64() * 12
+        } else if s.guide == "chord" {
+            let tone = loop (i: u64 = 0) {
+                if i == g.chord.len() { return .None }
+                if interval(g.chord[i]) == degree { break g.chord[i] }
+                continue(i + 1)
+            }
+            base + g.root.to_i64() + tone.to_i64()
+        } else { return .None }
+        if midi >= 0 && midi <= 127 { return .Some(midi.to_u64()) }
+        break
+    }
+    .None
+}
+
+/// Mute affects the written stream, never preview voices on the chosen track.
+pub fn audition(s: Sketch, id: u64) -> Option<roll.Note> {
+    for n in s.notes {
+        if n.id == id && !n.held && n.end > n.start {
+            return .Some(roll.Note { pitch: n.midi.to_i32(), velocity: n.velocity, dur: n.end - n.start })
+        }
+    }
+    .None
+}

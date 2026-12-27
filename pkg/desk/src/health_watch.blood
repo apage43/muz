@@ -1,0 +1,129 @@
+namespace desk
+
+priv struct HealthWatch {
+    path: str = ""
+    revision: str = ""
+    unsaved: bool = false
+    installed: str = ""
+    observed: str = ""
+    problem: str = ""
+    previous: session.SourceWatch = session.empty_watch()
+    queue: Option<Load> = .None
+    requested: u64 = 0
+    generation: u64 = 0
+    seen: u64 = 0
+    next: u64 = 0
+    force: bool = false
+    manual: bool = false
+    rescan: u64 = 0
+    changed: bool = false
+    reload: bool = false
+    explicit: bool = false
+    open: u64 = 0
+    target: str = ""
+}
+
+// Recheck this at *adoption*, too. A draft, editor gesture, held key or X
+// assignment can arrive while the loader is compiling the replacement.
+priv fn health_hold(s: Studio) -> str {
+    let live = s.live
+    if live.unsaved { return "Save this new score first" }
+    if s.disconnected { return "Reconnect to the project" }
+    if s.page == .Control { return "Finish the control edit" }
+    if live.worker_failed { return "Recover the worker first" }
+    if live.staged || live.trial || live.writing.is_some() || discussion_pending(s) { return "Finish the pending review" }
+    if !live.history_playing.is_empty() { return "Leave historical playback" }
+    if live.recorder.busy || choir_active(s) { return "Finish or cancel the render" }
+    if plugin_active(s) || session.editor_dirty(s.plugin.editor) || live.plugin_preview.captures.len() != 0 { return "Finish the plug-in edit" }
+    if s.pad.dirty || s.pencil.stroke.is_some() || !s.annotation.is_empty() { return "Finish the sketch" }
+    for pad in s.pinned.values_view() { if pad.dirty { return "Finish the pinned sketch" } }
+    if !s.keys.captured.is_empty() || !s.keys.voices.is_empty() || !s.keys.midi.is_empty() || s.keyboard.replay.is_some() {
+        return "Finish the key capture or performance"
+    }
+    if s.console.drag.is_some() || s.timeline.drag.is_some() { return "Finish the gesture" }
+    if s.page == .Library { return "Return from Library" }
+    if s.page == .Source && !live.evidence_path.is_empty() && !health_failed_load(s) {
+        return "Finish reading the other target's error"
+    }
+    if s.benches.get_view(live.project) is .Some(versions) && versions.contains("") { return "A new score owns this path" }
+    ""
+}
+
+priv fn health_failed_load(s: Studio) -> bool {
+    s.library.failures.contains(s.live.project) || (!s.health.watch.target.is_empty() && s.library.failures.contains(s.health.watch.target))
+}
+
+priv fn health_accept(mut s: Studio, ticket: u64) -> bool {
+    if ticket != s.health.watch.open { return true }
+    if s.live.project == s.health.watch.path && s.live.revision == s.health.watch.revision && health_hold(s).is_empty() &&
+            (s.health.auto_reload || s.health.watch.explicit) { return true }
+    cancel_open(mut s)
+    s.health.watch.open = 0
+    s.health.watch.reload = true
+    s.live.status = "Disk changes waiting · current session retained"
+    false
+}
+
+priv fn health_scanned(mut s: Studio, ticket: u64, move result: session.SourceWatch) -> bool {
+    if ticket != s.health.watch.requested { return false }
+    s.health.watch.requested = 0
+    if s.library.generation != s.health.watch.generation || !s.library.pending.is_empty() ||
+            s.live.project != s.health.watch.path || s.live.revision != s.health.watch.revision { return false }
+    let manual = s.health.watch.rescan == ticket
+    let different = s.health.watch.observed != result.key
+    let first = s.health.watch.seen == 0
+    s.health.watch.seen = ticket
+    if different || manual {
+        let failed = health_failed_load(s)
+        let changed = result.key != s.health.watch.installed
+        s.health.watch.changed = changed
+        s.health.watch.observed = result.key.clone()
+        s.health.watch.problem = result.problem.clone()
+        // A broken input shown at startup already has evidence. Do not open it
+        // repeatedly, but do install its first repair, even if the bytes are
+        // identical to the last playable graph before a transient break.
+        let initial_error = first && s.live.files.is_empty() && !result.problem.is_empty()
+        s.health.watch.reload = (changed || failed) && (!initial_error || manual)
+        s.health.watch.explicit = manual
+        if s.health.watch.reload { s.live.status = "Source changed on disk · checking reload safety" }
+        else if manual { s.live.status = "Rescan complete · installed source is current" }
+    }
+    s.health.watch.previous = move result
+    different || manual || (first && s.page == .Health)
+}
+
+priv fn health_watch_tick(mut s: Studio, now: u64) -> bool
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if s.live.unsaved || s.live.project.is_empty() || !s.library.pending.is_empty() { return false }
+    if s.health.watch.open != 0 {
+        let accepted = s.health.watch.open == s.library.generation && !s.library.failures.contains(s.health.watch.target)
+        s.health.watch.open = 0
+        if accepted {
+            // Membership of an isolated part can change without changing the
+            // revision of its source text. Reset that baseline on success.
+            s.health.watch.installed = session.installed_sources(s.live)
+            s.health.watch.changed = false
+            s.health.watch.problem = ""
+            s.health.watch.force = true
+        }
+    }
+    if s.health.watch.reload && (s.health.auto_reload || s.health.watch.explicit) && health_hold(s).is_empty() {
+        s.health.watch.reload = false
+        let path = s.live.project.clone()
+        request_open(mut s, path)
+        s.health.watch.open = s.library.generation
+        s.health.watch.target = s.library.pending.clone()
+        return true
+    }
+    if s.health.watch.requested != 0 || (!s.health.watch.force && now < s.health.watch.next) { return false }
+    s.health.sequence += 1
+    let ticket = s.health.sequence
+    if s.health.watch.manual { s.health.watch.rescan = ticket; s.health.watch.manual = false }
+    let previous = std.mem.replace(mut s.health.watch.previous, session.empty_watch())
+    s.health.watch.queue = .Some(.Watch { ticket, path: s.live.project.clone(), previous: move previous, force: s.health.watch.force })
+    s.health.watch.force = false
+    s.health.watch.requested = ticket
+    s.health.watch.generation = s.library.generation
+    s.health.watch.next = now + 650000000
+    false
+}

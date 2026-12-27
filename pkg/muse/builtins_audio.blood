@@ -1,0 +1,127 @@
+namespace muse
+
+priv fn audio_query(audio: [roll.Audio], name: str, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let path: view str = args[0].value.text
+    if path.trim().is_empty() || path.contains("\0") { fail problem(site, "E0301", "Invalid audio file path") }
+    if args.len() > 1 { require_unit("threshold", args[1].value, "ratio", site)? }
+    if args.len() > 2 { require_unit("min_gap", args[2].value, "s", site)? }
+    if args.len() > 3 { require_unit("max_slices", args[3].value, "", site)? }
+    for sample in audio {
+        if sample.path != path { continue }
+        if sample.rate == 0 { fail problem(site, "E0301", "Invalid sample rate for `$path`") }
+        if name == "audio_info" {
+            let r = record()
+            put(mut r, "duration_s", qty(sample.frames.to_f64() / sample.rate.to_f64(), "s"))
+            put(mut r, "sample_rate", num(sample.rate.to_f64()))
+            put(mut r, "channels", num(sample.channels.to_f64()))
+            put(mut r, "frames", num(sample.frames.to_f64()))
+            return r
+        }
+        if sample.mono.len() != sample.frames {
+            fail roll.Error { code: "E0301", message: "Onset analysis needs the recording `$path`, not just its header", site, recording: path.to_owned(), mono: true }
+        }
+        return audio_onsets(sample, arg_n(args, 1, 0.3), arg_n(args, 2, 0.05), arg_n(args, 3, 64.0).max(1.0).to_u64())
+    }
+    fail roll.Error { code: "E0301", message: "No audio input supplied for `$path`", site, recording: path.to_owned(), mono: name == "audio_onsets" }
+}
+
+// Half-wave rectified changes in RMS, in overlapping 10 ms windows. The
+// threshold is relative to the strongest attack in this recording.
+priv fn audio_onsets(sample: roll.Audio, threshold: f64, gap: f64, limit: u64) -> Value {
+    let hop = std.num.max(sample.rate / 200, 64)
+    let flux = Vec.new<f64>()
+    let prev: f64 = 0.0
+    let peak: f64 = 0.0
+    let i = 0u64
+    while i < sample.frames {
+        let end = std.num.min(i + 2 * hop, sample.frames)
+        let power: f64 = 0.0
+        for j in i..end {
+            let s = sample.mono[j].to_f64()
+            power += s * s
+        }
+        let rms = (power / (end - i).to_f64()).sqrt()
+        let rise = (rms - prev).max(0.0)
+        peak = peak.max(rise)
+        flux.push(rise)
+        prev = rms
+        i += hop
+    }
+    if peak <= 1e-9 { return list([]) }
+    let cutoff = threshold.clamp(0.0, 1.0) * peak
+    let last = std.f64.NEG_INFINITY
+    let out = Vec.new<Value>()
+    for k in 0..flux.len() {
+        if flux[k] < cutoff || (k > 0 && flux[k] < flux[k - 1]) || (k + 1 < flux.len() && flux[k] < flux[k + 1]) { continue }
+        let at = (k * hop).to_f64() / sample.rate.to_f64()
+        if at - last >= gap.max(0.0) {
+            out.push(qty(at, "s"))
+            last = at
+            if out.len() >= limit { break }
+        }
+    }
+    list(move out)
+}
+
+priv fn ir_table(name: str, key: str, v: Value, width: u64, site: roll.Site) fails {roll.Error} {
+    if v.kind != "list" { fail problem(site, "E0327", "`$name` expects a list for $key") }
+    for row in v.items {
+        if row.kind != "list" || row.items.len() != width { fail problem(site, "E0327", "`$key` rows must contain $width numbers") }
+        for item in row.items {
+            if item.kind != "num" || !item.n.is_finite() { fail problem(site, "E0327", "Expected numeric entries in `$key`") }
+        }
+    }
+}
+
+priv fn ir_option(mut ir: Value, key: str, v: Value, site: roll.Site) fails {roll.Error} {
+    if v.kind == "null" { return }
+    let plate = ir.text == "plate_body_ir"
+    let modal = ir.text == "modal_ir"
+    let field_name = match key {
+        "length" if modal => "taps",
+        "points_hz_db" if !plate && !modal => "points",
+        _ => key.clone(),
+    }
+    match field_name {
+        "modes" if modal => ir_table(ir.text, key, v, 4, site)?,
+        "low_modes" if plate => ir_table(ir.text, key, v, 4, site)?,
+        "points" if !modal && !plate => ir_table(ir.text, key, v, 2, site)?,
+        "eta_curve" | "direct_ratio" if plate => ir_table(ir.text, key, v, 2, site)?,
+        "f_lo" | "f_hi" if plate => require_unit(key, v, "Hz", site)?,
+        "density" | "seed" if plate => require_unit(key, v, "", site)?,
+        "direct" if modal => require_unit(key, v, "ratio", site)?,
+        "taps" => {
+            let n = whole_count(v, site)?
+            put(mut ir, "taps", num(n.max(if plate || modal { 64.0 } else { 16.0 })))
+            return
+        },
+        _ => fail problem(site, "E0323", "`${ir.text}` has no option `$key`"),
+    }
+    put(mut ir, field_name, v.clone())
+}
+
+priv fn procedural_ir(name: str, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let ir = Value { kind: "ir", text: name.clone(), site }
+    let plate = name == "plate_body_ir"
+    let modal = name == "modal_ir"
+    put(mut ir, "taps", num(if plate { 4096.0 } else if modal { 48000.0 } else { 512.0 }))
+    if plate {
+        put(mut ir, "f_lo", num(90.0)); put(mut ir, "f_hi", num(6500.0))
+        put(mut ir, "density", num(0.05)); put(mut ir, "seed", num(1.0))
+        put(mut ir, "low_modes", list([])); put(mut ir, "eta_curve", list([])); put(mut ir, "direct_ratio", list([]))
+    }
+    if modal { put(mut ir, "direct", num(0.0)) }
+    let first = if modal { "modes" } else { "points" }
+    for i in 0..args.len() {
+        let v: view Value = args[i].value
+        if v.kind == "null" { continue }
+        if i == 0 && v.kind == "record" {
+            for j in 0..v.keys.len() { ir_option(mut ir, v.keys[j], v.items[j], site)? }
+        } else {
+            let key = if !args[i].name.is_empty() { args[i].name.clone() } else if i == 0 { first.clone() } else if i == 1 { "taps" } else { "direct" }
+            ir_option(mut ir, key, v, site)?
+        }
+    }
+    if !plate && !has_field(ir, first) { fail problem(site, "E0326", "`$name` requires `$first`") }
+    ir
+}

@@ -1,0 +1,158 @@
+namespace waves
+
+/// File and unquantized interleaved f32le identities are distinct even for
+/// lossless encodings. Clipped counts over-range *samples*, not frames.
+pub struct Written {
+    frames: u64
+    clipped: u64
+    file_sha256: str
+    pcm_sha256: str
+    file_blake3: str
+    pcm_blake3: str
+}
+
+/// A single owner of a reserved filename and encoder. Register cancel in a
+/// defer after begin; it is harmless after finish or a failed append.
+pub struct Writer {
+    priv path: str = ""
+    priv handle: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    priv rate: u64 = 0
+    priv depth: u64 = 0
+    priv packed: bool = false
+    priv frames: u64 = 0
+    priv clipped: u64 = 0
+    priv seed: u64 = 0x9e3779b97f4a7c15
+    priv pcm: std.crypto.Sha256 = std.crypto.Sha256.new()
+    priv blake: std.hash.Blake3 = std.hash.Blake3.new()
+    priv bytes: Vec<u8> = []
+}
+
+priv fn check(code: i32, path: str, action: str) fails { roll.Error } {
+    if code == -17 { fail bad_audio(path, "output or partial file already exists") }
+    if code < 0 { fail bad_audio(path, "$action failed (errno ${-code})") }
+}
+
+priv fn header(rate: u64, depth: u64, frames: u64) -> Vec<u8> {
+    let align = depth / 4
+    let n = frames * align
+    let overhead = if depth == 32 { 48u64 } else { 36u64 }
+    let bytes = Vec.with_capacity<u8>(overhead + 8)
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((n + overhead).to_u32())
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(if depth == 32 { 3u16 } else { 1u16 })
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(rate.to_u32())
+    bytes.push_u32_le((rate * align).to_u32())
+    bytes.push_u16_le(align.to_u16())
+    bytes.push_u16_le(depth.to_u16())
+    if depth == 32 {
+        bytes.push_str("fact")
+        bytes.push_u32_le(4)
+        bytes.push_u32_le(frames.to_u32())
+    }
+    bytes.push_str("data")
+    bytes.push_u32_le(n.to_u32())
+    bytes
+}
+
+pub fn begin(path: str, rate: u64, depth: u64, wavpack: bool) -> Writer needs { std.sys.Fs, Codec } fails { roll.Error } {
+    if rate < 8000 || rate > 384000 { fail bad_audio(path, "sample rate must be 8000–384000 Hz") }
+    if depth != 16 && depth != 24 && depth != 32 { fail bad_audio(path, "bit depth must be 16, 24 or 32") }
+    let handle = [0u64]
+    let pack_rate = if wavpack { rate.to_u32() } else { 0u32 }
+    check(Codec.create(path, ".partial", pack_rate, mut handle), path, "reserve output")?
+    errdefer Codec.cancel(handle[0])
+    if !wavpack {
+        let initial = header(rate, depth, 0)
+        check(Codec.write(handle[0], mut initial), path, "write WAV header")?
+    }
+    Writer {
+        path: path.clone(), handle: std.cell.Cell.new(handle[0]), rate,
+        depth: if wavpack { 32u64 } else { depth }, packed: wavpack, bytes: Vec.zeroed_u8(32768)
+    }
+}
+
+pub fn cancel(mut w: Writer) needs { std.sys.Fs, Codec } {
+    let handle = w.handle.replace(0)
+    if handle != 0 { Codec.cancel(handle) }
+}
+
+priv fn uniform(mut state: u64) -> f64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn encode(mut w: Writer, block: [f32]) -> u64 fails { roll.Error } {
+    for i in 0..block.len() {
+        if !block[i].is_finite() { fail bad_audio(w.path, "non-finite audio at frame ${w.frames + i / 2}") }
+        w.bytes.put_u32_le(4 * i, block[i].to_bits())
+    }
+    w.pcm.update(w.bytes[0..4 * block.len()])
+    w.blake.update(w.bytes[0..4 * block.len()])
+    if w.depth == 32 { return 4 * block.len() }
+    // TPDF dither is one LSB peak in either direction, independent of
+    // caller block boundaries. Only integer storage limits the signal.
+    let full = if w.depth == 16 { 32768.0f64 } else { 8388608.0f64 }
+    for i in 0..block.len() {
+        let x = block[i].to_f64()
+        if x.abs() > 1.0 { w.clipped += 1 }
+        let dither = 0.0f64
+        if w.depth == 16 {
+            let a = uniform(mut w.seed)
+            dither = a - uniform(mut w.seed)
+        }
+        let v = (x * full + dither).round().clamp(-full, full - 1.0).to_i32()
+        if w.depth == 16 { w.bytes.put_u16_le(2 * i, v.to_u16()) }
+        else { w.bytes.put_u24_le(3 * i, v.to_u32() & 0xffffff) }
+    }
+    block.len() * (w.depth / 8)
+}
+
+pub fn append(mut w: Writer, interleaved: [f32]) needs { std.sys.Fs, Codec } fails { roll.Error } {
+    let handle = w.handle.get()
+    if handle == 0 { fail bad_audio(w.path, "writer already closed") }
+    errdefer cancel(mut w)
+    if interleaved.len() % 2 != 0 { fail bad_audio(w.path, "expected complete stereo frames") }
+    let overhead = if w.depth == 32 { 48u64 } else { 36u64 }
+    if !w.packed && w.frames + interleaved.len() / 2 > (0xffffffff - overhead) / (w.depth / 4) {
+        fail bad_audio(w.path, "audio exceeds the RIFF size limit")
+    }
+    let at = 0u64
+    while at < interleaved.len() {
+        let end = std.num.min(at + w.bytes.len() / 4, interleaved.len())
+        let n = encode(mut w, interleaved[at..end])?
+        check(Codec.write(handle, mut w.bytes[0..n]), w.path, "encode audio")?
+        w.frames += (end - at) / 2
+        at = end
+    }
+}
+
+pub fn finish(mut w: Writer) -> Written needs { std.sys.Fs, Codec } fails { roll.Error } {
+    let handle = w.handle.get()
+    if handle == 0 { fail bad_audio(w.path, "writer already closed") }
+    defer cancel(mut w)
+    let final_header = if w.packed { Vec.new<u8>() } else { header(w.rate, w.depth, w.frames) }
+    check(Codec.seal(handle, final_header), w.path, "finalize audio")?
+    // Hash after fixing the header/first block. Read the pinned fd,
+    // never the destination name, and reuse the fixed-size staging area.
+    let file = std.crypto.Sha256.new()
+    let blake = std.hash.Blake3.new()
+    while true {
+        let got = Codec.read(handle, mut w.bytes)
+        check(got, w.path, "read back audio")?
+        if got == 0 { break }
+        file.update(w.bytes[0..got.to_u64()])
+        blake.update(w.bytes[0..got.to_u64()])
+    }
+    let result = Written {
+        frames: w.frames, clipped: w.clipped, file_sha256: std.enc.hex_32(file.finish()),
+        pcm_sha256: std.enc.hex_32(w.pcm.finish()), file_blake3: std.enc.hex_32(blake.finish()),
+        pcm_blake3: std.enc.hex_32(w.blake.finish())
+    }
+    check(Codec.publish(handle), w.path, "publish audio")?
+    result
+}

@@ -1,0 +1,116 @@
+namespace muse
+
+test "builtins preserve order, typed grouping keys and strict callback predicates" {
+    provide { dsp.Math } {
+        let env = core_env("let items = [{k: 2beats, i: 0}, {k: 1beats, i: 1}, {k: 2beats, i: 2}]\n")?
+        let sorted = probe(mut env, 0, "map(sort_by(items, fn(x) => x.k), fn(x, j) => [j, x.i])")?
+        assert json(env, sorted) == "[[0,1],[1,0],[2,2]]"
+        let groups = probe(mut env, 0, "map(group_entries(items, fn(x) => x.k), fn(g) => [g.key, len(g.items)])")?
+        assert display(env, groups) == "[[2beats, 2], [1beats, 1]]"
+        let data = probe(mut env, 0, "[fold(range(7, 0, -2), 1, fn(s,x) => s*x), index_by(items,fn(x)=>x.k)[\"2beats\"].i, keys({z: 3, a: 1})]")?
+        assert json(env, data) == "[105,2,[\"a\",\"z\"]]"
+        assert probe(mut env, 0, "any([1, 0], fn(x) => 1 / x > 0)")?.n == 1.0
+        assert expression_error(mut env, "filter([1], fn(x) => x)").code == "E0327"
+        assert expression_error(mut env, "range(65537)").code == "E0347"
+        assert expression_error(mut env, "range(2, 5, 0)").code == "E0335"
+        assert expression_error(mut env, "contains([1s, 2Hz], 1s)").code == "E0342"
+    }
+}
+
+test "builtins retain units in text and reject invalid math and format inputs" {
+    provide { dsp.Math } {
+        let env = core_env("")?
+        let s = probe(mut env, 0, r#"format("{{{}}} {:.2}", "é b".split().join("/"), 250ms)"#)?
+        assert s.text == "{é/b} 0.25s"
+        let q = probe(mut env, 0, r#"json_encode({z: [true, null], a: "one\ntwo"})"#)?
+        assert q.text == r#"{"a":"one\ntwo","z":[true,null]}"#
+        assert probe(mut env, 0, r#"format("{:.22}", 0.1)"#)?.text == "0.1000000000000000055511"
+        assert probe(mut env, 0, r#""　é ".trim()"#)?.text == "é"
+        assert expression_error(mut env, "sqrt(-1)").code == "E0335"
+        assert expression_error(mut env, "pow(-2, 0.5)").code == "E0335"
+        assert expression_error(mut env, "exp(1000)").code == "E0335"
+        assert expression_error(mut env, "sin(1Hz)").code == "E0346"
+        assert expression_error(mut env, "clamp(1, 4, 2)").code == "E0336"
+        assert expression_error(mut env, r#"format("{}")"#).code == "E0326"
+        assert expression_error(mut env, r#"format("{}", 1, 2)"#).code == "E0325"
+        assert expression_error(mut env, r#"json_encode([fn(x) => x])"#).code == "E0327"
+        assert probe(mut env, 0, "detune(20c) == detune(0.2st) && db_of(0) == -240dB")?.n == 1.0
+        assert probe(mut env, 0, r#"rand(1, "a")"#)?.n == 0.44966375389826063
+        assert probe(mut env, 0, "rand(0.25beats) == rand(ticks(0.25beats))")?.n == 1.0
+    }
+}
+
+test "builtins merge curve axes, map dimensional values and integrate backward" {
+    provide { dsp.Math } {
+        let env = core_env("let c = curve([[0, -3dB], [2beats, 1dB]])\n")?
+        let result = probe(mut env, 0, "curve_add(c, curve([[1, 3dB]])).map(fn(y,x) => y * 2).points")?
+        assert display(env, result) == "[[0beats, 0dB], [1beats, 4dB], [2beats, 8dB]]"
+        assert probe(mut env, 0, "curve([[0, 0], [2, 4]]).integral(2, 0)")?.n == -4.0
+        assert expression_error(mut env, "curve_add(c, 1Hz)").code == "E0342"
+        assert expression_error(mut env, "curve([[1s, 1], [2beats, 2]])").code == "E0342"
+        assert expression_error(mut env, r#"curve([[0, 1]], "Linear")"#).code == "E0327"
+        assert expression_error(mut env, "c.map(fn(x) => true)").code == "E0327"
+        assert expression_error(mut env, "c.missing()").code == "E0322"
+    }
+}
+
+test "builtins validate option structures and keep device overrides independent" {
+    provide { dsp.Math } {
+        let env = core_env("let eq1 = fx.hp(140Hz).id(\"a\")\n")?
+        let fx = probe(mut env, 0, "eq1.with(cutoff = 240Hz)")?
+        assert fx.text == "fx.hp" && field(fx, "id").text == "a" && field(fx, "cutoff").n == 240.0
+        assert field(probe(mut env, 0, "eq1")?, "cutoff_hz").n == 140.0
+        let kit = probe(mut env, 0, "kit({ kick: {source: synth.studio(), fx: [eq1]} })")?
+        assert field(field(field(kit, "pads"), "kick"), "midi_note").n == 36.0
+        assert expression_error(mut env, "rack([[synth.studio()]])").code == "E0351"
+        assert expression_error(mut env, r#"rack([[eq1]], mods=[{target:"0.2.cutoff"}])"#).code == "E0348"
+        assert field(probe(mut env, 0, "eq1.with(cutoff_hz = null)")?, "cutoff_hz").n == 140.0
+        assert field(probe(mut env, 0, "vocal.synth().with(opts = {cfg: 2})")?, "cfg").n == 2.0
+        assert expression_error(mut env, r#"plugin("test", {offlien: true})"#).code == "E0323"
+        assert expression_error(mut env, "sampler.zones([{key: 42}])").code == "E0352"
+        assert expression_error(mut env, "fx.hp(440Hz, cutoff = 200Hz)").code == "E0324"
+        assert expression_error(mut env, "fx.hp(cutoff = 1s)").code == "E0346"
+        assert expression_error(mut env, "window(0, 1, floor = -6dB, floor_db = -9dB)").code == "E0324"
+    }
+}
+
+test "builtins query a mixed-meter occurrence and an injected recording" {
+    provide { dsp.Math } {
+        let env = core_env("")?
+        env.clock.sections = [
+            conductor.Section { name: "a", id: "a#1", end: roll.PPQ * 4, bars: 1 },
+            conductor.Section { name: "a", id: "a#2", occurrence: 2, start: roll.PPQ * 4, end: roll.PPQ * 11, first: 1, bars: 2, start_bar: 2 }
+        ]
+        env.clock.bars = [
+            conductor.Bar { end: roll.PPQ * 4 },
+            conductor.Bar { start: roll.PPQ * 4, end: roll.PPQ * 7, section: 1, num: 3 },
+            conductor.Bar { start: roll.PPQ * 7, end: roll.PPQ * 11, section: 1 }
+        ]
+        assert probe(mut env, 0, "at(sections()[1], beat=1.25, bar=2)")?.n == 7.25
+        assert expression_error(mut env, r#"at("a#2", 1, 4)"#).code == "E0345"
+        let missing = expression_error(mut env, r#"audio_info("pulse.wav")"#)
+        assert missing.recording == "pulse.wav" && !missing.mono
+        let blank = expression_error(mut env, r#"audio_info(" ")"#)
+        assert blank.code == "E0301" && blank.recording.is_empty()
+        let mono = Vec.filled<f32>(800, 0.0)
+        mono[200] = 1.0
+        env.audio.push(roll.Audio { path: "pulse.wav", rate: 8000, channels: 1, frames: 800 })
+        assert probe(mut env, 0, r#"audio_info("pulse.wav").duration_s"#)?.n == 0.1
+        let request = expression_error(mut env, r#"audio_onsets("pulse.wav")"#)
+        assert request.recording == "pulse.wav" && request.mono
+        env.audio[0].mono = move mono
+        let onsets = probe(mut env, 0, r#"audio_onsets("pulse.wav", min_gap=5ms)"#)?
+        assert onsets.items.len() == 1 && onsets.items[0].n == 0.016 && onsets.items[0].dim == "s"
+    }
+}
+
+test "builtins revalidate lexical patch overrides" {
+    provide { dsp.Math } {
+        let env = core_env("patch tone(hz: Freq = 440Hz, mix: Ratio = 50%) : Instrument { out stereo(osc.sine(hz) * mix) }\n")?
+        let x = probe(mut env, 0, "tone().with(hz = 220, voice_mode = PolyLegato)")?
+        assert field(x, "hz").dim == "Hz" && field(x, "hz").n == 220.0
+        assert field(x, "voice_mode").text == "PolyLegato"
+        assert expression_error(mut env, "tone().with(mix = 150%)").code == "E0347"
+        assert expression_error(mut env, "tone().with(cutoff = 11Hz)").code == "E0341"
+    }
+}

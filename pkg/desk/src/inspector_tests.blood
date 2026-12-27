@@ -1,0 +1,154 @@
+namespace desk
+
+priv fn inspect_index_of(g: patch.Graph, name: str, group: str) -> u64 fails { std.NotFound } {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.name == name && n.group == group { return i }
+    }
+    fail std.NotFound {}
+}
+
+priv fn inspect_air_test(d: session.DeviceView) fails { std.NotFound } {
+    let g = d.graph
+    let x = Inspector { index: inspect_index(g) }
+    let selected = initial_node(g)
+    let tone = inspect_index_of(g, "tone", "")?
+    let left = inspect_index_of(g, "lpf_l", "")?
+    let right = inspect_index_of(g, "lpf_r", "")?
+    let out = inspect_index_of(g, "out_l", "")?
+    inspect_filter(mut x, d, mut selected)
+    assert selected == tone && x.outgoing.len() == 2
+    assert inspect_value(g.nodes[tone].value, g.nodes[tone].unit) == "8 kHz"
+    assert inspect_value(g.nodes[tone].default_value, g.nodes[tone].unit) == "11.5 kHz"
+    assert x.index.rails[0].contains(left) && !x.index.rails[0].contains(right)
+    assert x.index.rails[1].contains(right) && !x.index.rails[1].contains(left)
+    assert x.index.vertices[tone].left && x.index.vertices[tone].right
+    assert x.outgoing[0].kind == .Modulation && x.outgoing[1].kind == .Modulation
+    inspect_update(mut x, d, mut selected, .Port { incoming: false, delta: 1 })
+    let peer = x.outgoing[x.consumer].peer
+    inspect_update(mut x, d, mut selected, .Select(peer))
+    assert selected == right && !x.index.vertices[selected].left
+    inspect_update(mut x, d, mut selected, .Isolate(.Upstream))
+    assert x.rows.contains(tone) && !x.rows.contains(left) && !x.rows.contains(out)
+    inspect_update(mut x, d, mut selected, .Query(" LPF_L "))
+    assert x.rows.is_empty()
+    inspect_update(mut x, d, mut selected, .Isolate(.All))
+    assert selected == left
+    inspect_update(mut x, d, mut selected, .Query("tanh"))
+    assert g.nodes[selected].expression == "tanh(lpf_l * (1.0 + drive * 2.0))"
+    assert g.nodes[selected].site.end - g.nodes[selected].site.start == g.nodes[selected].expression.len()
+    inspect_update(mut x, d, mut selected, .Query(""))
+    inspect_update(mut x, d, mut selected, .List)
+    assert selected == g.nodes[out].inputs[0] && x.rows[x.cursor] == selected
+}
+
+priv fn inspect_bank_test(d: session.DeviceView) fails { std.NotFound } {
+    let g = d.graph
+    let x = Inspector { index: inspect_index(g) }
+    let selected = initial_node(g)
+    inspect_filter(mut x, d, mut selected)
+    let a = inspect_index_of(g, "tap", "bands[0]")?
+    let b = inspect_index_of(g, "tap", "bands[1]")?
+    assert g.nodes[a].slot != g.nodes[b].slot && g.nodes[a].site == g.nodes[b].site
+    assert !x.rows.contains(a) && !x.rows.contains(b)
+    let head = x.index.vertices[b].head
+    inspect_update(mut x, d, mut selected, .Select(head))
+    inspect_update(mut x, d, mut selected, .Fold)
+    assert !x.rows.contains(a) && x.rows.contains(b)
+    inspect_update(mut x, d, mut selected, .Select(b))
+    let writer = g.nodes[b].feedback[0]
+    let back = for e in x.incoming { if e.kind == .Delayed { break e.peer } } else { std.u64.MAX }
+    assert back == writer && g.nodes[writer].slot == g.nodes[b].slot
+    inspect_update(mut x, d, mut selected, .Isolate(.Downstream))
+    assert x.rows.contains(writer) && !x.rows.contains(a)
+    assert x.rows.contains(inspect_index_of(g, "out_l", "")?)
+    inspect_update(mut x, d, mut selected, .Select(writer))
+    assert x.outgoing.len() == 1 && x.outgoing[0].kind == .Delayed && x.outgoing[0].peer == b
+    inspect_update(mut x, d, mut selected, .Isolate(.All))
+    inspect_update(mut x, d, mut selected, .Query("BANDS[0]"))
+    inspect_update(mut x, d, mut selected, .Select(a))
+    inspect_update(mut x, d, mut selected, .Query(""))
+    assert selected == a && !x.rows.contains(b)
+}
+
+priv fn inspect_bank_source() -> str {
+    r#"patch echoes() : Fx {
+        node bands = map([0.4ms, 0.8ms], fn(period) {
+            node tap = delay.read(period * 1.0, max_s = 2ms)
+            delay.write(tap, audio.in_l + tap * 0.2)
+            tap
+        })
+        out stereo(tanh(sum(bands)), audio.in_r)
+    }"#
+}
+
+priv fn inspect_scene_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
+    let width = v.width()
+    let height = v.height()
+    v.col("desk", ui.Box { h: .Fill }) { mut v =>
+        inspector_keys(mut v, s)
+        v.col("body", ui.Box { h: .Fill }) { mut v => inspector(mut v, s, width, height) }
+    }
+}
+
+priv fn inspect_scene_test(mut s: Studio, width: f32, height: f32) needs { dsp.Math } {
+    let scene = ui.Scene.open<Msg>(512, width, height)
+    let shell = ui.FakeShell {}
+    let root = ui.key("desk").child("body").child("patch")
+    inspector_action(mut s, .Query("tanh"))
+    let expected = s.live.devices[s.device].graph.nodes[s.node].site
+    assert s.live.files[expected.file].text[expected.start..expected.end] == "tanh(lpf_l * (1.0 + drive * 2.0))"
+    for _ in 0..2 {
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, inspect_scene_draw)
+        assert geometry_ok(scene)
+        let .Some(field) = scene.rect_of(root.child("tools").child("search")) else { assert false; return }
+        let .Some(jump) = scene.rect_of(root.child("footer").child("source")) else { assert false; return }
+        assert field.w > 70.0 && jump.w > 40.0 && jump.x + jump.w <= width && jump.y + jump.h <= height
+        scene.input_with(mut s, .Key { key: .Enter }, inspect_scene_draw, enqueue)
+        let .Some(.Expression(site)) = s.pending.take() else { assert false; return }
+        assert site == expected
+        if !s.inspector.list {
+            let graph = root.child("body").child("main").child("graph")
+            let key = graph.child("inputs").child("side").child("cards").index(0)
+            let .Some(link) = scene.rect_of(key) else { assert false; return }
+            assert link.w > 80.0 && link.h > 30.0 && link.y + link.h <= jump.y
+            let x = link.x + link.w * 0.5
+            let y = link.y + link.h * 0.5
+            scene.input_with(mut s, .Down { x, y }, inspect_scene_draw, enqueue)
+            scene.input_with(mut s, .Up { x, y }, inspect_scene_draw, enqueue)
+            let .Some(.Inspect(.Select(peer))) = s.pending.take() else { assert false; return }
+            assert peer == s.live.devices[s.device].graph.nodes[s.node].inputs[0]
+        }
+        inspector_action(mut s, .List)
+    }
+    assert inspector_escape(mut s)
+    assert s.live.devices[s.device].graph.nodes[s.node].site == expected && !inspector_escape(mut s)
+}
+
+test "Inspector: changing a path cannot select a sibling channel, bank or delayed writer" {
+    provide { std.sys.Host, journal.Os, patch.Jit, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-inspect")?
+        defer dir.close_quiet()
+        let file = dir.join("spine.mz")?
+        let module = dir.join("tape_warmth.mz")?
+        let air = std.sys.Fs.read_text("examples/decision/tape_warmth.mz")?
+        let piece = std.sys.Fs.read_text("examples/decision/spine.mz")?
+        std.sys.write_text(file, piece.replace("8kHz)]", "8kHz), mix.echoes()]"))?
+        std.sys.write_text(module, "$air\n${inspect_bank_source()}\n")?
+        let s = Studio { live: session.open(file), page: .Patch }
+        assert s.live.playable
+        let air_index = std.u64.MAX
+        let seen = 0u64
+        for i in 0..s.live.devices.len() {
+            let d = s.live.devices[i]
+            if d.definition { continue }
+            if d.graph.name == "tape_warmth" { inspect_air_test(d)?; air_index = i; seen += 1 }
+            if d.graph.name == "echoes" { inspect_bank_test(d)?; seen += 2 }
+        }
+        assert seen == 3
+        inspector_open(mut s, air_index)
+        inspect_scene_test(mut s, 800.0, 364.0)
+        inspect_scene_test(mut s, 1440.0, 704.0)
+    }
+}

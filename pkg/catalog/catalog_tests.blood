@@ -1,0 +1,151 @@
+namespace catalog
+
+priv const CLOCK: str = "piece air\nmeter 4/4\ntempo 120bpm\nform main:4\n"
+priv const MUSIC: str = "part reed in main : Poly { score { | r:w | * 4 } }\ntrack lead = reed -> synth.studio() -> master\n"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.write_text(path, text)?
+}
+
+test "Discovery isolates broken siblings, recognizes a container, and opens an explicit broken target" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        put("/library/spine.mz", CLOCK)?
+        put("/library/study/spine.mz", CLOCK)?
+        put("/library/study/lead.mz", MUSIC)?
+        put("/library/study/unfinished.mz", "part }\n")?
+        put("/library/study/helper.mz", "let n = 2\n")?
+        put("/library/.bmz/store.mz", "$CLOCK$MUSIC")?
+        put("/library/stems/render.mz", "$CLOCK$MUSIC")?
+        let index = scan("/library", [])
+        assert index.launch == "/library/study/lead.mz" && index.library
+        assert index.nodes[0].kind == "container"
+        let .Some(i) = position(index, "/library/study") else { assert false; return }
+        assert index.nodes[i].kind == "broken" && index.nodes[i].reason != ""
+        assert position(index, "/library/study/helper.mz").is_none()
+        assert position(index, "/library/.bmz/store.mz").is_none()
+        assert position(index, "/library/stems/render.mz").is_none()
+        let broken = "/library/study/unfinished.mz"
+        let .Some(j) = position(index, broken) else { assert false; return }
+        assert index.nodes[j].kind == "broken" && index.nodes[j].reason != ""
+        assert scan(broken, []).launch == broken
+        assert scan("/library/study", []).launch == "/library/study"
+    }
+}
+
+test "Overlapping roots, archived versions, duplicate routes, isolated imports and cycles" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        put("/library/mixes/spine.mz", CLOCK)?
+        put("/library/mixes/a.mz", MUSIC)?
+        put("/library/mixes/b.mz", MUSIC.replace("reed", "flute"))?
+        put("/library/mixes/Revisions/v2/demo.mz", "$CLOCK$MUSIC")?
+        put("/extras/solo.mz", "use \"./modules/line\"\n$CLOCK")?
+        put("/extras/modules/line.mz", MUSIC)?
+        put("/extras/missing.mz", "use \"./absent\"\n$CLOCK")?
+        put("/extras/x.mz", "use \"./y\"\n")?
+        put("/extras/y.mz", "use \"./x\"\n")?
+        let extras = roots(["/library/mixes", " /extras "], "~/extra:/extras::", "/home")
+        let index = scan("/library", extras)
+        assert index.library && (index.launch == "/library/mixes/a.mz" || index.launch == "/library/mixes/b.mz")
+        let .Some(folder) = position(index, "/library/mixes") else { assert false; return }
+        assert index.nodes[folder].kind == "container"
+        let hits = pick(index, "MIXES/v2/demo")
+        assert hits.len() == 1 && index.nodes[hits[0]].archived
+        let .Some(solo) = position(index, "/extras/solo.mz") else { assert false; return }
+        assert index.nodes[solo].kind == "playable"
+        let .Some(missing) = position(index, "/extras/missing.mz") else { assert false; return }
+        assert index.nodes[missing].reason.contains("absent")
+        let .Some(cycle) = position(index, "/extras/x.mz") else { assert false; return }
+        assert index.nodes[cycle].reason.contains("cycle")
+        assert index.warnings.len() == 1 && index.warnings[0].contains("/home/extra")
+    }
+}
+
+test "Library launch uses newest non-archived music, not helper or archive timestamps" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        put("/lib/a.mz", "$CLOCK$MUSIC")?
+        put("/lib/z.mz", "$CLOCK$MUSIC")?
+        put("/lib/archives/latest.mz", "$CLOCK$MUSIC")?
+        put("/lib/helper.mz", "let later = 1\n")?
+        std.sys.Fs.set_times("/lib/a.mz", .Omit, .At { value: std.time.Timestamp { ns: 10 } })?
+        std.sys.Fs.set_times("/lib/z.mz", .Omit, .At { value: std.time.Timestamp { ns: 20 } })?
+        std.sys.Fs.set_times("/lib/archives/latest.mz", .Omit, .At { value: std.time.Timestamp { ns: 30 } })?
+        let index = scan("/lib", [])
+        assert index.launch == "/lib/z.mz" && index.library
+        assert scan("/lib/a.mz", []).launch == "/lib/a.mz"
+    }
+}
+
+test "Linked parts keep local spelling; directory cycles and invalid UTF-8 are not followed" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        put("/external/header.mz", CLOCK)?
+        put("/external/notes.mz", MUSIC)?
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.symlink("/external/header.mz", "/lib/spine.mz")?
+        std.sys.Fs.symlink("/external/notes.mz", "/lib/mix.mz")?
+        std.sys.Fs.symlink("/lib", "/lib/cycle")?
+        std.sys.Fs.write("/lib/broken.mz", [255u8])?
+        let index = scan("/lib", [])
+        let .Some(mix) = position(index, "/lib/mix.mz") else { assert false; return }
+        assert index.nodes[mix].kind == "playable" && index.nodes[mix].spine == "/external/header.mz"
+        let .Some(broken) = position(index, "/lib/broken.mz") else { assert false; return }
+        assert index.nodes[broken].kind == "broken" && index.nodes[broken].reason.contains("UTF-8")
+        assert position(index, "/lib/cycle").is_none()
+    }
+}
+
+test "Blank score is editable; split groups a contextual name without overwriting the spine" {
+    let source = new_piece(3, 5, 8, 103, "spine")?
+    assert source.contains("meter 5/8") && source.contains("tempo 103bpm") && source.contains("form main:3")
+    assert source.contains("r:5/2") && !source.contains("override")
+    let files = split(source)?
+    assert files.len() == 2 && files[0].path == "spine.mz" && files[1].path != files[0].path
+    assert !files[0].text.contains("track") && files[1].text.contains("track spine_track = spine ->")
+    assert files[1].decls[0].name == "spine" && files[1].decls[1].kind == "track"
+    let unsafe_name = try { new_piece(1, 4, 4, 120, "a\ntrack bad")?; false } catch { e => e.code == "E0133" }
+    assert unsafe_name
+    let bad_meter = try { new_piece(4, 4, 0, 120, "keys")?; false } catch { e => e.code == "E0385" }
+    assert bad_meter
+}
+
+test "Split keeps import visibility, shared definitions, occurrences, inline routes and comments" {
+    let source = "// header\nuse \"./helpers\" as h\n$CLOCK\nlet voice = h.sound()\n// café\n$MUSIC\npart reed in main#1 : Poly { score { | r:w | } }\npart pluck in main = rest(4beats)\ntrack strings = stack([reed, pluck]) -> voice -> master\n// eof"
+    let files = split(source)?
+    assert files.len() == 4 && files[0].text.contains("let voice") && files[0].text.contains("// header")
+    assert files[1].path == "reed.mz" && files[1].text.contains("// café") && files[1].text.contains("main#1")
+    assert files[2].path == "pluck.mz" && !files[2].text.contains("part reed")
+    assert files[3].path == "piece.mz" && files[3].text.contains("stack([reed, pluck])") && files[3].text.contains("// eof")
+    for file in files { assert file.text.contains("use \"./helpers\" as h") }
+}
+
+test "Published spellings reopen as a spine project and individual target in an empty filesystem" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let score = new_piece(4, 4, 4, 120, "keys")?
+        let source = "$score\npart reed in main : Poly { score { | r:w | * 4 } }\ntrack air = reed -> synth.studio() -> master\n"
+        put("/notes/source.mz", source)?
+        let standalone = book.load("/notes/source.mz")?
+        assert standalone.files.len() == 1
+        for file in split(source)? { put("/notes/split/${file.path}", file.text)? }
+        let project = book.load("/notes/split")?
+        assert project.files.len() == 3 && project.files[project.entry].role == "spine"
+        let single = book.load("/notes/split/keys.mz")?
+        assert single.isolated && single.files.len() == 2
+        let index = scan("/notes/split", [])
+        assert index.launch == "/notes/split" && !index.library
+        assert pick(index, "keys.mz").len() == 1 && pick(index, "reed.mz").len() == 1
+    }
+}
+
+test "Mixed library prefers the newest nested project, while variants inherit explicit music" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        put("/set/early.mz", "$CLOCK$MUSIC")?
+        put("/set/helper.mz", "let n = 1\n")?
+        put("/set/later/spine.mz", "$CLOCK$MUSIC")?
+        put("/set/later/mix.mz", "automate lead.gain_db in main [bars 1..2]: -8dB -> -4dB\n")?
+        std.sys.Fs.set_times("/set/later/mix.mz", .Omit, .At { value: std.time.Timestamp { ns: 1000 } })?
+        let index = scan("/set", [])
+        assert index.library && index.launch == "/set/later"
+        let hits = pick(index, "later/mix")
+        assert hits.len() == 1 && index.nodes[hits[0]].kind == "playable"
+    }
+}

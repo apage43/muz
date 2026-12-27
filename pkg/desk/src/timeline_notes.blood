@@ -1,0 +1,259 @@
+namespace desk
+
+// A lane is start-sorted but chord releases need not be. The prefix maximum
+// includes sustained notes even when a later attack has already ended.
+priv fn tl_window(events: [session.Hit], c: Camera) -> TimelineRange {
+    let lo = 0u64
+    let hi = events.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if events[mid].through <= c.left { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    hi = events.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if events[mid].start < c.left + c.span { lo = mid + 1 } else { hi = mid }
+    }
+    TimelineRange { start: first, end: lo }
+}
+
+priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, m: LaneInk, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let w = e.rect.w
+    match e.kind {
+        .Down { button: .Left, clicks } => {
+            if tl_pick_ink(s.live.tracks[track], m, c, track, window, e.x, e.y) is .Some(j) {
+                if e.mods.ctrl || e.mods.cmd || clicks == 2 { return .Send(.Timeline(.Trace { track, event: j })) }
+                return .Send(.Hit { track, event: j })
+            }
+            .Send(.Timeline(.Seek(tl_pixel(c, w, e.x))))
+        }
+        .Wheel { dy, .. } if dy != 0.0 => {
+            if e.mods.ctrl || e.mods.cmd { .Send(.Timeline(.Zoom { inward: dy < 0.0, pivot: tl_pixel(c, w, e.x) })) }
+            else if e.mods.shift { .Send(.Timeline(.Pan(dy > 0.0))) }
+            else { .Send(.Act(.Select(offset(c.track, if dy > 0.0 { 1 } else { -1 }, s.live.tracks.len())))) }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn tl_notes(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32,
+        marks: [TimelineLine], quiet: bool, window: TimelineRange) {
+    let lane = s.live.tracks[track]
+    let rows = if !s.timeline.lanes[track].vocal || height < 42.0 { 0u64 }
+        else if height >= 146.0 { 3u64 } else if height >= 88.0 { 2u64 } else { 1u64 }
+    let lyrics = height - rows.to_f32() * 18.0
+    let annotated = false
+    // Dense or sung passages need the room for rhythms and syllables.
+    // The selected event's articulation remains in the detail strip.
+    if lyrics >= 60.0 && rows == 0 && (window.end - window.start).to_f32() * 54.0 <= w {
+        for j in window.start..window.end {
+            let e = lane.events[j]
+            if !e.generated && e.end > c.left && !tl_annotation(s.live.notes[track][e.note]).is_empty() { annotated = true; break }
+        }
+    }
+    let h = if annotated { lyrics - 18.0 } else { lyrics }
+    let m = tl_ink(w, h, lane.low_pitch, lane.high_pitch, family(track), quiet)
+    v.stack("notes", ui.Box { w: .Fixed(w), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.canvas_static("grid", ui.Size { w, h: height }) { mut g =>
+            tl_lines(mut g, marks, height)
+            if lane.percussion {
+                for band in 0..3u64 {
+                    let y = tl_drum_y(h, band)
+                    line(mut g, 0.0, y, w, y, 1.0, EDGE)
+                }
+            }
+        }
+        tl_paint_ink(mut v, lane, m, c, track, window)
+        if annotated { tl_annotations(mut v, s, c, track, window, w, h) }
+        if rows > 0 { tl_lyrics(mut v, s, c, track, window, w, lyrics, rows) }
+        v.canvas_static("cursor", ui.Size { w, h: height }) { mut g => tl_head(mut g, s, c, w, height) }
+    }
+    v.on_input() { move e => tl_notes_input(s, c, track, window, m, move e) }
+}
+
+priv fn tl_after_tick(points: [roll.Point], tick: u64) -> u64 {
+    let lo = 0u64
+    let hi = points.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if points[mid].at <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn tl_value(lane: roll.Lane, tick: u64) -> f64 {
+    tl_point_value(lane, tick, tl_after_tick(lane.points, tick))
+}
+
+priv fn tl_point_value(lane: roll.Lane, tick: u64, lo: u64) -> f64 {
+    let points = lane.points
+    if lo == 0 { return points[0].value }
+    let a = points[lo - 1]
+    if lo == points.len() || a.hold || lane.shape == "step" || lane.shape == "smooth_step" { return a.value }
+    let b = points[lo]
+    let t = (tick - a.at).to_f64() / (b.at - a.at).to_f64()
+    if lane.shape == "smooth" { t = t * t * (3.0 - 2.0 * t) }
+    a.value + (b.value - a.value) * t
+}
+
+// Called once at timeline binding, never while panning or playing.
+priv fn tl_curve_axis(lane: roll.Lane) -> TimelineScale {
+    if lane.unit == "st" {
+        let span = 2.0
+        for p in lane.points { span = std.f64.max(span, p.value.abs()) }
+        return TimelineScale { low: -span, high: span }
+    }
+    if lane.name.starts_with("CC") || lane.points.is_empty() {
+        return TimelineScale { low: 0.0, high: 1.0 }
+    }
+    let low = lane.points[0].value
+    let high = low
+    for j in 1..lane.points.len() {
+        low = std.f64.min(low, lane.points[j].value)
+        high = std.f64.max(high, lane.points[j].value)
+    }
+    TimelineScale { low, high }
+}
+
+priv fn tl_curve_y(value: f64, low: f64, high: f64, h: f32) -> f32 {
+    let ratio = if high == low { 0.5f32 } else { std.f32.clamp(((high - value) / (high - low)).to_f32(), 0.0, 1.0) }
+    4.0 + (h - 8.0) * ratio
+}
+
+priv fn tl_curve<M>(mut v: ui.View<M>, clock: conductor.Clock, c: Camera, lane: roll.Lane, w: f32, h: f32,
+        scale: TimelineScale) needs { dsp.Math } {
+    if lane.points.is_empty() { return }
+    let left = conductor.tick(clock, c.left.to_f64() / 48000.0)
+    let right = conductor.tick(clock, (c.left + c.span).to_f64() / 48000.0)
+    let first = tl_after_tick(lane.points, left).saturating_sub(1)
+    let end = std.num.min(lane.points.len(), tl_after_tick(lane.points, right) + 1)
+    let low = scale.low
+    let high = scale.high
+    v.canvas_static("midline", ui.Size { w, h }) { mut g =>
+        line(mut g, 0.0, h * 0.5, w, h * 0.5, 1.0, if low < 0.0 && high == -low { EDGE } else { HAIRLINE })
+    }
+    if lane.shape == "step" {
+        tl_steps(mut v, clock, c, lane, scale, w, h, first, end)
+    } else {
+        tl_samples(mut v, clock, c, lane, scale, w, h)
+    }
+    if end - first > ui.canvas.CTX_STROKES || (end - first).to_f32() * 5.0 > w { return }
+    v.canvas_static("knots", ui.Size { w, h }) { mut g =>
+        g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+        for j in first..end {
+            let p = lane.points[j]
+            if p.at < left || p.at > right { continue }
+            let x = frame_x(c, w, tl_frame(clock, p.at))
+            let y = tl_curve_y(p.value, low, high, h)
+            line(mut g, x, y - 1.8, x, y + 1.8, 3.6, INK)
+        }
+    }
+}
+
+// A subpixel pedal lift or bend reset can occur entirely between two
+// samples. Keep vertical edges on the actual performance boundaries.
+priv fn tl_steps<M>(mut v: ui.View<M>, clock: conductor.Clock, c: Camera, lane: roll.Lane, scale: TimelineScale,
+        w: f32, h: f32, first: u64, end: u64) needs { dsp.Math } {
+    let start = first
+    while start < end {
+        let stop = std.num.min(end, start + ui.canvas.CTX_STROKES / 2)
+        v.stack_at("steps", start, ui.Box { h: .Fill }) { mut v =>
+            v.canvas_static("line", ui.Size { w, h }) { mut g =>
+                g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+                let x = if start == first { 0.0f32 } else { frame_x(c, w, tl_frame(clock, lane.points[start].at)) }
+                let y = tl_curve_y(lane.points[start].value, scale.low, scale.high, h)
+                for j in start..stop {
+                    let more = j + 1 < end
+                    let next = if more { frame_x(c, w, tl_frame(clock, lane.points[j + 1].at)) } else { w }
+                    if next > x { line(mut g, x, y, next, y, 1.6, ACCENT) }
+                    if more && next < w {
+                        let ny = tl_curve_y(lane.points[j + 1].value, scale.low, scale.high, h)
+                        if ny != y { line(mut g, next, y, next, ny, 1.6, ACCENT) }
+                        y = ny
+                    }
+                    x = next
+                }
+            }
+        }
+        start = stop
+    }
+}
+
+priv fn tl_samples<M>(mut v: ui.View<M>, clock: conductor.Clock, c: Camera, lane: roll.Lane, scale: TimelineScale,
+        w: f32, h: f32) needs { dsp.Math } {
+    let steps = (w / 2.0).ceil().to_u64()
+    let i = 0u64
+    while i < steps {
+        let stop = std.num.min(steps, i + ui.canvas.CTX_STROKES / 3)
+        v.stack_at("curve", i, ui.Box { h: .Fill }) { mut v =>
+            v.canvas_static("points", ui.Size { w, h }) { mut g =>
+                let prev = 0.0f32
+                let py = 0.0f32
+                let prior = 0u64
+                for j in i..=stop {
+                    let x = w * j.to_f32() / steps.to_f32()
+                    let at = conductor.tick(clock, tl_pixel(c, w, x).to_f64() / 48000.0)
+                    let next = tl_after_tick(lane.points, at)
+                    let value = tl_point_value(lane, at, next)
+                    let y = tl_curve_y(value, scale.low, scale.high, h)
+                    if j != i {
+                        if (lane.shape == "smooth_step" || lane.points[prior].hold) && py != y {
+                            let knot = next.saturating_sub(1)
+                            let edge = std.f32.clamp(frame_x(c, w, tl_frame(clock, lane.points[knot].at)), prev, x)
+                            line(mut g, prev, py, edge, py, 1.6, ACCENT)
+                            line(mut g, edge, py, edge, y, 1.6, ACCENT)
+                            if edge < x { line(mut g, edge, y, x, y, 1.6, ACCENT) }
+                        } else { line(mut g, prev, py, x, y, 1.6, ACCENT) }
+                    }
+                    prior = next.saturating_sub(1)
+                    prev = x
+                    py = y
+                }
+            }
+        }
+        i = stop
+    }
+}
+
+priv fn tl_dynamics(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, window: TimelineRange, w: f32, h: f32) {
+    let events = s.live.tracks[track].events
+    v.canvas_static("levels", ui.Size { w, h }) { mut g =>
+        line(mut g, 0.0, h * 0.5, w, h * 0.5, 1.0, HAIRLINE)
+        line(mut g, 0.0, h - 1.0, w, h - 1.0, 1.0, EDGE)
+    }
+    let start = window.start
+    while start < window.end {
+        let stop = std.num.min(window.end, start + ui.canvas.CTX_STROKES / 2)
+        v.stack_at("dynamics", start, ui.Box { h: .Fill }) { mut v =>
+            v.canvas_static("velocity", ui.Size { w, h }) { mut g =>
+                g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+                for j in start..stop {
+                    let e = events[j]
+                    if e.start < c.left { continue }
+                    let x = frame_x(c, w, e.start)
+                    let velocity = std.f32.clamp(e.velocity.to_f32(), 0.0, 1.0)
+                    let y = (h - 6.0) * (1.0 - velocity) + 3.0
+                    let active = track == c.track && j == c.event
+                    line(mut g, x, h - 1.0, x, y, if active { 3.0 } else { 1.8 },
+                        if active { LIME } else { tl_shade(BLUE, velocity, false) })
+                    let n = s.live.notes[track][e.note]
+                    if !n.cc.is_empty() || n.has_bend || n.bend != 0.0 || !n.express.is_empty() || e.ink_end > e.ink_start {
+                        line(mut g, x, y, x, y + 2.5, 3.5, if active { INK } else { MINT })
+                    }
+                }
+            }
+        }
+        start = stop
+    }
+    if track == c.track && c.event < events.len() {
+        let e = events[c.event]
+        if visible(c, tl_hit(e)) {
+            let note = s.live.notes[track][e.note]
+            for i in 0..note.express.len() {
+                let arg = note.express[i]
+                tl_expression(mut v, c, e, arg, i, tl_expr_axis(arg), family(i + 2), w, h)
+            }
+        }
+    }
+}

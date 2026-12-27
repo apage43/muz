@@ -1,0 +1,131 @@
+namespace catalog
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 252 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    !(s is "let" | "fn" | "if" | "else" | "return" | "true" | "false" | "node" | "in" | "with" | "as")
+}
+
+/// Generate a written, directly editable silence in the chosen meter. No notes,
+/// pending override, plugin or project directory is needed to open this score.
+pub fn new_piece(bars: u64, top: u64, bottom: u64, bpm: u64, part: str) -> str fails { roll.Error } {
+    if !identifier(part) { fail roll.problem(0, 0, "E0133", "Choose a valid part identifier") }
+    if bars == 0 || bars > 65535 { fail roll.problem(0, 0, "E0138", "Choose 1–65535 bars") }
+    if top == 0 || top > 255 || bottom == 0 || bottom > 128 || (bottom & (bottom - 1)) != 0 {
+        fail roll.problem(0, 0, "E0385", "Choose a positive meter with a power-of-two denominator up to 128")
+    }
+    if bpm == 0 || bpm > 1000 { fail roll.problem(0, 0, "E0347", "Choose a tempo from 1 to 1000 bpm") }
+    // One whole-bar rest, even in a large meter. Numeric durations are in
+    // quarters, not fractions of a whole note.
+    let n = top * 4
+    let d = bottom
+    while d > 1 && n % 2 == 0 { n /= 2; d /= 2 }
+    let bar = if d != 1 { "r:$n/$d" }
+        else { match n { 1 => "r:q", 2 => "r:h", 3 => "r:h.", 4 => "r:w", _ => "r:$n" } }
+    let repeat = if bars == 1 { "" } else { " * $bars" }
+    let source = "piece untitled\nmeter $top/$bottom\ntempo ${bpm}bpm\nform main:$bars\n\npart $part in main : Poly {\n    score { | $bar |$repeat }\n}\n\ntrack ${part}_track = $part -> synth.studio() -> master\n"
+    let _ = syntax.declarations(source, 0)?
+    source
+}
+
+priv fn trivia(kind: str) -> bool {
+    kind == "Whitespace" || kind == "Newline" || kind == "LineComment" || kind == "BlockComment"
+}
+
+// Shared with discovery. Only a bare first stage names a part; inline patterns
+// belong in the routing module and must not invent a dependency on a function.
+priv fn track_part(source: str, d: roll.Decl) -> str {
+    let text = source[d.start..d.end]
+    let value = ""
+    let assigned = false
+    for token in syntax.lex(text) {
+        if trivia(token.kind) { continue }
+        let word = text[token.start..token.end]
+        if !assigned { assigned = word == "="; continue }
+        if value == "" { value = word.clone(); continue }
+        if word == "->" { return value }
+        return ""
+    }
+    ""
+}
+
+priv fn part_path(name: str, used: Set<str>) -> str {
+    if identifier(name) && !used.contains("$name.mz") { return "$name.mz" }
+    let n = used.len()
+    while used.contains("part_$n.mz") { n += 1 }
+    "part_$n.mz"
+}
+
+priv fn destination(text: str, d: roll.Decl, parts: Map<str, u64>, routing: u64) -> u64 {
+    if d.kind == "part" || d.kind == "override" { return parts.get(d.name) ?? routing }
+    if d.kind == "track" { return parts.get(track_part(text, d)) ?? routing }
+    if d.kind == "bus" || d.kind == "mute" || d.kind == "automate" || d.kind == "check" {
+        return routing
+    }
+    0
+}
+
+/// Project a standalone score into new relative paths. Only write this preview
+/// after resolving it in the destination, checking performed equivalence and
+/// verifying that no destination exists. Original trivia is retained exactly
+/// once; use declarations are also needed in each extracted module because the
+/// spine shares its definitions but not its imports.
+pub fn split(source: str) -> Vec<roll.Source> fails { roll.Error } {
+    let decls = syntax.declarations(source, 0)?
+    let parts = Map.new<str, u64>()
+    let used = Set.new<str>()
+    let _ = used.insert("spine.mz")
+    let _ = used.insert("piece.mz")
+    let files = Vec<roll.Source>.new()
+    files.push(roll.Source { path: "spine.mz", role: "spine", text: "" })
+    let imports = ""
+    for d in decls {
+        if d.kind == "use" {
+            imports.push(source[d.start..d.end])
+            imports.push("\n")
+        }
+        if d.kind != "part" || parts.contains(d.name) { continue }
+        let path = part_path(d.name, used)
+        let _ = used.insert(path.clone())
+        parts.insert(d.name.clone(), files.len())
+        files.push(roll.Source { path, text: "" })
+    }
+    if parts.len() == 0 { fail roll.problem(0, 0, "E0373", "No named part to split") }
+    let routing = files.len()
+    if routing > 4095 || imports.len() * routing + source.len() > 67108864 {
+        fail roll.problem(0, 0, "E0357", "Split would exceed the publication limit")
+    }
+    let start: u64 = 0
+    for n in 0..decls.len() {
+        let d = decls[n]
+        let file = destination(source, d, parts, routing)
+        if file == files.len() { files.push(roll.Source { path: "piece.mz", text: "" }) }
+        if file != 0 && files[file].text.is_empty() { files[file].text.push(imports) }
+        let end = source.len()
+        if n + 1 < decls.len() {
+            // Keep trailing comments with the declaration they annotate, and
+            // standalone comment lines with the following one. A newline
+            // *inside* a block comment is never a safe place to cut.
+            let gap = source[d.end..decls[n + 1].start]
+            end = decls[n + 1].start
+            if gap.starts_with("\r\n") { end = d.end + 2 }
+            else if gap.starts_with("\n") || gap.starts_with("\r") { end = d.end + 1 }
+            else if gap.contains("\n") || gap.contains("\r") {
+                for token in syntax.lex(gap) {
+                    if token.kind == "Newline" { end = d.end + token.end; break }
+                }
+            }
+        }
+        files[file].text.push(source[start..end])
+        start = end
+    }
+    for i in 0..files.len() {
+        if !files[i].text.ends_with("\n") { files[i].text.push("\n") }
+        let parsed = syntax.declarations(files[i].text, i)?
+        files[i].decls = parsed
+    }
+    files
+}

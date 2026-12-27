@@ -1,0 +1,47 @@
+namespace bmz
+
+priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, patch.Jit, waves.Codec,
+        host.Worker, singer.Worker, relay.Os }
+    fails { cli.Usage, session.Error, std.sys.IoError } {
+    if daemon_command(raw) is .Some(rc) { return rc }
+    if raw.len() == 1 && std.bytes.eq(raw[0], "__snapshot") && relay.worker() {
+        let reply = session.run_snapshot(relay.read_snapshot())?
+        return output(std.json.encode(reply))
+    }
+    let args = parse(raw)?
+    let req = match move args {
+        .Tokens => return tokens_command(),
+        .Fmt { paths, check } => return if check { format_command(paths, true)? } else { supervise_format(paths, json)? },
+        .Devices(action) => return devices_command(action)?,
+        .Project(request) => request,
+        .Desk => return launch_desk(move raw)?
+    }
+    if req.job is .Render | .Stems {
+        let profile = std.sys.Env.var("BMZ_PROFILE") ?? (std.sys.Env.var("MZ_PROFILE") ?? "")
+        req.profile = req.profile || (profile is "1" | "full" | "audition" | "offline")
+    }
+    if supervise(req, json) is .Some(rc) { return rc }
+    let reply = if req.job is .Note | .Request | .Requests | .Answer { session.request(req)? } else { session.execute(req)? }
+    let rc = if json { output(reply.json) } else { output(reply.text) }
+    if rc != 0 { rc } else { reply.exit }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, journal.Os, patch.Jit, waves.Codec, relay.Os, host.Worker, singer.Worker } {
+        let raw = std.os.args_bytes()
+        let json = wants_json(raw) || (raw.len() == 1 && std.bytes.eq(raw[0], "__snapshot"))
+        try {
+            run(move raw, json)?
+        } catch {
+            cli.Usage { code, message, .. } => diagnostic(json, code, message),
+            session.Error { code, message, detail } => {
+                if json && !detail.is_empty() {
+                    let rc = output("{\"error\":{\"code\":$code,\"message\":${std.json.encode(message)},\"diagnostic\":$detail}}")
+                    if rc != 0 { rc } else { code }
+                } else { diagnostic(json, code, message) }
+            },
+            std.sys.IoError { kind, path } => diagnostic(json, 4, "cannot launch bmz-desk: $path ($kind)")
+        }
+    }
+}

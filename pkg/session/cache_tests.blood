@@ -1,0 +1,175 @@
+namespace session
+
+priv fn cache_samples(first: u64, end: u64) -> Vec<sound.Signal> {
+    let out = [sound.Signal { id: "dry" }, sound.Signal { id: "room" }]
+    for i in first..end {
+        let x = i.to_f32()
+        out[0].pcm.push(x)
+        out[0].pcm.push(-x)
+        out[1].pcm.push(x + 0.25)
+        out[1].pcm.push(x - 0.5)
+    }
+    out
+}
+
+priv fn cache_capture(root: str, key: str, move opts: sound.Options) -> str needs { std.sys.Fs } {
+    let c = cache_open(root, key.clone(), opts, true)
+    defer cache_close(move c)
+    cache_origin(c, mut opts)
+    let prefix = cache_samples(0, 4094)
+    let block = cache_samples(4094, 4099)
+    let _ = cache_block(mut c, mut prefix)
+    let _ = cache_block(mut c, mut block)
+    cache_finish(mut c, 4099, 317)
+    c.path.clone()
+}
+
+test "exact PCM checkpoints seek through a chunk boundary; prefix cannot stand in for a complete tail" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-checkpoint")?
+        defer temp.close_quiet()
+        let key = std.enc.hex_32(std.hash.blake3("prefix"))
+        let opts = sound.Options { outputs: ["dry", "room"], block: 127, first: 4095, end: 4099 }
+        let path = cache_capture(temp.path(), key, opts.clone())
+        assert (std.sys.Fs.lstat(path)?.mode & 0o077) == 0
+        opts.first = 4093
+        let c = cache_open(temp.path(), key.clone(), opts, false)
+        defer cache_close(move c)
+        assert c.hit && c.latency == 317 && c.proof.from_checkpoint == .Some(4093)
+        assert cache_read(mut c)? == 6
+        let expected = cache_samples(4093, 4099)
+        for i in 0..2 { assert c.signals[i].pcm == expected[i].pcm }
+        opts.end = 0
+        let longer = cache_open(temp.path(), key.clone(), opts, false)
+        defer cache_close(move longer)
+        assert !longer.hit && longer.proof.status == "miss"
+        cache_origin(longer, mut opts)
+        assert opts.first == 0
+        let prefix = cache_samples(0, 4092)
+        assert cache_block(mut longer, mut prefix) == 0
+        let signals = cache_samples(4092, 4099)
+        assert cache_block(mut longer, mut signals) == 6
+        for i in 0..2 { assert signals[i].pcm == expected[i].pcm }
+    }
+}
+
+test "corruption outside a requested range rejects the whole checkpoint and an aborted replay cannot replace it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-corrupt")?
+        defer temp.close_quiet()
+        let key = std.enc.hex_32(std.hash.blake3("full"))
+        let opts = sound.Options { outputs: ["dry", "room"] }
+        let path = cache_capture(temp.path(), key, opts.clone())
+        let bytes = std.sys.Fs.read(path)?
+        bytes[0] = bytes[0] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        opts.first = 4096
+        opts.end = 4099
+        let c = cache_open(temp.path(), key.clone(), opts, false)
+        assert !c.hit && c.proof.status == "damaged" && c.proof.from_checkpoint.is_none()
+        let prefix = cache_samples(0, 5)
+        assert cache_block(mut c, mut prefix) == 0
+        cache_close(move c)
+        assert std.sys.Fs.read(path)? == bytes
+        let replay = cache_open(temp.path(), key.clone(), opts, false)
+        let samples = cache_samples(0, 4099)
+        assert cache_block(mut replay, mut samples) == 3
+        cache_finish(mut replay, 4099, 317)
+        assert replay.proof.status == "damaged" && replay.proof.stored
+        cache_close(move replay)
+        let repaired = cache_open(temp.path(), key.clone(), opts, false)
+        defer cache_close(move repaired)
+        assert repaired.hit && cache_read(mut repaired)? == 3
+        for i in 0..2 { assert repaired.signals[i].pcm == samples[i].pcm }
+    }
+}
+
+test "checkpoint eviction leaves unrelated files alone and a pinned reader keeps its verified stream" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-evict")?
+        defer temp.close_quiet()
+        let opts = sound.Options { outputs: ["dry", "room"] }
+        let old = std.enc.hex_32(std.hash.blake3("old"))
+        let new = std.enc.hex_32(std.hash.blake3("new"))
+        let path = cache_capture(temp.path(), old, opts.clone())
+        let c = cache_open(temp.path(), old.clone(), opts, false)
+        defer cache_close(move c)
+        assert c.hit && c.end == 4099
+        let keep = cache_capture(temp.path(), new, opts.clone())
+        let other = std.path.join(c.dir, "untouched.bmzpcm")
+        std.sys.write_text(other, "unmanaged")?
+        cache_evict(c.dir, keep, 0)?
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists(keep)?
+        assert std.sys.Fs.read_text(other)? == "unmanaged"
+        assert cache_read(mut c)? == opts.block
+        assert c.signals[1].pcm == cache_samples(0, opts.block)[1].pcm
+    }
+}
+
+test "checkpoint reads reject an in-place edit after verification, while fresh uses the live stream" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-pinned")?
+        defer temp.close_quiet()
+        let opts = sound.Options { outputs: ["dry", "room"], first: 32 }
+        let key = std.enc.hex_32(std.hash.blake3("race"))
+        let path = cache_capture(temp.path(), key, opts.clone())
+        let c = cache_open(temp.path(), key.clone(), opts, false)
+        defer cache_close(move c)
+        assert c.hit
+        let fresh = cache_open(temp.path(), key.clone(), opts, true)
+        defer cache_close(move fresh)
+        assert !fresh.hit && fresh.proof.status == "fresh"
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd, 32 * 16, [1u8])? == 1
+        assert (try cache_read(mut c)).is_err()
+    }
+}
+
+test "a symlink at the checkpoint root cannot redirect private audio" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-link")?
+        defer temp.close_quiet()
+        let dir = temp.join("bmz")?
+        let other = temp.join("other")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        std.sys.Fs.symlink(other, std.path.join(dir, "checkpoints"))?
+        let opts = sound.Options { first: 9 }
+        let c = cache_open(temp.path(), std.enc.hex_32(std.hash.blake3("link")), opts, false)
+        defer cache_close(move c)
+        cache_origin(c, mut opts)
+        assert !c.hit && !c.proof.issue.is_empty() && opts.first == 9
+        assert std.sys.Fs.list(other)?.is_empty()
+    }
+}
+
+test "prefix validation covers the compensated final block, not just the requested output frames" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-prefix-lookahead")?
+        defer temp.close_quiet()
+        let key = digest("same graph")
+        let opts = sound.Options { outputs: ["dry", "room"], block: 127 }
+        let events = std.bytes.Bytes.new()
+        events.push_u64_le(3800)
+        events.push_bytes(std.hash.blake3("quiet"))
+        let c = cache_slot(temp.path(), "checkpoints", key.clone(), opts, true, move events, true)
+        let data = cache_samples(0, 4099)
+        let _ = cache_block(mut c, mut data)
+        cache_finish(mut c, 4099, 317)
+        assert c.proof.stored
+        cache_close(move c)
+        opts.end = 3500
+        let loud = std.bytes.Bytes.new()
+        loud.push_u64_le(3800)
+        loud.push_bytes(std.hash.blake3("loud"))
+        let near = cache_slot(temp.path(), "checkpoints", key.clone(), opts, false, loud.clone(), false)
+        assert !near.hit && near.proof.status == "miss"
+        cache_close(move near)
+        opts.end = 3200
+        let safe = cache_slot(temp.path(), "checkpoints", key.clone(), opts, false, move loud, false)
+        defer cache_close(move safe)
+        assert safe.hit && safe.proof.prefix_reused && cache_read(mut safe)? == opts.block
+        assert safe.signals[1].pcm == cache_samples(0, opts.block)[1].pcm
+    }
+}

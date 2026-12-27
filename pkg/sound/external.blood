@@ -1,0 +1,144 @@
+namespace sound
+
+/// These views never start a processor. An empty path means dependencies have
+/// not been loaded (or the device has a diagnostic in `unavailable`).
+pub fn host_settings(d: Device) -> view plugs.Resolved from { d } { d.plugin }
+pub fn host_state(d: Device) -> view std.bytes.Bytes from { d } { d.state }
+
+priv fn plugin_knob(mut d: Device, key: str, initial: f64, move ids: Vec<u64>) {
+    if d.knobs.find_index({ k => k.id == key }) is .Some(i) {
+        if !ids.is_empty() { d.knobs[i].lanes = move ids }
+        return
+    }
+    // No implicit probe. The real domain is checked against the active
+    // instance before any automation can reach its parameter queue.
+    d.knobs.push(Knob { id: key.clone(), unit: "", min: initial.min(0.0), max: initial.max(1.0), lanes: move ids })
+    d.values.push(initial)
+}
+
+priv fn score_params(call: muse.Value) -> Vec<plugs.Param> {
+    let params: Vec<plugs.Param> = []
+    let named = muse.field(call, "params")
+    for i in 0..named.keys.len() {
+        params.push(plugs.Param { key: named.keys[i].clone(), value: named.items[i].n })
+    }
+    for i in 0..call.keys.len() {
+        let key = call.keys[i]
+        if key.starts_with("p") && key != "params" && call.items[i].kind != "null" {
+            params.push(plugs.Param { key: key.clone(), value: call.items[i].n })
+        }
+    }
+    params
+}
+
+priv fn plugin_controls(mut d: Device, r: wire.Routing) {
+    let legato = muse.field(d.call, "legato_notes")
+    d.legato_notes = if legato.kind == "bool" { legato.n != 0.0 } else {
+        std.text.ascii_lower_str(muse.field(d.call, "glide_mode").text) is "legato" | "note" | "note_on" | "retrigger"
+    }
+    for param in score_params(d.call) { plugin_knob(mut d, param.key, param.value, []) }
+    let prefix = "${d.path}."
+    for i in 0..r.automation.len() {
+        let lane = r.automation[i]
+        if i > 0 && lane.name == r.automation[i - 1].name { continue }
+        if !lane.name.starts_with(prefix) || lane.name[prefix.len()..].contains(".") { continue }
+        plugin_knob(mut d, lane.name[prefix.len()..].clone(), lane.points[0].value, lanes(r, lane.name))
+    }
+}
+
+priv fn module_digest(path: str) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError, plugs.Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len == 0 { fail plugs.Error { message: "expected a non-empty plugin file: $path" } }
+    let hash = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let count = 0u64
+    while std.sys.Fs.read_some_max(fd, mut buf, 65536)? != 0 {
+        count += buf.len()
+        if count > stat.len { break }
+        hash.update(buf.view_of())
+        buf.clear()
+    }
+    if count != stat.len { fail plugs.Error { message: "module changed while reading $path" } }
+    (std.enc.hex_32(hash.finish()), count)
+}
+
+priv fn resolve_plugin(mut d: Device, root: str, retain: bool) needs { std.sys.Fs, std.sys.Env } fails { plugs.Error } {
+    let reference = muse.field(d.call, "bundle")
+    let spec = plugs.resolve(root, reference.text)?
+    if (d.id == "vst3" && spec.format != "Vst3") || (d.id == "clap" && spec.format != "Clap") {
+        fail plugs.Error { message: "`${reference.text}` is ${spec.format}, not ${d.id}" }
+    }
+    let path = plugs.binary(spec)?
+    let (binary, size) = try { module_digest(path)? } catch {
+        std.sys.IoError { kind, .. } => fail plugs.Error { message: "cannot read plugin $path ($kind)" },
+        _ => ?
+    }
+    let mode = std.text.ascii_lower_str(muse.field(d.call, "keyswitch_mode").text)
+    if !mode.is_empty() {
+        if !(mode is "latched" | "transient") { fail plugs.Error { message: "keyswitch_mode must be latched or transient" } }
+        spec.keyswitch_mode = move mode
+    }
+    let range = muse.field(d.call, "bend_range")
+    if range.kind == "num" { spec.bend_up = range.n; spec.bend_down = range.n }
+    if range.kind == "record" {
+        let up = muse.field(range, "up")
+        let down = muse.field(range, "down")
+        spec.bend_up = if up.kind == "num" { up.n } else { 2.0 }
+        spec.bend_down = if down.kind == "num" { down.n } else { spec.bend_up }
+    }
+    for value in [spec.bend_up, spec.bend_down] {
+        if !value.is_finite() || value < 0.0 || value > 127.0 { fail plugs.Error { message: "bend_range must be within 0..127 semitones" } }
+    }
+    let offline = muse.field(d.call, "offline")
+    if offline.kind == "bool" { d.offline = .Some(offline.n != 0.0) }
+    let preset = muse.field(d.call, "state")
+    let inline = muse.field(d.call, "state_nih_json")
+    if !preset.text.is_empty() { spec.default_state_path = book.recording(root, preset.text) }
+    let (state, state_class) = if !inline.text.is_empty() { (plugs.nih(inline.text)?, "") }
+        else if spec.default_state_path.is_empty() { (std.bytes.Bytes.new(), "") }
+        else { plugs.instrument_state(spec.default_state_path, spec.format)? }
+    if !retain { return }
+    let params = score_params(d.call)
+    for param in move params { spec.params.push(move param) }
+    let sha = std.crypto.Sha256.new()
+    sha.update("host/1:$binary:${spec.format}:${spec.plugin_id.len()}:${spec.plugin_id}:${spec.keyswitch_mode}:")
+    sha.update("${spec.bend_up.to_bits()}:${spec.bend_down.to_bits()}:${d.legato_notes}:${std.json.encode(d.offline)}:")
+    for param in spec.params {
+        sha.update("${param.key.len()}:${param.key}:${param.value.to_bits()}:")
+        if d.knobs.find_index({ k => k.id == param.key }) is .Some(i) { d.values[i] = param.value }
+        else { plugin_knob(mut d, param.key, param.value, []) }
+    }
+    sha.update("state:${state_class.len()}:$state_class:${state.len()}:")
+    sha.update(state.view_of())
+    d.digest = std.enc.hex_32(sha.finish())
+    d.realization = spec.format.clone()
+    d.module = host.Image { path: move path, blake3: move binary, size }
+    d.plugin = move spec
+    d.state = move state
+    d.state_class = move state_class
+}
+
+priv fn vocal_digest(d: Device) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update("vocal/1:${d.realization}:${d.fallback}:${d.singing_key.len()}:${d.singing_key}:${d.sung.len()}:")
+    if !d.sung.is_empty() {
+        let bytes = std.bytes.Bytes.with_capacity(16384)
+        for x in d.sung {
+            bytes.push_u32_le(x.to_bits())
+            if bytes.len() == 16384 { sha.update(bytes.view_of()); bytes.clear() }
+        }
+        sha.update(bytes.view_of())
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn sing(pcm: [f32], frame: u64, rate: u64) -> Pair {
+    let phase = frame * 48000
+    let base = 2 * (phase / rate)
+    if base >= pcm.len() { return Pair {} }
+    if phase % rate == 0 || base + 2 >= pcm.len() { return Pair { l: pcm[base], r: pcm[base + 1] } }
+    let f = (phase % rate).to_f32() / rate.to_f32()
+    Pair { l: pcm[base] + f * (pcm[base + 2] - pcm[base]), r: pcm[base + 1] + f * (pcm[base + 3] - pcm[base + 1]) }
+}

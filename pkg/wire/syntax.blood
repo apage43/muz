@@ -1,0 +1,185 @@
+namespace wire
+
+// Keep expression spans in the original buffer: the evaluator needs their
+// module, and a desk edit must not consume neighbouring comments or `@`.
+priv struct Words { text: view str, marks: Vec<roll.Site>, eof: roll.Site }
+
+priv fn words(env: muse.Env, site: roll.Site) -> Words {
+    let marks = Vec.new<roll.Site>()
+    let text = env.sources[site.file].text
+    for t in syntax.lex(text[site.start..site.end]) {
+        if t.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+        marks.push(roll.Site { file: site.file, start: site.start + t.start, end: site.start + t.end })
+    }
+    if !marks.is_empty() && text[marks[marks.len() - 1].start..marks[marks.len() - 1].end] == ";" {
+        marks.truncate(marks.len() - 1)
+    }
+    Words { text, marks, eof: roll.Site { file: site.file, start: site.end, end: site.end } }
+}
+
+priv fn spot(w: Words, i: u64) -> roll.Site {
+    if i < w.marks.len() { w.marks[i] } else { w.eof }
+}
+
+priv fn token(w: Words, i: u64) -> view str {
+    let a = spot(w, i)
+    w.text[a.start..a.end]
+}
+
+priv fn span(w: Words, first: u64, end: u64) -> roll.Site {
+    let s = spot(w, first)
+    roll.Site { file: s.file, start: s.start, end: if end > first { spot(w, end - 1).end } else { s.start } }
+}
+
+priv fn text_at(env: muse.Env, site: roll.Site) -> view str {
+    env.sources[site.file].text[site.start..site.end]
+}
+
+priv fn name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9') { continue }
+        return false
+    }
+    true
+}
+
+// Balanced braces hide the note syntax inside a score (including ties,
+// unmatched slur continuations and velocity markers).
+priv fn delta(t: str) -> i64 {
+    if t is "(" | "[" | "{" | "#{" { return 1 }
+    if t is ")" | "]" | "}" { return -1 }
+    0
+}
+
+priv fn stop(w: Words, first: u64, end: u64, sep: str, props: bool) -> u64 {
+    let depth = 0i64
+    let braces = 0u64
+    for i in first..end {
+        let t = token(w, i)
+        if depth == 0 && braces == 0 {
+            if t == sep { return i }
+            if props && (t == "," || t == "@" || (t == "with" && (i == 0 || token(w, i - 1) != ".")) ||
+                         ((t == "pan" || t == "sends") && token(w, i + 1) == "=")) { return i }
+        }
+        if t == "{" || t == "#{" { braces += 1 }
+        else if t == "}" && braces > 0 { braces -= 1 }
+        else if braces == 0 { depth += delta(t) }
+    }
+    end
+}
+
+priv struct Pipeline {
+    stages: Vec<roll.Site> = []
+    output: str = ""
+    output_site: roll.Site = roll.Site {}
+    level: roll.Site
+    pan: roll.Site = roll.Site {}
+    sends: roll.Site = roll.Site {}
+}
+
+priv fn pipeline(env: muse.Env, site: roll.Site, track: bool) -> Pipeline fails { roll.Error } {
+    let w = words(env, site)
+    let n = w.marks.len()
+    let i = stop(w, 0, n, "=", false) + 1
+    let bare = token(w, i) == "->"
+    if bare { i += 1 }
+    let p = Pipeline { level: w.eof }
+    while i < n {
+        let j = stop(w, i, n, "->", true)
+        if j == i { break }
+        p.stages.push(span(w, i, j))
+        i = j
+        if token(w, i) != "->" { break }
+        i += 1
+        if i == n { fail issue(spot(w, i - 1), "E0113", "Missing stage after `->`.") }
+    }
+    let count = p.stages.len()
+    if track && (count < 2 || bare) { fail issue(site, "E0113", "A track needs an instrument and an output bus.") }
+    if count > 1 || bare {
+        if count == 0 { fail issue(site, "E0113", "Missing output bus after `->`.") }
+        let last = p.stages[count - 1]
+        if name(text_at(env, last)) {
+            p.output = text_at(env, last).to_owned()
+            p.output_site = last
+            p.stages.truncate(count - 1)
+        } else if track || bare { fail issue(last, "E0113", "Expected an output bus name.") }
+    }
+    if token(w, i) == "@" {
+        let j = stop(w, i + 1, n, "", true)
+        p.level = span(w, i + 1, j)
+        if p.level.start == p.level.end { fail issue(spot(w, i), "E0309", "Expected a level after `@`.") }
+        i = j
+    } else if i > 0 && i <= n {
+        let at = spot(w, i - 1).end
+        p.level = roll.Site { file: site.file, start: at, end: at }
+    }
+    while i < n {
+        if token(w, i) is "," | "with" { i += 1 }
+        let key = token(w, i)
+        if (key != "pan" && key != "sends") || token(w, i + 1) != "=" { fail issue(spot(w, i), "E0113", "Expected `pan = ...` or `sends = ...`.") }
+        if (key == "pan" && p.pan.end > p.pan.start) || (key == "sends" && p.sends.end > p.sends.start) {
+            fail issue(spot(w, i), "E0324", "Route property `$key` was supplied twice.")
+        }
+        let j = stop(w, i + 2, n, "", true)
+        if j == i + 2 { fail issue(spot(w, i), "E0113", "Missing `$key` value.") }
+        if key == "pan" { p.pan = span(w, i + 2, j) } else { p.sends = span(w, i + 2, j) }
+        i = j
+    }
+    p
+}
+
+priv fn arguments(env: muse.Env, site: roll.Site, keys: [str]) -> Vec<Argument> {
+    let w = words(env, site)
+    let n = w.marks.len()
+    let out = Vec.new<Argument>()
+    let i = stop(w, 0, n, "(", false) + 1
+    let end = stop(w, i, n, ")", false)
+    while i < end {
+        let j = stop(w, i, end, ",", false)
+        let named = token(w, i + 1) == "=" || token(w, i + 1) == ":"
+        let key = if named { token(w, i).to_owned() } else if out.len() < keys.len() { keys[out.len()].clone() } else { "" }
+        let start = if named { i + 2 } else { i }
+        if start < j { out.push(Argument { name: key, site: span(w, start, j) }) }
+        i = j + 1
+    }
+    out
+}
+
+priv fn decl_site(file: u64, d: roll.Decl) -> roll.Site { roll.Site { file, start: d.start, end: d.end } }
+
+priv fn binding_rhs(env: muse.Env, file: u64, key: str) -> roll.Site {
+    for d in env.sources[file].decls {
+        if d.kind != "let" || d.name != key { continue }
+        let w = words(env, decl_site(file, d))
+        let end = w.marks.len()
+        return span(w, stop(w, 0, end, "=", false) + 1, end)
+    }
+    roll.Site {}
+}
+
+priv fn binding(env: muse.Env, site: roll.Site) -> (str, roll.Site) {
+    let w = words(env, site)
+    let n = w.marks.len()
+    if n != 1 && !(n == 3 && token(w, 1) == ".") { return ("", roll.Site {}) }
+    let key = token(w, n - 1)
+    if !name(key) { return ("", roll.Site {}) }
+    let label = text_at(env, site)
+    if n == 1 {
+        let own = binding_rhs(env, site.file, key)
+        if own.end > own.start { return (label.to_owned(), own) }
+        let spine = env.sources[site.file].spine
+        if spine < env.sources.len() {
+            let rhs = binding_rhs(env, spine, key)
+            if rhs.end > rhs.start { return (label.to_owned(), rhs) }
+        }
+    }
+    for imp in env.sources[site.file].imports {
+        if (n == 1 && imp.alias == "") || (n == 3 && imp.alias == token(w, 0)) {
+            let rhs = binding_rhs(env, imp.file, key)
+            if rhs.end > rhs.start { return (label.to_owned(), rhs) }
+        }
+    }
+    ("", roll.Site {})
+}

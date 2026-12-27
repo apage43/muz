@@ -1,0 +1,202 @@
+namespace session
+
+// Only interactive playback and blind review keep a whole take in memory.
+// File delivery streams the same engine without this bound.
+priv const MAX_FRAMES: u64 = 14400000
+
+priv struct Audio {
+    pcm: Vec<f32>
+    start: u64
+    end: u64
+    peak: f64
+    rms: f64
+    meters: Vec<Vec<f32>> = []
+    profiles: Vec<sound.Profile> = []
+    latency: u64 = 0
+}
+
+priv const METER_PERIOD: u64 = 1920
+
+priv struct Levels { peak: f64 = 0.0, energy: f64 = 0.0 }
+
+priv fn measure_block(mut levels: Levels, pcm: [f32]) {
+    for sample in pcm {
+        let x = sample.to_f64()
+        levels.peak = levels.peak.max(x.abs())
+        levels.energy += x * x
+    }
+}
+
+priv fn audio_frame(seconds: f64) -> u64 { (seconds.max(0.0) * RATE.to_f64()).round().to_u64() }
+
+priv fn render(p: Project, name: str) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+    let opts = options(p, Request { job: .Render, section: name.clone() })?
+    collect(p, move opts, [])?
+}
+
+// Meter windows follow the listening cursor, not engine block boundaries.
+// A block can straddle multiple windows, including a partial first or last.
+priv fn append_meter(mut meter: Vec<f32>, at: u64, pair: [f32]) {
+    let n = pair.len() / 2
+    let i = 0u64
+    while i < n {
+        let slot = (at + i) / METER_PERIOD
+        let stop = std.num.min(n, (slot + 1) * METER_PERIOD - at)
+        let peak = 0.0f32
+        while i < stop {
+            peak = peak.max(pair[2 * i].abs()).max(pair[2 * i + 1].abs())
+            i += 1
+        }
+        if slot == meter.len() { meter.push(peak) }
+        else { meter[slot] = meter[slot].max(peak) }
+    }
+}
+
+// Both synchronous review and a time-sliced live replacement use this exact
+// accumulator. No worker or GUI callback retains a borrowed project.
+priv struct Collection {
+    engine: sound.Engine
+    pcm: Vec<f32>
+    meters: Vec<Vec<f32>>
+    levels: Levels = Levels {}
+}
+
+priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
+    let outputs = opts.outputs.len()
+    let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
+    let start = engine.first
+    let capacity = engine.end.saturating_sub(start)
+    if capacity == 0 || capacity > MAX_FRAMES {
+        sound.close(mut engine)
+        fail Error { message: "select a nonempty passage up to five minutes for in-memory playback or review", code: 3 }
+    }
+    let pcm = Vec.with_capacity<f32>(capacity * 2)
+    let meters: Vec<Vec<f32>> = []
+    for _ in 1..outputs { meters.push(Vec.with_capacity<f32>((capacity + METER_PERIOD - 1) / METER_PERIOD)) }
+    Collection { engine, pcm, meters }
+}
+
+priv fn collect_block(mut work: Collection, p: Project, cuts: [sound.Cut]) needs { patch.Jit, host.Worker } fails { Error } {
+    let n = try { sound.step(p.music, p.rig, mut work.engine, cuts)? } catch { e => fail export_error(p, e) }
+    if n == 0 { return }
+    let at = work.pcm.len() / 2
+    let master = work.engine.signals[0].pcm
+    measure_block(mut work.levels, master)
+    work.pcm.append_copy(master)
+    for i in 0..work.meters.len() { append_meter(mut work.meters[i], at, work.engine.signals[i + 1].pcm) }
+}
+
+priv fn collect_finish(mut work: Collection) -> Audio fails { Error } {
+    if work.pcm.len() != 2 * (work.engine.end - work.engine.first) { fail conflict("Incomplete audio passage") }
+    let rms = (work.levels.energy / work.pcm.len().to_f64()).sqrt()
+    Audio { pcm: std.mem.take(mut work.pcm), start: work.engine.first, end: work.engine.end,
+        peak: work.levels.peak, rms, meters: std.mem.take(mut work.meters),
+        profiles: std.mem.take(mut work.engine.profiles), latency: work.engine.latency }
+}
+
+priv fn collect(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+    let work = collect_begin(p, move opts, cuts)?
+    defer sound.close(mut work.engine)
+    while !work.engine.done { collect_block(mut work, p, cuts)? }
+    collect_finish(mut work)?
+}
+
+priv fn trim(mut audio: Audio, target: f64) {
+    if audio.rms <= target || target <= 0.0 { return }
+    let scale = (target / audio.rms).to_f32()
+    for sample in mut audio.pcm { sample *= scale }
+}
+
+// IEEE float WAVE. Preserve the untrimmed samples exactly, including values
+// beyond full scale. Listening gain is never part of the render receipt.
+priv fn wav(audio: Audio) -> std.bytes.Bytes {
+    let n = audio.pcm.len() * 4
+    let b = std.bytes.Bytes.with_capacity(56 + n)
+    b.push_str("RIFF")
+    b.push_u32_le((48 + n).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(3)
+    b.push_u16_le(2)
+    b.push_u32_le(RATE.to_u32())
+    b.push_u32_le((8 * RATE).to_u32())
+    b.push_u16_le(8)
+    b.push_u16_le(32)
+    b.push_str("fact")
+    b.push_u32_le(4)
+    b.push_u32_le((audio.end - audio.start).to_u32())
+    b.push_str("data")
+    b.push_u32_le(n.to_u32())
+    for sample in audio.pcm { b.push_u32_le(sample.to_bits()) }
+    b
+}
+
+priv fn evidence(p: Project, audio: Audio, name: str, base: str, id: str) -> Receipt needs { dsp.Math } {
+    let bytes = wav(audio)
+    let samples = bytes.view_of()[56..]
+    let file = ExportFile {
+        id: "master", path: "", format: "wav", bit_depth: 32, peak: audio.peak, rms: audio.rms,
+        pcm_sha256: std.enc.hex_32(std.crypto.sha256(samples)),
+        file_sha256: std.enc.hex_32(std.crypto.sha256(bytes)),
+        pcm_blake3: digest(samples), file_blake3: digest(bytes)
+    }
+    let req = Request { job: .Render, change: id.clone() }
+    let opts = sound.Options {}
+    // This graph was just rendered successfully. Its default master exists.
+    let active: Vec<bool> = try { sound.cache_routes(p.music, p.rig, opts, [])? } catch {
+        _ => { assert false; Vec.new<bool>() }
+    }
+    let shape = cache_shape(p, opts, move active)
+    export_receipt(p, req, base, name, audio.start, audio.end, audio.latency, [file], [], CacheProof {}, shape)
+}
+
+priv fn cache_evidence(proof: Receipt) -> bool {
+    let c = proof.cache
+    if c.kind != "pcm_checkpoint" || !(c.status is "hit" | "miss" | "damaged" | "fresh" | "bypass") { return false }
+    if c.status == "bypass" {
+        return !c.stored && c.from_checkpoint.is_none() && c.key.is_empty() && c.pcm_sha256.is_empty()
+    }
+    if !take_hex(c.key) || !take_hex(c.requested_prefix) || (c.status == "hit" && c.stored) ||
+            (c.prefix_reused && c.status != "hit") { return false }
+    if c.status == "hit" || c.stored {
+        if !take_hex(c.pcm_sha256) || c.frames < proof.end { return false }
+        if proof.start == 0 && proof.end == c.frames && c.pcm_sha256 != proof.pcm_sha256 { return false }
+    }
+    for row in c.stems {
+        if !(row.kind is "native_stem" | "plugin_stem") ||
+                !(row.status is "hit" | "miss" | "damaged" | "fresh" | "bypass" | "pruned") { return false }
+        if (row.status == "hit" || row.stored) && (!take_hex(row.key) || !take_hex(row.pcm_sha256) ||
+                row.frames < proof.end || row.latency > proof.latency) { return false }
+    }
+    true
+}
+
+// The destination and cache diagnostics describe delivery, not the reviewed
+// signal. Never use them to produce the independent comparison render.
+priv fn matches_review(move expected: Receipt, actual: Receipt) -> bool {
+    if !actual.reviewable || actual.files.len() != 1 { return false }
+    expected.files[0].path = actual.files[0].path.clone()
+    expected.cache = actual.cache.clone()
+    expected.exactness = exact_or_preview(false, 0, actual.cache.from_checkpoint)
+    std.json.encode(expected) == std.json.encode(actual)
+}
+
+priv fn verified_receipt(path: str) -> Receipt needs { std.sys.Fs } fails { Error } {
+    let suffix = ".receipt.json"
+    if !path.ends_with(suffix) { fail conflict("expected a .receipt.json next to the reviewed WAV") }
+    let record = text(path)?
+    let proof = try { std.json.decode<Receipt>(record)? } catch {
+        std.json.Bad { at, .. } => fail conflict("invalid receipt at byte $at")
+    }
+    if !review_evidence(proof) || !cache_evidence(proof) {
+        fail conflict("review requires a complete exact default-format master or section with a current receipt")
+    }
+    let audio = path[0..path.len() - suffix.len()].clone()
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(audio, MAX_FRAMES * 8 + 56)? } catch { e => fail io_error(e) }
+    if bytes.len() < 56 || digest(bytes) != proof.wav_blake3 || std.enc.hex_32(std.crypto.sha256(bytes)) != proof.file_sha256 ||
+            bytes.len() != 56 + proof.frames * 8 || digest(bytes.view_of()[56..]) != proof.pcm_blake3 ||
+            std.enc.hex_32(std.crypto.sha256(bytes.view_of()[56..])) != proof.pcm_sha256 {
+        fail conflict("reviewed WAV was replaced or modified")
+    }
+    proof
+}

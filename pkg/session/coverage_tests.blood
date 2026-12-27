@@ -1,0 +1,50 @@
+namespace session
+
+test "coverage reuses lowered patch reads for layered instruments and split versus compact kits" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-patch-coverage")?
+        defer dir.close_quiet()
+        let path = dir.join("profiles.mz")?
+        let source = r#"piece profiles
+form a:1
+patch touch() : Instrument { out stereo(note.pressure + note.expr(5) + note.expr(42)) }
+patch bright() : Instrument { out stereo(note.brightness) }
+let line = score { | c4:w | }
+part lead in a : Poly = line.express({volume: 0.8, pan: 0.1, level: 0.5, tuning: 0.02, vibrato: 0.3, brightness: 0.4, pressure: 0.6})
+track direct = lead -> touch() -> master
+track compact = lead -> kit({tap: {source: touch(), midi_note: 60}, other: {source: bright(), midi_note: 61}}) -> master
+track split = lead -> kit({tap: {source: touch(), midi_note: 60, fx: [fx.gain()]}, other: {source: bright(), midi_note: 61}}) -> master
+"#
+        std.sys.write_text(path, source)?
+        let p = structural(book.load(path)?, 0, .None)?
+        let rows = p.checks.readings
+        assert !p.checks.failed && !p.checks.unverified && rows.len() == 3
+        for r in rows {
+            assert r.gate_id == "compile.W0351" && r.severity == "Warn" && r.status == "Warned"
+            assert r.value == 1.0 && r.threshold == .Some(0.0)
+        }
+        assert rows[0].target == "profiles.mz:7" && source[rows[0].site.start..rows[0].site.end] == "touch()"
+        assert rows[0].diagnostic == "`direct.instrument` (`patch.touch`) does not use the per-note `tuning`, `brightness` expression lanes from part `lead`, so they change nothing"
+        assert rows[1].diagnostic == "`compact.instrument` (`synth.kit`) does not use the per-note `tuning` expression lane from part `lead`, so it changes nothing"
+        assert rows[2].diagnostic == "`split.tap.instrument` (`patch.touch`) does not use the per-note `tuning`, `brightness` expression lanes from part `split.tap`, so they change nothing"
+        assert rows[2].target == "profiles.mz:9" && source[rows[2].site.start..rows[2].site.end].starts_with("kit(")
+    }
+}
+
+test "coverage checks implicit studio tracks without routing otherwise unplayed parts" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-implicit-coverage")?
+        defer dir.close_quiet()
+        let path = dir.join("solo.mz")?
+        let source = "piece solo\nform a:1\npart solo in a : Mono = note(C4).express(tuning = [[0,0.1],[1,0]])\n"
+        std.sys.write_text(path, source)?
+        let implicit = structural(book.load(path)?, 0, .None)?
+        assert implicit.music.routing.tracks.is_empty()
+        let row = implicit.checks.readings[0]
+        assert row.gate_id == "compile.W0351" && row.target == "solo.mz:1" && row.site.start == 0 && row.site.end == 0
+        assert row.diagnostic.contains("`solo.inst` (`synth.studio`)")
+        std.sys.write_text(path, "${source}track idle = synth.studio() -> master\n")?
+        let explicit = structural(book.load(path)?, 0, .None)?
+        assert !explicit.checks.warnings.any({ w => w.code is "W0351" | "W0352" })
+    }
+}

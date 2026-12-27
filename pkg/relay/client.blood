@@ -1,0 +1,152 @@
+namespace relay
+
+pub struct Client {
+    id: u64 = 0, online: bool = false, edit: u64 = 0, transport: u64 = 0
+    root: str = "", priv key: str = "", priv fd: i32 = -1
+    priv editor: i32 = -1, priv player: i32 = -1
+}
+
+pub fn client() -> Client { Client {} }
+
+pub fn close(mut c: Client) needs { Os } {
+    Os.close(c.editor); Os.close(c.player); Os.close(c.fd)
+    c = Client {}
+}
+
+pub fn alive(c: Client) -> bool needs { Os } {
+    c.id != 0 && (!c.online || !ready(c.fd, 0))
+}
+
+pub fn connect(mut c: Client, path: str, mode: str, label: str) -> str needs { Os } {
+    close(mut c)
+    if !(mode is "auto" | "required" | "forbidden") { return "unknown daemon mode '$mode'" }
+    let addr = address(path)
+    if addr.root.is_empty() { return "cannot resolve project root: $path" }
+    let fd = if mode == "forbidden" { ABSENT } else { Os.socket(addr.key, 0) }
+    if fd == ABSENT {
+        if mode == "required" { return NO_SERVER }
+        let id = Os.nonce()
+        if id == 0 { return "cannot allocate standalone identity" }
+        c = Client { id, key: move addr.key, root: move addr.root }
+        return ""
+    }
+    if fd < 0 { return "E0545 cannot connect to supervisor (errno ${-fd})" }
+    let reply = request(fd, Packet { kind: "hello", label: label.clone() })
+    if !reply.error.is_empty() { Os.close(fd); return move reply.error }
+    if reply.protocol != VERSION || reply.build != BUILD || reply.kind != "hello" || reply.client == 0 {
+        Os.close(fd); return MISMATCH
+    }
+    c = Client { id: reply.client, fd, online: true, key: move addr.key, root: move addr.root }
+    ""
+}
+
+priv fn wait_socket(key: str, online: bool) -> bool needs { Os } {
+    let until = Os.now() + 3000
+    loop {
+        let fd = Os.socket(key, 0)
+        Os.close(fd)
+        if (online && fd >= 0) || (!online && fd == ABSENT) { return true }
+        if Os.now() >= until { return false }
+        let _ = ready(-1, 20)
+    }
+}
+
+pub fn desk(mut c: Client, path: str, mode: str) -> str needs { Os } {
+    if mode != "auto" { return connect(mut c, path, mode, "desk") }
+    let first = connect(mut c, path, "required", "desk")
+    if first != NO_SERVER { return move first }
+    let addr = address(path)
+    if Os.detach(addr.root, 1) != 0 || !wait_socket(addr.key, true) {
+        return "cannot start sibling bmz daemon; check installation or choose standalone"
+    }
+    connect(mut c, path, "required", "desk")
+}
+
+// A kernel lock is held in both modes, separate from journal's short-lived
+// transaction lock. Restarting the service or changing XDG_* cannot make a
+// connected editor disappear, nor can a standalone editor bypass the daemon.
+pub fn acquire(mut c: Client, transport: bool) -> str needs { Os } {
+    if !alive(c) { return DISCONNECTED }
+    let label = if transport { "transport" } else { "edit" }
+    let current = if transport { c.transport } else { c.edit }
+    let fd = if current == 0 { Os.socket("${c.key}.$label", 2) }
+        else if transport { c.player } else { c.editor }
+    if fd < 0 { return "fence.active_lease: another client owns $label" }
+    let epoch = current
+    if c.online {
+        let reply = request(c.fd, Packet { kind: "acquire", client: c.id, label, epoch: current })
+        if !reply.error.is_empty() || reply.client != c.id || reply.epoch == 0 || (current != 0 && current != reply.epoch) {
+            if current == 0 { Os.close(fd) }
+            if !reply.error.is_empty() { return move reply.error }
+            return STALE
+        }
+        epoch = reply.epoch
+    } else {
+        let daemon = Os.socket(c.key, 0)
+        if daemon != ABSENT {
+            Os.close(daemon)
+            if current == 0 { Os.close(fd) }
+            let action = if transport { "control playback" } else { "edit" }
+            return "error[E0542] daemon.active: a project supervisor is running; reopen without --no-daemon to $action"
+        }
+        if epoch == 0 { epoch = Os.nonce() }
+        if epoch == 0 { Os.close(fd); return "cannot allocate standalone lease epoch" }
+    }
+    if transport { c.player = fd; c.transport = epoch } else { c.editor = fd; c.edit = epoch }
+    ""
+}
+
+pub fn release(mut c: Client, transport: bool) -> str needs { Os } {
+    let epoch = if transport { c.transport } else { c.edit }
+    if epoch == 0 { return "" }
+    let error = ""
+    if c.online {
+        let reply = request(c.fd, Packet { kind: "release", client: c.id, epoch,
+            label: if transport { "transport" } else { "edit" } })
+        error = move reply.error
+        if !error.is_empty() && error != DISCONNECTED { return move error }
+    }
+    if transport { Os.close(c.player); c.player = -1; c.transport = 0 }
+    else { Os.close(c.editor); c.editor = -1; c.edit = 0 }
+    move error
+}
+
+pub fn control(path: str, action: str, force: bool, id: u64, from_desk: bool, mut status: Status) -> str needs { Os } {
+    let sibling = if from_desk { 1i32 } else { 0i32 }
+    let addr = address(path)
+    if addr.root.is_empty() { return "cannot resolve project root: $path" }
+    status = Status { root: addr.root.clone(), socket: "@${addr.key}" }
+    let fd = Os.socket(addr.key, 0)
+    if fd < 0 && fd != ABSENT { return "cannot connect to supervisor (errno ${-fd})" }
+    if fd >= 0 {
+        let op = if action == "restart" { "stop" } else { action.clone() }
+        let reply = request(fd, Packet { kind: op.clone(), force, client: id })
+        if op == "status" && reply.error == DISCONNECTED {
+            status.pid = Os.pid(fd)
+            status.running = true
+            status.protocol = 0
+            Os.close(fd)
+            return ""
+        }
+        let recovered = op == "stop" && force && reply.error == DISCONNECTED && Os.recover(fd, sibling) == 0
+        Os.close(fd)
+        if !reply.error.is_empty() && !recovered { return move reply.error }
+        if op == "status" {
+            let .Some(report) = move reply.status else { return MISMATCH }
+            status = move report
+            // Keep a rejection from either side of the handshake. Older
+            // peers may know about incompatibilities this client can't see.
+            status.other_build = status.other_build || status.protocol != VERSION || status.build != BUILD
+            return ""
+        }
+        if op == "stop" && !wait_socket(addr.key, false) { return "daemon did not stop" }
+    } else if action == "cancel" { return NO_SERVER }
+    if action == "restart" {
+        if Os.detach(addr.root, sibling) != 0 || !wait_socket(addr.key, true) { return "cannot restart project supervisor" }
+        let error = control(path, "status", false, 0, from_desk, mut status)
+        if !error.is_empty() { return move error }
+        if !status.running || !status.responding { return DISCONNECTED }
+        if status.other_build { return MISMATCH }
+    }
+    ""
+}

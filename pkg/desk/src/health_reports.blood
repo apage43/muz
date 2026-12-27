@@ -1,0 +1,107 @@
+namespace desk
+
+priv fn health_nodes(s: Studio) -> Vec<MixRow> {
+    let l = s.live
+    let history = !l.history_playing.is_empty() || l.review.active || l.trial || l.worker_failed ||
+        !l.evidence_path.is_empty() || l.telemetry.stale || l.telemetry.pending || l.telemetry.blending || s.health.watch.changed
+    mix_devices(l.strips, l.devices, history)
+}
+
+priv fn health_navigation(mut v: ui.View<Msg>, name: str, at: u64, total: u64, action: str) {
+    v.row("navigate", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+        label(mut v, "title", "$name  ${at + 1} / $total", 13.0, INK, ui.FACE_SEMIBOLD)
+        v.space()
+        if total > 1 {
+            health_button(mut v, "prev", "Prev", false, .Step(-1))
+            health_button(mut v, "next", "Next", false, .Step(1))
+        }
+        if !action.is_empty() { health_button(mut v, "locate", action, true, .Locate) }
+    }
+}
+
+priv fn health_entry(mut v: ui.View<Msg>, i: u64, at: u64, name: str, right: str, tone: u32, cells: u64) {
+    let active = i == at
+    let style = v.style(ui.Style { bg: .Some(rgb(if active { ACTIVE } else { PLANE })),
+        hover_bg: .Some(rgb(if active { ACTIVE } else { RAISED })), pressed_bg: .Some(rgb(ACTIVE)), clip_children: true })
+    v.row_ix(i, ui.Box { h: .Fixed(27.0), gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style, align: .Center }) { mut v =>
+        v.on_click(.Health(.Select(i)))
+        v.on_key(.Enter, ui.Mods {}, .Health(.Select(i)))
+        v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, "$name · $right")
+        if active { v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: surface(mut v, ACCENT) }) }
+        else { v.spacer("mark", .Fixed(3.0), .Fixed(1.0)) }
+        inspect_fit(mut v, "name", name, cells, 12.5, INK, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        label(mut v, "status", right, 12.5, tone, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn health_page(height: f32) -> u64 { std.num.max(1u64, ((height - 164.0).max(0.0) / 29.0).to_u64()) }
+
+priv fn health_costs(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    let rows = health_nodes(s)
+    if rows.is_empty() { text_block(mut v, "none", "No routed processors to profile.", 14.0, DIM, ui.FACE_MEDIUM); return }
+    let at = std.num.min(s.health.node, rows.len() - 1)
+    let count = health_page(height)
+    let start = mix_first(at, rows.len(), count)
+    let device = s.live.devices[rows[at].index]
+    health_navigation(mut v, "Processor", at, rows.len(), "Inspect")
+    v.col("rank", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        for i in start..std.num.min(start + count, rows.len()) {
+            let row = rows[i]
+            let d = s.live.devices[row.index]
+            health_entry(mut v, i, at, d.path, flow_cost(row.cost), if row.cost.live { MINT } else { DIM }, ((width - 175.0) / 9.0).to_u64())
+        }
+    }
+    v.scroll("device${rows[at].index}", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(10.0), style: surface(mut v, PLANE) }) { mut v =>
+        text_block(mut v, "path", "${device.path} · ${device.id}", 13.0, INK, ui.FACE_SEMIBOLD)
+        let strip = s.live.strips[device.strip]
+        let mode = if rows[at].cost.ns == 0 { "Play or bounce the unfrozen route to measure it." }
+            else if rows[at].cost.live { "Last live mix preparation · not the device callback" } else { "Last offline pass · not a live reading" }
+        text_block(mut v, "mode", "${flow_state(strip)} · $mode", 12.5, DIM, ui.FACE_MEDIUM)
+        if !device.replay.is_empty() { text_block(mut v, "replay", device.replay, 12.5, AMBER, ui.FACE_MEDIUM) }
+        if read_valid(s.live.files, device.site) { button(mut v, "site", "Source", false, .Expression(device.site)) }
+    }
+}
+
+priv fn health_jobs(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    let j = s.health.job
+    let report = j.report
+    let stale = health_outdated(s)
+    let warning = if stale { "Stale · source changed. Check the installed revision again." }
+        else if !report.error.is_empty() { report.error.clone() }
+        else if !s.live.evidence_path.is_empty() { s.live.status.clone() }
+        else if j.phase == .Running { "Checking the installed source snapshot in a separate worker…" }
+        else if j.phase == .Verifying { "Worker finished · checking source membership before accepting the result…" }
+        else if j.phase == .Cancelled { "Cancelled · no measurements accepted." }
+        else if j.phase == .Ready { "D runs static diagnostics. G renders exact audio from the installed score, not the live mix or a draft." }
+        else { "${report.rows.len()} readings · ${report.passes} passed · ${report.warnings} warnings · ${report.failures} failed · ${j.elapsed} ms" }
+    if report.rows.is_empty() {
+        v.scroll("notice", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: surface(mut v, PLANE) }) { mut v =>
+            label(mut v, "title", if j.audio { "Exact gates" } else { "Diagnostics" }, 17.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "details", warning, 14.0, if stale { AMBER } else if report.failed { ROSE } else { DIM }, ui.FACE_MEDIUM)
+        }
+        return
+    }
+    let at = std.num.min(s.health.row, report.rows.len() - 1)
+    let row = report.rows[at]
+    let linked = !stale && read_valid(s.live.files, row.site)
+    health_navigation(mut v, if j.audio { "Gates" } else { "Diagnostics" }, at, report.rows.len(), if linked { "Source" } else { "" })
+    let count = health_page(height)
+    let start = mix_first(at, report.rows.len(), count)
+    v.col("results", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        for i in start..std.num.min(start + count, report.rows.len()) {
+            let r = report.rows[i]
+            let color = if stale { DIM } else if r.status == "Failed" { ROSE } else if r.status is "Warned" | "Unverified" { AMBER } else { MINT }
+            health_entry(mut v, i, at, r.title, r.status, color, ((width - 130.0) / 9.0).to_u64())
+        }
+    }
+    v.scroll("reading${j.id}-$at", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(10.0), style: surface(mut v, PLANE) }) { mut v =>
+        if stale { text_block(mut v, "stale", warning, 13.0, AMBER, ui.FACE_SEMIBOLD) }
+        text_block(mut v, "title", row.title, 13.5, INK, ui.FACE_SEMIBOLD)
+        if !row.message.is_empty() { text_block(mut v, "message", row.message, 13.0, INK, ui.FACE_MEDIUM) }
+        if linked {
+            let file = s.live.files[row.site.file]
+            text_block(mut v, "source", "${file.path}:${read_line(file.text, row.site.start)}", 12.0, BLUE, ui.FACE_MONO)
+        }
+        if !stale && report.error.is_empty() { text_block(mut v, "summary", warning, 12.0, DIM, ui.FACE_MEDIUM) }
+    }
+}

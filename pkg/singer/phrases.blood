@@ -1,0 +1,237 @@
+namespace singer
+
+priv fn knob(d: muse.Value, name: str, alias: str, default_value: f64) -> f64 {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == name || d.keys[i] == alias {
+            let value = d.items[i]
+            if value.dim == "st" { return value.n * 100.0 }
+            return value.n
+        }
+        if name == "vibrato_delay_s" && d.keys[i] == "vibrato_delay_ms" {
+            let value = d.items[i]
+            return if value.dim == "s" { value.n } else { value.n * 0.001 }
+        }
+    }
+    default_value
+}
+
+priv fn device_profile(mut p: Profile, root: str, d: muse.Value) needs { std.sys.Env } {
+    let explicit = false
+    let text = ""
+    for i in 0..d.keys.len() {
+        let v = d.items[i]
+        match d.keys[i] {
+            "prompt_wav" | "prompt" => {
+                explicit = true
+                p.prompt_wav = .Some(expand(root, v.text))
+                p.prompt_meta = .None
+            },
+            "prompt_text" => text = v.text.clone(),
+            "control" | "control_mode" => p.control_mode = optional(v.text),
+            "cfg" => p.cfg = .Some(v.n),
+            "steps" => p.steps = .Some(v.n.to_u64()),
+            "seed" => p.seed = .Some(v.n.to_u64()),
+            "phrase_gap" | "phrase_gap_s" => p.phrase_gap_s = .Some(v.n),
+            "depends" => for path in v.items { p.depends.push(expand(root, path.text)) },
+            _ => {},
+        }
+    }
+    if explicit || p.prompt_text.is_none() || (text != "" && text != "ah") { p.prompt_text = optional(text) }
+}
+
+priv fn segment(t: perform.Tone, n: roll.Note, d: muse.Value, pitch: Option<f64>) -> Segment {
+    let s = Segment { onset_s: t.onset, release_s: t.release, pitch_midi: t.pitch, velocity: t.velocity,
+        lyric: t.lyric.clone(), slur: t.tie_from != 0 || n.slur, glide_from_midi: pitch, glide_s: t.glide_s,
+        phones: ["AH1"], scoop_cents: knob(d, "scoop", "scoop_cents", n.bend * 100.0),
+        fall_cents: knob(d, "fall", "fall_cents", 0.0), vibrato_rate_hz: knob(d, "vibrato_rate_hz", "vibrato_rate", 5.4),
+        vibrato_depth_cents: knob(d, "vibrato_depth_cents", "vibrato_depth", 28.0),
+        vibrato_delay_s: knob(d, "vibrato_delay_s", "vibrato_delay", 0.2) }
+    if t.vibrato_rate != 0.0 {
+        s.vibrato_rate_hz = t.vibrato_rate
+        s.vibrato_depth_cents = t.vibrato_depth
+        s.vibrato_delay_s = t.vibrato_delay
+    }
+    if n.has_take { s.take = .Some(n.take) }
+    else if muse.has_field(d, "take") { s.take = .Some(muse.field(d, "take").n.to_u64()) }
+    if n.bend != 0.0 { s.scoop_cents = n.bend * 100.0 }
+    for c in n.express {
+        if c.name == "scoop_cents" { s.scoop_cents = if c.list.len() >= 2 { c.list[1] } else { c.value } }
+        if c.name == "fall_cents" { s.fall_cents = if c.list.len() >= 2 { c.list[c.list.len() - 1] } else { c.value } }
+        if c.name == "tuning" && c.list.len() >= 4 {
+            let k = c.list.len()
+            if c.list[0] <= 0.05 && c.list[3].abs() < 0.0001 { s.scoop_cents = c.list[1] * 100.0 }
+            if c.list[k - 2] >= 0.95 && c.list[k - 3].abs() < 0.0001 { s.fall_cents = c.list[k - 1] * 100.0 }
+        }
+    }
+    s
+}
+
+// Graces and continuations sustain the first nucleus. The coda and any
+// following syllables on the same word belong to the final release.
+priv fn articulate(plan: perform.Plan, index: Map<u64, u64>, mut rows: Vec<Segment>, builtin: bool) {
+    let words = gate.phones(plan)
+    for syllable in plan.syllables {
+        for j in 0..syllable.tones.len() {
+            let .Some(k) = index.lookup(syllable.tones[j]) else { continue }
+            if !builtin {
+                let first = j == 0 || (plan.tones[k].group == plan.tones[index.lookup(syllable.tones[0]) ?? k].group && plan.tones[k].at == syllable.text_at)
+                rows[k].slur = !first
+                rows[k].lyric = if first { syllable.text.clone() } else { "" }
+            }
+            if words.remove(syllable.tones[j]) is .Some(phones) { rows[k].phones = move phones }
+        }
+    }
+}
+
+priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value, files: [Candidate], builtin: bool)
+        -> Vec<Group> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let pattern = try { score.pattern(m, plan.part)? } catch { _ => fail problem("vocal part has no written pattern") }
+    let rows = Vec.with_capacity<Segment>(plan.tones.len())
+    let index = Map.new<u64, u64>()
+    for i in 0..plan.tones.len() { index.insert(plan.tones[i].id, i) }
+    for t in plan.tones {
+        let prev: Option<f64> = if t.tie_from != 0 && index.lookup(t.tie_from) is .Some(j) { .Some(plan.tones[j].pitch) } else { .None }
+        let row = segment(t, pattern.notes[t.index], device, prev)
+        if builtin {
+            // The request preserves written text placement and only actual
+            // ties suppress a consonant. Worker word joining is separate.
+            row.slur = t.tie_from != 0
+            if !row.slur { row.glide_s = 0.0 }
+        }
+        rows.push(move row)
+    }
+    articulate(plan, index, mut rows, builtin)
+    let voice = muse.field(device, "voice").text.clone()
+    if voice == "" { voice = muse.field(device, "voice_id").text.clone() }
+    let out: Vec<Group> = []
+    let bases = Map.new<str, Profile>()
+    let positions = Map.new<str, u64>()
+    let i = 0u64
+    for row in move rows {
+        let t = plan.tones[i]
+        let n = pattern.notes[t.index]
+        let id = if !n.singer.is_empty() && (voice == "" || n.section_singer) { n.singer.clone() }
+            else if voice != "" { voice.clone() } else { "default_vocal" }
+        let key = "${id.len()}:$id:${n.prompt.len()}:${n.prompt}:${n.control.len()}:${n.control}:${n.has_seed}:${n.seed}:${std.json.encode(n.vocal_depends)}"
+        let j = positions.lookup(key) ?? out.len()
+        if j == out.len() {
+            if !bases.contains(id) {
+                let base = profile(files, id)?
+                device_profile(mut base, root, device)
+                bases.insert(id.clone(), move base)
+            }
+            let .Some(base) = bases.get_view(id) else { fail fail_config() }
+            let p: Profile = base.to_owned()
+            if n.prompt != "" {
+                p.prompt_wav = .Some(expand(root, n.prompt))
+                p.prompt_text = optional(muse.field(device, "prompt_text").text)
+                p.prompt_meta = .None
+            }
+            if n.control != "" { p.control_mode = optional(n.control) }
+            if n.has_seed { p.seed = .Some(n.seed) }
+            for path in n.vocal_depends { p.depends.push(expand(root, path)) }
+            positions.insert(move key, j)
+            out.push(Group { profile: move p })
+        }
+        out[j].notes.push(move row)
+        out[j].ids.push(t.id)
+        i += 1
+    }
+    out
+}
+
+priv fn tidy(value: f64) -> f64 { ((value * 1.0e9).round() / 1.0e5).round() / 1.0e4 }
+
+priv fn joins(notes: [Segment]) -> Vec<bool> {
+    let result = Vec.with_capacity<bool>(notes.len())
+    let hyphen = false
+    for n in notes {
+        result.push(n.slur || hyphen)
+        if !n.slur { hyphen = n.lyric.trim().ends_with("-") }
+    }
+    result
+}
+
+priv fn selections(notes: [Segment], linked: [bool]) -> Vec<str> {
+    let result = Vec.with_capacity<str>(notes.len())
+    let i = 0u64
+    while i < notes.len() {
+        let start = i
+        let marked = false
+        loop {
+            let text = notes[i].lyric
+            if text.contains("0") || text.contains("1") || text.contains("2") { marked = true }
+            i += 1
+            if i == notes.len() || !linked[i] { break }
+        }
+        for k in start..i {
+            let n = notes[k]
+            result.push(if marked || (!n.slur && n.lyric.trim() == "") { "override" } else if n.slur { "slur" } else { "g2p" })
+        }
+    }
+    result
+}
+
+// Latest release, not the preceding note's release, defines a rest. Choose
+// the latest longest useful rest before the soft limit, else a word boundary.
+priv fn next_cut(notes: [Segment], linked: [bool], start: u64, gap: f64) -> u64 {
+    let first = notes[start].onset_s
+    let end = notes[start].release_s
+    let best = start
+    let longest = -1.0f64
+    for i in start + 1..notes.len() {
+        let n = notes[i]
+        if !linked[i] {
+            if end - first > 22.000000001 { return if best > start { best } else { i } }
+            let rest = n.onset_s - end
+            if rest >= gap - 1.0e-9 { return i }
+            let duration = if rest < 0.049999999 { 0.0 } else { rest }
+            if duration >= longest - 1.0e-9 { best = i; longest = duration }
+        }
+        end = end.max(n.release_s)
+    }
+    if end - first > 22.000000001 && best > start { return best }
+    notes.len()
+}
+
+priv fn plan_phrases(m: score.Score, root: str, plan: perform.Plan, device: muse.Value, files: [Candidate], builtin: bool)
+        -> Song needs { dsp.Math, std.sys.Env, std.sys.Fs } fails { Error } {
+    let clock = m.env.clock
+    let tail = if clock.tail_explicit { clock.tail } else { 4.5 }
+    let frames = std.num.max(256u64, conductor.frame(clock, clock.end, 48000) + (48000.0 * tail).round().to_u64())
+    if frames > 172800000 || plan.tones.len() > 100000 { fail problem("vocal synthesis supports up to one hour and 100000 attacks") }
+    let song = Song { frames, groups: groups(m, root, plan, device, files, builtin)? }
+    for g in 0..song.groups.len() {
+        // The native voice renders one request per voice group in absolute
+        // song time. Breath cuts and rounded local times belong to workers.
+        if builtin {
+            let notes = std.mem.take(mut song.groups[g].notes)
+            let ids = std.mem.take(mut song.groups[g].ids)
+            song.phrases.push(Phrase { group: g, start: 0, frames, notes: move notes, ids: move ids, selections: [] })
+            continue
+        }
+        let group = song.groups[g]
+        let linked = joins(group.notes)
+        let choices = selections(group.notes, linked)
+        let i = 0u64
+        while i < group.notes.len() {
+            let first = group.notes[i].onset_s
+            let start = ((first - 0.30) * 48000.0).round().to_i64()
+            if start >= frames.to_i64() { break }
+            let end = next_cut(group.notes, linked, i, group.profile.phrase_gap_s ?? 0.5)
+            let notes = group.notes.slice(i, end)
+            let last = first
+            for n in mut notes {
+                last = last.max(n.release_s)
+                n.onset_s = tidy(0.30 + (n.onset_s - first))
+                n.release_s = tidy(0.30 + (n.release_s - first)).max(n.onset_s + 0.0001)
+            }
+            let duration = tidy(0.65 + (last.min(frames.to_f64() / 48000.0) - first)).max(0.35)
+            song.phrases.push(Phrase { group: g, start, frames: (duration * 48000.0).round().to_u64(),
+                notes: move notes, ids: group.ids.slice(i, end), selections: choices.slice(i, end) })
+            i = end
+        }
+    }
+    for group in mut song.groups { group.notes.clear(); group.ids.clear() }
+    song
+}

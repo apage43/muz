@@ -1,0 +1,136 @@
+namespace sound
+
+pub fn automation_slot(port: wire.Port, name: str) -> Option<u64> {
+    if port.schema is "plugin" | "clap" | "vst3" { return .Some(65535) }
+    if port.schema == "patch" {
+        for i in 0..port.patch.len() { if port.patch[i].key == name { return .Some(i) } }
+    } else if device.param(port.schema, name) is .Some(spec) { return .Some(spec.index) }
+    .None
+}
+
+// Each waypoint is an absolute set followed by at most one linear ramp. This
+// also represents a ramp interrupted by a later, overlapping automation lane.
+@derive(Copy)
+priv struct Point {
+    at: u64
+    value: f64
+    target: f64 = 0.0
+    duration: u64 = 0
+    serial: u64 = 0
+    segment: u64 = 0
+}
+
+priv struct Curve {
+    initial: f64 = 0.0
+    points: Vec<Point> = []
+    next: u64 = 0
+    segment: u64 = 0
+    frame: u64 = 0
+    current: f32 = 0.0
+    live: bool = false
+    start: u64 = 0
+    end: u64 = 0
+    from: f64 = 0.0
+    to: f64 = 0.0
+}
+
+priv fn waypoint(mut c: Curve, at: u64, value: f64, target: f64 = 0.0, duration: u64 = 0) {
+    let serial = c.points.len()
+    c.points.push(Point { at, value, target, duration: std.num.min(duration, 4294967295u64), serial, segment: c.segment })
+}
+
+priv fn smooth_ramp(mut c: Curve, begin: u64, end: u64, start: f64, target: f64, rate: u64) {
+    let length = end - begin
+    let stride = rate / 100
+    let count = std.num.min(length, std.num.clamp((length + stride - 1) / stride, 8u64, 128u64))
+    let previous = begin
+    let value = start
+    for i in 1..=count {
+        let frame = begin + length * i / count
+        let u = (frame - begin).to_f64() / length.to_f64()
+        let y = (start + (target - start) * (u * u * (3.0 - 2.0 * u))).to_f32().to_f64()
+        waypoint(mut c, previous, value, y, frame - previous)
+        previous = frame
+        value = y
+    }
+}
+
+priv fn curve(m: score.Score, opts: Options, ids: [u64], path: str, initial: f64) -> Curve needs { dsp.Math } {
+    let c = Curve { initial }
+    let glide_frames = sample_at(0.004, opts.rate)
+    let prior = 0u64
+    let previous = std.f64.NAN
+    let overlapping = false
+    for i in ids {
+        let lane = m.routing.automation[i]
+        c.segment = i
+        let ramp = !(lane.shape is "step" | "smooth_step")
+        for k in 0..lane.points.len() {
+            let point = lane.points[k]
+            let at = sample_at(conductor.seconds(m.env.clock, point.at), opts.rate)
+            let value = point.value.to_f32().to_f64()
+            let more = k + 1 < lane.points.len()
+            let next = if more { sample_at(conductor.seconds(m.env.clock, lane.points[k + 1].at), opts.rate) } else { at }
+            if at < prior { overlapping = true }
+            if ramp && !point.hold && next > at {
+                let target = lane.points[k + 1].value.to_f32().to_f64()
+                if lane.shape == "smooth" && next - at > 1 && (target - value).abs() > 1e-7 {
+                    smooth_ramp(mut c, at, next, value, target, opts.rate)
+                } else { waypoint(mut c, at, value, target, next - at) }
+            } else if lane.shape == "smooth_step" && (at > prior || (at == prior && k == 0)) &&
+                    previous.is_finite() && (value - previous).abs() > 1e-7 {
+                let bound = if more { next.saturating_sub(at) } else if k == 0 { glide_frames } else { at - prior }
+                if bound == 0 { waypoint(mut c, at, value) }
+                else { waypoint(mut c, at, previous, value, std.num.min(bound, glide_frames)) }
+            } else { waypoint(mut c, at, value) }
+            previous = value
+            prior = at
+        }
+    }
+    if overlapping {
+        c.points.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.serial.cmp(b.serial) } }
+    }
+    for edit in opts.changes {
+        if edit.path != path { continue }
+        c.live = true
+        c.start = edit.at
+        c.from = edit.previous ?? initial
+        c.end = if edit.previous.is_some() { edit.at + opts.rate / 50 } else { edit.at }
+        c.to = edit.value
+    }
+    c
+}
+
+priv fn constant(c: Curve) -> bool { c.points.is_empty() && !c.live }
+
+priv fn dial(mut c: Curve, t: Time) -> f64 {
+    if c.live && t.frame >= c.start {
+        if t.frame >= c.end { return c.to }
+        return c.from + (c.to - c.from) * (t.frame - c.start).to_f64() / (c.end - c.start).to_f64()
+    }
+    while c.next < c.points.len() && c.points[c.next].at <= t.frame {
+        c.current = c.points[c.next].value.to_f32()
+        c.frame = c.points[c.next].at
+        c.next += 1
+    }
+    if c.next == 0 { return c.initial }
+    let point = c.points[c.next - 1]
+    if point.duration == 0 { return point.value }
+    let elapsed = t.frame - point.at
+    if elapsed >= point.duration {
+        c.frame = t.frame
+        return point.target
+    }
+    if t.frame > c.frame {
+        // A seek can begin in the middle of a long ramp. Chase in constant
+        // time, then resume the same incremental rounding on subsequent frames.
+        if t.frame == c.frame + 1 {
+            c.current += (point.target.to_f32() - c.current) / (point.duration - elapsed + 1).to_f32()
+        } else {
+            let u = elapsed.to_f32() / point.duration.to_f32()
+            c.current = point.value.to_f32() + (point.target.to_f32() - point.value.to_f32()) * u
+        }
+        c.frame = t.frame
+    }
+    c.current.to_f64()
+}

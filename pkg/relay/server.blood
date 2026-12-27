@@ -1,0 +1,185 @@
+namespace relay
+
+priv struct Peer {
+    fd: i32 = -1, pid: i32 = 0, since: u64 = 0, id: u64 = 0, label: str = ""
+    edit: u64 = 0, transport: u64 = 0
+    handle: i32 = -1, worker: i32 = 0, job: str = "", started: u64 = 0, cancelled: str = ""
+}
+
+priv struct Server {
+    addr: Address, started: u64, peers: Vec<Peer> = []
+    completed: u64 = 0, failed: u64 = 0, cancelled: u64 = 0, stopping: bool = false
+}
+
+priv fn activity(server: Server) -> Status needs { Os } {
+    let now = Os.now()
+    let status = Status { socket: "@${server.addr.key}", root: server.addr.root.clone(), pid: Os.pid(-1),
+        build: BUILD, running: true, responding: true, program_replaced: Os.replaced() != 0, uptime_ms: now - server.started,
+        completed: server.completed, failed: server.failed, cancelled: server.cancelled }
+    for p in server.peers {
+        if p.id == 0 { continue }
+        status.clients.push("${p.label} (pid ${p.pid})")
+        if p.handle >= 0 { status.jobs += 1 }
+        status.activity.push(Activity { client_id: p.id, pid: p.pid, label: p.label.clone(), edit_epoch: p.edit,
+            transport_epoch: p.transport, worker_pid: p.worker, job: p.job.clone(),
+            elapsed_ms: if p.handle >= 0 { now - p.started } else { 0 },
+            deadline_ms: if p.handle >= 0 { limit(p.job) } else { 0 } })
+    }
+    move status
+}
+
+priv fn terminate(mut peer: Peer, reason: str) needs { Os } {
+    if peer.handle < 0 || !peer.cancelled.is_empty() { return }
+    Os.kill(peer.handle)
+    peer.cancelled = reason.clone()
+}
+
+priv fn disconnect(mut peer: Peer) needs { Os } {
+    terminate(mut peer, "worker.cancelled: client disconnected")
+    Os.close(peer.handle)
+    Os.close(peer.fd)
+    peer = Peer {}
+}
+
+priv fn refusal(error: str) -> Packet { Packet { kind: "error", error: error.clone() } }
+
+priv fn grant(mut server: Server, i: u64, msg: Packet) -> Packet needs { Os } {
+    let transport = msg.label == "transport"
+    if !transport && msg.label != "edit" { return refusal("unknown lease") }
+    let current = if transport { server.peers[i].transport } else { server.peers[i].edit }
+    if msg.epoch != current || (msg.kind == "release" && current == 0) { return refusal(STALE) }
+    let epoch = current
+    if msg.kind == "release" {
+        if !transport && server.peers[i].handle >= 0 { return refusal("daemon.busy: finish the job before releasing its lease") }
+        epoch = 0
+    } else if epoch == 0 {
+        for other in server.peers {
+            if (transport && other.transport != 0) || (!transport && other.edit != 0) {
+                return refusal("fence.active_lease: ${msg.label} is owned by ${other.label} (pid ${other.pid})")
+            }
+        }
+        epoch = Os.nonce()
+        if epoch == 0 { return refusal("cannot allocate lease epoch") }
+    }
+    if transport { server.peers[i].transport = epoch } else { server.peers[i].edit = epoch }
+    Packet { kind: msg.kind.clone(), client: msg.client, epoch }
+}
+
+priv fn job(mut p: Peer, msg: Packet) -> Packet needs { Os } {
+    if p.handle >= 0 { return refusal("daemon.busy: this connection already has a job") }
+    if msg.epoch != p.edit || ((msg.label is "edit" | "format") && p.edit == 0) { return refusal(STALE) }
+    let handle = Os.watch(p.fd, msg.worker)
+    if handle < 0 { return refusal("worker.protocol: expected a child of this connection") }
+    p.worker = msg.worker; p.handle = handle; p.job = msg.label.clone(); p.started = Os.now()
+    Packet { kind: "begin", client: p.id, epoch: p.edit }
+}
+
+priv fn handle(mut server: Server, i: u64, msg: Packet) -> Packet needs { Os } {
+    let compatible = msg.protocol == VERSION && msg.build == BUILD
+    if server.peers[i].id == 0 {
+        if msg.kind == "status" {
+            let status = activity(server)
+            status.other_build = !compatible
+            return Packet { kind: "status", status: .Some(move status) }
+        }
+        if msg.kind == "stop" {
+            if !msg.force {
+                for p in server.peers {
+                    if p.handle >= 0 || p.edit != 0 || p.transport != 0 {
+                        return refusal("daemon.busy: ${p.label} (pid ${p.pid}) has active jobs or leases; use --force to cancel")
+                    }
+                }
+            }
+            server.stopping = true
+            return Packet { kind: "stop" }
+        }
+        if !compatible { return refusal(MISMATCH) }
+        if msg.kind == "cancel" {
+            for p in mut server.peers {
+                if p.id == msg.client && p.handle >= 0 {
+                    terminate(mut p, "worker.cancelled: cancelled by operator")
+                    return Packet { kind: "cancel" }
+                }
+            }
+            return refusal("no such active job")
+        }
+        if msg.kind != "hello" || msg.label.len() > 64 || msg.label.is_empty() || msg.client != 0 {
+            return refusal("daemon.protocol: expected hello")
+        }
+        let id = Os.nonce()
+        if id == 0 { return refusal("cannot allocate connection identity") }
+        server.peers[i].id = id
+        server.peers[i].label = msg.label.clone()
+        return Packet { kind: "hello", client: id }
+    }
+    if !compatible { return refusal(MISMATCH) }
+    if msg.client != server.peers[i].id { return refusal("fence.foreign_client: wrong connection") }
+    if msg.kind is "acquire" | "release" { return grant(mut server, i, msg) }
+    if msg.kind == "begin" && msg.label.len() <= 64 { return job(mut server.peers[i], msg) }
+    if (msg.kind is "finish" | "abandon") && server.peers[i].handle >= 0 {
+        if !ready(server.peers[i].handle, 0) { return refusal("worker.protocol: job still running") }
+        let p = server.peers[i]
+        return Packet { kind: "finish", client: p.id, epoch: p.edit, error: p.cancelled.clone() }
+    }
+    refusal("daemon.protocol: invalid command")
+}
+
+priv fn run(mut server: Server, listener: i32) -> str needs { Os } {
+    let fds = [-1i32; 65]
+    let flags = [0u8; 65]
+    let data = [0u8; 4096]
+    fds[0] = listener
+    for _ in 0..64 { server.peers.push(Peer {}) }
+    while !server.stopping {
+        for i in 0..server.peers.len() { fds[i+1] = server.peers[i].fd }
+        if Os.poll(fds, mut flags, 250) < 0 { return "daemon.poll: cannot wait for clients" }
+        let now = Os.now()
+        let free = server.peers.len()
+        for i in 0..server.peers.len() {
+            let fd = server.peers[i].fd
+            if fd < 0 { free = i; continue }
+            if server.peers[i].handle >= 0 && now - server.peers[i].started > limit(server.peers[i].job) {
+                terminate(mut server.peers[i], "worker.timeout: job exceeded its deadline")
+            }
+            if flags[i+1] != 0 {
+                if receive(fd, mut data) is .Some(msg) {
+                    let reply = handle(mut server, i, msg)
+                    let sent = Os.send(fd, std.json.encode(reply))
+                    if server.stopping { break }
+                    // Until the acknowledgement is delivered, disconnect is
+                    // cancellation even if the child has already exited 0.
+                    if sent == 0 && reply.kind == "finish" {
+                        if msg.kind == "abandon" || !reply.error.is_empty() { server.cancelled += 1 }
+                        else if msg.worker == 0 { server.completed += 1 } else { server.failed += 1 }
+                        Os.close(server.peers[i].handle)
+                        server.peers[i].handle = -1; server.peers[i].worker = 0
+                        server.peers[i].job = ""; server.peers[i].cancelled = ""
+                    }
+                    if sent == 0 && server.peers[i].id != 0 { continue }
+                }
+            } else if server.peers[i].id != 0 || now - server.peers[i].since < 2000 { continue }
+            if server.peers[i].handle >= 0 { server.cancelled += 1 }
+            disconnect(mut server.peers[i])
+            free = i
+        }
+        if flags[0] != 0 && !server.stopping {
+            let fd = Os.accept(listener)
+            if fd < 0 { continue }
+            if free == server.peers.len() { Os.close(fd); continue }
+            server.peers[free] = Peer { fd, pid: Os.pid(fd), since: Os.now() }
+        }
+    }
+    ""
+}
+
+pub fn serve(path: str) -> str needs { Os } {
+    let addr = address(path)
+    if addr.root.is_empty() { return "cannot resolve project root: $path" }
+    let fd = Os.socket(addr.key, 1)
+    if fd < 0 { return "cannot serve ${addr.root}: daemon already running or socket unavailable (errno ${-fd})" }
+    let server = Server { addr: move addr, started: Os.now() }
+    let error = run(mut server, fd)
+    for p in mut server.peers { disconnect(mut p) }
+    Os.close(fd)
+    move error
+}

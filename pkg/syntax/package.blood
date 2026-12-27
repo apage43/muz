@@ -1,0 +1,5 @@
+Package {
+    name: "syntax"
+    caps: []
+    deps: [Dep { name: "roll", caps: [] }]
+}

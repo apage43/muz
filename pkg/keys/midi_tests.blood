@@ -1,0 +1,39 @@
+namespace keys
+
+test "MIDI pedal-up and virtual keyboard releases own the same pitch independently" {
+    let s = State { armed: true, target: 4 }
+    let down = input(mut s, Key { code: "A", down: true }, 100)
+    assert !midi(mut s, 17, 60, 111, 120)
+    let both = held(s, 140)
+    assert both.len() == 2 && both[0].id != both[1].id && both[1].velocity == 111
+    // Keyboard pedal-up cannot discharge a MIDI release deferred by CC64.
+    pedal(mut s, true, 150)
+    let up = input(mut s, Key { code: "A", down: false }, 160)
+    assert up.events.is_empty()
+    let keys_up = pedal(mut s, false, 200)
+    assert keys_up.len() == 1 && keys_up[0].id == down.events[0].id
+    let notes = held(s, 235)
+    assert notes.len() == 1 && notes[0].target == 17 && notes[0].end == 235
+    assert layout(s, 800.0, 140.0)[0].active
+    assert midi(mut s, 99, 60, 0, 350)
+    assert !midi(mut s, 99, 60, 0, 351) && held(s, 360).is_empty()
+    assert s.captured.len() == 2 && s.captured[0].end == 200
+    assert s.captured[1] == Capture { id: both[1].id, target: 17, pitch: 60, velocity: 111, start: 120, end: 350 }
+}
+
+test "MIDI retrigger and loss preserve original targets, velocities and distinct owners" {
+    let s = State {}
+    assert !midi(mut s, 8, 60, 34, 12)
+    let keys_down = pointer(mut s, .Some(0), 18)
+    assert keys_down.len() == 1 && keys_down[0].pitch == 60
+    assert midi(mut s, 9, 60, 71, 25)
+    assert s.captured[0] == Capture { id: 1, target: 8, pitch: 60, velocity: 34, start: 12, end: 25 }
+    assert !midi(mut s, 10, 127, 127, 26)
+    midi_release(mut s, 90)
+    midi_release(mut s, 91)
+    assert held(s, 100).len() == 1 && s.captured.len() == 3
+    assert s.captured[1].pitch == 127 && s.captured[1].end == 90
+    assert s.captured[2] == Capture { id: 3, target: 9, pitch: 60, velocity: 71, start: 25, end: 90 }
+    let off = pointer(mut s, .None, 130)
+    assert off.len() == 1 && off[0].id == keys_down[0].id && s.captured[3].end == 130
+}

@@ -1,0 +1,94 @@
+namespace score
+
+priv fn try_knob(src: str, node: str, param: str, index: u64, value: f64, linked: bool) -> str needs { dsp.Math } fails { roll.Error } {
+    let score = reading(src, .None)?
+    let rows = controls(score)?
+    let control = knob(rows, node, param, index)?
+    let candidate = splice(score, rows[control], value, linked)?
+    let next = reading(candidate.source, .Some(score))?
+    let projected = controls(next)?
+    assert (projected[knob(projected, node, param, index)?].value - value).abs() < 1.0e-9
+    move candidate.source
+}
+
+test "literal lens follows record fields but only overrides the selected call when detached" {
+    provide { dsp.Math } {
+        let src = "piece study\nlet opts = { level: -6dB, tone: 2kHz }\npart line = note(C4)\ntrack a = line -> synth.studio(cutoff = opts.tone) -> master @ opts.level pan = 10%\n"
+        assert try_knob(src, "a.instrument", "cutoff_hz", 1, 2500.0, true)? == src.replace("2kHz", "2.5kHz")
+        assert try_knob(src, "a.instrument", "cutoff_hz", 1, 2500.0, false)? == src.replace("opts.tone", "2.5kHz")
+        assert try_knob(src, "a", "pan", 1, -0.25, false)? == src.replace("10%", "-25%")
+        assert try_knob(src, "a", "gain_db", 0, -12.0, true)? == src.replace("-6dB", "-12dB")
+        assert (try try_knob(src, "a.instrument", "cutoff_hz", 0, 2500.0, true)).is_err()
+    }
+}
+
+test "explicit device override wins, omitted argument stays inside the constructor, calculations are read-only" {
+    provide { dsp.Math } {
+        let src = "piece study\npart line = note(C4)\ntrack a = line -> synth.studio() -> [fx.pitch_shift(/* keep */).id(\"tune\")] -> master\n"
+        let filled = try_knob(src, "a.tune", "cents", 1, 30.0, false)?
+        assert filled == src.replace("keep */)", "keep */cents = 30c)")
+        let explicit = filled.replace(".id", ".with(cents = 0.2st).id")
+        assert try_knob(explicit, "a.tune", "cents", 1, -15.0, false)? == explicit.replace("0.2st", "-0.15st")
+        let computed = explicit.replace("0.2st", "0.1st + 0.1st")
+        assert (try try_knob(computed, "a.tune", "cents", 1, 40.0, false)).is_err()
+        assert try_knob(src, "a", "pan", 1, 0.25, false)? == src.replace("-> master", "-> master pan = 0.25")
+    }
+}
+
+test "a second send to the same shared owner is still a routing change" {
+    provide { dsp.Math } {
+        let src = "piece study\npart line = note(C4)\nbus room = [fx.gain()] -> master\nbus air = [] -> room\ntrack a = line -> synth.studio() -> air\ntrack b = line -> synth.studio() -> room\n"
+        let (owners, feeds) = bus_scope(reading(src, .None)?, "room")
+        let tapped = src.replace("-> air\n", "-> air sends = { room: -12dB }\n")
+        let (after, routes) = bus_scope(reading(tapped, .None)?, "room")
+        assert owners == ["a", "b"] && after == owners && routes != feeds
+    }
+}
+
+test "same-value computed levels are not detachable literals" {
+    provide { dsp.Math } {
+        let src = "piece study\nlet level = -6dB\npart line = note(C4)\ntrack a = line -> synth.studio() -> master @ level - 0dB\n"
+        assert (try try_knob(src, "a", "gain_db", 0, -7.0, false)).is_err()
+        let literal = src.replace("level - 0dB", "- /* direction */ 6dB")
+        assert try_knob(literal, "a", "gain_db", 0, 3.0, false)? == literal.replace("- /* direction */ 6dB", " /* direction */ 3dB")
+    }
+}
+
+test "a shared insert detaches at its own use instead of editing the common constructor" {
+    provide { dsp.Math } {
+        let src = "piece study\nlet tune = fx.pitch_shift(cents = 0.2st)\npart line = note(C4)\ntrack a = line -> synth.studio() -> [tune.id(\"one\")] -> master\ntrack b = line -> synth.studio() -> [tune] -> master\n"
+        let detached = try_knob(src, "a.one", "cents", 1, 15.0, false)?
+        assert detached == src.replace("tune.id", "tune.with(cents = 0.15st).id")
+        assert try_knob(src, "a.one", "cents", 1, 15.0, true)? == src.replace("0.2st", "0.15st")
+    }
+}
+
+test "positional options records retain the selected later field and local scope" {
+    provide { dsp.Math } {
+        let src = "piece study\nlet opts = { gain_db: -4dB, cutoff_hz: 3kHz }\npart line = note(C4)\ntrack a = line -> synth.studio(opts) -> master\n"
+        assert try_knob(src, "a.instrument", "cutoff_hz", 1, 700.0, true)? == src.replace("3kHz", "0.7kHz")
+        assert try_knob(src, "a.instrument", "cutoff_hz", 1, 700.0, false)? == src.replace("studio(opts)", "studio(opts).with(cutoff_hz = 0.7kHz)")
+    }
+}
+
+test "detaching a parenthesized field leaves its internal comment in the score" {
+    provide { dsp.Math } {
+        let src = "piece study\nlet opts = { level: -6dB }\npart line = note(C4)\ntrack a = line -> synth.studio() -> master @ (opts /* lead */ .level)\n"
+        let result = try_knob(src, "a", "gain_db", 0, -3.0, false)?
+        assert result == src.replace("(opts /* lead */ .level)", "(-3dB /* lead */ )")
+    }
+}
+
+test "runtime send slots cannot overwrite an authored decibel send" {
+    provide { dsp.Math } {
+        let src = "piece mix\npart line = note(C4)\nbus room = [] -> master\ntrack a = line -> synth.studio() -> master sends = { room: -12dB }\n"
+        let s = reading(src, .None)?
+        let rows = controls(s)?
+        let invert = rows[knob(rows, "a.send.room", "invert", 1)?]
+        let linear = rows[knob(rows, "a.send.room", "gain_linear", 2)?]
+        assert invert.value == 0.0 && linear.value == 1.0
+        assert (try splice(s, invert, 1.0, false)).is_err()
+        assert (try splice(s, linear, 0.5, true)).is_err()
+        assert try_knob(src, "a.send.room", "gain_db", 0, -9.0, false)? == src.replace("-12dB", "-9dB")
+    }
+}

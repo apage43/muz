@@ -1,0 +1,225 @@
+namespace desk
+
+priv fn mix_device(s: Studio) -> u64 {
+    let chain = s.live.strips[s.strip].devices
+    if chain.contains(s.device) { return s.device }
+    if chain.is_empty() { s.live.devices.len() } else { chain[0] }
+}
+
+priv fn mix_filter(s: Studio) -> MixFilter {
+    if mix_visible(s.live.strips, s.strip, s.console.filter) { s.console.filter } else { .All }
+}
+
+priv fn mix_source(s: Studio) -> roll.Site {
+    let d = mix_device(s)
+    if d < s.live.devices.len() {
+        let dev = s.live.devices[d]
+        if read_valid(s.live.files, dev.site) { return dev.site }
+        if read_valid(s.live.files, dev.origin) { return dev.origin }
+    }
+    s.live.strips[s.strip].site
+}
+
+priv fn mix_focus(mut s: Studio, d: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    let i = s.live.devices[d].strip
+    if i != s.strip { select_strip(mut s, i) }
+    if s.strip != i { return }
+    s.device = d
+    s.console.control = 0
+}
+
+priv fn mix_rows(s: Studio) -> Vec<MixRow> {
+    let history = !s.live.history_playing.is_empty()
+    if s.console.tab == .Devices { return mix_devices(s.live.strips, s.live.devices, history) }
+    mix_strips(s.live.strips, s.live.devices, mix_filter(s), s.console.tab == .List && s.console.cost_order, history)
+}
+
+priv fn mix_step(mut s: Studio, delta: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    let tab = s.console.tab
+    if tab == .Graph {
+        let links = flow_links(s.live.strips, s.strip)
+        if !links.is_empty() { s.console.edge = offset(std.num.min(s.console.edge, links.len() - 1), delta, links.len()) }
+        return
+    }
+    if tab == .Chain {
+        let i = mix_device(s)
+        let list = s.live.strips[s.strip].devices
+        if list.is_empty() { return }
+        let at = list.find_index { k => k == i } ?? 0
+        let d = list[offset(at, delta, list.len())]
+        mix_focus(mut s, d)
+        return
+    }
+    let rows = mix_rows(s)
+    if rows.is_empty() { return }
+    let pos = mix_position(rows, if tab == .Devices { mix_device(s) } else { s.strip })
+    let index = rows[offset(std.num.min(pos, rows.len() - 1), delta, rows.len())].index
+    if tab == .Devices { mix_focus(mut s, index) } else { select_strip(mut s, index) }
+}
+
+priv fn mix_change(mut s: Studio, target: session.ControlPoint, value: f64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    match target {
+        .Level(strip) => if value != s.live.strips[strip].db { mix_edit(mut s, .Level { strip, db: value }) }
+        .Pan(strip) => if value != s.live.strips[strip].pan { mix_edit(mut s, .Pan { strip, pan: value }) }
+        .Knob { device, control } => if value != s.live.devices[device].controls[control].value {
+            mix_edit(mut s, .Knob { device, control, value })
+        }
+    }
+}
+
+priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if !(action is .Begin(_) | .Change { .. }) { s.console.drag = .None }
+    match action {
+        .Tab(tab) => {
+            s.console.details = false
+            s.console.tab = tab
+            if tab == .Graph { s.console.edge = 0; s.console.trail.clear() }
+            if tab == .Devices && mix_device(s) == s.live.devices.len() {
+                let rows = mix_rows(s)
+                if !rows.is_empty() { mix_focus(mut s, rows[0].index) }
+            }
+        }
+        .Filter(filter) => {
+            s.console.filter = filter
+            if !mix_visible(s.live.strips, s.strip, filter) {
+                for i in 0..s.live.strips.len() {
+                    if !mix_master(s.live.strips[i]) && mix_visible(s.live.strips, i, filter) {
+                        select_strip(mut s, i)
+                        return
+                    }
+                }
+                if (s.live.strips.find_index { t => mix_master(t) }) is .Some(i) { select_strip(mut s, i) }
+            }
+        }
+        .Sort => s.console.cost_order = !s.console.cost_order
+        .Step(delta) => mix_step(mut s, delta)
+        .Focus(d) => mix_focus(mut s, d)
+        .Control(i) => s.console.control = i
+        .Follow(i) => {
+            let from = FlowVisit { strip: s.strip, edge: s.console.edge, device: s.device }
+            select_strip(mut s, i)
+            if s.strip != from.strip { s.console.trail.push(from); s.console.edge = 0 }
+        }
+        .Back => {
+            if (try s.console.trail.pop()) is .Ok(previous) {
+                select_strip(mut s, previous.strip)
+                if s.strip == previous.strip {
+                    s.device = previous.device
+                    s.console.edge = previous.edge
+                }
+            } else { s.console.tab = .List }
+        }
+        .Chain(i) => {
+            if i != s.strip { select_strip(mut s, i) }
+            s.console.tab = .Chain
+            s.console.control = 0
+            s.console.details = false
+        }
+        .Begin(drag) => {
+            approval_begin(mut s, drag)
+            match drag.target {
+                .Level(i) | .Pan(i) => if i != s.strip { select_strip(mut s, i) }
+                .Knob { control, .. } => s.console.control = control
+            }
+            s.console.drag = .Some(drag)
+        }
+        .Change { target, value, finish } => {
+            if finish { s.console.drag = .None }
+            mix_change(mut s, target, value)
+            if finish { approval_finish(mut s, target, value) }
+        }
+        .Details => s.console.details = !s.console.details
+    }
+}
+
+priv fn mix_knob_index(s: Studio, d: u64) -> u64 {
+    std.num.min(s.console.control, s.live.devices[d].controls.len().saturating_sub(1))
+}
+
+priv fn mix_knob_keys(mut v: ui.View<Msg>, s: Studio, d: u64) {
+    let controls = s.live.devices[d].controls
+    if controls.is_empty() { return }
+    let i = mix_knob_index(s, d)
+    let m = ui.Mods {}
+    v.key(.Left, m, .Console(.Control(offset(i, -1, controls.len()))))
+    v.key(.Right, m, .Console(.Control(offset(i, 1, controls.len()))))
+    let k = controls[i]
+    if !mix_editable(s.live.strips[s.strip], k) { return }
+    for fine in [false, true] {
+        let step = (k.max - k.min) / (if fine { 1000.0 } else { 100.0 })
+        let mods = ui.Mods { shift: fine }
+        v.key(.Char(if fine { '_' } else { '-' }), mods, .Knob { device: d, control: i, value: k.min.max(k.value - step) })
+        v.key(.Char(if fine { '+' } else { '=' }), mods, .Knob { device: d, control: i, value: k.max.min(k.value + step) })
+    }
+    v.key(.Char('0'), m, .Knob { device: d, control: i, value: k.saved })
+}
+
+priv fn mix_freeze_target(strips: [session.StripView], i: u64) -> u64 {
+    let captured = strips[i].captured
+    if !captured.is_empty() {
+        for k in 0..strips.len() { if strips[k].id == captured { return k } }
+    }
+    i
+}
+
+priv fn mix_keys(mut v: ui.View<Msg>, s: Studio) {
+    let m = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let tab = s.console.tab
+    v.key(.Char('b'), m, .View(.Record))
+    if s.strip >= s.live.strips.len() { return }
+    v.key(.Tab, m, .Console(.Tab(mix_rotate(tab, true))))
+    v.key(.Tab, shift, .Console(.Tab(mix_rotate(tab, false))))
+    v.key(.Char('x'), m, .Console(.Tab(.Strips)))
+    v.key(.Char('i'), m, .Console(.Tab(.List)))
+    v.key(.Char('g'), m, .Console(.Tab(.Graph)))
+    v.key(.Char('d'), m, .Console(.Tab(.Devices)))
+    v.key(.Char('k'), m, .Console(.Chain(s.strip)))
+    v.key(.Char('h'), m, .Console(.Details))
+    let t = s.live.strips[s.strip]
+    let d = mix_device(s)
+    if d < s.live.devices.len() { v.key(.Char('p'), m, .Device(d)) }
+    let src = mix_source(s)
+    if read_valid(s.live.files, src) { v.key(.Char('t'), m, .Expression(src)) }
+    if s.console.details { v.key(.Backspace, m, .Console(.Details)); return }
+    let cut = mix_freeze_target(s.live.strips, s.strip)
+    v.key(.Char('f'), m, .Freeze { strip: cut, redo: false })
+    if s.live.strips[cut].frozen { v.key(.Char('f'), shift, .Freeze { strip: cut, redo: true }) }
+    v.key(.Up, m, .Console(.Step(-1)))
+    v.key(.Down, m, .Console(.Step(1)))
+    if tab == .Graph {
+        v.key(.Backspace, m, .Console(.Back))
+        v.key(.Left, m, .Console(.Back))
+    } else if tab == .Chain {
+        if d < s.live.devices.len() { mix_knob_keys(mut v, s, d); v.key(.Enter, m, .Device(d)) }
+    } else {
+        v.key(.Left, m, .Console(.Step(-1)))
+        v.key(.Right, m, .Console(.Step(1)))
+        v.key(.Enter, m, .Console(.Chain(s.strip)))
+    }
+    if tab == .Strips || tab == .List {
+        v.key(.Char('a'), m, .Console(.Filter(.All)))
+        v.key(.Char('u'), m, .Console(.Filter(.Tracks)))
+        v.key(.Char('j'), m, .Console(.Filter(.Buses)))
+        v.key(.Char('y'), m, .Console(.Filter(.Group(s.strip))))
+        if tab == .List { v.key(.Char('q'), m, .Console(.Sort)) }
+    }
+    if !t.captured.is_empty() { return }
+    v.key(.Char('m'), m, .Switch { strip: s.strip, solo: false })
+    v.key(.Char('s'), ui.Mods { opt: true }, .Switch { strip: s.strip, solo: true })
+    if tab != .Chain {
+        for fine in [false, true] {
+            let mods = ui.Mods { shift: fine }
+            let gain = if fine { 0.1f64 } else { 0.5f64 }
+            let pan = if fine { 0.005f64 } else { 0.05f64 }
+            v.key(.Char(if fine { '_' } else { '-' }), mods, .Level { strip: s.strip, db: (t.db - gain).max(-96.0) })
+            v.key(.Char(if fine { '+' } else { '=' }), mods, .Level { strip: s.strip, db: (t.db + gain).min(24.0) })
+            v.key(.Char(if fine { '<' } else { ',' }), mods, .Pan { strip: s.strip, pan: (t.pan - pan).max(-1.0) })
+            v.key(.Char(if fine { '>' } else { '.' }), mods, .Pan { strip: s.strip, pan: (t.pan + pan).min(1.0) })
+        }
+        v.key(.Char('0'), m, .Pan { strip: s.strip, pan: t.saved_pan })
+    }
+    v.key(.Char('s'), m, .Act(.Stage))
+    v.key(.Char('l'), m, .Act(.StageLinked))
+    v.key(.Char('v'), m, .Act(.Revert))
+}

@@ -1,0 +1,346 @@
+namespace fx
+
+priv fn color_fixture(id: str, rate: u64, p: [f64]) -> Color needs { dsp.Math } fails { roll.Error } {
+    color_new(id, rate, p, muse.Value {}, waves.Clip {})?
+}
+
+priv fn color_sample(mut s: Color, p: [f64], left: f64, right: f64) -> (f64, f64) needs { dsp.Math } {
+    let (l, r) = color_tick(mut s, p, Frame { left: left.to_f32(), right: right.to_f32() })
+    (l.to_f64(), r.to_f64())
+}
+
+test "stereo: fractional right Haas delay, equal-power balance and mono bass" {
+    provide { dsp.Math } {
+        let p = [1.0f64, 0.03125, 0.0, 0.5]
+        let s = color_fixture("fx.stereo", 48000, p)?
+        assert color_tail(s) == 2 && color_latency(s) == 0
+        let (l, r) = color_sample(mut s, p, 1.0, 1.0)
+        assert (l - 0.5f64.sqrt()).abs() < 1e-7 && r == 0.0
+        let delay = 0.03125f32 * 0.001 * 48000.0
+        for i in 0..3 {
+            let (a, b) = color_sample(mut s, p, 0.0, 0.0)
+            let tap = (1.0 - (delay - (i + 1).to_f32()).abs()).max(0.0)
+            assert a == 0.0 && b == (tap * 1.5f32.sqrt()).to_f64()
+        }
+        p = [2.0, 0.0, 500.0, 0.0]
+        for i in 0..256 {
+            let (a, b) = color_sample(mut s, p, 1.0, -1.0)
+            assert a == -b
+            if i == 0 { assert a > 1.8 }
+            if i == 255 { assert a.abs() < 1e-6 }
+        }
+        p[0] = 0.0
+        let (a, b) = color_sample(mut s, p, 0.75, -0.25)
+        assert a == 0.25 && b == a
+    }
+}
+
+test "signed Haas reads the selected dry history before width and pan" {
+    provide { dsp.Math } {
+        for rate in [44100u64, 48000] {
+            let p = [1.0f64, 0.0, 0.0, 0.0]
+            let s = color_fixture("fx.stereo", rate, p)?
+            let _ = color_sample(mut s, p, 0.75, -0.25)
+            // Enable a left delay after the attack; the line already contains
+            // both unprocessed channels even though it was bypassed on frame 0.
+            p[1] = -1.0
+            let lag = 0.001f32 * rate.to_f32()
+            for i in 1..52 {
+                let (l, r) = color_sample(mut s, p, 0.0, 0.0)
+                let tap = (1.0 - (lag - i.to_f32()).abs()).max(0.0)
+                assert (l - 0.75 * tap.to_f64()).abs() < 1e-7 && r == 0.0
+            }
+        }
+    }
+}
+
+test "rotary: zero-depth crossover reconstruction, motor acceleration and separate ears" {
+    provide { dsp.Math } {
+        let p = [8.0f64, 0.0, 0.0, 0.0, 1.0]
+        let s = color_fixture("fx.rotary", 8000, p)?
+        for i in 0..80 {
+            let (l, r) = color_sample(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+            // The complementary bands interpolate independently. The 5 ms lag
+            // lands 1/262144 frame beyond frame 40. For the trailing sample,
+            // solve the two cascaded poles at frames 0 and 1, then combine.
+            assert l == r
+            if i == 40 { assert l == 0.5 * (1.0 - 1.0 / 262144.0) }
+            else if i == 41 {
+                let a = -dsp.Math.expm1(-std.f32.TAU * 0.1)
+                let first = 0.5 * a
+                let drum = first * a
+                let next = drum + a * (first - first * a - drum)
+                let horn = 0.5 - drum
+                let w = 1.0f32 - 1.0 / 262144.0
+                let expected = (horn + w * (-next - horn)) + (drum + w * (next - drum))
+                assert l == expected.to_f64() && l > 0.0
+            } else { assert l == 0.0 }
+        }
+        p = [8.0, 1.0, 0.6, 1.0, 1.0]
+        let slow = [0.1f64, 1.0, 0.6, 1.0, 1.0]
+        let a = color_fixture("fx.rotary", 8000, p)?
+        let b = color_fixture("fx.rotary", 8000, slow)?
+        let width = 0.0f64
+        let difference = 0.0f64
+        for i in 0..2048 {
+            let input = 0.5 + 0.3 * (i.to_f64() * 1.7).sin()
+            let (l, r) = color_sample(mut a, p, input, input)
+            let (other, _) = color_sample(mut b, slow, input, input)
+            if i < 100 { assert l == other }
+            width += (l - r).abs()
+            difference += (l - other).abs()
+        }
+        assert width > 50.0 && difference > 50.0
+    }
+}
+
+test "amp crunch: 4x path delays the peak and rejects folded 5 kHz harmonics below -70 dB" {
+    provide { dsp.Math } {
+        let p = [8.0f64, 20000.0, 0.0]
+        let s = color_fixture("fx.amp_crunch", 48000, p)?
+        let peak = 0.0f64
+        let at = 0u64
+        for i in 0..96 {
+            let (l, r) = color_sample(mut s, p, if i == 0 { 0.01 } else { 0.0 }, 0.0)
+            if l.abs() > peak { peak = l.abs(); at = i }
+            assert r == 0.0
+        }
+        assert color_latency(s) == 24 && at >= 24 && at <= 25 && peak > 0.03
+        let bins = [5.0f64, 3.0, 7.0, 13.0, 17.0]
+        let re = [0.0f64; 5]
+        let im = [0.0f64; 5]
+        for i in 0..672 {
+            let phase = std.f64.TAU * (i % 48).to_f64() / 48.0
+            let (l, _) = color_sample(mut s, p, 0.8 * (phase * 5.0).sin(), 0.0)
+            if i >= 192 {
+                for j in 0..5 {
+                    re[j] += l * (phase * bins[j]).cos()
+                    im[j] += l * (phase * bins[j]).sin()
+                }
+            }
+        }
+        let fundamental = re[0] * re[0] + im[0] * im[0]
+        assert fundamental > 10000.0
+        for i in 1..5 { assert re[i] * re[i] + im[i] * im[i] < fundamental * 1e-7 }
+    }
+}
+
+test "drive: latency-aligned parallel paths and normalized, tube, clip and fold curves" {
+    provide { dsp.Math } {
+        let p = [4.0f64, 0.0, 20000.0, 0.0, 0.0, 0.0, 1.0]
+        for factor in [1u64, 2, 4] {
+            p[6] = factor.to_f64()
+            let s = color_fixture("fx.drive", 44100, p)?
+            let delay = if factor == 1 { 0u64 } else if factor == 2 { 16u64 } else { 24u64 }
+            assert color_latency(s) == delay
+            for i in 0..48 {
+                let (l, r) = color_sample(mut s, p, if i == 0 { 1.0 } else { 0.0 }, 0.0)
+                assert l == (if i == delay { 1.0 } else { 0.0 }) && r == 0.0
+            }
+            p[4] = 1.0
+            for i in 0..96 {
+                let (l, r) = color_sample(mut s, p, 1.0, -1.0)
+                if i == 95 { assert (l - 1.0).abs() < 1e-6 && r == -l }
+            }
+            p[4] = 0.0
+        }
+        p[6] = 1.0
+        p[4] = 1.0
+        let s = color_fixture("fx.drive", 8000, p)?
+        let positive = [1.5f64.tanh() / 4.0f64.tanh(), 1.0 - (-1.5f64).exp(), 1.0, 0.5]
+        for mode in 0..4 {
+            p[1] = mode.to_f64()
+            let (l, r) = color_sample(mut s, p, 0.375, -0.375)
+            assert (l - positive[mode]).abs() < 1e-7
+            if mode == 1 { assert (r - 0.5 * (-3.0f64).expm1()).abs() < 1e-7 } else { assert r == -l }
+        }
+        p[1] = 0.0
+        p[3] = 0.75
+        for i in 0..2000 {
+            let (l, r) = color_sample(mut s, p, 0.25, -0.25)
+            if i == 0 { assert l > 0.2 && -r > 2.0 * l }
+            if i == 1999 { assert l.abs() < 1e-6 && r.abs() < 1e-6 }
+        }
+    }
+}
+
+test "drive: 2x hard clip follows both full FIR phases in tap order" {
+    provide { dsp.Math } {
+        let p = [4.0f64, 2.0, 20000.0, 0.0, 1.0, 0.0, 2.0]
+        let s = color_fixture("fx.drive", 48000, p)?
+        // For an impulse, expansion produces 2*h. Clip it at 4x gain,
+        // then directly convolve at even offsets, independent of the rings.
+        for n in 0..36 {
+            let x = if n == 0 { 1.0f64 } else { 0.0f64 }
+            let (l, r) = color_sample(mut s, p, x, -x)
+            let wet = 0.0f32
+            for k in 0..33 {
+                if k <= 2 * n && 2 * n - k < 33 {
+                    wet += COLOR_TAPS[k] * (8.0 * COLOR_TAPS[2 * n - k]).clamp(-1.0, 1.0)
+                }
+            }
+            let dry = if n == 16 { 1.0f32 } else { 0.0f32 }
+            assert l == (dry + (wet - dry)).to_f64() && r == -l
+            if n == 0 { assert l > 0.0 }
+        }
+    }
+}
+
+test "drive: high dB automation is linear gain until the shaper ceiling" {
+    provide { dsp.Math } {
+        let p = [3.0f64, 2.0, 20000.0, 0.0, 1.0, 0.0, 1.0]
+        let s = color_fixture("fx.drive", 48000, p)?
+        p[0] = device.automate("drive", "drive_db", roll.Arg { value: 32.0, unit: "dB" }, false, 120.0, roll.Site {})?
+        let (l, r) = color_sample(mut s, p, 0.0078125, -0.0078125)
+        assert (l - 0.31102122).abs() < 1e-7 && r == -l
+        p[0] = device.automate("drive", "drive_db", roll.Arg { value: 40.0, unit: "dB" }, false, 120.0, roll.Site {})?
+        let (l, r) = color_sample(mut s, p, 0.0078125, -0.0078125)
+        assert l == 0.5 && r == -0.5
+    }
+}
+
+test "tape: compensated zero-rate wow, independent modulation and deterministic stereo hiss" {
+    provide { dsp.Math } {
+        let p = [0.35f64, 0.0, 0.25, 0.0, 0.0, -96.0, 20000.0, 0.5]
+        let s = color_fixture("fx.tape", 48000, p)?
+        assert color_latency(s) == 76
+        for i in 0..128 {
+            let (l, r) = color_sample(mut s, p, if i == 0 { 0.5 } else { 0.0 }, 0.0)
+            assert r.abs() < 1e-5
+            if i == 76 { assert l > 0.45 } else { assert l.abs() < 0.05 }
+        }
+        p = [0.35, 0.0, 0.0, 0.0, 0.0, -60.0, 20000.0, 1.0]
+        let a = color_fixture("fx.tape", 48000, p)?
+        let b = color_fixture("fx.tape", 48000, p)?
+        assert color_latency(a) == 16
+        for i in 0..64 {
+            let (l, r) = color_sample(mut a, p, 0.0, 0.0)
+            let (u, v) = color_sample(mut b, p, 0.0, 0.0)
+            assert l == u && r == v && l != r && l.abs() <= 0.001 && r.abs() <= 0.001
+        }
+        p = [0.8, 3.0, 0.9, 18.0, 0.75, -96.0, 12000.0, 1.0]
+        let width = 0.0f64
+        for i in 0..1024 {
+            let input = 0.5 * (0.1 * i.to_f64()).sin()
+            let (l, r) = color_sample(mut a, p, input, input)
+            width += (l - r).abs()
+        }
+        assert width > 40.0
+    }
+}
+
+test "bitcrusher: fractional bits, alternating holds and rescaled hold phase" {
+    provide { dsp.Math } {
+        let p = [3.5f64, 2.5, 1.0]
+        let s = color_fixture("fx.bitcrusher", 44100, p)?
+        let x = [0.3f64, 0.0, 0.0, 0.55, 0.0, 0.8, 0.0, 0.0, -0.3, 0.0]
+        let source = [0u64, 0, 0, 3, 3, 5, 5, 5, 8, 8]
+        let scale = 2.5f64.exp2()
+        for i in 0..x.len() {
+            let (l, r) = color_sample(mut s, p, x[i], -x[i])
+            assert (l - (x[source[i]] * scale).round() / scale).abs() < 1e-7 && r == -l
+        }
+        p = [3.0, 4.0, 1.0]
+        color_sample(mut s, p, 0.6, 0.0)
+        color_sample(mut s, p, 0.0, 0.0)
+        p = [4.0, 2.0, 0.5]
+        let (held, _) = color_sample(mut s, p, 0.0, 0.0)
+        let (fresh, _) = color_sample(mut s, p, 0.0, 0.0)
+        assert held == 0.3125 && fresh == 0.0
+    }
+}
+
+test "bitcrusher: binary32 midpoint rounds away from zero and the narrowed period captures on time" {
+    provide { dsp.Math } {
+        let p = [3.5f64, 2.00000004, 1.0]
+        let s = color_fixture("fx.bitcrusher", 48000, p)?
+        // In double precision the product is just below 2.5. The input
+        // and fractional scale actually multiply to exactly 2.5 in f32.
+        let x = 0.4419417381286621f64
+        let (l, r) = color_sample(mut s, p, x, -x)
+        let (held, _) = color_sample(mut s, p, 0.0, 0.0)
+        let (fresh, _) = color_sample(mut s, p, 0.0, 0.0)
+        assert l == (3.0f32 / dsp.Math.exp2(2.5)).to_f64() && r == -l
+        assert held == l && fresh == 0.0
+    }
+}
+
+test "envelope filter: stereo-linked detector, attack and release open the other channel" {
+    provide { dsp.Math } {
+        let fast = [80.0f64, 3000.0, 0.7, 0.5, 5.0, 1.0, 0.0, 1.0]
+        let slow = [80.0f64, 3000.0, 0.7, 250.0, 5.0, 1.0, 0.0, 1.0]
+        let tail = [80.0f64, 3000.0, 0.7, 0.5, 2000.0, 1.0, 0.0, 1.0]
+        let a = color_fixture("fx.envelope_filter", 8000, fast)?
+        let b = color_fixture("fx.envelope_filter", 8000, slow)?
+        let c = color_fixture("fx.envelope_filter", 8000, tail)?
+        for i in 0..321 {
+            let x = if i == 12 || i == 320 { 0.01 } else { 0.0 }
+            let key = if i < 48 { 1.0 } else { 0.0 }
+            let (l, _) = color_sample(mut a, fast, x, key)
+            let (slower, _) = color_sample(mut b, slow, x, key)
+            let (longer, _) = color_sample(mut c, tail, x, key)
+            if i < 12 { assert l == 0.0 }
+            if i == 12 { assert l > 0.004 && slower < 0.0001 && l == longer }
+            if i == 320 { assert l.abs() < 0.0001 && longer > 0.004 }
+        }
+    }
+}
+
+test "morph filter: six stereo Z-plane reference impulses and independent SVF modes" {
+    provide { dsp.Math } {
+        let left = [-0.0049446602f64, 0.012021675, 0.008693746, -0.000761936, 0.0023903667, -0.0053332355]
+        let right = [0.0019897977f64, 0.009379308, -0.016214222, -0.0033017066, 0.016546048, -0.00718259]
+        let p = [1000.0f64, 0.5, 0.5, 8.0, 1.0, 0.0, 0.125]
+        for preset in 0..6 {
+            p[5] = preset.to_f64()
+            let s = color_fixture("fx.morph_filter", 16000, p)?
+            for i in 0..32 {
+                let v = if i == 0 { 0.25 } else { 0.0 }
+                let (l, r) = color_sample(mut s, p, v, v)
+                if i == 31 { assert (l - left[preset]).abs() < 1e-8 && (r - right[preset]).abs() < 1e-8 }
+            }
+        }
+        p = [2000.0, 1.0, 0.0, 0.0, 1.0, 6.0, 0.0]
+        for m in [0.0f64, 0.5, 1.0] {
+            p[2] = m
+            let s = color_fixture("fx.morph_filter", 8000, p)?
+            let (l, r) = color_sample(mut s, p, 1.0, 0.0)
+            assert (l - 1.0 / 3.0).abs() < 1e-7 && r == 0.0
+            let (after, _) = color_sample(mut s, p, 0.0, 0.0)
+            assert (after - (1.0 - 2.0 * m) * 2.0 / 3.0).abs() < 1e-7
+        }
+    }
+}
+
+test "color: independent mid-stream state survives extreme-rate control changes" {
+    provide { dsp.Math } {
+        for spec in device.CATALOGUE {
+            if !(spec.id is "fx.stereo" | "fx.rotary" | "fx.amp_crunch" | "fx.drive" | "fx.tape" | "fx.bitcrusher" | "fx.envelope_filter" | "fx.morph_filter") { continue }
+            let p = Vec.with_capacity<f64>(spec.params.len())
+            for knob in spec.params { p.push(knob.default_value) }
+            for rate in [8000u64, 384000] {
+                let s = color_fixture(spec.id, rate, p)?
+                for i in 0..160 {
+                    color_sample(mut s, p, (0.11 * i.to_f64()).cos(), (0.41 * i.to_f64()).sin())
+                }
+                let saved = s.clone()
+                let output = [[0.0f64; 2]; 128]
+                for pass in 0..2 {
+                    for i in 0..output.len() {
+                        for j in 0..p.len() {
+                            let knob = spec.params[j]
+                            if knob.automatable { p[j] = if (i / 16 + j) % 2 == 0 { knob.min } else { knob.max } }
+                        }
+                        let value = if i % 2 == 0 { 0.75f64 } else { -0.125f64 }
+                        let (l, r) = if pass == 0 { color_sample(mut s, p, value, -value) }
+                            else { color_sample(mut saved, p, value, -value) }
+                        assert l.abs() < 64.0 && r.abs() < 64.0
+                        if pass == 0 { output[i] = [l, r] }
+                        else { assert output[i][0] == l && output[i][1] == r }
+                    }
+                }
+                for j in 0..p.len() { p[j] = spec.params[j].default_value }
+            }
+        }
+    }
+}

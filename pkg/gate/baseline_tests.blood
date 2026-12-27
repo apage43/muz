@@ -1,0 +1,104 @@
+namespace gate
+
+priv fn snapshot(report: Report) -> str {
+    baseline(report, "duet", std.enc.hex_32(std.crypto.sha256("source")), std.enc.hex_32(std.crypto.sha256("engine")))
+}
+
+priv fn observation(cutoff: f64, value: f64) -> Reading {
+    Reading { gate_id: "sub_mono_corr", target: "violin", site: roll.Site {}, value, threshold: .Some(0.5),
+        section: .Some("a#2"), analysis: .Some(Analysis { sample_rate: 44100, start_frame: 180, frames: 44100,
+            settings: .SubMono { cutoff_hz: cutoff } }) }
+}
+
+test "deltas follow exact settings across reordering and changed limits, not display precision" {
+    let saved = Report { readings: [observation(35.0, -0.5), observation(150.0, 0.375), observation(35.0, -0.5)] }
+    let current = Report { readings: [observation(150.0, 0.5), observation(35.0, -0.25), observation(35.0, -0.25), observation(35.00000001, -0.25)] }
+    current.readings[1].threshold = .Some(0.125)
+    current.readings[1].status = "Failed"
+    current.readings[1].severity = "Fail"
+    current.readings[2].threshold = .Some(-0.75)
+    let notice = compare(mut current, "duet", snapshot(saved))?
+    assert notice.contains("settings changed")
+    assert current.readings[0].baseline_delta == .Some(0.125)
+    assert current.readings[1].baseline_delta == .Some(0.25)
+    assert current.readings[2].baseline_delta == .Some(0.25)
+    assert current.readings[3].baseline_delta.is_none()
+    assert human(current).contains("sub_mono_corr(150 Hz)")
+    let doc = std.json.decode<std.json.Value>(json(current))?
+    assert doc.is_array()
+    let bytes = std.bytes.of_str(snapshot(current))
+    let file = std.json.Cursor.new(bytes)
+    assert file.field("piece")?.as_str()? == "duet"
+    assert file.field("source_sha256")?.as_str()?.len() == 64
+    let row = file.field("metrics")?.index(0)?
+    assert row.field("baseline_delta")?.as_f64()? == 0.125
+    assert row.field("analysis")?.field("settings")?.field("SubMono")?.field("cutoff_hz")?.as_f64()? == 150.0
+}
+
+test "a changed rate, frame interval, occurrence or target suppresses only noncomparable deltas" {
+    let old = Report { readings: [observation(35.0, 0.5), observation(150.0, 0.875)] }
+    let text = snapshot(old)
+    let current = old.clone()
+    for i in 0..current.readings.len() {
+        let cutoff = if i == 0 { 35.0 } else { 150.0 }
+        current.readings[i].analysis = .Some(Analysis { sample_rate: 48000, start_frame: 196, frames: 48000, settings: .SubMono { cutoff_hz: cutoff } })
+    }
+    let message = compare(mut current, "duet", text)?
+    assert message.contains("sample_rate 44100 -> 48000") && message.contains("start_frame 180 -> 196")
+    assert message.split("frames 44100 -> 48000").len() == 2
+    assert current.readings[0].baseline_delta.is_none() && current.readings[1].baseline_delta.is_none()
+    current = old.clone()
+    current.readings[0].section = .Some("a#3")
+    assert compare(mut current, "duet", text)?.contains("section a#2 -> a#3")
+    assert current.readings[0].baseline_delta.is_none() && current.readings[1].baseline_delta == .Some(0.0)
+    current.readings[1].target = "viola"
+    let _ = compare(mut current, "duet", text)?
+    assert current.readings[1].baseline_delta.is_none()
+}
+
+test "inconsistent duplicate series or wrong identity reject the entire comparison without losing absolute values" {
+    let old = Report { readings: [observation(35.0, 0.5), observation(150.0, 0.625)] }
+    let current = old.clone()
+    let text = snapshot(old)
+    let conflict = old.clone()
+    conflict.readings.push(observation(150.0, 0.0))
+    for bad in [snapshot(conflict), json(old), baseline(old, "another", "a", "b")] {
+        assert compare(mut current, "duet", text)?.is_empty()
+        assert current.readings[0].baseline_delta == .Some(0.0)
+        let result = try compare(mut current, "duet", bad)
+        let .Err(e) = move result else { assert false; continue }
+        assert e.message.contains("--save-baseline")
+        assert current.readings[0].baseline_delta.is_none() && current.readings[1].baseline_delta.is_none()
+        assert current.readings[0].value == 0.5 && current.readings[1].value == 0.625
+    }
+    let result = try compare(mut conflict, "duet", text)
+    let .Err(err) = move result else { assert false; return }
+    assert err.message.contains("conflicting current values") && conflict.readings[0].baseline_delta.is_none()
+}
+
+priv fn null_snapshot(path: str, sample: f32) -> Report fails { roll.Error } {
+    let report = Report { rules: [acoustic_rule("stem_null", "master")] }
+    let a = acoustics(report, wire.Routing {}, 44100, 0, "")
+    reference(mut a, "master", waves.Clip { path: path.clone(), digest: path.clone(), rate: 44100, frames: 1, pcm: [0.0, sample] })?
+    feed(mut a, 0, 0.0, 0.0)
+    finish(mut a, mut report, [])
+    report
+}
+
+test "decoded reference audio, not path, identifies null; undefined telemetry, assertions and unevaluated rules never compare" {
+    let old = null_snapshot("old.wav", 0.25)?
+    old.assertions.push(Assertion { passed: true, file: "duet.mz", line: 1, span: Span { start: 0, end: 1 } })
+    old.readings.push(Reading { gate_id: "assert", target: "duet.mz:1", site: roll.Site {}, value: 1.0 })
+    old.readings.push(Reading { gate_id: "zone_coverage", target: "sampler", site: roll.Site {}, reason: "SampleUnreadable" })
+    let text = snapshot(old)
+    let copy = old.clone()
+    assert compare(mut copy, "duet", text)?.is_empty()
+    assert copy.readings[0].baseline_delta == .Some(0.0) && copy.readings[1].baseline_delta.is_none()
+    assert copy.readings[10].baseline_delta.is_none() && copy.readings[11].baseline_delta.is_none()
+    let moved = null_snapshot("elsewhere.wav", 0.25)?
+    assert compare(mut moved, "duet", text)?.is_empty() && moved.readings[0].baseline_delta == .Some(0.0)
+    let changed = null_snapshot("old.wav", -0.25)?
+    assert compare(mut changed, "duet", text)?.contains("settings changed")
+    assert changed.readings[0].baseline_delta.is_none() && changed.readings[3].baseline_delta == .Some(0.0)
+    assert human(changed).contains("| -240.00 dBTP | +0.00 dBTP |")
+}

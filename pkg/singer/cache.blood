@@ -1,0 +1,250 @@
+namespace singer
+
+priv fn fingerprint(path: str, mut h: std.hash.Blake3, mut seen: Set<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 64 || seen.len() > 65536 { fail std.sys.io(.Invalid, path) }
+    let real = std.sys.Fs.resolve(path)?
+    let fd = std.sys.Fs.open(real, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind == .Dir {
+        if !seen.insert(real.clone()) { h.update("link:$real"); return }
+        let entries = std.sys.Fs.list(real)?
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        h.update("directory:")
+        for e in entries {
+            if e.name == "__pycache__" { continue }
+            h.update("${e.name.len()}:${e.name}")
+            fingerprint(std.path.join(real, e.name), mut h, mut seen, depth + 1)?
+        }
+        h.update("end:")
+        return
+    }
+    if st.kind != .File { fail std.sys.io(.Invalid, path) }
+    h.update("file:${st.len}:")
+    let block = std.bytes.Bytes.with_capacity(std.num.min(st.len, 131072u64))
+    let offset = 0u64
+    while offset < st.len {
+        block.clear()
+        let count = std.sys.Fs.read_at(fd, offset, std.num.min(st.len - offset, 131072u64), mut block)?
+        if count == 0 { fail std.sys.io(.UnexpectedEof, path) }
+        h.update(block)
+        offset += count
+    }
+}
+
+priv fn content(path: str) -> str needs { std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    let seen = Set.new<str>()
+    try { fingerprint(path, mut h, mut seen, 0)? } catch { _ => return "" }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn sidecar(path: str) -> str {
+    let leaf = std.path.file_name(path) ?? ""
+    let end = leaf.len()
+    while end > 0 && leaf.byte(end - 1) != '.' { end -= 1 }
+    if end <= 1 { return "$path.meta.json" }
+    let base = path[0..path.len() - leaf.len() + end]
+    "${base}meta.json"
+}
+
+priv fn dependency(mut info: Inventory, mut h: std.hash.Blake3, path: str, prompt: bool) needs { std.sys.Fs } {
+    let digest = content(path)
+    if prompt { info.prompt_available = .Some(digest != "" && (info.prompt_available ?? true)) }
+    if digest == "" { info.status = "missing"; info.dependencies.push("missing"); h.update("missing:") }
+    else { info.dependencies.push("verified"); h.update(digest) }
+}
+
+// Paths are transport metadata, not musical identity. Digest files by bytes,
+// including private model options, prompt sidecars, and source-declared pins.
+priv fn identify(mut song: Song, b: Backend, mut info: Inventory) -> str needs { std.sys.Fs } {
+    let external = !b.command.is_empty()
+    info.origin = b.origin.clone()
+    info.backend = if external { "external" } else { "builtin" }
+    info.executable_available = b.available
+    info.pinned = !external || !b.pins.is_empty()
+    if external { info.status = if b.available { "uncached" } else { "missing" } }
+    let engine = std.hash.Blake3.new()
+    engine.update("BMZ-singing-v3:$BUILD:${b.identity}:${b.name}:")
+    engine.update(std.json.encode(b.command))
+    for arg in b.command { if arg.starts_with("/") && file(arg) { engine.update(content(arg)) } }
+    for pin in b.pins { dependency(mut info, mut engine, pin, false) }
+    let identity = std.enc.hex_32(engine.finish())
+    info.backend_sha256 = std.enc.hex_32(std.crypto.sha256(identity))
+    for group in mut song.groups {
+        // The built-in breath seed includes the prompt's spelling, not
+        // its audio or any external model files. Keep availability visible
+        // without making those files a prerequisite for a formant take.
+        if !external {
+            if group.profile.prompt_wav is .Some(path) {
+                info.prompt_available = .Some((info.prompt_available ?? true) && file(path))
+            }
+            continue
+        }
+        let p = group.profile.clone()
+        if !p.depends.is_empty() { info.pinned = true }
+        let h = std.hash.Blake3.new()
+        if p.prompt_wav is .Some(path) {
+            dependency(mut info, mut h, path, true)
+            let meta = sidecar(path)
+            if p.prompt_meta is .Some(explicit) { dependency(mut info, mut h, explicit, false) }
+            else if file(meta) { dependency(mut info, mut h, meta, false) }
+            else { h.update("no-sidecar:") }
+        }
+        for path in p.depends { dependency(mut info, mut h, path, false) }
+        p.prompt_wav = .None; p.prompt_meta = .None; p.depends.clear()
+        h.update(std.json.encode(p))
+        group.identity = std.enc.hex_32(h.finish())
+    }
+    let input = std.hash.Blake3.new()
+    input.update("$identity:${song.frames}:")
+    for phrase in mut song.phrases {
+        let group = song.groups[phrase.group]
+        if external {
+            let body = "${group.identity}:${phrase.frames}:${hash(std.json.encode(phrase.notes))}"
+            phrase.digest = hash("$identity:$body")
+            phrase.request_digest = phrase.digest.clone()
+        } else {
+            phrase.request_digest = formant_digest(group.profile, phrase)
+        }
+        phrase.preview_key = hash("builtin-formant-2:$BUILD:${phrase.request_digest}")
+        if !external { phrase.digest = phrase.preview_key.clone() }
+        input.update("${phrase.start}:${phrase.digest}")
+    }
+    std.enc.hex_32(input.finish())
+}
+
+priv fn cache(root: str, builtin: bool) -> Cache needs { std.sys.Env, std.sys.Fs } {
+    let base = environment("BMZ_VOCAL_CACHE_DIR", "MZ_VOCAL_CACHE_DIR")
+    if base != "" { base = expand(".", base) } else { base = location("XDG_CACHE_HOME", ".cache") }
+    let budget = if builtin { std.num.parse_u64(std.sys.Env.var("BMZ_FORMANT_CACHE_MAX_BYTES") ?? "") ?? 268435456u64 }
+        else { std.num.parse_u64(environment("BMZ_VOCAL_CACHE_MAX_BYTES", "MZ_VOCAL_CACHE_MAX_BYTES")) ?? 8589934592u64 }
+    if base == "" { return Cache { dir: "", budget: 0 } }
+    let project = hash(std.sys.Fs.resolve(root) ?? root.clone())
+    let name = if builtin { "formants" } else { "phrases" }
+    Cache { dir: "$base/bmz/vocals/$project/$name", budget }
+}
+
+priv fn valid_hash(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let c = std.text.ascii_lower(value.byte(i))
+        if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn valid_alignment(a: Alignment, phrase: Phrase) -> bool {
+    if a.model_sha256 is .Some(v) && !valid_hash(v) { return false }
+    if a.prompt_sha256 is .Some(v) && !valid_hash(v) { return false }
+    if !(a.control is "score" | "melody") || a.notes.len() != phrase.notes.len() { return false }
+    if a.fallback is .Some(v) && !(v is "unknown_control" | "score_unsupported") { return false }
+    let end = 0u64
+    let owner = 0u64
+    for i in 0..a.notes.len() {
+        let row = a.notes[i]
+        if row.note != i || row.selection != phrase.selections[i] || row.start_us < end || row.end_us <= row.start_us ||
+            row.end_us > (phrase.frames + 480000) * 1000000 / 48000 || row.phones.is_empty() || row.phones.len() != row.syllables.len() { return false }
+        if i > 0 && !phrase.notes[i].slur { owner += 1 }
+        if row.syllables[0] != owner { return false }
+        for j in 0..row.phones.len() {
+            let phone = row.phones[j]
+            if phone == "" || phone.len() > 8 || row.syllables[j] < owner || row.syllables[j] > owner + 1 { return false }
+            owner = row.syllables[j]
+            for k in 0..phone.len() {
+                let c = phone.byte(k)
+                if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '2') { return false }
+            }
+        }
+        end = row.end_us
+    }
+    true
+}
+
+priv fn lookup(c: Cache, key: str, phrase: Phrase) -> Option<Take> needs { std.sys.Fs } {
+    if c.budget == 0 { return .None }
+    let path = "${c.dir}/$key.sung"
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return .None }
+    if st.kind != .File || st.nlink != 1 || (st.mode & 0o077) != 0 { return .None }
+    let bound = std.num.min(c.budget, 1048688 + 8 * (phrase.frames + 480000))
+    let record = try { std.sys.Fs.read_regular_bounded_nofollow(path, bound)? } catch { _ => return .None }
+    let bytes = record.view_of()
+    if bytes.len() < 120 || !std.bytes.eq(bytes[0..8], "BMZSNG03") || !std.bytes.eq(bytes[8..72], key) { return .None }
+    let end = bytes.len() - 32
+    if !std.bytes.eq(bytes[end..], std.hash.blake3(bytes[0..end])) { return .None }
+    let meta = std.bytes.load_u64_le(bytes, 72)
+    if meta > 1048576 || meta + 88 > end || (end - 80 - meta) % 8 != 0 { return .None }
+    let frames = (end - 80 - meta) / 8
+    if frames > phrase.frames + 480000 { return .None }
+    let take = Take { pcm: Vec.with_capacity<f32>(2 * frames), silent: true }
+    if meta != 0 {
+        let alignment = try { std.json.decode<Alignment>(std.bytes.to_str(bytes[80..80 + meta])?)? } catch { _ => return .None }
+        if !valid_alignment(alignment, phrase) { return .None }
+        take.alignment = .Some(move alignment)
+    }
+    for i in 0..2 * frames {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, 80 + meta + i * 4))
+        if !sample.is_finite() { return .None }
+        if sample != 0.0 { take.silent = false }
+        take.pcm.push(sample)
+    }
+    .Some(move take)
+}
+
+priv struct Victim { path: str, size: u64, modified: i64 }
+
+priv fn publish(c: Cache, key: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = c.dir
+    let base = std.path.parent(std.path.parent(std.path.parent(std.path.parent(dir) ?? "") ?? "") ?? "") ?? ""
+    std.sys.Fs.make_dir_all(base)?
+    let path = base.clone()
+    let leaves = std.path.relative(base, dir).split("/")
+    for leaf in leaves {
+        path = std.path.join(path, leaf)
+        try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { e => if e.kind != .Exists { fail e } }
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != .Dir || (st.mode & 0o077) != 0 { fail std.sys.io(.Denied, path) }
+    }
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let target = "$dir/$key.sung"
+    let stage = "$dir/.pending"
+    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove(stage)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+    let total = data.len()
+    let victims: Vec<Victim> = []
+    for item in std.sys.Fs.list(dir)? {
+        if item.kind != .File || item.name.len() != 69 || !item.name.ends_with(".sung") || !valid_hash(item.name[0..64]) { continue }
+        let name = std.path.join(dir, item.name)
+        if name == target { continue }
+        let stat = std.sys.Fs.lstat(name)?
+        total = total.saturating_add(stat.len)
+        victims.push(Victim { path: move name, size: stat.len, modified: stat.modified.ns })
+    }
+    if total > c.budget {
+        victims.sort_by { a, b => a.modified.cmp(b.modified) }
+        for victim in victims {
+            std.sys.Fs.remove(victim.path)?
+            total -= victim.size
+            if total <= c.budget { break }
+        }
+    }
+    std.sys.Fs.rename(stage, target)?
+}
+
+priv fn store(c: Cache, key: str, take: Take) -> bool needs { std.sys.Fs } {
+    let meta = if take.alignment is .Some(a) { std.json.encode(a) } else { "" }
+    let size = 112 + meta.len() + take.pcm.len() * 4
+    if size > c.budget || meta.len() > 1048576 { return false }
+    let data = std.bytes.Bytes.with_capacity(size)
+    data.push_str("BMZSNG03"); data.push_str(key); data.push_u64_le(meta.len()); data.push_str(meta)
+    for x in take.pcm { data.push_u32_le(x.to_bits()) }
+    let seal = std.hash.blake3(data)
+    data.push_bytes(seal)
+    (try publish(c, key, data)).is_ok()
+}

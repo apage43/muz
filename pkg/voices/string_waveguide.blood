@@ -1,0 +1,255 @@
+namespace voices
+
+// One loop sample of control data. Positions are in cells from the bridge.
+@derive(Copy)
+priv struct StringDrive {
+    stop_cells: f64 = 0.0
+    finger_pressure: f64 = 0.0
+    touch_cells: f64 = 0.0
+    dispersion: f64 = 0.0
+    bow_cells: f64 = 0.0
+    bow_velocity: f64 = 0.0
+    site_force: [f64; 3] = [0.0; 3]
+    pluck_cells: f64 = 0.0
+    pluck_force: [f64; 2] = [0.0; 2]
+    pluck_damping: f64 = 0.0
+    fingerboard_gap_m: f64 = 0.0
+}
+
+priv fn str_drive_glide(mut d: StringDrive, by: StringDrive) {
+    d.stop_cells += by.stop_cells
+    d.touch_cells += by.touch_cells
+    d.dispersion += by.dispersion
+    d.finger_pressure += by.finger_pressure
+    d.bow_cells += by.bow_cells
+    d.bow_velocity += by.bow_velocity
+    for k in 0..3 { d.site_force[k] += by.site_force[k] }
+    d.pluck_force[0] += by.pluck_force[0]
+    d.pluck_force[1] += by.pluck_force[1]
+}
+
+priv fn str_drive_touches_nothing(d: StringDrive) -> bool {
+    if d.finger_pressure != 0.0 || d.touch_cells != 0.0 { return false }
+    if d.site_force[0] != 0.0 || d.site_force[1] != 0.0 || d.site_force[2] != 0.0 { return false }
+    d.pluck_force[0] == 0.0 && d.pluck_force[1] == 0.0 && d.pluck_damping == 0.0 && d.fingerboard_gap_m == 0.0
+}
+
+priv struct StringState {
+    dispersion: [[f64; 8]; 2] = [[0.0; 8]; 2]
+    energy: f64 = 0.0
+    collide_x: f64 = 0.0
+    collide_psi: f64 = 0.0
+    bowed: u64 = 0
+    sliding: u64 = 0
+    rel_velocity: f64 = 0.0
+    bristle: f64 = 0.0
+    heat: [f64; 2] = [0.0; 2]
+    slide_m: f64 = 0.0
+    slip_samples: u64 = 0
+    bow_samples: u64 = 0
+    shorten: f64 = 0.0
+    nut_a: f64 = 0.0
+    nut_c: f64 = 0.0
+    nut_allpass: [f64; 2] = [0.0; 2]
+    torsion_live: u64 = 0
+}
+
+priv struct PhysicalString {
+    spec: StringSpec
+    dt: f64
+    z: f64
+    z_torsion: f64
+    sections: u64
+    sites: u64
+    site_spacing: f64
+    nut_cells: f64
+    torsion_ratio: f64
+    torsion_reflect: f64
+    finger_resistance: f64
+    behind_cells: f64
+    energy_rate: f64
+    floor: f64
+    coarse: bool
+    nut_cell: u64 = 0
+    torsion_hold: u64
+    dispersion_seen: f64 = std.f64.NAN
+    dispersion_cos: f64 = 0.0
+    map: StencilMap
+    dispersion_table: [f64; 65]
+    roughness_seed: u64
+    transverse: [WaveLine; 2]
+    torsion: WaveLine
+    state: StringState = StringState {}
+    // Contact positions are caches, not part of the energy state.
+    nut: Placed = Placed {}
+    finger: Placed = Placed {}
+    behind: PlacedPair = PlacedPair {}
+    touch: Placed = Placed {}
+    torsion_stop: PlacedPair = PlacedPair {}
+    bow: [PlacedPair; 3] = [PlacedPair {}; 3]
+    bow_torsion: PlacedPair = PlacedPair {}
+    bow_cross: PlacedPair = PlacedPair {}
+    pluck: PlacedPair = PlacedPair {}
+}
+
+priv const WAVE_DISPERSION_FLOOR: f64 = 0.08
+priv const WAVE_COARSE_NUT_LEAD: f64 = 0.25
+priv const WAVE_TORSION_RING_TRIPS: f64 = 224.0
+priv const WAVE_BEHIND_M: f64 = 0.015
+
+priv fn str_wave_dispersion_lag(a: f64, sections: u64, theta: f64) -> f64 needs { dsp.Math } {
+    sections.to_f64() * (theta - 2.0 * dsp.Math.atan2(a * dsp.Math.sin64(theta), 1.0 + a * dsp.Math.cos64(theta)))
+}
+
+// Match the cubic bend in the phase lag of a first-order allpass. Negative
+// coefficients make high partials travel faster than the fundamental.
+priv fn str_wave_dispersion_coefficient(cubic: f64) -> f64 {
+    let low = -0.999999f64
+    let high = 0.0f64
+    for _ in 0..80 {
+        let mid = 0.5 * (low + high)
+        let x = 1.0 + mid
+        let bend = -mid * (1.0 - mid) / (3.0 * (x * x * x))
+        if bend > cubic { low = mid } else { high = mid }
+    }
+    0.5 * (low + high)
+}
+
+priv fn str_wave_new(spec: StringSpec, tier: u64, loop_rate: f64, hair_width_m: f64, roughness_seed: u64) -> PhysicalString needs { dsp.Math } {
+    let points = str_stencil_points(tier)
+    let sections = str_dispersion_sections(tier)
+    let sites = str_bow_sites(tier)
+    let nut_cells = 0.5 * loop_rate / spec.f0_hz
+    let cells = (1.03 * nut_cells).ceil().to_u64() + points + 4
+    let torsion_cells = (1.03 * nut_cells / spec.torsion_speed_ratio).ceil().to_u64() + 4
+    let cell_m = spec.length_m / nut_cells
+    let site_spacing = if sites > 1 { (hair_width_m / cell_m / sites.to_f64()).round().max(2.0) } else { 0.0 }
+    let period = loop_rate / spec.f0_hz
+    let cubic = spec.stiffness_b0 * (period * period * period) / (8.0 * std.f64.PI * std.f64.PI)
+    let dispersion_table = [0.0f64; 65]
+    for i in 0..65 {
+        let alpha = WAVE_DISPERSION_FLOOR + (1.0 - WAVE_DISPERSION_FLOOR) * i.to_f64() / 64.0
+        dispersion_table[i] = str_wave_dispersion_coefficient(cubic * alpha / sections.to_f64())
+    }
+    let z = spec.z0
+    let s = PhysicalString {
+        spec, dt: 1.0 / loop_rate, z, z_torsion: z * spec.torsion_z_ratio, sections, sites, site_spacing, nut_cells,
+        torsion_ratio: spec.torsion_speed_ratio, torsion_reflect: dsp.Math.exp64(-std.f64.PI / spec.torsion_q),
+        finger_resistance: 4.0 * z / spec.flesh_loss, behind_cells: (WAVE_BEHIND_M / cell_m).round().max(6.0),
+        energy_rate: 1.0 / (0.02 * loop_rate), floor: (points / 2 + 1).to_f64(), coarse: str_coarse_nut(tier),
+        torsion_hold: (WAVE_TORSION_RING_TRIPS * 2.0 * nut_cells / spec.torsion_speed_ratio).to_u64(),
+        map: str_stencil_map(points), dispersion_table, roughness_seed,
+        transverse: [str_line_new(cells), str_line_new(cells)], torsion: str_line_new(torsion_cells),
+    }
+    str_wave_settle(mut s)
+    move s
+}
+
+priv fn str_wave_coarse_nut(cells: f64, nut_cell: u64) -> f64 {
+    let delay = (2.0 * (cells - nut_cell.to_f64())).clamp(0.25, 3.5)
+    (1.0 - delay) / (1.0 + delay)
+}
+
+priv fn str_wave_place_nut(mut s: PhysicalString) {
+    let a = str_wave_coarse_nut(s.nut_cells * s.state.shorten, s.nut_cell)
+    s.state.nut_a = a
+    s.state.nut_c = (1.0 - a * a).sqrt()
+}
+
+priv fn str_wave_settle(mut s: PhysicalString) {
+    s.nut_cell = (s.nut_cells - WAVE_COARSE_NUT_LEAD).floor().to_u64()
+    s.state.shorten = 1.0
+    str_wave_place_nut(mut s)
+}
+
+// Kirchhoff-Carrier tension: the swing of the string shortens its round trip.
+priv fn str_wave_retension(mut s: PhysicalString, d: StringDrive) {
+    let sounding = if d.finger_pressure > 0.0 { d.stop_cells / s.nut_cells } else { 1.0 }
+    let denominator = 2.0 * sounding * s.spec.length_m * s.spec.tension_n * s.spec.tension_n
+    let rise = s.spec.axial_stiffness_n * s.state.energy / denominator
+    s.state.shorten = 1.0 / (1.0 + rise).sqrt()
+    if s.coarse { str_wave_place_nut(mut s) }
+}
+
+priv fn str_wave_nut_cells(s: PhysicalString) -> f64 { s.nut_cells }
+priv fn str_wave_impedance(s: PhysicalString) -> f64 { s.z }
+priv fn str_wave_stop_range(s: PhysicalString) -> (f64, f64) { (s.floor + 2.0, s.nut_cells) }
+
+priv fn str_wave_set_nut_cells(mut s: PhysicalString, cells: f64) {
+    let most = (s.transverse[0].cells - s.map.points - 2).to_f64()
+    s.nut_cells = cells.clamp(s.floor + 4.0, most)
+    str_wave_settle(mut s)
+}
+
+priv fn str_wave_clear(mut s: PhysicalString) {
+    for i in 0..2 { str_line_clear(mut s.transverse[i]) }
+    str_line_clear(mut s.torsion)
+    // Clearing a ringing string does not rewind the rosin under the hair.
+    let slide_m = s.state.slide_m
+    s.state = StringState { slide_m }
+    str_wave_settle(mut s)
+}
+
+priv fn str_wave_reset(mut s: PhysicalString) {
+    str_wave_clear(mut s)
+    s.state.slide_m = 0.0
+}
+
+priv fn str_wave_dispersion_for(s: PhysicalString, alpha: f64) -> f64 {
+    let at = ((alpha - WAVE_DISPERSION_FLOOR) / (1.0 - WAVE_DISPERSION_FLOOR)).clamp(0.0, 1.0) * 64.0
+    let i = std.num.min(at.to_u64(), 63u64)
+    let t = at - i.to_f64()
+    s.dispersion_table[i] + t * (s.dispersion_table[i + 1] - s.dispersion_table[i])
+}
+
+priv fn str_wave_finger_resistance_at(s: PhysicalString, stop_cells: f64) -> f64 {
+    let alpha = (stop_cells / s.nut_cells).clamp(0.0, 1.0)
+    let scale = 1.0 + 0.55 * (1.0 - (alpha / 0.5).clamp(0.0, 1.0))
+    s.finger_resistance / scale
+}
+
+// Complex round-trip gain of the loaded string, including the one-sample
+// advance between the reflected bridge wave and cell zero.
+priv fn str_wave_loop_gain(s: PhysicalString, cells: f64, pressure: f64, theta: f64, bridge_reflection: Complex64) -> Complex64 needs { dsp.Math } {
+    let alpha = (cells / s.nut_cells).min(1.0)
+    let lag = str_wave_dispersion_lag(str_wave_dispersion_for(s, alpha), s.sections, theta)
+    let far_end = if pressure > 0.0 {
+        let st = str_stencil_at(s.map, cells)
+        let k = st.norm / (2.0 * s.z)
+        let pad = pressure * str_wave_finger_resistance_at(s, cells)
+        str_stencil_reflection(st, theta, Complex64 { re: k * pad / (1.0 + k * pad) })
+    } else if s.coarse {
+        let nut_cell = (cells - WAVE_COARSE_NUT_LEAD).floor().to_u64()
+        let a = str_wave_coarse_nut(cells, nut_cell)
+        let z = sc_polar(1.0, -theta)
+        let phase = sc_scale(sc_polar(1.0, -2.0 * theta * nut_cell.to_f64()), -1.0)
+        sc_div(sc_mul(phase, Complex64 { re: a + z.re, im: z.im }), Complex64 { re: 1.0 + a * z.re, im: a * z.im })
+    } else {
+        str_stencil_reflection(str_stencil_at(s.map, cells), theta, Complex64 { re: 1.0 })
+    }
+    sc_mul(sc_mul(far_end, bridge_reflection), sc_polar(1.0, -lag - theta))
+}
+
+// At a node the actual sampled footprint W minimizes velocity, i.e.
+// -R_left conj(W)/W is real and positive. The geometric fraction alone
+// misses both the bridge phase and the delay of the stiffness allpass.
+priv fn str_wave_touch_node(s: PhysicalString, cells: f64, theta: f64, bridge_reflection: Complex64, node_share: f64) -> f64 needs { dsp.Math } {
+    let alpha = (cells / s.nut_cells).min(1.0)
+    let lag = str_wave_dispersion_lag(str_wave_dispersion_for(s, alpha), s.sections, theta)
+    let left = sc_mul(bridge_reflection, sc_polar(1.0, -lag - theta))
+    let step = sc_polar(1.0, theta)
+    let position = (node_share * cells).clamp(s.floor, cells)
+    for _ in 0..4 {
+        let st = str_stencil_at(s.map, position)
+        let wave = sc_polar(1.0, theta * st.first.to_f64())
+        let sample = Complex64 {}
+        for j in 0..st.len {
+            sample = sc_add(sample, sc_scale(wave, st.weights[j]))
+            wave = sc_mul(wave, step)
+        }
+        let conjugate = Complex64 { re: sample.re, im: -sample.im }
+        let error = sc_arg(sc_div(sc_mul(sc_scale(left, -1.0), conjugate), sample))
+        position = (position + error / (2.0 * theta)).clamp(s.floor, cells)
+    }
+    position
+}

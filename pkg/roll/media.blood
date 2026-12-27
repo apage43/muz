@@ -1,0 +1,11 @@
+namespace roll
+
+/// Inspection never requires decoding sample data. Only onset requests ask
+/// the loader for the mono downmix, at the recording's original sample rate.
+pub struct Audio {
+    path: str
+    rate: u64
+    channels: u64
+    frames: u64
+    mono: Vec<f32> = []
+}

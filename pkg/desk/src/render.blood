@@ -1,0 +1,82 @@
+namespace desk
+
+// The Linux shell's built-in PNG script drives synthetic mouse/key input. For
+// --check-render use a persistent offscreen surface and read exactly our frame.
+priv fn chunk(mut bytes: Vec<u8>, tag: str, body: Vec<u8>) {
+    bytes.push_u32_be(body.len().to_u32())
+    let start = bytes.len()
+    bytes.push_bytes(tag)
+    bytes.append_copy(body)
+    let crc = std.hash.crc32(bytes.view_of()[start..bytes.len()])
+    bytes.push_u32_be(crc)
+}
+
+priv fn png(pixels: Vec<u8>, width: u64, height: u64) -> Vec<u8> {
+    let header: Vec<u8> = []
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.append_copy([8u8, 2u8, 0u8, 0u8, 0u8])
+    let bytes: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    chunk(mut bytes, "IHDR", header)
+    let rows = Vec.with_capacity_u8((3 * width + 1) * height)
+    for y in 0..height {
+        rows.push(0)
+        for x in 0..width {
+            let i = (y * width + x) * 4
+            rows.push(pixels[i + 2])
+            rows.push(pixels[i + 1])
+            rows.push(pixels[i])
+        }
+    }
+    chunk(mut bytes, "IDAT", std.compress.deflate.deflate_zlib_level(rows.view_of(), 1))
+    chunk(mut bytes, "IEND", [])
+    bytes
+}
+
+priv fn geometry_ok<M>(scene: ui.Scene<M>) -> bool {
+    for issue in ui.lint_layout(scene, ui.LayoutLintConfig {}) {
+        if issue.rule is .CanvasOverflow | .ZeroSizeInteractive | .DuplicateSiblingKey { return false }
+    }
+    true
+}
+
+priv fn check_render<S, M: std.Storable + std.Clone>(app: S, path: str, width: f32, height: f32,
+        draw: (S, mut ui.View<M>) -> () from { draw }) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    if !path.ends_with(".png") { std.sys.Stdio.eprintln("Desk: choose a new .png path"); return 5 }
+    let win = ui.Window.open(width, height, "BMZ Desk", .Dark, .Headless { scale: .Scale1x })
+    if !win.is_open() { std.sys.Stdio.eprintln("Desk: could not open offscreen GPU surface"); return 2 }
+    defer win.close()
+    let view = ui.Scene.open<M>(512, width, height)
+    let kind = view.step_host_with(app, mut win, draw)
+    if kind is .Idle || !geometry_ok(view) {
+        std.sys.Stdio.eprintln("Desk: empty frame, invalid hit target or dropped canvas geometry")
+        return 3
+    }
+    let _ = win.present_offscreen(mut view, kind, view.wants_frame())
+    let size = win.pixel_size()
+    let n = size.byte_len()
+    if n == 0 { std.sys.Stdio.eprintln("Desk: no offscreen surface"); return 4 }
+    let pixels = Vec.filled<u8>(n, 0)
+    let got = { let dst = pixels.slice_mut(0, n); win.read_pixels(mut dst) }
+    if got != n { std.sys.Stdio.eprintln("Desk: incomplete GPU readback"); return 4 }
+    // Every view has a four-stroke green mark and light header lettering.
+    let accent = 0u64
+    let white = 0u64
+    for i in 0..size.w.to_u64() * 40 {
+        let red = pixels[i * 4 + 2]
+        let green = pixels[i * 4 + 1]
+        let blue = pixels[i * 4]
+        if red > 165 && green > 205 && blue < 165 { accent += 1 }
+        if red > 190 && green > 190 && blue > 190 { white += 1 }
+    }
+    if accent < 12 || white < 12 { std.sys.Stdio.eprintln("Desk: missing mark or text pixels"); return 4 }
+    let output = png(pixels, size.w.to_u64(), size.h.to_u64())
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, output)?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Desk: cannot create new image at $path"); return 5 }
+    }
+    0
+}

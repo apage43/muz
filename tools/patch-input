@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Add physical keyboard input and native titlebar moves to Blood 0.0.23 on Linux.
+
+HostEvent 256/257 = down/up; a = evdev code, mods = stock flags, b = 0.
+A down and its normal EV_TEXT/EV_KEY translation share a unique t_ns. The
+consumer can suppress that translation without guessing by layout or order.
+
+The application publishes a logical-point drag region, never a pointer event.
+Only the native primary press has the serial or root coordinates needed to move.
+"""
+
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+
+def transform(path, text, edits, undo=False):
+    for before, after in reversed(edits) if undo else edits:
+        old, new = (after, before) if undo else (before, after)
+        if text.count(old) != 1:
+            raise SystemExit(f"{path}: unexpected Linux host; refresh the pinned UI SDK")
+        text = text.replace(old, new)
+    return text
+
+
+def patch(path, digest, keys, move):
+    # Accept only the pinned download, the previous keyboard patch, or the
+    # current patch. Reverse whole stages before verifying the original bytes.
+    source = path.read_bytes()
+    text = source.decode()
+    if sha256(source).hexdigest() == digest:
+        text = transform(path, text, keys)
+    else:
+        current = move[0][1] in text
+        if current:
+            text = transform(path, text, move, undo=True)
+        original = transform(path, text, keys, undo=True)
+        if sha256(original.encode()).hexdigest() != digest:
+            raise SystemExit(f"{path}: modified Linux host; refresh the pinned UI SDK")
+        if current:
+            return None
+    return transform(path, text, move)
+
+
+HEADER = [
+    ('#define EV_MODS   14u', '''#define EV_MODS   14u
+#define EV_PHYSICAL_DOWN 256u
+#define EV_PHYSICAL_UP   257u
+// Keep blur non-evictable inside the native ring; drain as stock EV_BLUR.
+#define EV_SAFE_BLUR     258u'''),
+    ('    uint64_t              rep_next_ns;', '''    uint64_t              rep_next_ns;
+    uint64_t              physical_ns;
+    bool                  blur_pending; // under mu, if even protected input could not fit'''),
+    ('// Core dispatcher helpers (shell_linux.c).', '''// Core dispatcher helpers (shell_linux.c).
+UI_LINUX_INTERNAL void physical_key(LinuxShell *s, uint32_t kc, uint32_t mods, bool down, bool repeat);'''),
+]
+
+SHELL = [
+    ('        if (!ui_inbox_is_never_drop(ev.kind)) return false;', '''        if (ev.kind != EV_PHYSICAL_UP && ev.kind != EV_SAFE_BLUR && !ui_inbox_is_never_drop(ev.kind)) return false;'''),
+    ('    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);', '''    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
+    if (!queued && (ev.kind == EV_PHYSICAL_UP || ev.kind == EV_SAFE_BLUR)) s->blur_pending = true;'''),
+    ('    push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });', '''    push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_SAFE_BLUR, .t_ns = mono_ns() });'''),
+    ('            popped = s->inbox[s->head];\n            s->head = (s->head + 1u) % INBOX_CAP;', '''            popped = s->inbox[s->head];
+            s->head = (s->head + 1u) % INBOX_CAP;
+            if (popped.kind == EV_SAFE_BLUR) popped.kind = EV_BLUR;
+            if (s->blur_pending) {
+                // A ring of entirely protected events lost a release. Reset
+                // after all older events, before accepting another press.
+                s->blur_pending = false;
+                (void)push_locked(s, (HostEvent){ .kind = EV_SAFE_BLUR, .t_ns = mono_ns() });
+            }'''),
+    ('// Typed text: a character that is not text on the wire is dropped.', '''// X11 and xkbcommon use evdev + 8, independent of layout or Compose.
+UI_LINUX_INTERNAL void physical_key(LinuxShell *s, uint32_t kc, uint32_t mods, bool down, bool repeat) {
+    uint64_t now = mono_ns();
+    s->physical_ns = now > s->physical_ns ? now : s->physical_ns + 1u;
+    if (kc < 8u || kc - 8u > INT32_MAX) return;
+    push(s, (HostEvent){ .kind = down ? EV_PHYSICAL_DOWN : EV_PHYSICAL_UP,
+        .mods = linux_key_event_mods(mods, repeat), .a = (int32_t)(kc - 8u), .t_ns = s->physical_ns });
+}
+
+// Typed text: a character that is not text on the wire is dropped.'''),
+    ('    uint64_t ts = mono_ns();\n    if (compose_key(s, sym, mods, is_repeat, ts)) return;', '''    uint64_t ts = s->physical_ns;
+    if (compose_key(s, sym, mods, is_repeat, ts)) return;'''),
+    ('            key_down_repeat(s, s->rep_key, true);', '''            physical_key(s, s->rep_key, xkb_mods(s->xkb_st), true, true);
+            key_down_repeat(s, s->rep_key, true);'''),
+]
+
+WAYLAND = [
+    ('    uint32_t kc = key + 8u;', '''    uint32_t kc = key + 8u;
+    physical_key(s, kc, xkb_mods(s->xkb_st), state == WL_KEYBOARD_KEY_STATE_PRESSED, false);'''),
+    ('    } else if (s->wl_kbd) {\n        release_wl_keyboard(s);', '''    } else if (s->wl_kbd) {
+        release_wl_keyboard(s);
+        set_focus(s, false);'''),
+]
+
+X11 = [
+    ('    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {', '''    uint32_t release_mods = 0;
+    for (;;) {
+        ev = xcb_poll_for_event(s->xcb);
+        bool is_rep = false;
+        if (s->x11_has_rel) {
+            // Core X11 repeats send adjacent release/press pairs. If a read
+            // ended between them, fence the server before deciding key-up.
+            if (!ev) {
+                free(xcb_get_input_focus_reply(s->xcb, xcb_get_input_focus(s->xcb), NULL));
+                ev = xcb_poll_for_queued_event(s->xcb);
+            }
+            if (ev && ev->response_type == XCB_KEY_PRESS) {
+                const xcb_key_press_event_t *kp = (const xcb_key_press_event_t *)ev;
+                is_rep = x11_repeat_consume_press(&s->x11_has_rel, s->x11_last_rel_detail,
+                    s->x11_last_rel_time, false, kp->detail, kp->time, XCB_CURRENT_TIME);
+            }
+            if (!is_rep) physical_key(s, s->x11_last_rel_detail, release_mods, false, false);
+            s->x11_has_rel = false;
+        }
+        if (!ev) break;'''),
+    ('''            bool is_rep = x11_repeat_consume_press(
+                &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
+                synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);''', '''            if (!s->no_key) physical_key(s, kp->detail, x11_pointer_mods(s, kp->state), true, is_rep);'''),
+    ('                s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);', '''                s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            if (!s->no_key) {
+                release_mods = x11_pointer_mods(s, kr->state);
+                if (!s->x11_has_rel) physical_key(s, kr->detail, release_mods, false, false);
+            }'''),
+]
+
+MOVE_HEADER = [
+    ('    char          title[256];', '''    char          title[256];
+    struct {
+        double left, top, right, bottom;
+        float view_w, view_h;
+    } titlebar;
+    bool titlebar_down;
+    xcb_atom_t net_moveresize;'''),
+    ('UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);', '''UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
+
+// The WM may take the release. Consume it if it reaches us, but always
+// decide a new press independently, including one after a cancelled move.
+static inline bool titlebar_button(LinuxShell *s, bool down, bool can_move, double x, double y) {
+    bool consumed = s->titlebar_down;
+    s->titlebar_down = false;
+    if (!down) return consumed;
+    if (!can_move || s->fullscreen || s->titlebar.view_w != (float)s->w_pt ||
+        s->titlebar.view_h != (float)s->h_pt) return false;
+    // Match HostEvent's logical point quantization and Rect.contains.
+    x = clamp_fp16(x) / 16.0;
+    y = clamp_fp16(y) / 16.0;
+    s->titlebar_down = x >= s->titlebar.left && x < s->titlebar.right &&
+                       y >= s->titlebar.top && y < s->titlebar.bottom;
+    return s->titlebar_down;
+}'''),
+]
+
+MOVE_SHELL = [
+    ('    bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;', '''    // An adopted window no longer belongs to the scene that registered the region.
+    s->titlebar.view_w = 0;
+    s->titlebar_down = false;
+    bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;'''),
+    ('// Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood', '''// Like polling, called on the owning UI thread. A zero box disables moving.
+void blood_linux_set_titlebar(uint64_t host, float x, float y, float w, float h, float view_w, float view_h) {
+#if UI_LINUX_HAS_SHELL
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return;
+    s->titlebar.left = x;
+    s->titlebar.top = y;
+    s->titlebar.right = (double)x + w;
+    s->titlebar.bottom = (double)y + h;
+    s->titlebar.view_w = view_w;
+    s->titlebar.view_h = view_h;
+#else
+    (void)host; (void)x; (void)y; (void)w; (void)h; (void)view_w; (void)view_h;
+    errno = ENOSYS;
+#endif
+}
+
+// Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood'''),
+]
+
+MOVE_WAYLAND = [
+    ('        s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;', '''        bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+        if (titlebar_button(s, down, s->ptr_inside && s->xdg_top && s->wl_seat, s->ptr_x, s->ptr_y)) {
+            // Use this button's implicit grab, not the enter or clipboard serial.
+            if (down) {
+                xdg_toplevel_move(s->xdg_top, s->wl_seat, ser);
+                if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+            }
+            return;
+        }
+        s->ptr_down = down;'''),
+]
+
+MOVE_X11 = [
+    ('    s->net_state = intern(s->xcb, "_NET_WM_STATE");', '''    s->net_state = intern(s->xcb, "_NET_WM_STATE");
+    s->net_moveresize = intern(s->xcb, "_NET_WM_MOVERESIZE");'''),
+    ('UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {', '''static void x11_titlebar_move(LinuxShell *s, const xcb_button_press_event_t *bp, bool down) {
+    // EWMH MOVE = 8, CANCEL = 11. A quick release can beat the WM's grab.
+    xcb_client_message_event_t cm = {
+        .response_type = XCB_CLIENT_MESSAGE, .format = 32,
+        .window = s->xwin, .type = s->net_moveresize,
+        .data.data32 = { (uint32_t)bp->root_x, (uint32_t)bp->root_y, down ? 8u : 11u, bp->detail, 1u }
+    };
+    if (down) xcb_ungrab_pointer(s->xcb, XCB_CURRENT_TIME);
+    xcb_send_event(s->xcb, 0, s->xroot,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   (const char *)&cm);
+    xcb_flush(s->xcb);
+}
+
+UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {'''),
+    ('''                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
+                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));''', '''                    bool down = type == XCB_BUTTON_PRESS;
+                    float es = effective_scale(s);
+                    double x = bp->event_x / es, y = bp->event_y / es;
+                    if (!synthetic && bp->event == s->xwin &&
+                        titlebar_button(s, down, s->net_moveresize != XCB_ATOM_NONE, x, y)) {
+                        x11_titlebar_move(s, bp, down);
+                    } else {
+                        push_point(s, down ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state), x, y);
+                    }'''),
+]
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: patch-input pkg/ui/sdk")
+    root = Path(sys.argv[1]) / 'linux'
+    files = [
+        ('shell_linux.h', '1fd83b68aa9da7be943d616f0d0ddd03766d7c9047e5faa40d2a5e9d90f33882', HEADER, MOVE_HEADER),
+        ('shell_linux.c', '70213427c838b55cab6925570eeae7245cd2e5dcadcd8fda3a7251aadfcc62d5', SHELL, MOVE_SHELL),
+        ('wayland_linux.c', 'b6be6688d62a4241f09634fbd1368e1593cee7827e18bf523c189a920715f773', WAYLAND, MOVE_WAYLAND),
+        ('x11_linux.c', '3c7aca44542bd9720f6e663af9941db6aadc72c1e79a53aaea406d0614e8edb2', X11, MOVE_X11),
+    ]
+    # Check every file before touching the download. Leave all mtimes alone
+    # on a no-op bootstrap so the native object cache stays valid.
+    changes = [(root / name, patch(root / name, digest, keys, move)) for name, digest, keys, move in files]
+    for path, text in changes:
+        if text is not None:
+            path.write_text(text)
+
+
+if __name__ == '__main__':
+    main()

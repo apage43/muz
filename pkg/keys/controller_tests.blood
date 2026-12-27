@@ -1,0 +1,130 @@
+namespace keys
+
+priv fn key(mut s: State, code: str, down: bool, tick: u64) -> Outcome {
+    input(mut s, Key { code: code.clone(), down }, tick)
+}
+
+test "physical release survives octave, target, modifier and focus changes" {
+    let s = State { target: 17 }
+    assert !key(mut s, "A", true, 1).handled
+    arm(mut s, true, 1)
+    assert !key(mut s, "Space", true, 2).handled
+    assert !input(mut s, Key { code: "A", down: true, blocked: true }, 3).handled
+    let on = key(mut s, evdev(30), true, 4)
+    assert on.handled && on.events.len() == 1 && on.events[0].pitch == 60
+    assert key(mut s, "a", true, 5).events.is_empty()
+    key(mut s, "KeyX", true, 6)
+    input(mut s, Key { code: "X", down: true, repeat: true }, 7)
+    key(mut s, "V", true, 8)
+    s.target = 33
+    let other = key(mut s, "w", true, 10)
+    assert other.events[0].pitch == 73 && other.events[0].velocity == 120
+    let up = input(mut s, Key { code: "KeyA", down: false, blocked: true }, 12)
+    assert up.handled && up.events.len() == 1
+    assert up.events[0].id == on.events[0].id && up.events[0].target == 17
+    assert !up.events[0].on && up.events[0].pitch == 60 && up.events[0].velocity == 0
+    assert s.captured[0].velocity == 96 && s.captured[0].start == 4 && s.captured[0].end == 12
+    let lost = arm(mut s, false, 22)
+    assert lost.len() == 1 && lost[0].id == other.events[0].id
+    assert key(mut s, "W", false, 23).events.is_empty()
+    assert s.captured.len() == 2 && s.captured[1].target == 33 && held(s, 24).is_empty()
+}
+
+test "same iso pitch shares one voice with pointer and pedal retriggers off before on" {
+    let s = State { armed: true, iso: true }
+    let down = key(mut s, "H", true, 0)
+    assert down.events[0].pitch == 65
+    assert key(mut s, "Q", true, 10).events.is_empty()
+    assert pointer(mut s, .Some(8), 15).is_empty()
+    assert pointer(mut s, .Some(8), 16).is_empty()
+    assert key(mut s, "H", false, 20).events.is_empty()
+    assert key(mut s, "Q", false, 25).events.is_empty()
+    key(mut s, "Tab", true, 29)
+    assert pointer(mut s, .None, 30).is_empty()
+    let visible = held(s, 35)
+    assert visible.len() == 1 && visible[0].start == 0 && visible[0].end == 35
+    let pressed = layout(s, 800.0, 150.0)
+    assert pressed[5].sustained && pressed[8].sustained
+    let again = key(mut s, "Q", true, 40)
+    assert again.events.len() == 2 && !again.events[0].on && again.events[1].on
+    assert again.events[0].id == down.events[0].id && again.events[1].id != down.events[0].id
+    assert s.captured.len() == 1 && s.captured[0].end == 40
+    assert key(mut s, "Q", false, 41).events.is_empty()
+    let off = pedal(mut s, false, 50)
+    assert off.len() == 1 && off[0].id == again.events[1].id && s.captured[1].end == 50
+}
+
+test "chord guide, inversion, shared held tone and focus panic" {
+    let s = State { armed: true, guide: Guide { scale: 1453, root: 2, intervals: [0, 3, 7, 10] } }
+    let caps = layout(s, 1100.0, 180.0)
+    assert caps[1].pitch == 62 && caps[1].root && caps[1].in_chord && caps[1].in_scale
+    assert !caps[11].in_scale && !caps[11].in_chord
+    let held_f = key(mut s, "F", true, 1)
+    let inverted = trigger_chord(mut s, 1, 2)
+    assert inverted.len() == 3 && inverted[0].pitch == 74 && inverted[1].pitch == 69 && inverted[2].pitch == 72
+    assert key(mut s, "F", false, 3).events.is_empty()
+    let released = set_latch(mut s, false, 4)
+    assert released.len() == 4 && released[3].id == held_f.events[0].id
+    set_latch(mut s, true, 5)
+    let chord_on = pointer(mut s, .Some(0), 6)
+    assert chord_on.len() == 4 && chord_on[1].pitch == 63
+    assert pointer(mut s, .Some(0), 7).is_empty() && pointer(mut s, .None, 8).is_empty()
+    let panic_out = key(mut s, "Escape", true, 9)
+    assert panic_out.handled && panic_out.events.len() == 4 && !s.armed
+    assert panic(mut s, 10).is_empty() && s.captured.len() == 8
+}
+
+test "piano occlusion, dead gaps, and physical key positions agree with every cap" {
+    let s = State { armed: true }
+    let piano = layout(s, 1100.0, 100.0)
+    assert hit(piano, 80.0, 30.0) == .Some(1)
+    assert hit(piano, 80.0, 60.0) == .Some(0)
+    assert hit(piano, 100.0, 90.0).is_none() && hit(piano, 1100.0, 50.0).is_none()
+    assert hit(piano, 1098.0, 99.0) == .Some(17)
+    assert pitch_at(s, 17) == .Some(77) && note_name(77) == "F5"
+    assert key(mut s, "Quote", true, 0).events[0].pitch == 77
+    assert set_iso(mut s, true, 10)[0].pitch == 77
+    let pads = layout(s, 821.0, 306.0)
+    assert hit(pads, 100.0, 20.0).is_none() && hit(pads, 820.0, 99.0) == .Some(23)
+    assert key(mut s, "Digit9", true, 12).events[0].pitch == 77
+    panic(mut s, 13)
+    for cap in pads {
+        let i = hit(pads, cap.x + cap.w * 0.5, cap.y + cap.h * 0.5)
+        assert i == .Some(cap.index)
+        assert key(mut s, cap.label, true, 20).events[0].pitch == cap.pitch
+        assert key(mut s, cap.label, false, 30).events[0].pitch == cap.pitch
+    }
+}
+
+test "preview never steals or records live note of same pitch, including panic" {
+    let s = State {}
+    let click = preview(mut s, 60, 80, 1)
+    let live = pointer(mut s, .Some(0), 2)
+    assert live.len() == 1 && !live[0].preview && live[0].id != click[0].id
+    assert held(s, 3).len() == 1
+    pedal(mut s, true, 3)
+    pointer(mut s, .None, 3)
+    assert layout(s, 550.0, 100.0)[0].sustained
+    let stop = release_preview(mut s, 4)
+    assert stop[0].preview && stop[0].id == click[0].id && s.captured.is_empty()
+    let stop_live = pedal(mut s, false, 5)
+    assert stop_live.len() == 1 && stop_live[0].id == live[0].id
+    preview(mut s, 61, 80, 5)
+    let other = pointer(mut s, .Some(1), 6)
+    assert other.len() == 1 && other[0].pitch == 61
+    let final_events = panic(mut s, 7)
+    assert final_events.len() == 2 && s.captured.len() == 2
+    assert s.captured[0].start == 2 && s.captured[0].end == 5 && s.captured[1].start == 6
+    assert s.captured[1].end == 7 && s.captured[1].id == other[0].id
+}
+
+test "pointer gliss ends one attack and begins the next at one boundary" {
+    let s = State {}
+    let first = pointer(mut s, .Some(0), 10)
+    let slide = pointer(mut s, .Some(1), 20)
+    assert slide.len() == 2 && !slide[0].on && slide[0].id == first[0].id
+    assert slide[1].on && slide[1].pitch == 61 && slide[1].tick == slide[0].tick
+    let stop = pointer(mut s, .None, 30)
+    assert stop.len() == 1 && stop[0].id == slide[1].id
+    assert s.captured[0].end == s.captured[1].start && s.captured[1].end == 30
+}

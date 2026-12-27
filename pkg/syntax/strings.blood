@@ -1,0 +1,71 @@
+namespace syntax
+
+priv fn indentation(s: str) -> u64 {
+    let i = 0u64
+    while byte(s, i) == ' ' || byte(s, i) == '\t' { i += 1 }
+    i
+}
+priv fn dedent(move text: str) -> str {
+    if text.contains("\r\n") { text = text.replace("\r\n", "\n") }
+    if !text.starts_with("\n") { return move text }
+    let stop = text.len()
+    let margin = std.u64.MAX
+    let start = 1u64
+    while start <= stop {
+        let j = std.bytes.find_byte(text, start, stop, '\n')
+        let n = indentation(text[start..j])
+        if start + n != j { margin = std.num.min(margin, n) }
+        else if j == stop { stop = start - 1 }
+        start = j + 1
+    }
+    let out = ""
+    start = 1
+    while start <= stop {
+        if start > 1 { out.push("\n") }
+        let j = std.bytes.find_byte(text, start, stop, '\n')
+        if margin == 0 || margin == std.u64.MAX { out.push(text[start..j]) }
+        else if start + indentation(text[start..j]) < j { out.push(text[start + margin..j]) }
+        start = j + 1
+    }
+    out
+}
+priv fn escapes(text: str) -> str {
+    let out = ""
+    let start = 0u64
+    while start < text.len() {
+        let i = std.bytes.find_byte(text, start, text.len(), '\\')
+        if i + 1 >= text.len() { out.push(text[start..]); break }
+        out.push(text[start..i])
+        let c = text.byte(i + 1)
+        if c == 't' { out.push("\t") }
+        else if c == 'n' { out.push("\n") }
+        else if c == 'r' { out.push("\r") }
+        else if c == '"' || c == '\\' { out.push(text[i + 1..i + 2]) }
+        else { out.push("\\"); start = i + 1; continue }
+        start = i + 2
+    }
+    out
+}
+
+/// Decodes an entire StringLit token. In incomplete editor buffers there is
+/// no closing delimiter to strip; raw strings never interpret backslashes.
+pub fn unquote(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let (_, closed) = string_end(raw, 0, true)
+    let end = raw.len()
+    if raw.starts_with("r") {
+        let i = 1u64
+        while byte(raw, i) == '#' { i += 1 }
+        if byte(raw, i) != '"' { return raw[..].clone() }
+        if closed { end -= i }
+        return raw[i + 1..end].clone()
+    }
+    if raw.starts_with("\"\"\"") {
+        if closed { end -= 3 }
+        let block = dedent(raw[3..end].clone())
+        return escapes(block)
+    }
+    if !raw.starts_with("\"") { return raw[..].clone() }
+    if closed { end -= 1 }
+    escapes(raw[1..end])
+}

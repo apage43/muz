@@ -1,0 +1,73 @@
+namespace session
+
+test "Desk linked review includes computed readers, refuses partial bus approval and withdraws only an explicit move" {
+    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-scope")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let src = r#"piece scope
+form a:1
+let shared = -6dB
+part line = note(C4)
+track reed = line -> synth.studio() -> room @ shared
+track flute = line -> synth.studio() -> room @ shared - 2dB
+bus room = [] -> hall @ shared
+bus hall = [] -> master @ shared
+"#
+        std.sys.write_text(path, src)?
+        let s = open(path)
+        assert s.playable
+        level(mut s, 0, -9.0)?
+        let local = control_review(s, .Level(0), false)?
+        let linked = control_review(s, .Level(0), true)?
+        assert local.buses.is_empty() && !local.detail.contains("flute.gain_db")
+        assert linked.buses == ["hall", "room"] && linked.detail.contains("flute.gain_db") && linked.detail.contains("-11")
+        assert linked.detail.contains("flute, reed") && linked.detail.contains("+ let shared = -9dB")
+        assert review_drafts(s, true)?.is_empty()
+        assert (try control_stage(mut s, linked, ["hall"])).is_err()
+        assert !s.staged && review_drafts(s, true)?.is_empty()
+        level(mut s, 0, -10.0)?
+        assert (try control_stage(mut s, linked, linked.buses)).is_err()
+        assert review_drafts(s, true)?.is_empty()
+        level(mut s, 0, -9.0)?
+        control_stage(mut s, linked, linked.buses)?
+        assert s.staged && s.scope.contains("flute.gain_db") && std.sys.Fs.read_text(path)? == src
+        let staged = s.change.clone()
+        assert (try control_stage(mut s, local, [])).is_err()
+        assert s.change == staged
+        level(mut s, 0, -6.0)?
+        let withdrawal = control_review(s, .Level(0), true)?
+        assert withdrawal.withdraw && review_drafts(s, false)?[0].id == staged
+        control_stage(mut s, withdrawal, [])?
+        assert !s.staged && s.change.is_empty() && s.scope.is_empty() && review_drafts(s, false)?.is_empty()
+        assert review_drafts(s, true)?[0].state == "discarded" && std.sys.Fs.read_text(path)? == src
+    }
+}
+
+test "Desk stages the selected native slot, not a same-valued neighbour or an unrelated pan audition" {
+    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-point")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let src = r#"piece knobs
+form a:1
+part line = note(C4)
+track a = line -> synth.studio(cutoff = 2kHz) -> master pan = 10%
+track b = line -> synth.studio(cutoff = 2kHz) -> master pan = 10%
+"#
+        std.sys.write_text(path, src)?
+        let s = open(path)
+        assert s.playable
+        let .Some(d) = s.devices.find_index({ row => row.path == "b.instrument" }) else { assert false; return }
+        let .Some(k) = s.devices[d].controls.find_index({ row => row.id == "cutoff_hz" }) else { assert false; return }
+        balance(mut s, 0, -0.25)?
+        knob(mut s, d, k, 2500.0)?
+        let pan = control_review(s, .Pan(0), false)?
+        let dial = control_review(s, .Knob { device: d, control: k }, false)?
+        assert pan.detail.contains("pan = -25%") && !pan.detail.contains("2.5kHz")
+        control_stage(mut s, dial, [])?
+        assert s.staged && s.selected == 1 && s.scope.contains("b.instrument.cutoff_hz[1]")
+        assert s.diff.contains("+ track b = line -> synth.studio(cutoff = 2.5kHz)")
+        assert !s.diff.contains("track a") && !s.diff.contains("-25%") && std.sys.Fs.read_text(path)? == src
+    }
+}

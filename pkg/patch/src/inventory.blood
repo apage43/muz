@@ -1,0 +1,8 @@
+namespace patch
+
+/// Resolve the same fixed tables as build, without opening their recordings,
+/// preparing playback state, or compiling any code.
+pub fn zone_inputs(mut env: muse.Env, definition: roll.Site, device: muse.Value, scope: str, revision: str) -> Vec<muse.Value> needs { dsp.Math } fails { roll.Error } {
+    let c = lower_patch(mut env, definition, device, scope, revision)?
+    move c.zones
+}

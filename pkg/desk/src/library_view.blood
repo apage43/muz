@@ -1,0 +1,285 @@
+namespace desk
+
+priv fn browse_button(mut v: ui.View<Msg>, id: str, title: str, primary: bool, action: BrowseAction) {
+    button(mut v, id, title, primary, .Browse(action))
+    // The tree's Enter shortcut must not steal keyboard activation from a tabbed button.
+    v.on_key(.Enter, ui.Mods {}, .Browse(action))
+}
+
+priv fn browse_field(mut v: ui.View<Msg>, id: str, title: str, value: str, field: BrowseField) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(BASE)), hover_bg: .Some(rgb(PANEL)), color: .Some(rgb(INK)),
+        border: .Some(rgb(EDGE)), hover_border: .Some(rgb(DIM)), pressed_border: .Some(rgb(ACCENT)),
+        border_w: 1.0, caret_ink: .Some(rgb(ACCENT)), pad: ui.Insets.xy(10.0, 5.0), radius: 4.0,
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MONO, explicit_face: true }
+    })
+    v.field(id, title, value, ui.FieldSpec { style }) { move text =>
+        .BrowseText { field, value: move text }
+    }
+    if field is .Filter | .Find {
+        let rows = browse_rows(v.height() - DESK_PLAIN)
+        v.on_key(.Up, ui.Mods {}, .Browse(.Navigate { key: .Up, rows }))
+        v.on_key(.Down, ui.Mods {}, .Browse(.Navigate { key: .Down, rows }))
+        if field == .Filter { v.on_key(.Escape, ui.Mods {}, .Browse(.Blur)) }
+    } else {
+        v.on_key(.Enter, ui.Mods {}, .Browse(.Submit))
+    }
+}
+
+priv fn browse_toolbar(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    v.row("actions", ui.Box { h: .Fixed(56.0), gap: 7.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        label(mut v, "title", "Library", 18.0, INK, ui.FACE_SEMIBOLD)
+        v.describe_heading()
+        if width >= 1030.0 && s.library.pending != "" { label(mut v, "busy", "Opening…", 13.0, BLUE, ui.FACE_MEDIUM) }
+        v.space()
+        if s.library.previous != "" { browse_button(mut v, "previous", "Previous", false, .Previous) }
+        browse_button(mut v, "switch", if width >= 930.0 { "Quick switch   Ctrl+K" } else { "Switch" }, s.shelf.mode == .Picker, .Quick)
+        browse_button(mut v, "root", "Add root", s.shelf.mode == .Root, .Root)
+        browse_button(mut v, "open", "Open…", s.shelf.mode == .Open, .Open)
+        browse_button(mut v, "new", "New piece", s.shelf.mode == .New || (!s.live.playable && s.shelf.mode == .Tree), .New)
+        if s.live.playable {
+            if s.live.unsaved { browse_button(mut v, "save", "Save .mz", true, .Save) }
+            else { browse_button(mut v, "split", "Split into parts", s.shelf.mode == .Split, .Split) }
+        }
+    }
+}
+
+priv fn browse_status(lib: catalog.Library, n: catalog.Node) -> (str, u32) {
+    if n.path == lib.pending { return ("Opening…", BLUE) }
+    if lib.failures.contains(n.path) || n.kind == "broken" { return ("Broken", ROSE) }
+    if n.path == lib.active { return ("Current", LIME) }
+    if n.kind == "container" { return (if n.depth == 0 { "Root" } else { "Folder" }, DIM) }
+    if n.folder { return ("Project", MINT) }
+    if n.spine != "" { return ("Part", BLUE) }
+    ("Score", DIM)
+}
+
+priv fn browse_leaf(mut v: ui.View<Msg>, ink: u32) {
+    v.canvas_static("space", ui.Size { w: 22.0, h: 24.0 }) { mut g =>
+        line(mut g, 6.0, 5.5, 13.0, 5.5, 1.0, ink)
+        line(mut g, 13.0, 5.5, 16.5, 9.0, 1.0, ink)
+        line(mut g, 16.5, 9.0, 16.5, 18.5, 1.0, ink)
+        line(mut g, 16.5, 18.5, 5.5, 18.5, 1.0, ink)
+        line(mut g, 5.5, 18.5, 5.5, 5.0, 1.0, ink)
+        line(mut g, 8.0, 11.5, 14.0, 11.5, 1.0, ink)
+        line(mut g, 8.0, 14.5, 12.0, 14.5, 1.0, ink)
+    }
+}
+
+priv fn browse_row(mut v: ui.View<Msg>, lib: catalog.Library, id: u64, row: u64, rows: u64, selected: bool, picker: bool, width: f32) {
+    let n = lib.index.nodes[id]
+    let (badge, color) = browse_status(lib, n)
+    let bg = if selected { ACTIVE } else if n.folder && !picker { PLANE } else { PANEL }
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })), clip_children: true })
+    let depth = if picker { 0u64 } else { std.num.min(n.depth, 7) }
+    let indent = 9.0f32 + depth.to_f32() * 16.0
+    v.row_ix(id, ui.Box { h: .Fixed(BROWSE_ROW), style, align: .Center }) { mut v =>
+        v.rect("selection", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if selected { ACCENT } else { bg }) })
+        if depth > 0 {
+            v.canvas_static("indent", ui.Size { w: indent, h: BROWSE_ROW }) { mut g =>
+                line(mut g, indent - 4.5, 0.0, indent - 4.5, BROWSE_ROW, 1.0, EDGE)
+                line(mut g, indent - 4.5, 16.5, indent, 16.5, 1.0, EDGE)
+            }
+        } else { v.spacer("indent", .Fixed(indent), .Fixed(1.0)) }
+        if !picker && catalog.has_children(lib.index, id) {
+            let toggle = BrowseAction.Choose { row, rows, fold: true }
+            let st = v.style(ui.Style { bg: .Some(rgb(bg)), color: .Some(rgb(if selected { INK } else { BLUE })),
+                hover_bg: .Some(rgb(EDGE)), radius: 3.0, font: ui.Font { size_pt: 16.0, align: .Center } })
+            v.button_box("fold", if n.expanded { "−" } else { "+" }, .Fixed(22.0), .Fixed(24.0), st, .Browse(toggle))
+            v.describe(0, if n.expanded { "Collapse ${n.label}" } else { "Expand ${n.label}" })
+            v.on_key(.Enter, ui.Mods {}, .Browse(toggle))
+        } else if !picker { browse_leaf(mut v, if selected { ACCENT } else { DIM }) }
+        v.row("target", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 0.0), gap: 8.0, align: .Center }) { mut v =>
+            let choose = BrowseAction.Choose { row, rows, fold: false }
+            v.on_click(.Browse(choose))
+            v.on_key(.Enter, ui.Mods {}, .Browse(choose))
+            v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "${n.path}, $badge")
+            let ink = if selected { INK } else if n.archived { DIM } else { INK }
+            let font = ui.Font { size_pt: 13.5, face: if selected || n.folder { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+            v.text_box("name", n.label, .Fill, .Fixed(19.0), v.style(ui.Style { color: .Some(rgb(ink)), font, clip_children: true }))
+            if picker {
+                let parent = std.path.parent(n.path) ?? ""
+                let room = width * 0.33
+                v.text_box("folder", read_tail(parent, (room / 7.3).to_u64()), .Fixed(room), .Fixed(18.0),
+                    v.style(ui.Style { color: .Some(rgb(DIM)), font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO, align: .Right } }))
+            }
+            if n.archived { caption(mut v, "archived", "Archive") }
+            if badge != "Score" {
+                label(mut v, "badge", badge, 11.5, if n.archived && color != ROSE { DIM } else { color }, ui.FACE_SEMIBOLD)
+            }
+        }
+    }
+}
+
+priv fn browse_empty(mut v: ui.View<Msg>, no_nodes: bool) {
+    v.col("empty", ui.Box { gap: 12.0, pad: ui.Insets.all(24.0), max_w: 530.0 }) { mut v =>
+        if no_nodes {
+            label(mut v, "start", "Start a score", 18.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "help", "Create a blank piece, open a .mz file or explore the examples.", 14.0, DIM, ui.FACE_REGULAR)
+            v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+                browse_button(mut v, "new", "New piece", true, .New)
+                browse_button(mut v, "open", "Open…", false, .Open)
+                browse_button(mut v, "examples", "Examples", false, .Examples)
+            }
+        } else {
+            label(mut v, "none", "No matches", 17.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "help", "Try part of a filename, or separate the folder and title with a slash.", 14.0, DIM, ui.FACE_REGULAR)
+            browse_button(mut v, "clear", "Clear search", false, .Clear)
+        }
+    }
+}
+
+// Long paths often have no spaces. Prefer a directory boundary, then
+// wrap an oversized filename at a whole display cluster.
+priv fn browse_path_cut(path: str, limit: u64) -> u64 {
+    let end = read_cut(path, limit)
+    if end == path.len() { return end }
+    let bytes: [u8] = path
+    if std.bytes.rfind_byte(bytes[0..end], '/') is .Some(i) {
+        if i + 1 >= end / 2 { return i + 1 }
+    }
+    end
+}
+
+priv fn browse_path(mut v: ui.View<Msg>, id: str, path: str, width: f32, ink: u32) {
+    let cols = (width / 7.7).to_u64()
+    v.col(id, ui.Box { gap: 1.0 }) { mut v =>
+        let at = 0u64
+        while at < path.len() {
+            let end = at + browse_path_cut(path[at..path.len()], cols)
+            text_block(mut v, "line$at", path[at..end], 12.0, ink, ui.FACE_MONO)
+            at = end
+        }
+    }
+    v.describe(ui.READ_ONLY, path)
+}
+
+priv fn browse_details(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, rows: u64, width: f32) {
+    let lib = s.library
+    let room = width - 40.0
+    v.scroll("details", ui.Box { w: .Fixed(width), h: .Fill, style: surface(mut v, PLANE), pad: ui.Insets.all(16.0), gap: 11.0 }) { mut v =>
+        if lib.pending != "" {
+            label(mut v, "loading", "OPENING…", 11.5, BLUE, ui.FACE_SEMIBOLD)
+            browse_path(mut v, "pending", lib.pending, room, INK)
+            text_block(mut v, "tip", "Keep browsing while this score loads.", 13.0, DIM, ui.FACE_MEDIUM)
+        }
+        if !ids.is_empty() {
+            let n = lib.index.nodes[ids[cursor]]
+            let (kind, color) = browse_status(lib, n)
+            v.row("selection", ui.Box { align: .Center }) { mut v =>
+                caption(mut v, "label", "SELECTION")
+                v.space()
+                label(mut v, "kind", if n.archived { "Archive  /  $kind" } else { kind.clone() }, 12.0, color, ui.FACE_SEMIBOLD)
+            }
+            text_block(mut v, "title", n.label, 17.0, INK, ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            browse_path(mut v, "path", n.path, room, DIM)
+            if lib.failures.get_view(n.path) is .Some(error) {
+                text_block(mut v, "failure", error, 13.0, ROSE, ui.FACE_MEDIUM)
+            } else if n.reason != "" { text_block(mut v, "reason", n.reason, 13.0, ROSE, ui.FACE_MEDIUM) }
+            if n.spine != "" && n.spine != n.path {
+                caption(mut v, "spineLabel", "SPINE")
+                browse_path(mut v, "spine", n.spine, room, DIM)
+            }
+            if n.kind != "container" || catalog.has_children(lib.index, ids[cursor]) {
+                let title = if n.kind == "container" { if n.expanded { "Collapse" } else { "Expand" } }
+                    else if lib.failures.contains(n.path) { "Retry" } else if n.kind == "broken" { "Open diagnostics" } else { "Open score" }
+                browse_button(mut v, "open", title, true, .Navigate { key: .Enter, rows })
+            }
+        }
+        if s.live.playable {
+            if !ids.is_empty() || !lib.pending.is_empty() { v.rect("workingRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) }) }
+            caption(mut v, "live", if s.live.unsaved { "UNSAVED SCORE" } else { "WORKING SCORE" })
+            if ids.is_empty() || lib.index.nodes[ids[cursor]].path != s.live.project {
+                browse_path(mut v, "project", s.live.project, room, MINT)
+            }
+            text_block(mut v, "summary", "${s.live.tracks.len()} tracks   ·   ${s.live.sections.len()} sections", 13.0, INK, ui.FACE_MEDIUM)
+            browse_button(mut v, "return", "Back to score", false, .Toggle)
+        }
+        if lib.previous != "" {
+            v.rect("historyRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+            caption(mut v, "history", "PREVIOUS   /   Ctrl+`")
+            browse_path(mut v, "previous", lib.previous, room, DIM)
+        }
+        if !s.live.playable && ids.is_empty() {
+            caption(mut v, "help", "LIBRARY ROOTS")
+            text_block(mut v, "folders", "Add a folder to browse its scores and archived versions. Search includes collapsed folders.", 14.0, DIM, ui.FACE_REGULAR)
+            browse_button(mut v, "root", "Add root", false, .Root)
+        }
+        for i in 0..lib.index.warnings.len() {
+            text_block(mut v, "warning$i", lib.index.warnings[i], 12.5, AMBER, ui.FACE_MEDIUM)
+        }
+    }
+}
+
+priv fn browse_list(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, first: u64, rows: u64, width: f32) {
+    let picker = s.shelf.mode == .Picker
+    let limit = std.num.min(first + rows, ids.len())
+    v.col("list", ui.Box { h: .Fill, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed(52.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+            caption(mut v, "mode", if picker { "SWITCH TO" } else { "FILTER" })
+            if picker {
+                browse_field(mut v, "find", "Name or path", s.shelf.picker.query, .Find)
+                browse_button(mut v, "done", "Cancel", false, .Cancel)
+            } else {
+                if s.shelf.filter.trim() == s.library.query {
+                    browse_field(mut v, "filter", "Scores, folders and archives", s.shelf.filter, .Filter)
+                } else { browse_field(mut v, "filter", "Scores, folders and archives", s.library.query, .Filter) }
+            }
+            browse_button(mut v, "clear", "Clear", false, .Clear)
+        }
+        v.col("rows", ui.Box { h: .Fill }) { mut v =>
+            if ids.is_empty() { browse_empty(mut v, s.library.index.nodes.is_empty()) }
+            for i in first..limit { browse_row(mut v, s.library, ids[i], i, rows, i == cursor, picker, width) }
+        }
+        v.on_input() { move e =>
+            match e.kind {
+                .Wheel { dy, precise, .. } => {
+                    let amount = if precise || dy == 0.0 { dy } else if dy > 0.0 { BROWSE_ROW * 3.0 } else { -BROWSE_ROW * 3.0 }
+                    .Send(.Browse(.Scroll { dy: amount, rows }))
+                }
+                _ => .Pass
+            }
+        }
+        v.row("footer", ui.Box { h: .Fixed(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+            let from = if ids.is_empty() { 0u64 } else { first + 1 }
+            let count = if ids.is_empty() { "0 results" } else { "$from–$limit  /  ${ids.len()}" }
+            caption(mut v, "count", count)
+            if width >= 660.0 || ids.len() <= rows {
+                caption(mut v, "hint", if picker { "Up/Down  Move     Enter  Open     Esc  Cancel" } else { "Up/Down  Move     Enter  Open     /  Search" })
+            } else { caption(mut v, "hint", "Enter  Open     /  Search") }
+            v.space()
+            if ids.len() > rows {
+                browse_button(mut v, "up", "PgUp", false, .Navigate { key: .PageUp, rows })
+                browse_button(mut v, "down", "PgDn", false, .Navigate { key: .PageDown, rows })
+            }
+        }
+    }
+}
+
+priv fn browse_browser(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32, ids: [u64], cursor: u64, start: u64, old_rows: u64) {
+    let rows = browse_rows(height)
+    let first = if rows == old_rows { start } else { browse_first(start, cursor, ids.len(), rows) }
+    let side = std.f32.min(440.0, width * 0.365)
+    v.row("browser", ui.Box { h: .Fill, gap: 1.0, style: surface(mut v, HAIRLINE) }) { mut v =>
+        browse_list(mut v, s, ids, cursor, first, rows, width - side - 1.0)
+        browse_details(mut v, s, ids, cursor, rows, side)
+    }
+}
+
+priv fn browse_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    v.col("library", ui.Box { h: .Fill }) { mut v =>
+        browse_toolbar(mut v, s, width)
+        match s.shelf.mode {
+            .Tree => {
+                let lib = s.library
+                browse_browser(mut v, s, width, height, lib.visible, lib.cursor, lib.first, lib.rows)
+            }
+            .Picker => {
+                let p = s.shelf.picker
+                browse_browser(mut v, s, width, height, p.hits, p.cursor, p.first, p.rows)
+            }
+            _ => browse_form(mut v, s, width)
+        }
+    }
+}

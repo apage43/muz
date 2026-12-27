@@ -1,0 +1,10 @@
+Package {
+    name: "perform"
+    caps: []
+    deps: [
+        Dep { name: "roll" }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "syntax" }
+    ]
+}

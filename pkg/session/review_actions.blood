@@ -1,0 +1,209 @@
+namespace session
+
+priv fn review_choose(mut r: Review, id: str) fails { Error } {
+    if r.selected >= r.requests.len() { fail conflict("choose a listening request first") }
+    if !id.is_empty() { let _ = choice_index(r.requests[r.selected], id)? }
+    review_clear_choice(mut r)
+    r.choice = id.clone()
+}
+
+// Slots own IDs, never positions in a possibly reordered candidate list. X is
+// not a preference and a staged trial is not evidence about any request.
+priv fn vote_id(r: Review, side: str) -> str fails { Error } {
+    if !r.ready || r.staged || r.owner != review_selection(r) { fail conflict("select a request pair before voting") }
+    if side == "A" { return r.a.clone() }
+    if side == "B" { return r.b.clone() }
+    fail conflict("only A or B can be a preference; X guesses stay local")
+}
+
+priv fn confirm_review(mut r: Review, comment: str) -> bool fails { Error } {
+    if r.selected >= r.requests.len() { fail conflict("choose a listening request first") }
+    if r.choice.is_empty() {
+        if comment.trim().is_empty() { fail review_error("choose a candidate or enter a comment") }
+        return true
+    }
+    let req = r.requests[r.selected]
+    let _ = choice_index(req, r.choice)?
+    if !req.candidates.any({ c => c.audio_path.is_some() }) || already_played(r, req.ulid, r.choice) { return true }
+    let key = digest("${req.ulid.len()}:${req.ulid}:${r.choice.len()}:${r.choice}:$comment")
+    if r.confirm && r.confirmation == key { return true }
+    r.confirmation = move key; r.confirm = true
+    false
+}
+
+priv fn desk_feedback(s: Desk, move req: Request) -> Request fails { Error } {
+    if s.unsaved || s.saved.is_none() { fail conflict("save the score before adding feedback") }
+    req.path = s.project.clone()
+    req.expected = s.revision.clone()
+    req.trust = s.trust
+    if req.job is .Note {
+        if s.selected < s.tracks.len() { req.part = s.tracks[s.selected].part.clone() }
+        if s.loop_end > s.loop_start {
+            req.span_start = s.loop_start; req.span_end = s.loop_end
+            if s.section < s.sections.len() {
+                let occ = s.sections[s.section]
+                if occ.start <= s.loop_start && occ.end >= s.loop_end && !s.clock.sections.is_empty() { req.section = occ.name.clone() }
+            }
+        }
+        if (s.staged || s.writing.is_some()) && !s.change.is_empty() {
+            for id in std.text.split_views(s.change, ",") { req.attached.push(id.to_owned()) }
+        }
+        if s.writing is .Some(d) { req.target = d.path.clone() }
+    }
+    req
+}
+
+priv fn created_request(reply: Reply) -> str fails { Error } {
+    match try std.json.decode<RequestRecord>(reply.json) {
+        .Ok(row) => move row.ulid
+        .Err(_) => {
+            let inv = try { std.json.decode<Invitation>(reply.json)? } catch { _ => fail conflict("Unreadable listening invitation") }
+            move inv.request
+        }
+    }
+}
+
+priv fn select_created_request(mut s: Desk, id: str) needs { std.sys.Fs, journal.Os, output.Linux } fails { Error } {
+    // Publication already committed. A refresh failure must not invite a
+    // duplicate append or silently discard the listener's feedback.
+    try { review_reload(mut s)? } catch { e => { s.status = "Saved · could not refresh review: ${e.message}"; return } }
+    if s.review.requests.find_index({ row => row.ulid == id }) is .Some(i) {
+        review_discard(mut s)
+        s.review.selected = i
+    }
+    s.status = "Listening request saved"
+}
+
+priv fn append_review(mut s: Desk, move req: Request)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    let cmd = desk_feedback(s, move req)?
+    if s.supervised && cmd.job is .Request {
+        let input = comparison_input(s, "invite")?
+        input.ask = .Some(move cmd)
+        start_comparison(mut s, move input)?
+        return
+    }
+    let reply = submit_feedback(cmd, true)?
+    if cmd.job is .Request { select_created_request(mut s, created_request(reply)?)?; return }
+    if cmd.job is .Answer { review_clear_choice(mut s.review) }
+    // Commit already succeeded. A failed refresh must never invite a duplicate
+    // append or silently discard the listener's submitted feedback.
+    try { review_reload(mut s)? } catch { e => { s.status = "Saved · could not refresh review: ${e.message}"; return } }
+    s.status = if cmd.job is .Answer { "Answer saved" } else { "Note saved" }
+}
+
+priv fn blind_pair_error() -> str {
+    "Blind pair unavailable · check attachments, receipts, duration and levels"
+}
+
+priv fn request_comparison(mut s: Desk, a: u64, b: u64)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("open a score first") }
+    let row = s.review.requests[s.review.selected]
+    let input = comparison_input(s, "pair")?
+    input.stamp = attachment_stamp(p.root, row, a, b)?
+    input.a = a; input.b = b; input.row = .Some(row.clone())
+    if s.supervised { start_comparison(mut s, move input)?; return }
+    let pair = render_comparison(p, input)?
+    check_comparison_inputs(p, input)?
+    accept_review(mut s, move pair)?
+}
+
+priv fn lab_comparison(mut s: Desk)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let input = comparison_input(s, "lab")?
+    if s.supervised { start_comparison(mut s, move input)?; return }
+    if s.unsaved {
+        let .Some(p) = s.saved else { fail conflict("open a score first") }
+        let pair = render_comparison(p, input)?
+        accept_review(mut s, move pair)?
+    } else {
+        let p = fresh(s)?
+        let pair = render_comparison(p, input)?
+        check_comparison_inputs(p, input)?
+        accept_review(mut s, move pair)?
+    }
+}
+
+priv fn review_command(mut s: Desk, move cmd: ReviewAction) -> bool
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    if review_stale(s) { review_discard(mut s) }
+    if (cmd is .Play(_) | .Send(_) | .Fresh) && changed_pair(s) {
+        let choice = std.mem.take(mut s.review.choice)
+        review_discard(mut s)
+        s.review.choice = move choice
+        if !(cmd is .Send(_)) { fail conflict("Listening files changed · reload the pair") }
+    }
+    if cmd is .Stop && comparison_pending(s) { cancel_comparison(mut s); return true }
+    if cmd is .Reload | .Focus(_) | .Pair { .. } | .Staged | .Invalidate | .Close | .Stop | .Play(_) {
+        cancel_comparison(mut s)
+    }
+    match move cmd {
+        .Reload => { review_reload(mut s)?; s.status = "Review refreshed" }
+        .Focus(i) => {
+            if i >= s.review.requests.len() { fail conflict("request no longer available") }
+            if i != s.review.selected || s.review.staged { review_discard(mut s) }
+            s.review.selected = i
+            s.status = "Listening request ${i + 1}"
+        }
+        .Pair { a, b } => {
+            review_discard(mut s)
+            if s.review.selected >= s.review.requests.len() { fail conflict("choose a listening request first") }
+            let blind = s.review.requests[s.review.selected].blind
+            try { request_comparison(mut s, a, b)? } catch { e => {
+                if blind { fail conflict(blind_pair_error()) }
+                fail move e
+            } }
+        }
+        .Staged => {
+            review_discard(mut s)
+            lab_comparison(mut s)?
+        }
+        .Invalidate => { if s.review.staged { review_discard(mut s) } }
+        .Close => { review_discard(mut s); s.status = "Comparison closed" }
+        .Play(side) => review_play(mut s, side)?
+        .Stop => {
+            if s.review.active { stop(mut s) }
+            s.review.frame = 0; s.status = "Comparison stopped"
+        }
+        .Fresh => {
+            if !s.review.ready { fail conflict("choose a pair first") }
+            review_trial(mut s.review)?
+            if s.review.active && s.requested && s.review.side == "X" { review_play(mut s, "X")? }
+            s.status = "Fresh trial ${s.review.trial} · X hidden"
+        }
+        .Guess(side) => {
+            if side.is_empty() { fail conflict("guess A or B") }
+            review_reveal(mut s.review, side)?
+            s.status = "Guessed $side · X = ${s.review.revealed} · local trial only"
+        }
+        .Reveal => { review_reveal(mut s.review, "")?; s.status = "X = ${s.review.revealed} · local trial only" }
+        .Choose(id) => {
+            review_choose(mut s.review, id)?
+            s.status = if id.is_empty() { "Preference cleared" } else { "Preference selected · not sent" }
+        }
+        .Vote(side) => {
+            let id = vote_id(s.review, side)?
+            review_choose(mut s.review, id)?
+            s.status = "Selected $side · not sent"
+        }
+        .Send(comment) => {
+            refresh_choice_credit(mut s)?
+            if !confirm_review(mut s.review, comment)? {
+                s.status = "Not heard on a device · send again to confirm"
+                return false
+            }
+            let req = Request { job: .Answer, id: review_selection(s.review), pick: s.review.choice.clone(), body: move comment }
+            append_review(mut s, move req)?
+        }
+        .Note(body) => append_review(mut s, Request { job: .Note, action: "add", body: move body })?
+        .New { prompt, candidates, blind } => append_review(mut s, Request { job: .Request, prompt, candidates, blind })?
+        .External { prompt, candidates, blind } => append_review(mut s, Request { job: .Request, prompt, candidates, blind, unverified: true })?
+    }
+    true
+}
+
+pub fn review(mut s: Desk, move cmd: ReviewAction) -> bool
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+    try { review_command(mut s, move cmd)? } catch { e => { s.status = e.message.clone(); false } }
+}

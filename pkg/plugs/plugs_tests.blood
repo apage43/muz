@@ -1,0 +1,133 @@
+namespace plugs
+
+priv fn state(text: str, format: str) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    normalize(move data, "probe.state", format, "")?
+}
+
+test "an explicit alias file is exclusive; project and XDG fallbacks use the declaring directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/home/u/.config/mz")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        std.sys.write_text("/home/u/.config/mz/plugins.json", r#"{"lead":{"path":"legacy.clap"},"pad":{"path":"pad.clap"}}"#)?
+        std.sys.write_text("/work/plugins.json", r#"{"lead":{"path":"Lead.VST3","class_id":"two","state":"a.state","params":{"p17":0.375,"Muted":true},"bend_range":{"up":0,"down":12},"keyswitch_mode":"latched","extra_args":["one"]}}"#)?
+        let r = resolve("/work", "lead")?
+        assert r.format == "Vst3" && r.path == "/work/Lead.VST3" && r.plugin_id == "two" && r.default_state_path == "/work/a.state"
+        assert r.params[0].key == "p17" && r.params[0].value == 0.375 && r.params[1].value == 1.0
+        assert r.bend_up == 0.0 && r.bend_down == 12.0 && r.keyswitch_mode == "latched" && r.extra_args == ["one"]
+        assert resolve("/work", "pad")?.path == "/home/u/.config/mz/pad.clap"
+        std.sys.Env.Test.set("MZ_PLUGIN_CONFIG", "/only.json")
+        std.sys.write_text("/only.json", r#"{"lead":{"path":"mod.so","format":"cLaP","class":"new"}}"#)?
+        let selected = resolve("/work", "lead")?
+        assert selected.format == "Clap" && selected.plugin_id == "new" && selected.path == "/mod.so"
+        let missing = try { let _ = resolve("/work", "pad")?; false } catch { Error { .. } => true }
+        assert missing
+        std.sys.Env.Test.set("BMZ_PLUGIN_CONFIG", "/broken.json")
+        std.sys.write_text("/broken.json", "{} {}")?
+        let broken = try { let _ = resolve("/work", "lead")?; false } catch { e => e.message.contains("broken.json") }
+        assert broken && resolve("/work", "fx/direct.clap")?.path == "/work/fx/direct.clap"
+    }
+}
+
+test "bad alias values do not silently become plugin defaults" {
+    for data in [r#"{"a":{"path":"x.clap","params":{"p1":"1"}}}"#, r#"{"a":{"path":"x.clap","extra_args":[2]}}"#,
+        r#"{"a":{"path":"x.clap","bend_range":{"up":12}}}"#, r#"{"a":{"path":"x.clap","bend_range":128}}"#,
+        r#"{"a":{"path":"x.clap","keyswitch_mode":"tap"}}"#, r#"{"a":{"path":"x.clap","format":"vst2"}}"#,
+        r#"{"a":{"path":"x\u0000.clap"}}"#, r#"{"a":{"class":"A"}}"#] {
+        let rejected = try { let _ = lookup(data, "plugins.json", "a")?; false } catch {
+            std.json.Bad { .. } => true, Error { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "opaque plugin JSON survives; recognized envelopes decode once and reject damaged base64" {
+    for raw in [r#"{"state_base64":"Zm8=","preset":"own"}"#, r#"{"state":"abc"}"#, "{not json", "MZV3 opaque"] {
+        assert state(raw, "Clap")?.to_str()? == raw
+    }
+    assert state(r#"{"state_base64":"Zm9v\nYmFy"}"#, "Clap")?.to_str()? == "foobar"
+    let url = state(r#"{"state_base64":"-_8"}"#, "Clap")?
+    assert url.len() == 2 && url.byte(0) == 251 && url.byte(1) == 255
+    for raw in [r#"{"state_base64":"a"}"#, r#"{"state_base64":"Zg=a"}"#, r#"{"state_base64":"Zg="}"#,
+        r#"{"state_base64":"Q2NuSw=="}"#, r#"{"format":"mz-plugin-state","controller":"Yw=="}"#, "CcnK"] {
+        let refused = try { let _ = state(raw, "Clap")?; false } catch { Error { .. } => true }
+        assert refused
+    }
+    let json = r#" {"name":"é"} "#
+    let framed = nih(json)?
+    assert std.bytes.load_u64_le(framed, 0) == json.len() && framed.len() == json.len() + 8
+    let invalid_json = try { let _ = nih("1 2")?; false } catch { Error { .. } => true }
+    assert invalid_json
+}
+
+test "VST3 component and controller survive nested frames and reject invalid list offsets" {
+    let wrapped = state(r#"{"format":"mz-plugin-state","component":"Y29tcA==","controller":"Y3Rs"}"#, "Vst3")?
+    assert wrapped.to_str()? == "MZV3\x04\0\0\0compctl"
+    let nested = state(r#"{"state_base64":"TVpWMwEAAABhYg==","controller":"Yw=="}"#, "Vst3")?
+    assert nested.to_str()? == "MZV3\x01\0\0\0ac"
+    let id = "112233445566778899AABBCCDDEEFF01"
+    let container = vst_preset(wrapped, id)?
+    let wrong = try { let _ = preset(container, "112233445566778899AABBCCDDEEFF02")?; false } catch { Error { .. } => true }
+    assert wrong
+    assert normalize(move container, "saved.vstpreset", "Vst3", id)?.to_str()? == wrapped.to_str()?
+    let corrupt = std.bytes.Bytes.new()
+    corrupt.push_str("VST3")
+    corrupt.push_u32_le(1)
+    corrupt.push_str(id)
+    corrupt.push_u64_le(std.u64.MAX)
+    corrupt.push_u64_le(0)
+    let bad_offset = try { let _ = preset(corrupt, id)?; false } catch { Error { .. } => true }
+    assert bad_offset
+    for bad in ["VST3", "MZV3", "MZV3\x08\0\0\0short"] {
+        let refused = try { let _ = state(bad, "Vst3")?; false } catch { Error { .. } => true }
+        assert refused
+    }
+}
+
+test "CLAP presets use big-endian UTF-8 ID length and refuse a different selected class" {
+    let id = "org.example.é"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("clap")
+    bytes.push_u32_be(id.len().to_u32())
+    bytes.push_str(id)
+    bytes.push_str("payload\0")
+    let wrong = try { let _ = clap_header(bytes, "other")?; false } catch { Error { .. } => true }
+    assert wrong
+    assert normalize(bytes.clone(), "renamed.state", "Clap", id)?.to_str()? == "payload\0"
+    assert normalize(move bytes, "file.clap-preset", "Clap", id)?.to_str()? == "payload\0"
+}
+
+test "parameter lookup rejects ambiguous labels and resolves stable IDs before similar names" {
+    let d = describe(r#"{"id":"a","name":"P","vendor":"v","version":"1","format":"clap","instrument":true,"inputs":0,"outputs":1,"sidechains":0,"latency":0,"tail":0,"editor":false,"offline":true,"note_input":true,"note_expression":false,"midi":false,"ports":[],"params":[{"id":7,"name":"Low pass","module":"","min":0,"max":1,"default":0.5,"value":0.25,"is_stepped":false,"writable":true,"automatable":true,"per_voice":false},{"id":1,"name":"Low-pass","module":"","min":0,"max":1,"default":0,"value":0,"is_stepped":true,"writable":true,"automatable":false,"per_voice":false}]}"#)?
+    assert index(d, "p7") == .Some(0) && index(d, "1") == .Some(1) && index(d, "#0") == .Some(0)
+    assert index(d, "Low-pass") == .Some(1) && index(d, "LOW_PASS").is_none() && index(d, "p4294967296").is_none()
+}
+
+test "captured preset publishes atomically, refuses an existing name, and loads for its selected class" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-state")?
+        defer dir.close_quiet()
+        let path = dir.join("tone.clap-preset")?
+        save(path, "Clap", "play", "initial", false)?
+        let refused = try { save(path, "Clap", "play", "changed", false)?; false } catch { Error { .. } => true }
+        assert refused && load(path, "Clap", "play")?.to_str()? == "initial"
+        save(path, "Clap", "play", "changed", true)?
+        let (stream, required) = instrument_state(path, "Clap")?
+        assert stream.to_str()? == "changed" && same_id(required, "play", "Clap") && !same_id(required, "Play", "Clap")
+        assert same_id("11223344-5566-7788-99aa-bbccddeeff01", "112233445566778899AABBCCDDEEFF01", "Vst3")
+        assert load(path, "Clap", "play")?.to_str()? == "changed"
+        let module_dir = dir.join("Bass.vst3/Contents/x86_64-linux")?
+        std.sys.Fs.make_dir_all(module_dir)?
+        std.sys.write_text("$module_dir/unique.so", "")?
+        let r = Resolved { path: dir.join("Bass.vst3")?, reference: "bass", format: "Vst3" }
+        assert binary(r)? == "$module_dir/unique.so"
+        std.sys.write_text("$module_dir/other.so", "")?
+        let ambiguous = try { let _ = binary(r)?; false } catch { Error { .. } => true }
+        assert ambiguous
+        std.sys.write_text("$module_dir/Bass.so", "")?
+        assert binary(r)? == "$module_dir/Bass.so"
+    }
+}

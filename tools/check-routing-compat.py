@@ -1,0 +1,212 @@
+"""Compare resolved routing and rendered taps with the score's analytical signal paths."""
+
+from math import floor, isclose
+from ctypes import c_float
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+
+Cli = runpy.run_path(str(Path(__file__).with_name('check-record.py')))['Cli']
+PPQ = 960000
+RATE = 8000
+CLOCK = '''meter 1/4, gap: 3/8
+tempo 120bpm, gap: 60bpm
+form turn:1 gap:1 turn:1
+tail 0s
+'''
+
+
+def frame(seconds):
+    return floor(seconds * RATE + 0.5)
+
+
+def graph(cli):
+    cli.score('piece routing\n' + CLOCK + '''
+part phrase in turn = note(C4, 0.5beats)
+part hits = stack([note(36, 1beats), note(38, 0.25beats).shift(0.25beats), note(36, 0.25beats).shift(2.5beats)])
+track lead = phrase -> synth.studio() -> [fx.pitch_shift().id("bend"), fx.comp(sidechain = beat.kick @ -9dB).id("duck")] -> band @ -3dB, pan = -25%, sends = {trail: -12dB, air: {gain: -6dB, pre: true}}
+track beat = hits -> kit({
+    snare: {source: synth.drums(), midi_note: 38, choke_group: 2},
+    kick: {source: synth.drums(), midi_note: 36, choke_group: 2, fx: [fx.gain().id("trim")], sends: {air: {gain: -14dB, pre: true}}}
+}) -> bare @ -2dB
+bus band = [fx.delay(time = 0.25beats)] -> master, sends = [{bus: "trail", gain: -11dB, pre: true}, {bus: "air", gain: -5dB}]
+bus bare = -> master @ -4dB, sends = {air: {gain: -6dB, pre: true}}
+bus trail = [fx.comp(sidechain = band @ -3dB)] -> master
+bus air = -> master
+automate lead.gain_db in turn: -9dB -> -3dB linear
+automate lead.bend.cents in turn#2 [bars 1..2]: -0.25st -> 50c smooth
+automate lead.duck.attack in gap: 5ms -> 0.025s
+automate band.delay.time in gap: 0.25beats -> 0.5beats
+automate beat.kick.send.air = curve([[0, -14dB], [1, -6dB], [2.5, -3dB]], "step")
+automate lead.send.trail.gain_linear in turn#2 = curve([[-0.5beats, 0%], [0beats, 50%], [1.25beats, 100%]], "smooth_step")
+automate lead.pan in gap [bars 1..2]: 25% -> -25%
+mute [lead, beat.kick] during window(0.25beats, 0.5beats, ramp = 0.01beats, floor = -18dB)
+mute lead during window(0.5beats, 0.75beats, ramp = 0beats, silent = true)
+''')
+    report = cli.run('eval')
+    top, time = report['topology'], report['timeline']
+    assert time['ppq'] == PPQ
+    assert [(s['id'], frame(s['start_s']), frame(s['end_s'])) for s in time['sections']] == [
+        ('turn#1', 0, 4000), ('gap#1', 4000, 16000), ('turn#2', 16000, 20000)]
+    nodes = {n['node_id']: n for n in top['devices']}
+    assert len(nodes) == len(top['devices'])
+    tracks = {t['track_id']: t for t in top['tracks']}
+    buses = {b['bus_id']: b for b in top['buses']}
+    assert (tracks['lead']['part_id'], tracks['lead']['send_gain_db'], tracks['lead']['pan']) == ('phrase', -3, -0.25)
+    assert nodes[tracks['lead']['instrument_node']]['spec']['type_id'] == 'synth.studio'
+    assert [(p['id'], p['midi_note'], p['choke_group']) for p in tracks['beat']['pads']] == [
+        ('beat.kick', 36, 2), ('beat.snare', 38, 2)]
+    assert [s['bus'] for s in tracks['lead']['extra_sends']] == ['air', 'trail']  # record
+    assert [s['bus'] for s in buses['band']['extra_sends']] == ['trail', 'air']  # list
+    chains = {k: [(nodes[i]['path'], nodes[i]['spec']['type_id']) for i in r['insert_nodes']]
+              for k, r in (tracks | buses).items() if r['insert_nodes']}
+    assert chains == {'lead': [('lead.bend', 'fx.pitch_shift'), ('lead.duck', 'fx.comp')],
+                      'band': [('band.delay', 'fx.delay')], 'trail': [('trail.comp', 'fx.comp')]}, chains
+    assert [n['path'] for n in nodes.values() if n['spec']['synced']] == ['band.delay']
+    # Collapse the reference graph's per-strip stereo nodes to named taps:
+    # after inserts on a track/pad; unity input on processed buses; the single
+    # summing fader on a bare bus. Detector edges always use the final output.
+    expected = [
+        ('lead', 'band', 'output', '', 'output', 0, False),
+        ('beat', 'bare', 'output', '', 'output', 0, False),
+        ('beat.kick', 'beat', 'pad', '', 'output', 0, False),
+        ('beat.snare', 'beat', 'pad', '', 'output', 0, False),
+        ('beat.kick', 'lead', 'sidechain', 'lead.duck', 'output', -9, False),
+        ('band', 'trail', 'sidechain', 'trail.comp', 'output', -3, False),
+        ('lead', 'air', 'send', 'lead.send.air', 'insert', -6, True),
+        ('lead', 'trail', 'send', 'lead.send.trail', 'output', -12, False),
+        ('beat.kick', 'air', 'send', 'beat.kick.send.air', 'insert', -14, True),
+        ('band', 'trail', 'send', 'band.send.trail', 'input', -11, True),
+        ('band', 'air', 'send', 'band.send.air', 'output', -5, False),
+        ('bare', 'air', 'send', 'bare.send.air', 'output', -6, True),
+        *((bus, 'master', 'output', '', 'output', 0, False) for bus in ('band', 'bare', 'air', 'trail')),
+    ]
+    actual = [tuple(e[k] for k in ('from', 'to', 'kind', 'stage', 'tap', 'db', 'pre')) for e in top['edges']]
+    assert sorted(actual) == sorted(expected), actual
+    order = {name: i for i, name in enumerate(top['order'])}
+    assert len(order) == len(top['order']) and order.keys() == {n for e in expected for n in e[:2]}
+    for src, dst, *_ in expected:
+        assert order[src] < order[dst], (src, dst, order)
+    cuts = [(m['target'], m['start'], m['end'], m['ramp'], m['floor_db'], m['silent']) for m in top['mutes']]
+    assert cuts == [('beat.kick', 240000, 480000, 9600, -18, False), ('lead', 240000, 720000, 0, -76, True)], cuts
+
+    # Match the resolved parameter owner/slot, not the spelling used in the
+    # score. Verify both the graph's beat positions and timed export projection.
+    lanes = []
+    for a, timed in zip(top['automations'], time['automations'], strict=True):
+        name = nodes[a['target_node']]['address'] + '.' + a['parameter']
+        if name == 'lead.gain_db':
+            assert nodes[a['target_node']]['path'] == 'lead.out'
+        assert name == a['node_path'] == timed['node_path']
+        pts = []
+        for (tick, value, ramp), point in zip(a['waypoints'], timed['waypoints'], strict=True):
+            assert (tick, value) == (point['tick'], point['value'])
+            assert ramp == point['smooth']
+            if a['shape'] == 'window':
+                assert ramp == (name == 'beat.kick.mute.gain_db' and tick in (PPQ // 4, PPQ * 49 // 100))
+            else:
+                assert ramp == (a['shape'] in ('linear', 'smooth'))
+            pts.append((tick / PPQ, frame(point['time_s']), value))
+        lanes.append((name, a['param'], a['unit'], a['shape'], pts))
+    reference = [
+        ('lead.gain_db', 0, 'dB', 'linear', [(0, 0, -9), (1, 4000, -3)]),
+        ('lead.gain_db', 0, 'dB', 'linear', [(2.5, 16000, -9), (3.5, 20000, -3)]),
+        ('lead.bend.cents', 1, 'c', 'smooth', [(2.5, 16000, -25), (3.5, 20000, 50)]),
+        ('lead.duck.attack_ms', 2, 'ms', 'linear', [(1, 4000, 5), (2.5, 16000, 25)]),
+        ('band.delay.time_s', 0, 'beats', 'linear', [(1, 4000, 0.25), (2.5, 16000, 0.5)]),
+        ('lead.pan', 1, '', 'linear', [(1, 4000, 0.25), (2.5, 16000, -0.25)]),
+        ('beat.kick.send.air.gain_db', 0, 'dB', 'step', [(0, 0, -14), (1, 4000, -6), (2.5, 16000, -3)]),
+        ('lead.send.trail.gain_linear', 2, '', 'smooth_step', [(2, 12000, 0), (2.5, 16000, 0.5), (3.75, 21000, 1)]),
+        ('beat.kick.mute.gain_db', 0, 'dB', 'window', [(0, 0, 0), (0.25, 1000, 0),
+                                                       (0.26, 1040, -18), (0.49, 1960, -18), (0.5, 2000, 0)]),
+        ('lead.mute.gain_linear', 2, '', 'window', [(0, 0, 1), (0.25, 1000, 0), (0.75, 3000, 1)]),
+    ]
+    assert sorted(lanes) == sorted(reference), lanes
+    for pad, notes in [('kick', [(0, 0.25, 36), (2.5, 0.25, 36)]), ('snare', [(0.25, 0.25, 38)])]:
+        events = report['parts']['beat.' + pad]['events']
+        actual = sorted((v['at'] / PPQ, v['dur'] / PPQ, tone['pitch']['Midi']) for e in events
+                        for v in [e['Voicing']] for tone in v['tones'])
+        assert actual == notes, (pad, actual)
+    for occurrence, start in [('turn#1', 0), ('turn#2', 96000)]:
+        note = cli.run('trace', '--node=lead', '--section=' + occurrence)
+        assert (note['start'], note['end']) == (start, start + 12000)
+        assert note['route'][0]['effective_gain_db'] == -9
+
+
+def taps(cli):
+    cli.sample('steady.wav', b'\x00\x20' * 22000)
+    cli.score('piece taps\n' + CLOCK + '''
+track source = note(C4, 3.5beats) -> sampler.zones([{path: "steady.wav", root: C4, one_shot: true}], attack_ms = 0ms, velocity_track = 0) -> fx.gain(-6dB) -> group, sends = {early: {pre: true, gain: 0dB}, late: 0dB}
+bus early = -> master
+bus late = -> master
+bus group = [fx.gain(-6dB)] -> master @ -3dB, sends = {raw: {gain: 0dB, pre: true}, final: 0dB}
+bus raw = -> master
+bus final = -> master
+automate source.gain_db: 0dB -> -12dB
+automate source.send.late.invert = curve([[0, 0], [1, 1], [2.5, 0]], "step")
+automate source.send.late.gain_linear = curve([[0, 1], [1, 0.5], [2.5, 1]], "smooth_step")
+automate group.send.final.gain = curve([[0, 0dB], [2.5, -12dB]], "step")
+automate group.send.final = curve([[1, -6dB], [1.5, -3dB]], "step")
+mute source during window(0.25beats, 0.5beats, ramp = 0beats, silent = true)
+''')
+    _, audio = cli.export('taps', '--only=source,early,late,raw,final', '--format=wav', '--sample-rate=8000',
+                          '--block-size=127', stems=True)
+    dry, early, late, raw, final = [audio[n + '.wav'].cast('f')[::2] for n in
+                                    ('source', 'bus_early', 'bus_late', 'bus_raw', 'bus_final')]
+    # Device ramps advance in binary32 and snap to the exact target on
+    # the last step. The accumulated difference is visible over 20k frames.
+    db = 0.0
+    cursor = 0
+    for i in (999, 1000, 1999, 2000, 3999, 4000, 4016, 4032, 7999, 8000, 10000, 15999, 16000, 16016, 16032, 19000):
+        assert early[i] > 0, ('missing pre-fader tap', i)
+        while cursor < i:
+            delta = c_float(c_float(-12 - db).value / (20000 - cursor)).value
+            db = c_float(db + delta).value
+            cursor += 1
+        gain = 0 if 1000 <= i < 2000 else 10 ** (db / 20)
+        # Tempo changes alter the beat at a frame, not the slope of the
+        # performance's frame-domain ramp. Smooth steps glide for 4 ms.
+        polarity = -1 if 4000 <= i < 16000 else 1
+        linear = 1 - 0.5 * min(1, max(0, (i - 4000) / 32)) + 0.5 * min(1, max(0, (i - 16000) / 32))
+        # Interleaved declarations: the first writes again at frame 16000.
+        send = 0 if i < 4000 else -6 if i < 8000 else -3 if i < 16000 else -12
+        for label, pcm, scale in [('track', dry, gain), ('post', late, gain * polarity * linear),
+                                  ('bus input', raw, gain), ('bus output', final, gain * 10 ** ((send - 9) / 20))]:
+            assert isclose(pcm[i] / early[i], scale, abs_tol=2e-6), (label, i, pcm[i] / early[i], scale)
+
+
+def implicit_instruments(cli):
+    parts = '''piece duo
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+part slow : Mono = note(52, 0.75beats)
+part high = note(84, 0.25beats).shift(0.5beats)
+bus master = [gain(-3dB)]
+'''
+    cli.score(parts)
+    report = cli.run('eval')
+    assert not report['topology']['tracks']
+    assert report['track_performances'] == {'slow': 'slow/generic', 'high': 'high/generic'}
+    flags = ('--sample-rate=8000', '--block-size=127')
+    _, default = cli.export('auto', *flags)
+    cli.score(parts + '''track high = high -> synth.studio() -> master @ -3dB
+track slow = slow -> synth.studio() -> master @ -3dB
+''')
+    _, explicit = cli.export('explicit', *flags)
+    assert max(explicit.cast('f')) > 1e-4
+    assert default == explicit, 'implicit synth, part voice policy or master chain differs'
+
+
+if __name__ == '__main__':
+    if not __debug__ or len(sys.argv) != 2:
+        raise SystemExit('usage: python3 tools/check-routing-compat.py build/bmz (assertions required)')
+    with tempfile.TemporaryDirectory(prefix='bmz-routing-', dir='/tmp') as directory:
+        cli = Cli(Path(directory), Path(sys.argv[1]).resolve(strict=True))
+        graph(cli)
+        taps(cli)
+        implicit_instruments(cli)
+    print('Routing passed: graph, kits, sidechains, clock, control slots, mute and sample-accurate sends')

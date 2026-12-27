@@ -1,0 +1,88 @@
+namespace session
+
+// Captures belong to this open document, not the immutable sound plan. Keep
+// one per instance (two inserts can use the same class and different states).
+pub struct PluginCapture {
+    format: str, class_id: str, bytes: Vec<u8>, written: str = ""
+    identity: str
+}
+
+priv fn plugin_capture(format: str, class_id: str, move bytes: Vec<u8>) -> PluginCapture {
+    let identity = digest(bytes)
+    PluginCapture { format: format.clone(), class_id: class_id.clone(), bytes, identity }
+}
+
+pub struct PluginPreview {
+    path: str = ""
+    captures: Map<str, PluginCapture> = Map.new<str, PluginCapture>()
+}
+
+pub fn is_plugin(s: Desk, index: u64) -> bool {
+    let .Some(p) = s.saved else { return false }
+    index < p.rig.devices.len() && p.rig.devices[index].hosted
+}
+
+// Pure inspection, including unresolved references. In particular this is
+// NOT an invitation to enumerate a factory or start an editor on page entry.
+pub fn plugin_source(s: Desk, index: u64) -> str {
+    let .Some(p) = s.saved else { return "" }
+    let d = p.rig.devices[index]
+    let cfg = sound.host_settings(d)
+    if cfg.path.is_empty() { return muse.field(d.call, "bundle").text.clone() }
+    let class_id = if cfg.plugin_id.is_empty() { "bundle default" } else { cfg.plugin_id.clone() }
+    let bytes = sound.host_state(d).len()
+    let state = if bytes == 0 { "default state" } else { "$bytes state bytes" }
+    "${cfg.format}   /   ${cfg.reference}   /   $class_id   ·   $state   ·   ${cfg.params.len()} settings"
+}
+
+pub fn plugin_binding(s: Desk, index: u64) -> str {
+    let .Some(p) = s.saved else { return "" }
+    let d = p.rig.devices[index]
+    let cfg = sound.host_settings(d)
+    let out = std.text.Builder.new()
+    for param in cfg.params { out.push_line("${param.key} = ${param.value}") }
+    let prefix = "${d.path}."
+    for lane in p.music.routing.automation {
+        if lane.name.starts_with(prefix) { out.push_line("${lane.name}   ·   ${lane.points.len()} automation points") }
+    }
+    out.finish()
+}
+
+// A capture can be heard live or recorded in memory. Neither comparison nor
+// the persistent mix inherits it. State stays private to this session.
+priv fn plugin_options(s: Desk, mut opts: sound.Options) {
+    if !s.trust || s.plugin_preview.path.is_empty() { return }
+    if s.plugin_preview.captures.get_view(s.plugin_preview.path) is .Some(snapshot) {
+        opts.plugin_path = s.plugin_preview.path.clone()
+        opts.plugin_class = snapshot.class_id.clone()
+        opts.plugin_state = snapshot.bytes.clone()
+    }
+}
+
+priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) needs { patch.Jit, output.Linux, host.Worker } {
+    stop(mut s)
+    forget_comparison(mut s)
+    s.plugin_preview.path = if use_capture { s.devices[index].path.clone() } else { "" }
+    s.recorder.mode = .Live
+    s.recorder.active = ""
+    s.recorder.stale = false
+    s.preview = adjusted(s)
+    record_changed(mut s)
+}
+
+pub fn plugin_write(mut s: Desk, index: u64, path: str) needs { std.sys.Fs } fails { Error } {
+    if !s.trust { fail conflict("Preset writing requires a trusted session") }
+    if !is_plugin(s, index) { fail conflict("Select an external device") }
+    if !std.path.is_abs(path) || path.contains("\0") { fail conflict("Enter an absolute path for a new preset") }
+    let key = s.devices[index].path
+    let .Some(snapshot) = s.plugin_preview.captures.get_view(key) else { fail conflict("Capture this instance first") }
+    let extension = if snapshot.format == "Clap" { ".clap-preset" } else { ".vstpreset" }
+    if !path.ends_with(extension) { fail conflict("Choose a new $extension file") }
+    try { plugs.save(path, snapshot.format, snapshot.class_id, snapshot.bytes, false)? }
+        catch { e => fail conflict(e.message) }
+    if s.plugin_preview.captures.remove(key) is .Some(saved) {
+        saved.written = path.clone()
+        s.plugin_preview.captures.insert(key.clone(), move saved)
+    }
+    s.status = "Preset written · score unchanged · $path"
+}

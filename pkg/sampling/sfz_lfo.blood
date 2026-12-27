@@ -1,0 +1,121 @@
+namespace sampling
+
+priv struct SfzCross { source: u64, depth: SfzParam }
+priv struct SfzLfo {
+    slot: u64
+    freq: SfzParam
+    delay: SfzParam
+    fade: SfzParam
+    phase: SfzParam
+    volume: SfzParam
+    pitch: SfzParam
+    cutoff: SfzParam
+    wave: u64
+    second: u64 = 0
+    ratio: f64 = 1.0
+    scale: f64 = 0.0
+    offset: f64 = 0.0
+    cross: Vec<SfzCross> = []
+    eq_freq: Vec<SfzParam> = []
+    eq_gain: Vec<SfzParam> = []
+}
+
+@derive(Copy)
+priv struct SfzLfoState { phase: f64 = 0.0, value: f64 = 0.0 }
+
+@derive(Copy)
+priv struct SfzModulation {
+    volume: f64 = 0.0
+    pitch: f64 = 0.0
+    cutoff: f64 = 0.0
+    eq_freq: [f64; 3] = [0.0; 3]
+    eq_gain: [f64; 3] = [0.0; 3]
+}
+
+priv fn sfz_wave_id(s: samples.SfzRegion, name: str, initial: f64) -> u64 fails { roll.Error } {
+    let wave = sfz_num(s, name, initial)?
+    if wave != wave.trunc() || wave < 0.0 || wave > 7.0 { fail sfz_bad(s, name) }
+    wave.to_u64()
+}
+
+priv fn sfz_lfos(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzLfo> fails { roll.Error } {
+    let names: [str; 6] = ["lfo1", "lfo2", "lfo3", "pitchlfo", "amplfo", "fillfo"]
+    let pending = Vec.new<SfzLfo>()
+    for i in 0..6 {
+        let name: view str = names[i]
+        if !sfz_prefix(s, "${name}_") { continue }
+        let l = SfzLfo { slot: i, freq: sfz_param(s, curves, "${name}_freq", 0.0)?,
+            delay: sfz_param(s, curves, "${name}_delay", 0.0)?, fade: sfz_param(s, curves, "${name}_fade", 0.0)?,
+            phase: sfz_param(s, curves, "${name}_phase", 0.0)?, wave: sfz_wave_id(s, "${name}_wave", if i >= 3 { 1.0 } else { 0.0 })?,
+            pitch: sfz_param(s, curves, if i == 3 { "pitchlfo_depth" } else { "${name}_pitch" }, 0.0)?,
+            volume: sfz_param(s, curves, if i == 4 { "amplfo_depth" } else { "${name}_volume" }, 0.0)?,
+            cutoff: sfz_param(s, curves, if i == 5 { "fillfo_depth" } else { "${name}_cutoff" }, 0.0)? }
+        if s.ops.contains("${name}_wave2") {
+            l.second = sfz_wave_id(s, "${name}_wave2", 1.0)?
+            l.ratio = sfz_num(s, "${name}_ratio2", 1.0)?
+            l.scale = sfz_num(s, "${name}_scale2", 1.0)?
+            l.offset = sfz_num(s, "${name}_offset2", 0.0)?
+        }
+        // The opcode is written on the source. Store incoming frequency
+        // connections on the destination to evaluate without a frame of lag.
+        if i < 3 {
+            for j in 0..6 {
+                let key = "${names[j]}_freq_lfo${i + 1}"
+                if !sfz_prefix(s, key) { continue }
+                l.cross.push(SfzCross { source: j, depth: sfz_param(s, curves, key, 0.0)? })
+            }
+        }
+        if sfz_prefix(s, "${name}_eq") {
+            for n in 1..=3 {
+                l.eq_freq.push(sfz_param(s, curves, "${name}_eq${n}freq", 0.0)?)
+                l.eq_gain.push(sfz_param(s, curves, "${name}_eq${n}gain", 0.0)?)
+            }
+        }
+        pending.push(move l)
+    }
+    let sorted = Vec.new<SfzLfo>()
+    let ready: [bool; 6] = [false; 6]
+    while !pending.is_empty() {
+        let index = pending.len()
+        for i in 0..pending.len() {
+            let blocked = false
+            for edge in pending[i].cross { if !ready[edge.source] { blocked = true; break } }
+            if !blocked { index = i; break }
+        }
+        let next = pending.remove(index) ?? fail sfz_error(s, "LFO frequency modulation cycle")
+        ready[next.slot] = true
+        sorted.push(move next)
+    }
+    sorted
+}
+
+priv fn sfz_wave(wave: u64, phase: f64) -> f64 {
+    let t = phase - phase.floor()
+    match wave {
+        0 => if t < 0.25 { 4.0 * t } else if t < 0.75 { 2.0 - 4.0 * t } else { 4.0 * t - 4.0 },
+        1 => (std.f64.TAU * t).sin(), 2 => if t < 0.75 { 1.0 } else { -1.0 },
+        3 => if t < 0.5 { 1.0 } else { -1.0 }, 4 => if t < 0.25 { 1.0 } else { -1.0 },
+        5 => if t < 0.125 { 1.0 } else { -1.0 }, 6 => 2.0 * t - 1.0, _ => 1.0 - 2.0 * t,
+    }
+}
+
+priv fn sfz_lfo_step(mut state: [SfzLfoState; 6], l: SfzLfo, cc: [f64], v: SfzSources, age: f64, dt: f64, mut sum: SfzModulation) {
+    sum.pitch += state[l.slot].value * sfz_get(l.pitch, cc, v)
+    let elapsed = age - std.num.max(0.0, sfz_get(l.delay, cc, v))
+    if elapsed < 0.0 { state[l.slot].value = 0.0; return }
+    let phase = state[l.slot].phase
+    let value = sfz_wave(l.wave, phase)
+    if l.scale != 0.0 { value += l.scale * sfz_wave(l.second, phase * l.ratio + l.offset) }
+    let fade = sfz_get(l.fade, cc, v)
+    if fade > elapsed { value *= elapsed / fade }
+    state[l.slot].value = value
+    let freq = sfz_get(l.freq, cc, v)
+    for edge in l.cross { freq += state[edge.source].value * sfz_get(edge.depth, cc, v) }
+    state[l.slot].phase += std.num.max(0.0, freq) * dt
+    sum.volume += value * sfz_get(l.volume, cc, v)
+    sum.cutoff += value * sfz_get(l.cutoff, cc, v)
+    for i in 0..l.eq_freq.len() {
+        sum.eq_freq[i] += value * sfz_get(l.eq_freq[i], cc, v)
+        sum.eq_gain[i] += value * sfz_get(l.eq_gain[i], cc, v)
+    }
+}

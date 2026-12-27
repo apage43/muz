@@ -1,0 +1,108 @@
+namespace sound
+
+test "a hosted legato handoff overlaps the keys and a switch expires in the next quantum" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"piece hands
+tempo 120bpm
+form a:1
+part line in a : MonoLegato { score { | c4:h d4:h | } }
+track lead = line -> plugin("test", legato_notes = true) -> master
+"#)?
+        let p = prepare(mut m, "test")?
+        let d = p.devices[0]
+        d.legato_notes = true
+        let plan = m.tracks[0]
+        plan.tones[0].onset = 0.0
+        plan.tones[0].sustained = true
+        plan.tones[1].onset = 0.008
+        plan.tones[1].legato = true
+        plan.tones[1].voice = plan.tones[0].voice
+        plan.tones[1].tie_from = plan.tones[0].id
+        plan.tones[1].release = 0.016
+        plan.controls = [perform.Control { kind: "ks", at: 0.0, number: 30, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 0.0, number: 1, value: 0.5, site: roll.Site {} }]
+        let s = Player { rate: 8000, kind: .Hosted }
+        schedule(mut s, plan, m.routing, p.routes[0], 0)
+        let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
+        for f in 0..63u64 { play_events(mut h, mut s, d, plan, Time { frame: f }, f) }
+        assert h.events.len() == 3 && h.events[0].key == 30 && h.events[1].kind == 4 && h.events[1].value == 64.0
+        let switch_id = h.events[0].note
+        let first = h.events[2].note
+        h.events.clear()
+        for f in 63..126u64 { play_events(mut h, mut s, d, plan, Time { frame: f }, f - 63) }
+        assert h.events.len() == 3 && h.events[0].kind == 1 && h.events[0].key == 62 && h.events[0].offset == 1
+        assert h.events[1].kind == 2 && h.events[1].note == first && h.events[1].offset == 1
+        assert h.events[2].kind == 2 && h.events[2].note == switch_id && h.events[2].offset == 1
+        let second = h.events[0].note
+        h.events.clear()
+        for f in 126..132u64 { play_events(mut h, mut s, d, plan, Time { frame: f }, f - 126) }
+        assert h.events.len() == 1 && h.events[0].kind == 2 && h.events[0].offset == 2 && h.events[0].note == second
+    }
+}
+
+test "fast seek chases the last controller and the middle of a note ramp; preview and exact retain separate origins" {
+    provide { std.sys.Host, host.Worker, patch.Jit, waves.Codec } {
+        let m = input_score(r#"piece seek
+tempo 120bpm
+form a:4
+part line in a : Poly { score { | c4:w | d4:w | e4:w | f4:w | } }
+track lead = line -> synth.studio() -> master
+"#)?
+        let p = prepare(mut m, "test")?
+        let opts = Options { first: 48000, end: 48008, rate: 8000, live_seek: true }
+        load(mut m, mut p, ".", "test", opts)?
+        let e = begin(m, p, opts.clone(), [])?
+        assert e.at == 16000
+        close(mut e)
+        opts.live_seek = false
+        opts.preview = true
+        e = begin(m, p, opts.clone(), [])?
+        assert e.at == 39936
+        close(mut e)
+        opts.preview = false
+        e = begin(m, p, move opts, [])?
+        assert e.at == 0
+        close(mut e)
+        let plan = m.tracks[0]
+        let id = plan.tones[0].id
+        plan.controls = [perform.Control { kind: "cc", at: 0.0, number: 1, value: 0.25, site: roll.Site {} },
+            perform.Control { kind: "expression", tone: id, lane: "pan", at: 0.0, value: -1.0, site: roll.Site {} },
+            perform.Control { kind: "expression", tone: id, lane: "pan", at: 0.0, value: 1.0, duration: 1.0,
+                endpoint: 1.0, previous: -1.0, target: 1.0, sequence: 3, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 0.1, number: 1, value: 1.0, site: roll.Site {} }]
+        let s = Player { rate: 8000, kind: .Hosted }
+        schedule(mut s, plan, m.routing, p.routes[0], 4000)
+        let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
+        play_events(mut h, mut s, p.devices[0], plan, Time { frame: 4000 }, 0)
+        assert h.events.len() == 3 && h.events[0].kind == 4 && h.events[0].value == 127.0 && h.events[1].kind == 1
+        assert h.events[2].kind == 8 && h.events[2].value == 0.5
+        h.events.clear()
+        for f in 4001..4065u64 { play_events(mut h, mut s, p.devices[0], plan, Time { frame: f }, f - 4001) }
+        assert h.events.len() == 1 && h.events[0].offset == 63 && h.events[0].kind == 8
+        assert (h.events[0].value - 0.508).abs() < 0.000001
+        assert wheel_value(3.0, 3.0, 12.0) == 16383.0 && wheel_value(-3.0, 3.0, 12.0) == 6144.0
+    }
+}
+
+test "pinned singing audio replaces the player, interpolates both channels and invalidates by PCM" {
+    provide { std.sys.Host, patch.Jit, waves.Codec, host.Worker } {
+        let m = input_score(r#"piece sung
+form a:1
+part line in a : Poly { score { | c4:w | } }
+track lead = line -> vocal.synth() -> master @ 0dB
+"#)?
+        let p = prepare(mut m, "test")?
+        let opts = Options { rate: 96000, block: 3, end: 5 }
+        p.devices[0].sung = [0.5, -0.25, 0.0, 0.75]
+        p.devices[0].singing_key = "phrase"
+        p.devices[0].realization = "external"
+        load(mut m, mut p, ".", "test", opts)?
+        let before = p.digest.clone()
+        let result = listen_to(m, p, opts.clone())?
+        assert result[0] == 0.5 && result[1] == -0.25 && result[2] == 0.25 && result[3] == 0.25
+        assert result[4] == 0.0 && result[5] == 0.75 && result[8] == 0.0 && result[9] == 0.0
+        p.devices[0].sung[3] = 0.5
+        authorize(mut m, mut p, ".", "test", opts)?
+        assert before != p.digest
+    }
+}

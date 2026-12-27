@@ -1,0 +1,14 @@
+namespace dsp.kernel
+
+// --emit ir takes a zero-argument entry, unlike --emit staticlib. Root every
+// checked ABI wrapper in this short stereo note check. LLVM then
+// keeps just the three C exports and their reachable Blood code.
+pub fn main() {
+    let v = dsp.prepare(48000.0)
+    let l = [0.0f32; 128]
+    let r = [0.0f32; 128]
+    assert dsp.c_prepare(mut v, 48000.0) == 1
+    assert dsp.c_note(mut v, 69, 1.0, 1) == 1
+    assert dsp.c_block(mut v, mut l, mut r, 0.25, 0.5) == 1
+    assert l[0] == 0.0 && l[27] > 0.07 && r[27] == l[27] * 2.0
+}

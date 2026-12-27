@@ -1,0 +1,223 @@
+namespace voices
+
+priv fn str_countdown(left: u64, n: u64) -> u64 { if left > n { left - n } else { 0 } }
+
+// A stopped finger has three independent motions: its own slide, the
+// tuning lane and vibrato. Pressure determines when the nut takes over.
+priv fn str_finger(mut h: Hand, p: Performer, rate: f64, passed: u64, seeded: bool, bias: f64, delay: f64) -> f64 needs { dsp.Math } {
+    h.glide_left = str_countdown(h.glide_left, passed)
+    h.tune_left = str_countdown(h.tune_left, passed)
+    if h.pressure != h.pressure_target {
+        let ramp = if h.pressure_target > h.pressure { 0.0005f64 } else { 0.003f64 }
+        let step = passed.to_f64() / (ramp * rate)
+        h.pressure += (h.pressure_target - h.pressure).clamp(-step, step)
+    }
+    let ratio = str_hand_ratio_now(h)
+    if h.pressure > 0.0 && h.node_share == 0.0 && p.manual == 0 && p.humanize > 0.0 && p.intonation_drift_cents > 0.0 {
+        let drift = p.intonation_drift_cents * p.humanize.min(1.0) * p.drift[3].clamp(-1.5, 1.5)
+        ratio *= dsp.Math.pow64(2.0, -drift / 1200.0)
+    }
+    if h.vibrato == 0 || p.manual != 0 { return ratio }
+    if h.vibrato_cents > 0.0 {
+        let age = h.vibrato_age.to_f64() / rate
+        let wait_s = 0.065 * (1.0 + p.humanize.min(1.0) * (delay - 1.0))
+        let u = ((age - wait_s) / 0.26).clamp(0.0, 1.0)
+        let swell = u * u * (3.0 - 2.0 * u)
+        let wander = if seeded { (1.0 + 0.26 * p.humanize.min(1.0) * p.drift[4]).clamp(0.58, 1.4) } else { 1.0 }
+        let phi = h.vibrato_phase
+        let wave = if seeded && p.humanize > 0.0 {
+            (dsp.Math.sin64(phi) + 0.07 * dsp.Math.sin64(2.0 * phi + 0.45)) / 1.04
+        } else { dsp.Math.sin64(phi) }
+        let cents = h.vibrato_cents * wander * swell * wave
+        ratio *= dsp.Math.pow64(2.0, -cents / 1200.0)
+    }
+    let scale = 1.0 + p.humanize.min(1.0) * bias + 0.095 * p.humanize * p.drift[2]
+    h.vibrato_phase = (h.vibrato_phase + STRING_TAU * h.vibrato_rate * scale * passed.to_f64() / rate).rem_euclid(STRING_TAU)
+    h.vibrato_age += passed
+    ratio
+}
+
+// Recompute a moving harmonic's node on the phase grid, not at a fixed
+// geometric fraction. A mute changes this boundary even on a held note.
+priv fn str_touch(mut h: Hand, p: Performer, i: u64, string: PhysicalString, bridge: CoupledBridge, loop_rate: f64, sounding: f64, passed: u64) -> f64 needs { dsp.Math } {
+    if h.node_share == 0.0 { return h.touch_ratio }
+    let goal = str_hand_target_ratio(h).min(1.0)
+    let moving = sounding != goal
+    if (moving || h.node_mute_grams != p.mute_grams) && p.ticks % 64 == 0 {
+        let (low, high) = str_wave_stop_range(string)
+        let cells = (sounding * str_wave_nut_cells(string)).clamp(low, high)
+        let theta = STRING_TAU * h.pitch_hz * goal / (loop_rate * sounding)
+        let pressure = if h.pressure > 0.0 { 1.0f64 } else { 0.0f64 }
+        for k in 0..2 {
+            let reflection = str_bridge_reflection(bridge, i, sounding, theta)
+            theta += sc_arg(str_wave_loop_gain(string, cells, pressure, theta, reflection)) / (2.0 * cells)
+        }
+        let reflection = str_bridge_reflection(bridge, i, sounding, theta)
+        let node = str_wave_touch_node(string, cells, theta, reflection, h.node_share) / cells
+        if moving { h.node_step = (node - h.node_now) * (passed.to_f64() / 64.0) }
+        else { h.node_goal = node; h.node_mute_grams = p.mute_grams }
+    }
+    if !moving { h.node_now = h.node_goal; h.node_step = 0.0 }
+    h.node_now += h.node_step
+    h.node_now * sounding
+}
+
+priv fn str_player_target(mut v: PlayerInstrument, i: u64, normal: f64, shares: [f64; 3]) -> StringDrive needs { dsp.Math } {
+    let rate = v.config.sample_rate.to_f64()
+    let passed = v.interval
+    let nut = str_wave_nut_cells(v.strings[i])
+    let (low, high) = str_wave_stop_range(v.strings[i])
+    let h = v.hands[i]
+    let ratio = str_finger(mut h, v.performer, rate, passed, v.config.player_seed != 0, v.vibrato_rate_bias, v.vibrato_delay_scale)
+    let sounding = if h.pressure > 0.0 { ratio.min(1.0) } else { 1.0 }
+    str_bridge_set_sounding(mut v.bridge, i, sounding)
+    let p = v.performer
+    let lean = if p.manual != 0 || p.other_string == std.u64.MAX {
+        (1.5 - 2.0 * (p.string_angle - i.to_f64()).abs()).clamp(0.0, 1.0)
+    } else if i == p.note_string { p.primary_share } else if i == p.other_string { 1.0 - p.primary_share } else { 0.0 }
+    if normal > 0.0 && lean > 0.0 { h.own = std.u64.MAX }
+    else if normal > 0.0 && h.own == std.u64.MAX { h.own = 0 }
+    else if h.pluck_phase != 0 && h.own != std.u64.MAX { h.own = (6.0 * rate).to_u64() }
+    else if h.own != std.u64.MAX { h.own = str_countdown(h.own, passed) }
+    let listening = v.calibration.notch_coupling
+    h.coupling = if h.own > 0 {
+        (h.coupling + (1.0 - listening) * passed.to_f64() / (0.004 * rate)).min(1.0)
+    } else { (h.coupling - (1.0 - listening) * passed.to_f64() / (0.5 * rate)).max(listening) }
+    str_bridge_set_coupling(mut v.bridge, i, h.coupling)
+    let touch = str_touch(mut h, p, i, v.strings[i], v.bridge, v.loop_rate, sounding, passed)
+    let beta = if p.other_string == i {
+        p.beta * v.calibration.strings[p.note_string].length_m / v.calibration.strings[i].length_m
+    } else { p.beta }
+    let drive = StringDrive { stop_cells: (ratio * nut).clamp(low, high.min(nut)), finger_pressure: h.pressure,
+        touch_cells: if touch > 0.0 { (touch * nut).clamp(low, nut) } else { 0.0 },
+        dispersion: str_wave_dispersion_for(v.strings[i], sounding), bow_cells: beta * nut,
+        bow_velocity: p.speed, pluck_cells: h.pluck_ratio * nut }
+    for k in 0..3 { drive.site_force[k] = normal * lean * shares[k] }
+    if h.pluck_phase == 1 {
+        let pull = (0.012 * rate).to_u64()
+        let t = h.pluck_at.to_f64() / pull.to_f64().max(1.0)
+        let rise = 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * t)
+        drive.pluck_force = [h.pluck_peak[0] * rise, h.pluck_peak[1] * rise]
+        drive.pluck_damping = 6.0 * str_wave_impedance(v.strings[i])
+        h.pluck_at += passed
+        if h.pluck_at >= pull { h.pluck_phase = 2; h.pluck_at = 0 }
+    } else if h.pluck_phase == 2 {
+        let slip = std.num.max(1u64, (0.0004 * rate).to_u64())
+        h.pluck_at += passed
+        let left = (1.0 - h.pluck_at.to_f64() / slip.to_f64()).max(0.0)
+        drive.pluck_force = [h.pluck_peak[0] * left, h.pluck_peak[1] * left]
+        if h.pluck_at >= slip { h.pluck_phase = 0; drive.pluck_force = [0.0; 2] }
+    } else if h.tap_left > 0 {
+        let t = 1.0 - h.tap_left.to_f64() / h.tap_len.to_f64().max(1.0)
+        let bump = 0.5 - 0.5 * dsp.Math.cos64(STRING_TAU * t)
+        drive.pluck_cells = (drive.stop_cells - 3.0).max(1.0)
+        drive.pluck_force = [0.0, -h.tap_peak * bump]
+        h.tap_left = str_countdown(h.tap_left, passed)
+    }
+    if h.snap_left > 0 {
+        h.snap_left = str_countdown(h.snap_left, passed)
+        drive.fingerboard_gap_m = v.bowing.fingerboard_gap_m
+    }
+    v.hands[i] = h
+    drive
+}
+
+priv fn str_player_move_bow(mut v: PlayerInstrument) -> f64 needs { dsp.Math } {
+    let rate = v.config.sample_rate.to_f64() / v.interval.to_f64()
+    let share = v.hands[v.performer.note_string].mode_share
+    let limit: Option<f64> = .None
+    if v.performer.manual == 0 && v.performer.wood == 0 && v.performer.stroke == 3 && v.performer.note_ratio > 0.0 {
+        let beta = (v.performer.beta / (v.performer.note_ratio * share).max(0.05)).clamp(0.01, 0.5)
+        limit = .Some(0.88 * str_player_max_force(v, beta, v.performer.speed.abs().max(0.05)))
+    }
+    str_stick_move(mut v.performer, v.stick_params, rate, limit, share)
+}
+
+priv fn str_stick_move(mut p: Performer, params: BowStickParams, rate: f64, limit: Option<f64>, mode: f64) -> f64 needs { dsp.Math } {
+    let goal = 0.0f64
+    if p.reflex_assist > 0.0 && p.normal > 0.0 && p.speed.abs() > 0.001 && p.note_ratio > 0.0 {
+        let share = if p.manual == 0 { mode } else { 1.0 }
+        let ideal = (p.beta / (p.note_ratio * share)).clamp(0.01, 0.5)
+        goal = dsp.Math.log64(p.slip_duty.max(0.001) / ideal).clamp(-1.0, 1.0)
+    }
+    let slew = 4.0 / rate
+    p.reflex += (goal - p.reflex).clamp(-slew, slew)
+    let arm = if p.force > 0.0 { p.force * dsp.Math.exp64(0.7 * p.reflex_assist * p.reflex) } else { p.force }
+    let stick = BowStickDynamics { position: p.stick[0], velocity: p.stick[1], flex: p.stick[2], flex_velocity: p.stick[3] }
+    p.normal = str_stick_step(mut stick, params, p.bow_point, arm, p.grip, p.wood == 1, limit, 1.0 / rate)
+    p.stick = [stick.position, stick.velocity, stick.flex, stick.flex_velocity]
+    p.normal
+}
+
+priv fn str_player_driven(v: PlayerInstrument) -> bool {
+    if v.performer.normal > 0.0 { return true }
+    for h in v.hands { if h.pluck_phase != 0 || h.tap_left > 0 { return true } }
+    false
+}
+
+priv fn str_player_drive(mut v: PlayerInstrument, i: u64, target: StringDrive, step: f64, coarse: bool) {
+    let now = v.drives[i]
+    if now.finger_pressure == 0.0 { now.stop_cells = target.stop_cells }
+    if now.touch_cells == 0.0 || target.touch_cells == 0.0 { now.touch_cells = target.touch_cells }
+    if now.site_force[0] == 0.0 && now.site_force[1] == 0.0 && now.site_force[2] == 0.0 {
+        now.bow_cells = target.bow_cells
+        now.bow_velocity = target.bow_velocity
+    }
+    now.pluck_cells = target.pluck_cells
+    now.pluck_damping = target.pluck_damping
+    now.fingerboard_gap_m = target.fingerboard_gap_m
+    if coarse {
+        now.stop_cells = target.stop_cells
+        now.touch_cells = target.touch_cells
+        now.dispersion = target.dispersion
+        now.bow_cells = target.bow_cells
+    }
+    let by = StringDrive { stop_cells: step * (target.stop_cells - now.stop_cells),
+        finger_pressure: step * (target.finger_pressure - now.finger_pressure),
+        touch_cells: step * (target.touch_cells - now.touch_cells), dispersion: step * (target.dispersion - now.dispersion),
+        bow_cells: step * (target.bow_cells - now.bow_cells), bow_velocity: step * (target.bow_velocity - now.bow_velocity) }
+    for k in 0..3 { by.site_force[k] = step * (target.site_force[k] - now.site_force[k]) }
+    for k in 0..2 { by.pluck_force[k] = step * (target.pluck_force[k] - now.pluck_force[k]) }
+    let glide = by.stop_cells != 0.0 || by.dispersion != 0.0 || by.bow_cells != 0.0 || by.bow_velocity != 0.0 || !str_drive_touches_nothing(by)
+    v.pace[i] = if glide { 2 } else if str_drive_touches_nothing(now) { 0 } else { 1 }
+    v.drives[i] = now
+    v.rates[i] = by
+    v.targets[i] = target
+    if coarse { str_wave_retension(mut v.strings[i], now) }
+}
+
+priv fn str_player_control(mut v: PlayerInstrument) needs { dsp.Math } {
+    let rate = v.config.sample_rate.to_f64()
+    let count = v.strings.len()
+    let bowed = std.num.min(v.performer.string_angle.round().max(0.0).to_u64(), count - 1)
+    let duty = 0.0f64
+    for i in 0..count {
+        let (on, slid) = str_wave_take_slip_counts(mut v.strings[i])
+        if i == bowed && on > 0 { duty = slid.to_f64() / on.to_f64() }
+    }
+    if v.performer.ticks > 0 {
+        v.performer.slip_duty += (duty - v.performer.slip_duty) * (v.interval.to_f64() / (0.03 * rate)).min(1.0)
+    }
+    if v.performer.mute_grams != v.performer.mute_target {
+        let alpha = (v.interval.to_f64() / rate / 0.005).min(1.0)
+        let target = v.performer.mute_target
+        v.performer.mute_grams += (target - v.performer.mute_grams) * alpha
+        if (target - v.performer.mute_grams).abs() < 0.0001 { v.performer.mute_grams = target }
+        str_bridge_set_mute(mut v.bridge, 0.001 * v.performer.mute_grams)
+    }
+    if v.performer.manual == 0 { str_player_perform(mut v) }
+    let normal = str_player_move_bow(mut v)
+    if v.performer.asleep == 1 && str_player_driven(v) { v.performer.asleep = 0 }
+    if normal > 0.0 && v.performer.wood == 0 && v.performer.roughness > 0.0 &&
+        (v.performer.air_prev_normal <= 0.0 || v.performer.speed * v.performer.air_prev_speed < -0.000001) { v.performer.air_bite = 1.0 }
+    v.performer.air_prev_speed = v.performer.speed
+    v.performer.air_prev_normal = normal
+    let shares = str_ribbon_shares(str_bow_sites(v.config.tier), v.performer.tilt)
+    let step = 1.0 / (v.interval * v.oversampling).to_f64()
+    let coarse = str_coarse_nut(v.config.tier)
+    for i in 0..count {
+        let target = str_player_target(mut v, i, normal, shares)
+        str_player_drive(mut v, i, target, step, coarse)
+    }
+    if v.performer.asleep == 1 { v.drives = v.targets }
+}

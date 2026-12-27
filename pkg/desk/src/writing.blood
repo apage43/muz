@@ -1,0 +1,294 @@
+namespace desk
+
+priv fn studio_tick(s: Studio) -> u64 needs { dsp.Math } {
+    if s.live.clock.bars.is_empty() { return 0 }
+    conductor.frame_tick(s.live.clock, s.live.frame, 48000)
+}
+
+priv fn empty_pad() -> sketch.Sketch {
+    sketch.open(sketch.Scope { part: "", start: 0, end: 0 }, [])
+}
+
+priv fn passage(track: str, part: str, occurrence: str, start: u64, end: u64) -> str {
+    "$track:$part:$occurrence:$start:$end"
+}
+
+priv fn scope_name(a: sketch.Scope) -> str { passage(a.track, a.part, a.occurrence, a.start, a.end) }
+
+priv fn proposal_name(d: session.Draft) -> str {
+    passage(d.track, d.part, if d.section == "whole form" { "" } else { d.section }, d.start, d.end)
+}
+
+priv fn pin_scope(mut s: Studio) {
+    if s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
+    if s.pad.dirty {
+        let name = scope_name(s.pad.scope)
+        s.pinned.insert(move name, std.mem.replace(mut s.pad, empty_pad()))
+    } else { s.pad = empty_pad() }
+}
+
+priv fn owner(live: session.Desk, part: str) -> (u64, bool) {
+    let file = std.u64.MAX
+    let count = 0u64
+    for i in 0..live.files.len() {
+        if !live.files[i].active { continue }
+        for d in live.files[i].decls {
+            if d.name != part { continue }
+            if d.kind == "part" { file = i; count += 1 }
+            if d.kind == "override" { count += 1 }
+        }
+    }
+    (file, count == 1)
+}
+
+priv fn sketch_scope(mut s: Studio, mode: u64) needs { dsp.Math } {
+    if !s.live.playable { return }
+    let i = s.live.selected
+    let part = s.live.tracks[i].part.clone()
+    let (file, single) = owner(s.live, part)
+    let clock = s.live.clock
+    let section = clock.sections[s.live.section]
+    let lo = if mode == 1 { section.start } else if mode == 2 { conductor.frame_tick(clock, s.live.loop_start, 48000) } else { 0u64 }
+    let hi = if mode == 1 { section.end } else if mode == 2 { conductor.frame_tick(clock, s.live.loop_end, 48000) } else { clock.end }
+    let direct = single && lo == 0 && hi == clock.end && (clock.sections.len() == 1 || mode == 0)
+    let scope = try { sketch.window(clock, part, lo, hi, direct)? } catch { e => {
+        if s.pad.scope.track != s.live.tracks[i].name || s.pad.scope.target != s.live.project || mode == s.pencil.mode {
+            pin_scope(mut s)
+        }
+        s.live.status = e.message.clone()
+        return
+    } }
+    scope.target = s.live.project.clone()
+    scope.revision = s.live.revision.clone()
+    scope.track = s.live.tracks[i].name.clone()
+    let name = scope_name(scope)
+    if s.pad.scope.target == scope.target && scope_name(s.pad.scope) == name {
+        sketch_reset(mut s.pencil, mode)
+        return
+    }
+    pin_scope(mut s)
+    sketch_reset(mut s.pencil, mode)
+    s.pad = match s.pinned.remove(name) {
+        .Some(kept) => move kept
+        .None => sketch.from_score(scope, s.live.notes[i])
+    }
+    sk_scope_ink(mut s)
+    // External revisions get separate benches. Only a reviewed, local
+    // publication can change the file underlying another pin on this bench.
+    if file < s.live.files.len() { sketch.bind(mut s.pad, s.live.files[file].text) }
+    sketch.configure(mut s.pad, s.live.clock)
+    s.pad.muted = s.live.tracks[i].mute
+    if file == std.u64.MAX { s.live.status = "Inline pattern · choose a named part to stage notation" }
+}
+
+priv fn stage_pad(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec } fails { session.Error } {
+    if !s.live.unsaved && !claim_edit(mut s) { return }
+    let a = s.pad.scope
+    if a.target != s.live.project || a.track != s.live.tracks[s.live.selected].name {
+        fail session.Error { message: "Select the original target and track first" }
+    }
+    if s.live.writing is .Some(d) && proposal_name(d) != scope_name(a) {
+        fail session.Error { message: "Finish or unstage the passage in Review before staging another" }
+    }
+    let (i, _) = owner(s.live, a.part)
+    if i >= s.live.files.len() { fail session.Error { message: "Write a named part before staging an inline pattern" } }
+    let body = try { sketch.rewrite(s.pad, s.live.files[i].text, i)? } catch {
+        e => fail session.Error { message: "${e.code} · ${e.message}" }
+    }
+    session.stage_score(mut s.live, i, body, a.part, a.track, a.occurrence, a.start, a.end, sketch.passage(s.pad))?
+    s.page = .Review
+}
+
+priv fn matches_review(s: Studio, pad: sketch.Sketch, d: session.Draft) -> bool {
+    if !pad.dirty || d.base != s.live.revision { return false }
+    let (file, _) = owner(s.live, d.part)
+    if file >= s.live.files.len() { return false }
+    let body = sketch.rewrite(pad, s.live.files[file].text, file) ?? return false
+    body == d.body
+}
+
+priv fn reviewed(s: Studio, d: session.Draft, key: str) -> bool {
+    if scope_name(s.pad.scope) == key { return matches_review(s, s.pad, d) }
+    let .Some(kept) = s.pinned.get_view(key) else { return false }
+    matches_review(s, kept, d)
+}
+
+priv fn edit_proposal(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    let .Some(d) = s.live.writing else { return }
+    let .Some(i) = s.live.tracks.find_index({ t => t.name == d.track }) else { return }
+    let start = d.start
+    let end = d.end
+    let proposal = d.passage.clone()
+    let section = conductor.bar(s.live.clock, "", start).section
+    let span = s.live.clock.sections[section]
+    let mode = if start == span.start && end == span.end { 1u64 }
+        else if start == 0 && end == s.live.clock.end { 0u64 } else { 2u64 }
+    let a = conductor.frame(s.live.clock, start, 48000)
+    let b = conductor.frame(s.live.clock, end, 48000)
+    session.discard_score(mut s.live)
+    session.act(mut s.live, .Select(i))
+    if mode == 2 { session.act(mut s.live, .Range { start: a, end: b }) }
+    else if mode == 1 && s.live.section != section { session.act(mut s.live, .Loop(section)) }
+    sketch_scope(mut s, mode)
+    if !s.pad.dirty && proposal is .Some(saved) {
+        let (file, _) = owner(s.live, s.pad.scope.part)
+        if file < s.live.files.len() && s.pad.scope.start == start && s.pad.scope.end == end {
+            s.pad = sketch.resume(s.pad.scope, s.live.notes[i], saved)
+            sk_scope_ink(mut s)
+            sketch.bind(mut s.pad, s.live.files[file].text)
+            sketch.configure(mut s.pad, s.live.clock)
+            s.pad.muted = s.live.tracks[i].mute
+        }
+    }
+    s.page = .Sketch
+}
+
+priv fn sketch_stage(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec } {
+    try { stage_pad(mut s)? } catch { e => s.live.status = "${e.message} · draft retained" }
+}
+
+priv fn sketch_mute(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    let i = s.live.selected
+    session.act(mut s.live, .Mute(i))
+    s.pad.muted = s.live.tracks[i].mute
+}
+
+priv fn keys_tick(mut s: Studio) -> u64 needs { dsp.Math } {
+    let t = studio_tick(s)
+    let bpm = if s.live.playable { conductor.bpm(s.live.clock, t) } else { 120.0 }
+    let now = keys.clock_tick(mut s.capture_clock, t, s.live.playing, bpm, std.perf.now_ns())
+    s.keyboard.now = now
+    now
+}
+
+priv fn keys_guide(mut s: Studio) needs { dsp.Math } {
+    if !s.live.playable { return }
+    s.keys.target = s.live.selected
+    let t = studio_tick(s)
+    let bar = conductor.bar(s.live.clock, "", t)
+    let key = s.live.clock.sections[bar.section].key
+    let guide = keys.Guide {}
+    if key.root >= 0 {
+        for degree in 0i64..7 {
+            let pitch = conductor.scale(key, degree)
+            guide.scale |= 1u64 << ((pitch + 12) % 12).to_u64()
+        }
+    }
+    let part = s.live.tracks[s.live.selected].part
+    if conductor.chord_at(s.live.clock, part, t) is .Some(c) {
+        if c.root >= 0 {
+            guide.root = c.root.to_u64()
+            for interval in c.intervals { guide.intervals.push(interval.to_u64()) }
+        }
+    }
+    s.keys.guide = move guide
+}
+
+priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    if events.any({ e => e.on }) && !claim_transport(mut s) { return }
+    for e in events {
+        let velocity = if e.on { e.velocity } else { 0u64 }
+        session.key(mut s.live, e.pitch, velocity, e.preview)
+    }
+}
+
+priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    let down = ev.kind == 256
+    let blocked = !s.live.playable || s.page != .Keys || (ev.mods & 13) != 0
+    if down && (blocked || !s.keys.armed) { return false }
+    if !down && s.keys.pressed.is_empty() { return false }
+    let input = keys.Key { code: keys.evdev(ev.a.to_u64()), down, repeat: (ev.mods & 16) != 0, blocked }
+    let tick = keys_tick(mut s)
+    let result = keys.input(mut s.keys, input, tick)
+    let consumed = result.handled
+    key_events(mut s, std.mem.take(mut result.events))
+    consumed
+}
+
+@derive(Copy)
+priv struct ReplayHit { at: u64, pitch: u64, velocity: u64 }
+
+priv fn clear_replay(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    // Only the preview bank belongs to replay. A live physical note of the
+    // same pitch must survive a second click on Replay.
+    for i in s.replay_index..s.replay.len() {
+        let e = s.replay[i]
+        if e.velocity == 0 { session.key(mut s.live, e.pitch, 0, true) }
+    }
+    s.replay.clear(); s.replay_index = 0; s.keyboard.replay = .None
+}
+
+priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    if !claim_transport(mut s) { return }
+    if s.keyboard.replay.is_some() { clear_replay(mut s); return }
+    let notes = keys.replay(s.keys)
+    if notes.is_empty() { return }
+    for n in notes {
+        let pitch = n.pitch.to_u64()
+        let velocity = std.num.max(1u64, (n.velocity * 127.0).round().to_u64())
+        s.replay.push(ReplayHit { at: n.at, pitch, velocity })
+        s.replay.push(ReplayHit { at: n.at + n.dur, pitch, velocity: 0 })
+    }
+    s.replay.sort_by { a, b => if a.at == b.at { a.velocity.cmp(b.velocity) } else { a.at.cmp(b.at) } }
+    s.replay_start = keys_tick(mut s)
+    s.keyboard.replay = .Some(0.0)
+}
+
+priv fn update_notes(mut s: Studio, now: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    let tick = keys_tick(mut s)
+    if s.preview_end != 0 && now >= s.preview_end {
+        s.preview_end = 0
+        let off = keys.release_preview(mut s.keys, tick)
+        key_events(mut s, move off)
+    }
+    if s.keyboard.replay.is_none() { return }
+    let elapsed = tick.saturating_sub(s.replay_start)
+    while s.replay_index < s.replay.len() {
+        let hit = s.replay[s.replay_index]
+        if hit.at > elapsed { break }
+        session.key(mut s.live, hit.pitch, hit.velocity, true)
+        s.replay_index += 1
+    }
+    if s.replay_index == s.replay.len() { clear_replay(mut s) }
+    else { s.keyboard.replay = .Some(elapsed.to_f32() / s.replay[s.replay.len() - 1].at.to_f32()) }
+}
+
+priv fn disarm(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    midi_release(mut s)
+    clear_replay(mut s)
+    let now = keys_tick(mut s)
+    let events = keys.arm(mut s.keys, false, now)
+    key_events(mut s, move events)
+    s.keyboard.mouse = false; s.keyboard.mouse_index = .None; s.keyboard.drag = .None
+    s.preview_end = 0
+    if s.live.active { session.quiet(mut s.live) }
+}
+
+priv fn preview_key(mut s: Studio, pitch: u64, velocity: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    let now = keys_tick(mut s)
+    let events = keys.preview(mut s.keys, pitch, velocity, now)
+    key_events(mut s, move events)
+    s.preview_end = std.perf.now_ns() + 270000000
+}
+
+priv fn sketch_pitch(mut s: Studio, midi: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } { preview_key(mut s, midi, s.keys.velocity) }
+
+priv fn sketch_preview(mut s: Studio, id: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    if sketch.audition(s.pad, id) is .Some(note) {
+        preview_key(mut s, note.pitch.to_u64(), std.num.max(1u64, (127.0 * note.velocity).round().to_u64()))
+    }
+}
+
+priv fn transfer_capture(mut s: Studio, clip: bool) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    let at = s.pad.scope.start
+    let before = s.keys.captured.len()
+    if !sketch.transfer(mut s.pad, mut s.keys.captured, at, true, clip) {
+        s.live.status = "Nothing moved · select a phrase that fits, or allow clipping"
+        return
+    }
+    let moved = before - s.keys.captured.len()
+    keys_reset_history(mut s.keyboard)
+    disarm(mut s)
+    s.page = .Sketch
+    s.live.status = "Moved $moved · ${s.keys.captured.len()} still in Keys · Ctrl+Z returns the phrase"
+}

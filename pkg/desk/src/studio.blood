@@ -1,0 +1,367 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum Page { Arrange, Source, Mix, Review, Patch, Sketch, Keys, Library, Record, Control, Health, Plugin, Choir }
+
+priv enum Msg {
+    Discuss { action: Discuss }
+    Health { action: HealthAction }
+    Plugin { action: PluginAction }
+    Choir { action: ChoirAction }
+    Approve { action: ApprovalAction }
+    SeekMode
+    Reconnect
+    Release { transport: bool }
+    RestartDaemon
+    CancelCheck
+    View { page: Page }
+    Act { action: session.Action }
+    Hit { track: u64, event: u64 }
+    Event { delta: i64 }
+    Inspect { action: InspectAction }
+    InspectorBack
+    Console { action: MixAction }
+    Strip { index: u64 }
+    Device { index: u64 }
+    Level { strip: u64, db: f64 }
+    Pan { strip: u64, pan: f64 }
+    Switch { strip: u64, solo: bool }
+    Knob { device: u64, control: u64, value: f64 }
+    Freeze { strip: u64, redo: bool }
+    Expression { site: roll.Site }
+    Return
+    Record { command: session.RecordCommand }
+    Receipt { page: u64 }
+    Sketch { action: SketchAction }
+    Keys { action: KeysAction }
+    Browse { action: BrowseAction }
+    BrowseText { field: BrowseField, value: str }
+    Timeline { action: TimelineAction }
+    Read { action: ReadAction }
+    Annotate { value: str }
+    Save
+    Unstage
+    Reopen
+    Quit
+}
+
+priv struct Studio {
+    live: session.Desk
+    client: relay.Client = relay.client()
+    managed: bool = false
+    disconnected: bool = false
+    trust: bool = false
+    trusted_root: str = ""
+    approval: Approval = Approval {}
+    health: Health = Health {}
+    discussion: Discussion = Discussion {}
+    plugin: PluginPanel = PluginPanel {}
+    choir: Choir = Choir {}
+    page: Page = .Arrange
+    patch_return: Page = .Mix
+    node: u64 = 0
+    device: u64 = 0
+    strip: u64 = 0
+    inspector: Inspector = Inspector {}
+    console: Console = Console {}
+    bounce: Bounce = Bounce {}
+    link: Option<Jump> = .None
+    patch_link: Option<Jump> = .None
+    event: u64 = 0
+    pending: Option<Msg> = .None
+    reader: Reader = Reader {}
+    timeline: Timeline = Timeline {}
+    shelf: Shelf = Shelf {}
+    keyboard: Keyboard = Keyboard {}
+    pencil: Pencil = Pencil {}
+    pad: sketch.Sketch = empty_pad()
+    pinned: Map<str, sketch.Sketch> = Map.new<str, sketch.Sketch>()
+    annotation: str = ""
+    keys: keys.State = keys.State {}
+    capture_clock: keys.Clock = keys.Clock {}
+    preview_end: u64 = 0
+    replay: Vec<ReplayHit> = []
+    replay_index: u64 = 0
+    replay_start: u64 = 0
+    library: catalog.Library = catalog.Library {}
+    benches: Map<str, Map<str, Bench>> = Map.new<str, Map<str, Bench>>()
+    primary: str = ""
+    roots: Vec<str> = []
+    load: Option<Load> = .None
+    scan: Option<Load> = .None
+}
+
+priv fn short_id(id: str) -> str { id[0..std.num.min(10u64, id.len())].clone() }
+priv fn db(value: f64) -> str { "${std.text.fmt_f64_fixed(value, 1)} dB" }
+
+priv fn first_event(live: session.Desk) -> u64 {
+    if !live.playable { return 0 }
+    let events = live.tracks[live.selected].events
+    let span = live.sections[live.section]
+    let start = std.num.clamp(live.frame, span.start, span.end - 1)
+    let range = tl_window(events, Camera { left: start, span: span.end - start })
+    for i in range.start..range.end { if events[i].end > start { return i } }
+    events.len()
+}
+
+priv fn studio(move live: session.Desk, patch: bool) -> Studio needs { dsp.Math } {
+    let s = Studio { live: move live }
+    bind_score(mut s)
+    if patch && !s.live.devices.is_empty() { let index = s.device; open_device(mut s, index) }
+    s
+}
+
+priv fn enqueue(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Quit { cmds.quit() } else { s.pending = .Some(move msg) }
+    move cmds
+}
+
+priv fn seek_selection(mut s: Studio) needs { dsp.Math } {
+    s.event = first_event(s.live)
+    s.reader = Reader {}
+    if s.pencil.mode != 0 || s.pad.scope.track != s.live.tracks[s.live.selected].name { sketch_scope(mut s, s.pencil.mode) }
+    keys_guide(mut s)
+}
+
+priv fn timeline_seek(mut s: Studio, frame: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    session.act(mut s.live, .Seek(frame))
+    seek_selection(mut s)
+}
+
+priv fn timeline_loop(mut s: Studio, start: u64, end: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    session.act(mut s.live, .Range { start, end })
+    seek_selection(mut s)
+}
+
+priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    if track >= s.live.tracks.len() || event >= s.live.tracks[track].events.len() { return }
+    if track != s.live.selected { select_strip(mut s, track) }
+    if track != s.live.selected { return }
+    let h = s.live.tracks[track].events[event]
+    s.event = event
+    s.reader = Reader {}
+    s.live.section = conductor.bar(s.live.clock, "", h.at).section
+    if s.page == .Source { session.act(mut s.live, .Trace(event)) }
+    if s.timeline.listen && s.page == .Arrange { preview_key(mut s, h.key.to_u64(), (h.velocity * 127.0).round().to_u64()) }
+}
+
+priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+    let msg = match s.pending.take() { .Some(m) => move m, .None => return }
+    let page = s.page
+    if page == .Plugin && (msg is .View(_) | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {
+        if !plugin_leave(mut s) { return }
+    }
+    if s.console.drag.is_some() && !(msg is .Console(.Change { .. })) { approval_abort(mut s); s.console.drag = .None }
+    match move msg {
+        .Quit => return
+        .Reconnect => reconnect(mut s)
+        .CancelCheck => session.cancel_comparison(mut s.live)
+        .RestartDaemon => {
+            if !s.managed || !s.health.confirm_restart || s.live.daemon != "auto" { return }
+            s.health.confirm_restart = false
+            disconnect(mut s)
+            let status = relay.Status {}
+            let problem = relay.control(s.live.project, "restart", true, 0, true, mut status)
+            if !problem.is_empty() { s.live.status = move problem }
+            else if connect_project(mut s) { s.live.status = "Supervisor restarted · playback stopped · press Play" }
+        }
+        .Release(transport) => relinquish(mut s, transport)
+        .SeekMode => session.seek_mode(mut s.live)
+        .Health(action) => health_action(mut s, move action)
+        .Discuss(action) => discuss(mut s, move action)
+        .Choir(action) => choir_action(mut s, move action)
+        .Plugin(action) => plugin_action(mut s, move action)
+        .Approve(action) => approval_action(mut s, move action)
+        .Reopen => {
+            if s.live.project.is_empty() || s.live.unsaved { browse_enter(mut s, .Open) }
+            else { let path = s.live.project.clone(); request_open(mut s, path) }
+        }
+        .View(p) => {
+            if p == .Library { browse_enter(mut s, .Tree) }
+            else if p == .Health { s.page = .Health }
+            else if p == .Control && s.live.playable { approval_enter(mut s) }
+            else if p == .Patch {
+                let i = patch_at_cursor(s)
+                open_device(mut s, i)
+            }
+            else if s.live.playable || p == .Source {
+                if p == .Mix && page != .Patch && (s.strip >= s.live.strips.len() ||
+                    (s.live.strips[s.strip].kind == "track" && s.strip != s.live.selected)) {
+                    let track = s.live.selected
+                    select_strip(mut s, track)
+                }
+                s.page = p
+                if p == .Source && s.live.playable { session.act(mut s.live, .Trace(s.event)) }
+                if p is .Keys | .Sketch { sketch_scope(mut s, s.pencil.mode); keys_guide(mut s) }
+            }
+        }
+        .Act(action) => {
+            if action is .Stage | .StageLinked {
+                if action is .StageLinked { approval_linked(mut s) } else { approval_enter(mut s) }
+                return
+            }
+            if action is .Apply && !claim_edit(mut s) { return }
+            if (action is .Play | .Compare | .Audition(_) | .Restart) && !claim_transport(mut s) { return }
+            let i = s.live.selected
+            if action is .Audition(_) { approval_before(mut s, .Level(i)) }
+            session.act(mut s.live, action)
+            if action is .Audition(_) { approval_touch(mut s, .Level(i)) }
+            if action is .Revert { s.approval = Approval {} }
+            if action is .Stop { let _ = relay.release(mut s.client, true) }
+            if action is .Apply && !s.live.staged {
+                cancel_open(mut s)
+                pin_scope(mut s)
+                bind_score(mut s)
+                let _ = relay.release(mut s.client, false)
+            }
+            if action is .Select(_) | .Loop(_) {
+                if action is .Select(i) { select_strip(mut s, i) }
+                seek_selection(mut s)
+                if s.page == .Source { session.act(mut s.live, .Trace(s.event)) }
+            }
+        }
+        .Event(delta) => {
+            let i = s.live.selected
+            let count = s.live.tracks[i].events.len()
+            if count != 0 { select_hit(mut s, i, offset(std.num.min(s.event, count - 1), delta, count)) }
+        }
+        .Hit { track, event } => select_hit(mut s, track, event)
+        .Inspect(action) => inspector_action(mut s, move action)
+        .InspectorBack => { if !inspector_escape(mut s) { s.page = s.patch_return } }
+        .Device(i) => open_device(mut s, i)
+        .Console(action) => mix_action(mut s, move action)
+        .Strip(i) => select_strip(mut s, i)
+        .Level { strip, db } => mix_edit(mut s, .Level { strip, db })
+        .Pan { strip, pan } => mix_edit(mut s, .Pan { strip, pan })
+        .Knob { device, control, value } => mix_edit(mut s, .Knob { device, control, value })
+        .Switch { strip, solo } => mix_edit(mut s, .Switch { strip, solo })
+        .Freeze { strip, redo } => mix_edit(mut s, .Freeze { strip, redo })
+        .Expression(site) => expression(mut s, site)
+        .Return => back_link(mut s)
+        .Record(cmd) => {
+            if s.disconnected && !(cmd is .Cancel | .Select(_) | .Dismiss) { s.live.status = "Reconnect in Health to continue"; return }
+            if session.record_wants_play(s.live, cmd) {
+                if !claim_transport(mut s) { return }
+                session.cancel_comparison(mut s.live)
+            }
+            if cmd is .Select(_) { s.bounce = Bounce {} }
+            try { session.record_command(mut s.live, move cmd)? } catch { e => s.live.status = e.message.clone() }
+        }
+        .Receipt(n) => s.bounce.page = n
+        .Sketch(action) => sketch_action(mut s, action)
+        .Keys(action) => {
+            keys_action(mut s, action)
+            if action is .Panic { session.quiet(mut s.live) }
+        }
+        .Browse(action) => browse_action(mut s, action)
+        .BrowseText { field, value } => browse_text(mut s, field, move value)
+        .Read(action) => {
+            if !(action is .Scroll { .. } | .Edge { .. }) { s.link = .None }
+            read_action(mut s, action)
+        }
+        .Timeline(action) => timeline_action(mut s, action)
+        .Annotate(value) => s.annotation = move value
+        .Save => request_save(mut s)
+        .Unstage => edit_proposal(mut s)
+    }
+    if s.page != page {
+        s.health.confirm_restart = false
+        if page == .Review { session.cancel_comparison(mut s.live) }
+        if page == .Review && s.live.review.active { session.stop(mut s.live) }
+        if s.page == .Review { discussion_open(mut s) }
+        if s.page == .Choir { choir_enter(mut s) }
+        if page == .Keys || page == .Sketch { disarm(mut s) }
+        if page == .Sketch && s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
+        s.timeline.drag = .None
+        s.console.drag = .None
+        if page == .Source && s.link.take() is .Some(link) { s.reader = move link.previous }
+        if (page is .Patch | .Plugin) && s.page == .Source && s.link.is_none() { s.link = s.patch_link.take() }
+        if !(s.page is .Source | .Patch | .Plugin) { s.patch_link = .None }
+    }
+}
+
+priv fn view_keys(mut v: ui.View<Msg>, mods: ui.Mods) {
+    v.key(.Char('1'), mods, .View(.Arrange))
+    v.key(.Char('2'), mods, .View(.Source))
+    v.key(.Char('3'), mods, .View(.Mix))
+    v.key(.Char('4'), mods, .View(.Review))
+    v.key(.Char('5'), mods, .View(.Sketch))
+    v.key(.Char('6'), mods, .View(.Keys))
+    v.key(.Char('7'), mods, .View(.Library))
+    v.key(.Char('8'), mods, .View(.Record))
+    v.key(.Char('9'), mods, .View(.Health))
+}
+
+priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
+    let m = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    let live = s.live
+    browse_shortcuts(mut v)
+    if !live.playable { v.key(.Char('9'), ctrl, .View(.Health)) }
+    if live.playable { v.key(.Char('0'), ctrl, .View(.Choir)) }
+    if live.playable {
+        view_keys(mut v, ctrl)
+        if session.comparison_pending(live) { v.key(.Space, m, .CancelCheck) }
+        else if live.worker_failed { v.key(.Char('r'), ctrl, .Act(.Restart)) }
+        else { v.key(.Space, m, if s.page == .Review { discussion_play(s) } else { Msg.Act(.Play) }) }
+    }
+    if s.page == .Library { browse_keys(mut v, s); return }
+    if s.page == .Sketch && sketch_has_selection(s) { v.key(.Escape, m, .Sketch(.Clear)) }
+    else if s.page == .Patch { v.key(.Escape, m, .InspectorBack) }
+    else if s.page == .Plugin { v.key(.Escape, m, .View(s.patch_return)) }
+    else if s.page == .Control { v.key(.Escape, m, .Approve(.Cancel)) }
+    else if s.page == .Source && s.link.is_some() { v.key(.Escape, m, .Return) }
+    else if s.page == .Record { v.key(.Escape, m, .View(.Mix)) }
+    else if s.page == .Arrange { v.key(.Escape, m, .Quit) }
+    else { v.key(.Escape, m, .View(if live.playable { Page.Arrange } else { Page.Library })) }
+    v.key(.Char('o'), ctrl, .Browse(.Open))
+    if s.page == .Health {
+        if live.playable { view_keys(mut v, m) }
+        if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
+        health_keys(mut v, s); return
+    }
+    if s.page == .Control { approval_keys(mut v, s); return }
+    if s.page == .Plugin { plugin_keys(mut v, s); return }
+    if s.page == .Source { read_keys(mut v, s) }
+    if s.page == .Patch {
+        v.key(.Char('o'), m, .Reopen)
+        inspector_keys(mut v, s)
+        return
+    }
+    if s.page == .Source && !live.devices.is_empty() {
+        if s.link is .Some(jump) && jump.back == .Patch { v.key(.Char('p'), m, .Return) }
+        else { v.key(.Char('p'), m, .View(.Patch)) }
+    }
+    if !live.playable { return }
+    if live.unsaved || live.writing.is_some() || s.pad.dirty { v.key(.Char('s'), ctrl, .Save) }
+    if s.page == .Keys { keys_keys(mut v, s); return }
+    view_keys(mut v, m)
+    if s.page == .Review && discussion_keys(mut v, s) { return }
+    if s.page == .Choir { choir_keys(mut v, s); return }
+    v.key(.Char('o'), m, .Reopen)
+    if s.page == .Mix { mix_keys(mut v, s); return }
+    if s.page == .Record { bounce_keys(mut v, s); return }
+    if s.page != .Source && !live.devices.is_empty() { v.key(.Char('p'), m, .View(.Patch)) }
+    if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
+    v.key(.Char('['), m, .Act(.Loop(offset(live.section, -1, live.sections.len()))))
+    v.key(.Char(']'), m, .Act(.Loop(offset(live.section, 1, live.sections.len()))))
+    if s.page == .Source { return }
+    v.key(.Up, m, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))
+    v.key(.Down, m, .Act(.Select(offset(live.selected, 1, live.tracks.len()))))
+    if s.page == .Sketch { sketch_keys(mut v, s); return }
+    if s.page == .Arrange { timeline_keys(mut v, s) }
+    v.key(.Left, m, .Event(-1))
+    v.key(.Right, m, .Event(1))
+    v.key(.Char('t'), m, .View(.Source))
+    if s.page == .Review && live.writing.is_some() { return }
+    v.key(.Char('-'), m, .Act(.Audition(live.candidate_db - 0.5)))
+    v.key(.Char('='), m, .Act(.Audition(live.candidate_db + 0.5)))
+    v.key(.Char('+'), ui.Mods { shift: true }, .Act(.Audition(live.candidate_db + 0.5)))
+    v.key(.Char('v'), m, .Act(.Revert))
+    v.key(.Char('s'), m, .Act(.Stage))
+    v.key(.Char('l'), m, .Act(.StageLinked))
+    if live.staged {
+        v.key(.Char('c'), m, .Act(.Compare))
+        if s.page == .Review && live.heard == .Both { v.key(.Char('a'), m, .Act(.Apply)) }
+    }
+}

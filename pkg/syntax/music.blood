@@ -1,0 +1,366 @@
+namespace syntax
+
+priv fn positive(mut p: Parser, start: u64, end: u64, max: u64) -> u64 {
+    let n = std.num.parse_u64(p.src[start..end]) ?? 0u64
+    if n == 0 || n > max { problem(mut p, start, end, "E0138", "Expected a positive whole number.") }
+    n
+}
+priv fn count(mut p: Parser) -> u64 fails { roll.Error } {
+    let (k, end) = scan(p.src, p.at)
+    if k != "IntLit" { fail here(p, "E0101", "Expected a positive whole number.") }
+    let n = positive(mut p, p.at, end, 4294967295)
+    take(mut p, k, end, .Plain)
+    n
+}
+priv fn repeat_count(mut p: Parser) -> u64 fails { roll.Error } {
+    if !eat(mut p, "*") { return 1 }
+    count(mut p)?
+}
+priv fn interpolation(mut p: Parser) fails { roll.Error } {
+    let start = p.at
+    take(mut p, "HashLBrace", start + 2, .Interpolation)
+    expr(mut p, false, 1)?
+    close(mut p, start, "}", .Interpolation)?
+}
+
+priv fn extension(s: str, i: u64, group: bool) -> u64 {
+    if group && (prefix(s, i, "maj7") || prefix(s, i, "Maj7")) { return i + 4 }
+    if group && prefix(s, i, "M7") { return i + 2 }
+    let suffixes: [str; 20] = ["6/9", "69", "13", "11", "9", "7", "6", "add13", "add11", "add9", "add2", "sus2", "sus4", "sus", "b5", "#5", "b9", "#9", "#11", "b13"]
+    for suffix in suffixes {
+        if prefix(s, i, suffix) { return i + suffix.len() }
+    }
+    i
+}
+priv fn chord_symbol(s: str) -> bool {
+    if s is "-" | "NC" | "nc" | "Nc" | "nC" { return true }
+    let root = std.text.ascii_lower(byte(s, 0))
+    if root < 'a' || root > 'g' { return false }
+    let i = accidental_end(s, 1)
+    if prefix(s, i, "5") && (i + 1 == s.len() || byte(s, i + 1) == '/') { i += 1 }
+    else if prefix(s, i, "maj") || prefix(s, i, "Maj") || prefix(s, i, "aug") || prefix(s, i, "dim") { i += 3 }
+    else if byte(s, i) == '+' || byte(s, i) == 'M' { i += 1 }
+    else if byte(s, i) == 'm' {
+        if prefix(s, i, "min") { i += 3 } else { i += 1 }
+        if prefix(s, i, "maj7") || prefix(s, i, "Maj7") { i += 4 }
+    }
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            let bass = byte(s, i + 1)
+            return bass >= 'A' && bass <= 'G' && accidental_end(s, i + 2) == s.len()
+        }
+        if s.byte(i) == '(' {
+            while true {
+                i += 1
+                while space(byte(s, i)) { i += 1 }
+                let start = i
+                while true {
+                    let j = extension(s, i, true)
+                    if j == i { break }
+                    i = j
+                }
+                if i == start { return false }
+                while space(byte(s, i)) { i += 1 }
+                if byte(s, i) == ')' { i += 1; break }
+                if byte(s, i) != ',' { return false }
+            }
+        } else {
+            let j = extension(s, i, false)
+            if j == i { return false }
+            i = j
+        }
+    }
+    true
+}
+
+// Spaces inside a chord's alteration group are part of its spelling. A slash
+// begins the bass spelling unless it opens a comment.
+priv fn harmony(mut p: Parser) fails { roll.Error } {
+    eat(mut p, "=")
+    let start = p.at
+    let braced = peek(p) == "{"
+    if braced { bump(mut p, .HarmonyBrace) }
+    if byte(p.src, p.at) != '|' { fail here(p, "E0101", "Begin the harmony with `|`.") }
+    let first = true
+    while p.at < p.src.len() {
+        let i = p.at
+        let c = p.src.byte(i)
+        if c == '}' || c == '*' || (!first && p.newline && c != '|' && (!braced || column_declaration(p))) { break }
+        first = false
+        if c == '|' { take(mut p, "Pipe", i + 1, .Harmony) }
+        else if c == '%' { take(mut p, "Percent", i + 1, .Harmony) }
+        else if prefix(p.src, i, "#{") { interpolation(mut p)? }
+        else {
+            let j = i
+            let group = false
+            while j < p.src.len() {
+                let b = p.src.byte(j)
+                if b == '(' { group = true }
+                if b == ')' { group = false }
+                if (space(b) && !group) || b == '\n' || b == '\r' || b == '|' || b == '}' || b == '*' || prefix(p.src, j, "//") || prefix(p.src, j, "/*") { break }
+                j += 1
+            }
+            while j > i && space(p.src.byte(j - 1)) { j -= 1 }
+            if group || !chord_symbol(p.src[i..j]) {
+                problem(mut p, i, j, "E0106", "Expected a chord symbol or `NC`.")
+            }
+            take(mut p, "ChordLit", j, .Harmony)
+        }
+    }
+    repeat_count(mut p)?
+    if braced { close(mut p, start, "}", .HarmonyBrace)? }
+}
+
+priv fn modal_error(mut p: Parser, drum: bool) {
+    let i = p.at
+    let j = i + std.text.decode_char(p.src, i).len
+    if !drum {
+        while j < p.src.len() {
+            let c = p.src.byte(j)
+            if space(c) || c == '|' || c == '}' || c == ']' || c == '[' || c == '(' || c == ')' || c == '"' { break }
+            j += 1
+        }
+    }
+    if drum { problem(mut p, i, j, "E0112", "Expected a drum step: x, X, o, g, . or -.") }
+    else {
+        let msg = "Unexpected `${p.src[i..j]}` in score notation; check the spelling and glued suffixes."
+        problem(mut p, i, j, "E0110", msg)
+    }
+    take(mut p, "ErrorToken", j, .Music)
+}
+
+priv fn duration(mut p: Parser, grace_allowed: bool) -> bool {
+    let start = p.at
+    if start != p.last || byte(p.src, start) != ':' { return false }
+    let i = start + 1
+    let c = byte(p.src, i)
+    if c == 'g' && grace_allowed && !word(byte(p.src, i + 1)) {
+        take(mut p, "DurationLit", i + 1, .Suffix)
+        return true
+    }
+    if digit(c) {
+        let end = digits(p.src, i, false)
+        positive(mut p, i, end, 65535)
+        i = end
+        if byte(p.src, i) == '/' {
+            i += 1
+            let denom = digits(p.src, i, false)
+            if denom == i { problem(mut p, start, i, "E0138", "Expected a duration denominator.") }
+            else { positive(mut p, i, denom, 65535) }
+            i = denom
+        }
+    } else if c == 'w' || c == 'h' || c == 'q' || c == 'e' || c == 's' || c == 't' { i += 1 }
+    else { return false }
+    if byte(p.src, i) == '.' { i += 1 }
+    if byte(p.src, i) == '.' { i += 1 }
+    if byte(p.src, i) == '/' && digit(byte(p.src, i + 1)) {
+        let end = digits(p.src, i + 1, false)
+        positive(mut p, i + 1, end, 65535)
+        i = end
+    }
+    take(mut p, "DurationLit", i, .Suffix)
+    false
+}
+priv fn signed_end(s: str, i: u64) -> u64 {
+    digits(s, if byte(s, i) == '-' { i + 1 } else { i }, false)
+}
+priv fn pitch(mut p: Parser, role: Role) -> bool {
+    let i = p.at
+    let c = byte(p.src, i)
+    let next = byte(p.src, i + 1)
+    if c == ':' && next == 'x' {
+        let before = if i == 0 { 0u8 } else { p.src.byte(i - 1) }
+        if i == p.last && before != '|' && before != '(' && before != '[' && before != '{' {
+            problem(mut p, i, i + 2, "E0110", "`:x` is not a duration. Separate a muted note with a space.")
+            take(mut p, "ErrorToken", i + 2, role)
+        } else { take(mut p, "MuteLit", i + 2, role) }
+        return true
+    }
+    if c == 'x' && !word(next) { take(mut p, "MuteLit", i + 1, role); return true }
+    if c == '^' || ((c == 'b' || c == '#') && next == '^') {
+        let start = if c == '^' { i + 1 } else { i + 2 }
+        let j = signed_end(p.src, start)
+        if j == start { return false }
+        let d = std.num.parse_i64(p.src[start..j]) ?? 128
+        if d < -128 || d > 127 { problem(mut p, i, j, "E0138", "Chord degree is outside -128 to 127.") }
+        if byte(p.src, j) == '_' {
+            let end = signed_end(p.src, j + 1)
+            if end > j + 1 {
+                let octave = std.num.parse_i64(p.src[j + 1..end]) ?? 100
+                if octave < -2 || octave > 10 { problem(mut p, i, end, "E0138", "Degree octave is outside -2 to 10.") }
+                j = end
+            }
+        }
+        take(mut p, "DegreeLit", j, role)
+        return true
+    }
+    let end = pitch_end(p.src, i, true)
+    if end == i { return false }
+    take(mut p, "PitchLit", end, role)
+    true
+}
+priv fn gliding(mut p: Parser) -> bool {
+    if !pitch(mut p, .Note) { return false }
+    if p.at == p.last && byte(p.src, p.at) == '~' {
+        let i = p.at
+        if byte(p.src, i + 1) == '>' {
+            let j = if byte(p.src, i + 2) == '>' { i + 3 } else { i + 2 }
+            take(mut p, "TildeArrow", j, .Suffix)
+            if p.at != j || !pitch(mut p, .Suffix) { problem(mut p, i, j, "E0110", "Expected a glued glide target.") }
+        } else { take(mut p, "Tilde", i + 1, .Suffix) }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Marks { level: bool = false, hairpin: u64 = 0 }
+priv fn marks(mut p: Parser, slur: bool) -> Marks fails { roll.Error } {
+    let out = Marks {}
+    while p.at == p.last && p.at < p.src.len() {
+        let i = p.at
+        let c = p.src.byte(i)
+        if slur && (c == '(' || c == ')') { bump(mut p, if c == '(' { .Suffix } else { .SlurClose }); continue }
+        if c != '@' { break }
+        take(mut p, "At", i + 1, .Suffix)
+        let b = byte(p.src, p.at)
+        if p.at != i + 1 || (!word(b) && b != '<' && b != '>') { problem(mut p, i, i + 1, "E0111", "Expected a name after `@`."); break }
+        if b == '<' || b == '>' {
+            out.hairpin = i
+            take(mut p, if b == '<' { "Lt" } else { "Gt" }, i + 2, .Suffix)
+        } else {
+            let j = word_end(p.src, p.at)
+            if p.src[p.at..j] is "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "vel" | "velocity" { out.level = true }
+            take(mut p, "Ident", j, .Suffix)
+            if p.at == j && byte(p.src, j) == '(' { arguments(mut p, false)? }
+        }
+    }
+    out
+}
+priv fn chord(mut p: Parser) fails { roll.Error } {
+    let start = p.at
+    bump(mut p, .Music)
+    while p.at < p.src.len() && !p.newline {
+        let c = p.src.byte(p.at)
+        if c == ']' { bump(mut p, .Music); return }
+        if c == '|' || c == '}' { break }
+        if gliding(mut p) {
+            marks(mut p, false)?
+            if p.at == p.last && peek(p) == "~" { bump(mut p, .Suffix) }
+        } else { modal_error(mut p, false) }
+    }
+    problem(mut p, start, start + 1, "E0110", "Close the chord with `]` before the end of the bar.")
+}
+
+priv fn score_body(mut p: Parser) fails { roll.Error } {
+    let hairpin = 0u64
+    while p.at < p.src.len() && byte(p.src, p.at) != '}' {
+        let has_level = false
+        let grace = 0u64
+        let grace_end = 0u64
+        let max_pass = 0u64
+        let ending = 0u64
+        let ending_end = 0u64
+        while p.at < p.src.len() {
+            let at = p.at
+            let c = p.src.byte(at)
+            if column_declaration(p) { return }
+            if c == '*' || c == '}' { break }
+            if c == '|' {
+                take(mut p, "Pipe", at + 1, .Bar)
+                if p.at == at + 1 && digit(byte(p.src, p.at)) {
+                    let j = p.at
+                    while true {
+                        let end = digits(p.src, j, false)
+                        let n = positive(mut p, j, end, 4294967295)
+                        if n > max_pass { max_pass = n; ending = p.at; ending_end = end }
+                        j = end
+                        if byte(p.src, j) != ',' || !digit(byte(p.src, j + 1)) { break }
+                        j += 1
+                    }
+                    take(mut p, "EndingLit", j, .Suffix)
+                }
+            } else if c == '(' || c == ')' { bump(mut p, if c == '(' { .SlurOpen } else { .SlurClose }) }
+            else if prefix(p.src, at, "#{") || (c == 'r' && !word(byte(p.src, at + 1))) {
+                if grace != 0 { problem(mut p, grace, grace_end, "E0145", "A grace note needs a following note or chord.") }
+                if c == 'r' { take(mut p, "RestLit", at + 1, .Note); duration(mut p, false) }
+                else { interpolation(mut p)? }
+            } else {
+                if c == '[' { chord(mut p)? }
+                else if !gliding(mut p) { modal_error(mut p, false); continue }
+                let is_grace = duration(mut p, true)
+                let a = marks(mut p, true)?
+                if is_grace {
+                    if grace == 0 { grace = at; grace_end = p.last }
+                    if a.hairpin != 0 { problem(mut p, a.hairpin, a.hairpin + 2, "E0147", "A grace note cannot start a hairpin.") }
+                } else {
+                    grace = 0
+                    if a.level { hairpin = 0; has_level = true }
+                    if a.hairpin != 0 { hairpin = a.hairpin }
+                }
+            }
+        }
+        if grace != 0 { problem(mut p, grace, grace_end, "E0145", "A grace note needs a following note or chord in this segment.") }
+        let repeats = repeat_count(mut p)?
+        if repeats > 1 && has_level { hairpin = 0 }
+        if max_pass > repeats {
+            let msg = "Ending $max_pass is never played; increase the repeat count."
+            problem(mut p, ending, ending_end, "E0146", msg)
+        }
+    }
+    if hairpin != 0 { problem(mut p, hairpin, hairpin + 2, "E0147", "A hairpin needs a later dynamic or velocity.") }
+}
+
+priv fn step(b: u8) -> bool {
+    b == 'x' || b == 'X' || b == 'o' || b == 'O' || b == 'g' || b == 'G' || b == '.' || b == '-'
+}
+priv fn continues_lane(s: str, at: u64) -> bool {
+    let i = at + 1
+    while byte(s, i) == ' ' || byte(s, i) == '\t' { i += 1 }
+    if !step(byte(s, i)) { return false }
+    let j = word_end(s, i)
+    if j == i { return true }
+    while byte(s, j) == ' ' || byte(s, j) == '\t' { j += 1 }
+    byte(s, j) != ':'
+}
+priv fn drums_body(mut p: Parser) fails { roll.Error } {
+    let group_bars = 0u64
+    while p.at < p.src.len() && byte(p.src, p.at) != '}' {
+        if column_declaration(p) { break }
+        let i = p.at
+        let c = p.src.byte(i)
+        if c == '|' { take(mut p, "Pipe", i + 1, .Music); continue }
+        if c == '*' { repeat_count(mut p)?; group_bars = 0; continue }
+        if !letter(c) { modal_error(mut p, true); continue }
+        let end = word_end(p.src, i)
+        take(mut p, "Ident", end, .Lane)
+        if !eat(mut p, ":") { problem(mut p, i, end, "E0112", "Add `:` after the drum lane name.") }
+        let bars = 1u64
+        let steps = 0u64
+        while !p.newline && p.at < p.src.len() {
+            let j = p.at
+            let b = p.src.byte(j)
+            if b == '|' && steps > 0 && continues_lane(p.src, j) {
+                take(mut p, "Pipe", j + 1, .DrumBar)
+                bars += 1
+                steps = 0
+            } else if b == '|' || b == '}' || b == '*' { break }
+            else if step(b) {
+                take(mut p, "DrumStepLit", j + 1, .Note)
+                marks(mut p, false)?
+                steps += 1
+            } else { modal_error(mut p, true) }
+        }
+        if group_bars == 0 { group_bars = bars }
+        else if group_bars != bars {
+            let msg = "Each drum lane in the group must have $group_bars bars."
+            problem(mut p, i, p.last, "E0148", msg)
+        }
+    }
+}
+priv fn music(mut p: Parser, drums: bool) fails { roll.Error } {
+    bump(mut p, .Music)
+    let start = p.at
+    expect(mut p, "{")?
+    if drums { drums_body(mut p)? } else { score_body(mut p)? }
+    close(mut p, start, "}", .Music)?
+}

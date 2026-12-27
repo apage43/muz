@@ -1,0 +1,109 @@
+namespace sound
+
+// Logical slots are assigned by the performer even for a monophonic target.
+// A released foreground key can therefore return to a still-held *different*
+// slot with its own pressure, velocity, tuning and pan.
+@derive(Copy)
+priv struct HeldNote {
+    index: u64
+    tone: u64
+    slot: u64
+    expr: [f64; 8] = [std.f64.NAN; 8]
+}
+
+@derive(Copy)
+priv struct Attack {
+    index: u64
+    previous: u64 = 0
+    frames: u64 = 0
+    legato: bool = false
+    retrigger: bool = false
+}
+
+priv fn mono_current(held: [HeldNote]) -> u64 {
+    if held.is_empty() { 0 } else { held[held.len() - 1].tone }
+}
+
+priv fn overlap(rate: u64) -> u64 { std.num.max(1u64, rate * 30 / 1000) }
+
+priv fn route_attack(mut s: Player, plan: perform.Plan, e: Event) -> Attack {
+    let t = plan.tones[e.index]
+    let tied = t.legato && !s.kit_pad && !e.chased
+    let a = Attack { index: e.index, previous: t.tie_from, legato: tied,
+        frames: if tied { sample_at(t.glide_s, s.rate) } else { 0u64 } }
+    if !s.mono { return a }
+    let previous = mono_current(s.held)
+    let current = HeldNote { index: e.index, tone: t.id, slot: t.voice }
+    let i = s.held.len()
+    while i != 0 {
+        i -= 1
+        let old = s.held[i]
+        if old.tone != t.id && !(tied && old.slot == t.voice) { continue }
+        if old.tone == t.id { current.expr = old.expr }
+        let _ = try s.held.remove(i)
+        break
+    }
+    if s.held.len() == 32 { let _ = try s.held.remove(0) }
+    s.held.push(current)
+    if previous != 0 {
+        a.previous = previous
+        a.legato = true
+        if !tied { a.frames = overlap(s.rate) }
+    }
+    a.retrigger = s.retrigger && !tied
+    a
+}
+
+// None consumes a stale or background note-off. An attack in the result
+// restores the previous key; an ordinary note-off keeps the original index.
+priv fn route_release(mut s: Player, plan: perform.Plan, index: u64) -> Option<Attack> {
+    let off = Attack { index }
+    if !s.mono { return .Some(off) }
+    let id = plan.tones[index].id
+    let .Some(i) = s.held.find_index({ note => note.tone == id }) else { return .None }
+    let _ = try s.held.remove(i)
+    if i != s.held.len() { return .None }
+    if s.held.is_empty() { return .Some(off) }
+    .Some(Attack { index: s.held[i - 1].index, previous: id, frames: overlap(s.rate),
+        legato: true, retrigger: s.retrigger })
+}
+
+priv fn mono_expression(mut s: Player, c: perform.Control, e: Event) -> bool {
+    if !s.mono { return true }
+    let i = s.held.len()
+    while i > 0 {
+        i -= 1
+        if s.held[i].slot != c.voice { continue }
+        s.held[i].expr[e.lane] = e.value
+        return i + 1 == s.held.len()
+    }
+    false
+}
+
+priv fn sample_attack(mut s: Player, bank: sampling.Bank, plan: perform.Plan, a: Attack) {
+    let t = plan.tones[a.index]
+    if s.mono {
+        sampling.attack_mono(mut s.samples[0], bank, t, a.previous, a.frames.to_f64() / s.rate.to_f64(), a.retrigger)
+        sampling.restore(mut s.samples[0], bank, t.id, s.held[s.held.len() - 1].expr)
+    } else { sampling.attack(mut s.samples[0], bank, t) }
+}
+
+priv fn sample_event(mut s: Player, bank: sampling.Bank, plan: perform.Plan, e: Event) {
+    if e.order == 0 {
+        let .Some(a) = route_release(mut s, plan, e.index) else { return }
+        if a.legato { sample_attack(mut s, bank, plan, a) }
+        else { sampling.release(mut s.samples[0], bank, plan.tones[e.index]) }
+    } else if e.order == 2 { sampling.choke(mut s.samples[0]) }
+    else if e.order == 3 {
+        let a = route_attack(mut s, plan, e)
+        sample_attack(mut s, bank, plan, a)
+    } else {
+        let c = plan.controls[e.index]
+        if c.kind == "cc" && (c.number == 120 || c.number == 123) { s.held.clear() }
+        if c.kind == "expression" {
+            if e.lane < 8 && mono_expression(mut s, c, e) {
+                sampling.expression(mut s.samples[0], bank, c.tone, c.lane, e.value, e.duration)
+            }
+        } else { sampling.control(mut s.samples[0], bank, c) }
+    }
+}

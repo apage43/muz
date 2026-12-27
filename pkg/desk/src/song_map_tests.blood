@@ -1,0 +1,102 @@
+namespace desk
+
+priv fn map_clock(text: str) -> conductor.Clock needs { dsp.Math } fails { roll.Error } {
+    let files = [roll.Source { path: "form.mz", text: text.clone(), decls: syntax.declarations(text, 0)? }]
+    conductor.build(files, [], 0)?
+}
+
+priv fn map_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
+    let w = v.width()
+    song_map(mut v, s, tl_current(s), w)
+}
+
+test "zoom retains the whole form: narrow pickup and last reprise remain timed seek and loop targets" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let s = Studio { live: session.open("") }
+        let clock = map_clock("pickup 1beats\nmeter 4/4, bridge: 7/8\ntempo ramp(90bpm -> 140bpm)\nform intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4\n")?
+        for section in clock.sections {
+            s.live.sections.push(session.Section { name: section.id.clone(), start: tl_frame(clock, section.start), end: tl_frame(clock, section.end) })
+        }
+        assert section_title(clock, 2) == "Verse" && section_title(clock, 4) == "Verse 2"
+        assert section_title(clock, 7) == "Chorus 3"
+        s.live.clock = move clock
+        let total = tl_total(s)
+        s.live.loop_end = total
+        s.timeline.camera = Camera { span: total / 8 }
+        for width in [702.0f32, 1262.0f32] {
+            let scene = ui.Scene.open<Msg>(128, width, MAP_HEIGHT)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, map_draw)
+            let root = ui.key("map").child("sections").child("section")
+            for i in 0..s.live.clock.sections.len() {
+                let .Some(r) = scene.rect_of(root.index(i)) else { assert false; return }
+                let expected = tl_frame(s.live.clock, s.live.clock.sections[i].start).to_f32() / total.to_f32() * width
+                assert std.f32.abs(r.x - expected) < 1.0 && r.w > 0.0
+                assert r.x + r.w <= width + 0.1
+            }
+            for i in [0u64, 7u64] {
+                let .Some(r) = scene.rect_of(root.index(i)) else { assert false; return }
+                let x = r.x + r.w * 0.5
+                let y = r.y + r.h * 0.5
+                scene.input_with(mut s, .Down { x, y }, map_draw, enqueue)
+                scene.input_with(mut s, .Up { x, y }, map_draw, enqueue)
+                let .Some(.Timeline(.Seek(frame))) = s.pending.take() else { assert false; return }
+                assert frame == s.live.sections[i].start
+                scene.input_with(mut s, .Down { x, y }, map_draw, enqueue)
+                scene.input_with(mut s, .Up { x, y }, map_draw, enqueue)
+                let .Some(.Act(.Loop(index))) = s.pending.take() else { assert false; return }
+                assert index == i
+            }
+        }
+    }
+}
+
+test "overview strides restart at meter and section boundaries; zoomed beats stay on the clock" {
+    provide { dsp.Math } {
+        let clock = map_clock("meter 4/4, bridge: 7/8\ntempo ramp(82bpm -> 136bpm)\nform verse:17 bridge:3 outro:12\n")?
+        let bridge = tl_frame(clock, clock.sections[1].start)
+        let end = tl_frame(clock, clock.sections[1].end)
+        let c = Camera { span: tl_frame(clock, clock.end) }
+        let marks = tl_grid(clock, c, 620.0)
+        let sections = 0u64
+        for m in marks {
+            assert m.weight != .Beat
+            if m.weight == .Section {
+                assert m.x == frame_x(c, 620.0, tl_frame(clock, clock.sections[sections].start))
+                sections += 1
+            }
+        }
+        assert sections == 3
+        let zoom = Camera { left: bridge, span: end - bridge }
+        let beats = tl_grid(clock, zoom, 900.0)
+        assert beats[0].weight == .Section && beats[0].x == 0.0
+        let second = tl_frame(clock, clock.sections[1].start + roll.PPQ / 2)
+        assert beats[1].weight == .Beat && beats[1].x == frame_x(zoom, 900.0, second)
+        assert beats[7].weight == .Bar && beats[7].index == 18
+    }
+}
+
+test "adaptive harmony follows local NC, restores the global chord and skips repeated holds" {
+    provide { dsp.Math } {
+        let p = roll.PPQ
+        let clock = conductor.Clock {
+            end: 8 * p, bars: [conductor.Bar { end: 4 * p }, conductor.Bar { start: 4 * p, end: 8 * p, number: 2 }],
+            harmony: [conductor.Chord { end: 4 * p, symbol: "C", root: 0 },
+                conductor.Chord { start: 4 * p, end: 6 * p, symbol: "C", root: 0 },
+                conductor.Chord { start: 6 * p, end: 8 * p, symbol: "G7", root: 7 }],
+            locals: [conductor.Scope { part: "reed", harmony: [conductor.Chord { start: p, end: 2 * p }] }]
+        }
+        assert tl_next_chord(clock, "reed", 0) == p
+        assert tl_next_chord(clock, "reed", p) == 2 * p
+        assert tl_next_chord(clock, "reed", 2 * p) == 6 * p
+        assert tl_next_chord(clock, "other", 0) == 6 * p
+        let full = Camera { span: tl_frame(clock, clock.end) }
+        assert tl_chord_cells(clock, "reed", full, 240.0) is .None
+        let .Some(cells) = tl_chord_cells(clock, "reed", full, 800.0) else { assert false; return }
+        assert cells[1].at == p && cells[1].end == 2 * p && cells[1].left == 100.0
+        assert cells[2].at == 2 * p && cells[2].right == 400.0
+        let clipped = Camera { left: tl_frame(clock, 2 * p) - 20, span: tl_frame(clock, p) }
+        let .Some(slice) = tl_chord_cells(clock, "reed", clipped, 600.0) else { assert false; return }
+        assert slice[0].right < 1.0 && slice[1].left == slice[0].right && slice[1].right == 600.0
+    }
+}

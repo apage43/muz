@@ -1,0 +1,297 @@
+namespace voices
+
+// A rank-one contribution to bridge admittance. The state lives beside its
+// coefficients; the two interleaved sums in the solver keep the mode-pair
+// reduction order even when the last mode has no partner.
+priv struct Mode {
+    n: [f64; 2]
+    stiffness: f64
+    damping: f64
+    gain: f64
+    inv_den: f64
+    pull: f64
+    radiate_v: [f64; 2]
+    radiate_x: [f64; 2]
+    momentum: f64 = 0.0
+    stretch: f64 = 0.0
+}
+
+priv struct Port {
+    z: f64
+    inv_z: f64
+    cos: f64
+    sin: f64
+    conductance: f64
+    pad_stiffness: f64
+    pad_resistance: f64
+    alpha: f64 = 1.0
+    loaded: f64 = 0.0
+    root: f64 = 0.0
+    spring: f64 = 0.0
+    creep: f64 = 0.0
+    coupling: f64 = 1.0
+    pad_state: [f64; 2] = [0.0; 2]
+}
+
+@derive(Copy)
+priv struct BridgeOutput {
+    radiated: [f64; 2]
+    foot_force: [f64; 2]
+}
+
+priv struct CoupledBridge {
+    dt: f64
+    modes: Vec<Mode>
+    ports: Vec<Port>
+    // Symmetric matrices in hh, hv, vv order.
+    gain: [f64; 3] = [0.0; 3]
+    loaded_total: f64 = 0.0
+    solve: [f64; 3] = [1.0, 0.0, 1.0]
+    mute_kg: f64 = 0.0
+    mute_omega: f64 = 0.0
+    mute_ref_kg: f64 = 0.0
+    mute_stiffness: f64 = 0.0
+    mute_damping: f64 = 0.0
+    mute_dc: f64 = 0.0
+    mute_inv_delta: f64 = 0.0
+    mute_load: f64 = 0.0
+    mute_waist_damp: f64 = 0.0
+    mute_transmission: f64 = 1.0
+    mute_momentum: [f64; 2] = [0.0; 2]
+    mute_stretch: [f64; 2] = [0.0; 2]
+    listening: f64 = 1.0
+}
+
+// Scale loss per reflection with the sounding length, so the decay per
+// second stays fixed. A pad's state is the square root of twice its energy.
+priv fn str_bridge_set_alpha(mut p: Port, alpha: f64, dt: f64) {
+    p.alpha = alpha
+    let stiffness = p.pad_stiffness / alpha
+    let held = p.pad_resistance / alpha + 0.5 * stiffness * dt
+    let inv_held = 1.0 / held
+    p.root = stiffness.sqrt()
+    p.loaded = 1.0 / (p.inv_z + p.conductance * alpha + inv_held)
+    p.spring = p.loaded * p.root * inv_held
+    p.creep = p.root * dt * inv_held
+}
+
+priv fn str_bridge_refresh(mut b: CoupledBridge) {
+    let total = 0.0f64
+    for p in b.ports { total += p.coupling * p.coupling * p.loaded }
+    b.loaded_total = total
+    // A compliant clip and a viscous damper load the same moving point.
+    if b.mute_kg > 0.0 {
+        let wm = b.mute_omega
+        b.mute_stiffness = b.mute_kg * wm * wm
+        b.mute_damping = 2.0 * 0.65 * b.mute_kg * wm
+        b.mute_dc = b.mute_damping + 0.5 * b.dt * b.mute_stiffness
+        b.mute_inv_delta = 1.0 / (1.0 + 0.5 * b.dt * b.mute_dc / b.mute_kg)
+        b.mute_load = b.mute_dc * b.mute_inv_delta
+        b.mute_waist_damp = 0.12 * wm * b.mute_kg
+        let ratio = (b.mute_kg / b.mute_ref_kg).clamp(0.0, 2.5)
+        b.mute_transmission = 1.0 / (1.0 + 0.45 * ratio.sqrt())
+    } else {
+        b.mute_stiffness = 0.0
+        b.mute_damping = 0.0
+        b.mute_dc = 0.0
+        b.mute_inv_delta = 0.0
+        b.mute_load = 0.0
+        b.mute_waist_damp = 0.0
+        b.mute_transmission = 1.0
+    }
+    // Cache the inverse of (1 + G load) for the midpoint velocity solve.
+    let load = total + b.mute_load + b.mute_waist_damp
+    let hh = 1.0 + b.gain[0] * load
+    let hv = b.gain[1] * load
+    let vv = 1.0 + b.gain[2] * load
+    let det = hh * vv - hv * hv
+    b.solve = [vv / det, -hv / det, hh / det]
+}
+
+priv fn str_bridge_set_listening(mut b: CoupledBridge, coupling: f64) {
+    b.listening = coupling
+}
+
+priv fn str_bridge_new(cal: InstrumentCalibration, loop_rate: f64) -> CoupledBridge needs { dsp.Math } {
+    assert cal.in_loop.len() <= 16 && cal.strings.len() <= 8
+    let dt = 1.0 / loop_rate
+    let b = CoupledBridge { dt, modes: Vec.with_capacity<Mode>(cal.in_loop.len()),
+        ports: Vec.with_capacity<Port>(cal.strings.len()) }
+    let hill_hz = 2000.0f64
+    let largest = -1.0f64
+    for m in cal.in_loop {
+        let residue = m.residue_h + m.residue_v
+        if residue >= largest { largest = residue; hill_hz = m.freq_hz }
+        // Prewarp the midpoint rule so the discrete mode rings at freq_hz.
+        let w = 2.0 / dt * dsp.Math.tan64(0.5 * STRING_TAU * m.freq_hz * dt)
+        let stiffness = w * w
+        let damping = w / m.q
+        let den = 1.0 + 0.5 * damping * dt + 0.25 * stiffness * dt * dt
+        let h = m.residue_h.sqrt()
+        let v = m.residue_v.sqrt()
+        if (m.cross_hv.to_bits() >> 63) != 0 { v = -v }
+        let gain = 0.5 * dt / den
+        b.gain[0] += gain * h * h
+        b.gain[1] += gain * h * v
+        b.gain[2] += gain * v * v
+        let reach = residue.sqrt()
+        let left = sc_polar(1.0, m.rad_phase_l)
+        let right = sc_polar(1.0, m.rad_phase_r)
+        b.modes.push(Mode { n: [h, v], stiffness, damping, gain, inv_den: 1.0 / den, pull: 0.5 * dt * stiffness / den,
+            radiate_v: [reach * m.rad_gain_l * left.re, reach * m.rad_gain_r * right.re],
+            radiate_x: [reach * m.rad_gain_l * left.im * w, reach * m.rad_gain_r * right.im * w] })
+    }
+    let mute_hz = (1.75 * hill_hz).clamp(600.0, 0.25 * loop_rate)
+    b.mute_omega = 2.0 / dt * dsp.Math.tan64(0.5 * STRING_TAU * mute_hz * dt)
+    let scale = dsp.Math.pow64(1200.0 / hill_hz.max(300.0), 1.8)
+    b.mute_ref_kg = (0.0085 * scale).clamp(0.0015, 0.018)
+    for i in 0..cal.strings.len() {
+        let s = cal.strings[i]
+        let notch = sc_polar(1.0, cal.notch_angles[i])
+        let reach = 2.0 * s.z0 * s.f0_hz
+        let pad_resistance = 2.0 * s.z0
+        let p = Port { z: s.z0, inv_z: 1.0 / s.z0, cos: notch.re, sin: notch.im, conductance: s.loss_s0 / reach,
+            pad_stiffness: (reach * pad_resistance / s.loss_s1).sqrt(), pad_resistance }
+        str_bridge_set_alpha(mut p, 1.0, dt)
+        b.ports.push(move p)
+    }
+    str_bridge_refresh(mut b)
+    str_bridge_set_listening(mut b, cal.notch_coupling)
+    move b
+}
+
+priv fn str_bridge_clear(mut b: CoupledBridge) {
+    for m in mut b.modes { m.momentum = 0.0; m.stretch = 0.0 }
+    for p in mut b.ports { p.pad_state = [0.0; 2] }
+    b.mute_momentum = [0.0; 2]
+    b.mute_stretch = [0.0; 2]
+}
+
+priv fn str_bridge_set_sounding(mut b: CoupledBridge, port: u64, alpha: f64) {
+    if b.ports[port].alpha == alpha { return }
+    str_bridge_set_alpha(mut b.ports[port], alpha, b.dt)
+    str_bridge_refresh(mut b)
+}
+
+priv fn str_bridge_set_coupling(mut b: CoupledBridge, port: u64, coupling: f64) {
+    if b.ports[port].coupling == coupling { return }
+    b.ports[port].coupling = coupling
+    str_bridge_refresh(mut b)
+}
+
+priv fn str_bridge_set_mute(mut b: CoupledBridge, mass: f64) {
+    let kg = mass.max(0.0)
+    if kg == 0.0 {
+        b.mute_momentum = [0.0; 2]
+        b.mute_stretch = [0.0; 2]
+    } else {
+        // Vary mass without a jump in clip velocity.
+        let keep = if b.mute_kg > 0.0 { kg / b.mute_kg } else { 0.0 }
+        b.mute_momentum[0] *= keep
+        b.mute_momentum[1] *= keep
+    }
+    b.mute_kg = kg
+    str_bridge_refresh(mut b)
+}
+
+// A lossless lever scales both velocity and force. Rotate incident waves
+// into the bridge plane on the way in and back to the notch on the way out.
+priv fn str_bridge_press(p: Port, wave: [f64; 2], mut held: [f64; 2]) -> [f64; 2] {
+    let along = 2.0 * p.loaded * wave[0] + p.spring * p.pad_state[0]
+    let across = 2.0 * p.loaded * wave[1] + p.spring * p.pad_state[1]
+    held[0] += p.coupling * (p.cos * along - p.sin * across)
+    held[1] += p.coupling * (p.sin * along + p.cos * across)
+    [along, across]
+}
+
+priv fn str_bridge_scatter(mut p: Port, w: [f64; 2], pressed: [f64; 2], wave: [f64; 2], mut back: [f64; 2]) {
+    let at = [p.coupling * (p.cos * w[0] + p.sin * w[1]), p.coupling * (-p.sin * w[0] + p.cos * w[1])]
+    for pol in 0..2 {
+        let force = pressed[pol] - p.loaded * at[pol]
+        back[pol] = wave[pol] - force * p.inv_z
+        p.pad_state[pol] += p.creep * (force - p.root * p.pad_state[pol])
+    }
+}
+
+priv fn str_bridge_step(mut b: CoupledBridge, arriving: [[f64; 2]], mut leaving: [[f64; 2]]) -> BridgeOutput {
+    let dt = b.dt
+    let count = std.num.min(b.ports.len(), arriving.len())
+    let pressed: [[f64; 2]; 8] = [[0.0; 2]; 8]
+    let held = [0.0f64; 2]
+    for i in 0..count { pressed[i] = str_bridge_press(b.ports[i], arriving[i], mut held) }
+
+    // Free midpoint motion before the net force at the feet is known.
+    let alone = [0.0f64; 16]
+    let free_h = [0.0f64; 2]
+    let free_v = [0.0f64; 2]
+    let i = 0u64
+    for m in b.modes {
+        let k = i & 1
+        let h = m.momentum * m.inv_den - m.pull * m.stretch
+        alone[i] = h
+        free_h[k] += m.n[0] * h
+        free_v[k] += m.n[1] * h
+        i += 1
+    }
+    let mute_free = [0.0f64; 2]
+    let inv_m = 0.0f64
+    if b.mute_kg > 0.0 {
+        inv_m = 1.0 / b.mute_kg
+        for a in 0..2 {
+            mute_free[a] = (b.mute_stiffness * b.mute_stretch[a] - b.mute_dc * (b.mute_momentum[a] * inv_m)) * b.mute_inv_delta
+        }
+    }
+    let push_h = held[0] - mute_free[0]
+    let push_v = held[1] - mute_free[1]
+    let rhs_h = b.gain[0] * push_h + b.gain[1] * push_v + (free_h[0] + free_h[1])
+    let rhs_v = b.gain[1] * push_h + b.gain[2] * push_v + (free_v[0] + free_v[1])
+    let w = [b.solve[0] * rhs_h + b.solve[1] * rhs_v, b.solve[1] * rhs_h + b.solve[2] * rhs_v]
+    let foot_force = [0.0f64; 2]
+    for a in 0..2 {
+        let clip_force = b.mute_load * w[a] + mute_free[a]
+        if b.mute_kg > 0.0 {
+            let v_mid = b.mute_momentum[a] * inv_m + 0.5 * dt * inv_m * clip_force
+            b.mute_momentum[a] += dt * clip_force
+            b.mute_stretch[a] += dt * (w[a] - v_mid)
+        }
+        foot_force[a] = held[a] - b.loaded_total * w[a] - clip_force - b.mute_waist_damp * w[a]
+    }
+
+    let left = [0.0f64; 2]
+    let right = [0.0f64; 2]
+    i = 0
+    for m in mut b.modes {
+        let k = i & 1
+        let drive = m.n[0] * foot_force[0] + m.n[1] * foot_force[1]
+        let v = m.gain * drive + alone[i]
+        m.stretch += dt * v
+        m.momentum = 2.0 * v - m.momentum
+        left[k] += m.radiate_v[0] * v + m.radiate_x[0] * m.stretch
+        right[k] += m.radiate_v[1] * v + m.radiate_x[1] * m.stretch
+        i += 1
+    }
+    for j in 0..std.num.min(count, leaving.len()) {
+        str_bridge_scatter(mut b.ports[j], w, pressed[j], arriving[j], mut leaving[j])
+    }
+    let t = b.mute_transmission
+    BridgeOutput { radiated: [(left[0] + left[1]) * t, (right[0] + right[1]) * t],
+        foot_force: [foot_force[0] * t, foot_force[1] * t] }
+}
+
+priv fn str_bridge_stored_energy(b: CoupledBridge) -> f64 {
+    let modes = 0.0f64
+    for m in b.modes {
+        modes += 0.5 * (m.momentum * m.momentum) + 0.5 * m.stiffness * (m.stretch * m.stretch)
+    }
+    let pads = 0.0f64
+    for p in b.ports {
+        for y in p.pad_state { pads += 0.5 * y * y }
+    }
+    let mute = 0.0f64
+    if b.mute_kg > 0.0 {
+        let p = b.mute_momentum
+        let x = b.mute_stretch
+        mute = (p[0] * p[0] + p[1] * p[1]) / (2.0 * b.mute_kg) + 0.5 * b.mute_stiffness * (x[0] * x[0] + x[1] * x[1])
+    }
+    modes + pads + mute
+}

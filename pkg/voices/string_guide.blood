@@ -1,0 +1,283 @@
+namespace voices
+
+@derive(Copy)
+priv struct Complex64 { re: f64 = 0.0, im: f64 = 0.0 }
+
+priv fn sc_add(a: Complex64, b: Complex64) -> Complex64 { Complex64 { re: a.re + b.re, im: a.im + b.im } }
+priv fn sc_sub(a: Complex64, b: Complex64) -> Complex64 { Complex64 { re: a.re - b.re, im: a.im - b.im } }
+priv fn sc_mul(a: Complex64, b: Complex64) -> Complex64 {
+    Complex64 { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+priv fn sc_div(a: Complex64, b: Complex64) -> Complex64 {
+    let den = b.re * b.re + b.im * b.im
+    Complex64 { re: (a.re * b.re + a.im * b.im) / den, im: (a.im * b.re - a.re * b.im) / den }
+}
+priv fn sc_scale(a: Complex64, k: f64) -> Complex64 { Complex64 { re: a.re * k, im: a.im * k } }
+priv fn sc_polar(radius: f64, phase: f64) -> Complex64 needs { dsp.Math } {
+    Complex64 { re: radius * dsp.Math.cos64(phase), im: radius * dsp.Math.sin64(phase) }
+}
+priv fn sc_arg(a: Complex64) -> f64 needs { dsp.Math } { dsp.Math.atan2(a.im, a.re) }
+priv fn sc_abs(a: Complex64) -> f64 needs { dsp.Math } { dsp.Math.hypot(a.re, a.im) }
+
+// Match integer powers in the elliptic series and successive ricochet delays.
+priv fn str_powi(base: f64, exponent: u64) -> f64 {
+    let x = base
+    let n = exponent
+    let result = 1.0f64
+    while n > 0 {
+        if (n & 1) != 0 { result *= x }
+        n /= 2
+        if n != 0 { x *= x }
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn string_mix_bits(value: u64) -> u64 {
+    let z = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn string_onset(pitch: f64, frame: u64) -> u64 {
+    let bits = pitch.to_bits()
+    string_mix_bits(frame ^ ((bits << 29) | (bits >> 35)) ^ 0x9e3779b97f4a7c15)
+}
+
+@overflow(wrap)
+priv fn string_stream(seed: u64, stream: u64) -> u64 {
+    string_mix_bits(seed + (stream + 1) * 0x9e3779b97f4a7c15) | 1
+}
+
+@overflow(wrap)
+priv fn string_next(mut x: u64) -> u64 {
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    x * 0x2545f4914f6cdd1d
+}
+
+priv fn string_unit(mut x: u64) -> f64 { (string_next(mut x) >> 11).to_f64() / 9007199254740992.0 }
+priv fn string_draw(mut x: u64) -> f64 { 2.0 * string_unit(mut x) - 1.0 }
+
+@derive(Copy)
+priv struct Diagnostics {
+    residual_violations: u64 = 0
+    fallback_activations: u64 = 0
+    non_finite_resets: u64 = 0
+}
+
+@derive(Copy)
+priv struct PlayerConfig {
+    family: u64
+    tier: u64
+    sample_rate: u64
+    instrument_seed: u64
+    player_seed: u64
+    low_extension: bool
+    friction: FrictionLawKind = .ElastoPlastic
+}
+
+@derive(Copy)
+priv struct ResolvedPose {
+    string: u64 = 0
+    hz: f64 = 0.0
+    ratio: f64 = 0.0
+    touch: f64 = 0.0
+    node_share: f64 = 0.0
+    node_mute_grams: f64 = 0.0
+    mode_share: f64 = 1.0
+}
+
+@derive(Copy)
+priv struct Hand {
+    stop_ratio: f64 = 1.0
+    stop_from: f64 = 1.0
+    glide_left: u64 = 0
+    glide_len: u64 = 0
+    tune_from: f64 = 0.0
+    tune_ratio: f64 = 1.0
+    tune_left: u64 = 0
+    tune_len: u64 = 0
+    pressure: f64 = 0.0
+    pressure_target: f64 = 0.0
+    touch_ratio: f64 = 0.0
+    vibrato: u64 = 0
+    node_share: f64 = 0.0
+    node_goal: f64 = 0.0
+    node_mute_grams: f64 = 0.0
+    node_now: f64 = 0.0
+    node_step: f64 = 0.0
+    pitch_hz: f64 = 0.0
+    mode_share: f64 = 1.0
+    round_trip_loss: f64 = 0.0
+    vibrato_cents: f64 = 0.0
+    vibrato_rate: f64 = 0.0
+    vibrato_age: u64 = 0
+    vibrato_phase: f64 = 0.0
+    pluck_phase: u64 = 0
+    pluck_at: u64 = 0
+    pluck_ratio: f64 = 0.0
+    pluck_peak: [f64; 2] = [0.0; 2]
+    snap_left: u64 = 0
+    tap_left: u64 = 0
+    tap_len: u64 = 0
+    tap_peak: f64 = 0.0
+    own: u64 = 0
+    coupling: f64 = 0.0
+}
+
+priv fn str_hand_tuning_now(h: Hand) -> f64 needs { dsp.Math } {
+    if h.tune_left == 0 { return h.tune_ratio }
+    h.tune_ratio * dsp.Math.pow64(h.tune_from / h.tune_ratio, h.tune_left.to_f64() / h.tune_len.to_f64())
+}
+
+priv fn str_hand_ratio_now(h: Hand) -> f64 needs { dsp.Math } {
+    let ratio = h.stop_ratio
+    if h.glide_left != 0 {
+        let t = 1.0 - h.glide_left.to_f64() / h.glide_len.to_f64()
+        let ease = 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * t)
+        ratio = h.stop_from + (h.stop_ratio - h.stop_from) * ease
+    }
+    ratio * str_hand_tuning_now(h)
+}
+
+priv fn str_hand_reset_tuning(mut h: Hand) { h.tune_ratio = 1.0; h.tune_left = 0 }
+priv fn str_hand_target_ratio(h: Hand) -> f64 { h.stop_ratio * h.tune_ratio }
+priv fn str_hand_take_node(mut h: Hand, pose: ResolvedPose, carry: bool) {
+    if !carry || h.node_share != pose.node_share { h.node_now = pose.touch }
+    h.node_share = pose.node_share
+    h.node_goal = pose.touch
+    h.node_mute_grams = pose.node_mute_grams
+    h.mode_share = pose.mode_share
+    h.node_step = 0.0
+}
+
+priv struct Performer {
+    speed: f64 = 0.0
+    force: f64 = -0.4
+    beta: f64 = 0.1
+    tilt: f64 = 0.0
+    bow_point: f64 = 0.3
+    string_angle: f64 = 0.0
+    wood: u64 = 0
+    grip: f64 = 1.0
+    manual: u64 = 0
+    stick: [f64; 4] = [0.0; 4]
+    normal: f64 = 0.0
+    dynamic: f64 = 0.6
+    color: f64 = 0.5
+    contact: f64 = 0.5
+    technique: u64 = 0
+    vibrato_cents: f64 = 0.0
+    vibrato_rate: f64 = 5.6
+    humanize: f64 = 1.0
+    roughness: f64 = 1.0
+    stroke: u64 = 0
+    note_string: u64 = 0
+    other_string: u64 = std.u64.MAX
+    primary_share: f64 = 1.0
+    note_hz: f64 = 0.0
+    note_ratio: f64 = 0.0
+    direction: f64 = -1.0
+    age: u64 = 0
+    arrived: u64 = 0
+    turning: u64 = 0
+    turn_accel: f64 = 0.0
+    attack_accel: f64 = 0.0
+    catch_speed: f64 = 0.0
+    angle_goal: f64 = 0.0
+    touched: u64 = 0
+    impedance: f64 = 0.0
+    loss: f64 = 0.0
+    rng: u64
+    drift_rng: u64
+    per_stroke: [f64; 4] = [1.0; 4]
+    drift: [f64; 5] = [0.0; 5]
+    open_detune_cents: f64 = 0.0
+    intonation_drift_cents: f64 = 0.0
+    reflex_assist: f64 = 0.0
+    reflex: f64 = 0.0
+    slip_duty: f64 = 0.0
+    mute_grams: f64 = 0.0
+    mute_target: f64 = 0.0
+    ticks: u64 = 0
+    asleep: u64 = 1
+    bridge_force: [f64; 2] = [0.0; 2]
+    air_rng: u64
+    air_hp_in: [f64; 2] = [0.0; 2]
+    air_hp_out: [f64; 2] = [0.0; 2]
+    air_lp_out: [f64; 2] = [0.0; 2]
+    air_env: f64 = 0.0
+    air_bite: f64 = 0.0
+    air_prev_speed: f64 = 0.0
+    air_prev_normal: f64 = 0.0
+}
+
+priv struct PlayerInstrument {
+    config: PlayerConfig
+    calibration: InstrumentCalibration
+    oversampling: u64
+    loop_rate: f64
+    bowing: Bowing
+    stick_params: BowStickParams
+    rosin: FrictionParams
+    strings: Vec<PhysicalString>
+    bridge: CoupledBridge
+    decimator: PolyphaseDecimator
+    corpus: DirectionalCorpus
+    performer: Performer
+    hands: [Hand; 5]
+    drives: [StringDrive; 5]
+    diagnostics: Diagnostics = Diagnostics {}
+    vibrato_rate_bias: f64
+    vibrato_delay_scale: f64
+    base_nut_cells: [f64; 5]
+    interval: u64
+    targets: [StringDrive; 5]
+    rates: [StringDrive; 5] = [StringDrive {}; 5]
+    pace: [u64; 5] = [1; 5]
+    arriving: [[f64; 2]; 5] = [[0.0; 2]; 5]
+    leaving: [[f64; 2]; 5] = [[0.0; 2]; 5]
+    air_attack: f64
+    air_release: f64
+    air_decay: f64
+    air_hp: f64
+    air_lp: f64
+}
+
+priv fn str_player_random(mut v: PlayerInstrument) -> f64 { string_draw(mut v.performer.rng) }
+priv fn str_player_random_drift(mut v: PlayerInstrument) -> f64 { string_draw(mut v.performer.drift_rng) }
+priv fn str_player_mix_onset_seed(mut v: PlayerInstrument, seed: u64) {
+    if v.performer.humanize > 0.0 { v.performer.rng = string_stream(v.performer.rng ^ seed, 7) }
+}
+
+priv fn str_player_set_string_vibrato(mut v: PlayerInstrument, string: u64, depth: f64, rate: f64) {
+    v.hands[string].vibrato_cents = depth.max(0.0)
+    v.hands[string].vibrato_rate = rate.max(0.0)
+}
+
+priv fn str_player_bowed_pose(v: PlayerInstrument) -> ResolvedPose {
+    let string = v.performer.note_string
+    let h = v.hands[string]
+    ResolvedPose { string, hz: h.pitch_hz, ratio: str_hand_target_ratio(h), touch: h.node_goal,
+        node_share: h.node_share, node_mute_grams: h.node_mute_grams, mode_share: h.mode_share }
+}
+
+priv fn str_player_bow_length_ratio(v: PlayerInstrument, string: u64, target: f64) -> f64 {
+    let h = v.hands[string]
+    if h.mode_share == 1.0 { return target }
+    let ratio = if h.glide_left != 0 || h.tune_left != 0 { v.drives[string].stop_cells / str_wave_nut_cells(v.strings[string]) } else { target }
+    ratio * h.mode_share
+}
+
+priv fn str_player_stored_energy(v: PlayerInstrument) -> f64 {
+    let sum = 0.0f64
+    for string in v.strings { sum += str_wave_stored_energy(string) }
+    sum + str_bridge_stored_energy(v.bridge)
+}
+
+priv fn str_player_place_stick(mut v: PlayerInstrument, force: f64) {
+    let stick = str_stick_resting(v.stick_params, v.performer.bow_point, force)
+    v.performer.stick = [stick.position, stick.velocity, stick.flex, stick.flex_velocity]
+}

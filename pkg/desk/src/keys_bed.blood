@@ -1,0 +1,136 @@
+namespace desk
+
+// Keep the editing and performance controls at the same pitch across the
+// two strips. Disabled actions remain legible but take no focus or input.
+priv fn keys_control(mut v: ui.View<Msg>, id: str, text: str, active: bool, enabled: bool, action: KeysAction) {
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, align: .Center }
+    let w = (v.measure_text(text, font) + 18.0).max(28.0)
+    if enabled {
+        v.button_box(id, text, .Fixed(w), .Fixed(27.0), control_style(mut v, active, true), .Keys(action))
+    } else {
+        let st = v.style(ui.Style { font, color: .Some(rgb(0x8897aa)), bg: .Some(rgb(PANEL)), radius: 4.0 })
+        v.text_box(id, text, .Fixed(w), .Fixed(27.0), st)
+    }
+}
+
+priv fn keys_cap_ink(k: Keyboard, c: keys.Cap) -> u32 {
+    if c.active { return if c.latched { 0xb7adf3 } else if c.sustained { LIME } else { ACCENT } }
+    if k.chord && c.root { return if c.black { 0x25574e } else { 0x95cbbd } }
+    if k.chord && c.in_chord { return if c.black { 0x233f40 } else { 0xbad7d1 } }
+    if k.scale && c.in_scale { return if c.black { ACTIVE } else { 0xbdd1e9 } }
+    if c.black { PLANE } else { 0xdce2ea }
+}
+
+priv fn keys_glyph(mut v: ui.View<Msg>, id: str, text: str, size: f32, color: u32, face: u8) {
+    v.text_box(id, text, .Fill, .Fixed(size + 4.0), v.style(ui.Style {
+        color: .Some(rgb(color)), text_align: .Some(.Center), font: ui.Font { size_pt: size, face, explicit_face: true }
+    }))
+}
+
+priv fn keys_cap(mut v: ui.View<Msg>, k: Keyboard, c: keys.Cap, iso: bool) {
+    let bg = keys_cap_ink(k, c)
+    let dark = c.black && !c.active
+    let ink = if dark { INK } else { BASE }
+    let dim = if dark { 0xc1cedc } else { 0x344557 }
+    let compact = if iso { c.h < 49.0 } else { !c.black && c.h < 139.0 }
+    let border = if c.active { INK } else if c.black { BASE } else { 0xa1b2c5 }
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: if c.black || c.active { 2.0 } else { 1.0 }, radius: 3.0 })
+    // One shared geometric source for both the paint stack and reverse hit
+    // order. Sharp keys cover naturals, including their left and right edges.
+    v.stack_ix(c.index, ui.Box { h: .Fill, pad: ui.Insets { left: c.x, top: c.y } }) { mut v =>
+        let bottom = if iso { 0.0f32 } else if compact { 7.0f32 } else { (c.h * 0.08).clamp(5.0, 14.0) }
+        v.col("cap", ui.Box { w: .Fixed(c.w), h: .Fixed(c.h), align: .Center, justify: if iso { .Center } else { .End },
+                pad: ui.Insets { bottom }, gap: 1.0, style }) { mut v =>
+            if compact { keys_glyph(mut v, "key", "${c.label}  ${c.name}", 12.0, ink, ui.FACE_SEMIBOLD) }
+            else {
+                keys_glyph(mut v, "key", c.label, if c.h > 132.0 { 16.0 } else { 14.0 }, ink, ui.FACE_SEMIBOLD)
+                keys_glyph(mut v, "pitch", c.name, 12.0, dim, ui.FACE_MEDIUM)
+            }
+        }
+    }
+}
+
+priv fn keys_bed(mut v: ui.View<Msg>, s: Studio, w: f32, h: f32) {
+    let caps = keys.layout(s.keys, w, h)
+    v.stack("bed", ui.Box { w: .Fixed(w), h: .Fixed(h), style: surface(mut v, BASE) }) { mut v =>
+        for cap in caps { keys_cap(mut v, s.keyboard, cap, s.keys.iso) }
+    }
+    v.on_input() { move e =>
+        match keys_bed_input(s.keyboard, caps, e) {
+            .Some(action) => .Send(.Keys(action))
+            .None => .Pass
+        }
+    }
+}
+
+priv fn keys_held(held: Vec<keys.Capture>, now: u64, limit: u64) -> str {
+    if held.is_empty() { return "No held notes" }
+    let names = "Held"
+    let first = now
+    for i in 0..held.len() {
+        first = std.num.min(first, held[i].start)
+        if i < limit { names.push("  ${keys.note_name(held[i].pitch)}") }
+    }
+    if held.len() > limit { names.push("  +${held.len() - limit}") }
+    "$names   ·   ${keys_beats(now - first)} q"
+}
+
+priv fn keys_live_bar(mut v: ui.View<Msg>, s: Studio, held: Vec<keys.Capture>, width: f32) {
+    let has_chord = !s.keys.guide.intervals.is_empty()
+    let has_scale = s.keys.guide.scale != 0
+    v.row("live-keys", ui.Box { h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
+        let target = s.live.selected
+        let count = s.live.tracks.len()
+        button(mut v, "track-prev", "<", false, .Act(.Select(offset(target, -1, count))))
+        v.col("track", ui.Box { w: .Fixed(if width < 1000.0 { 105.0 } else { 170.0 }), h: .Fixed(24.0),
+                justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            text_block(mut v, "voice", s.live.tracks[target].name, 13.0, INK, ui.FACE_SEMIBOLD)
+        }
+        button(mut v, "track-next", ">", false, .Act(.Select(offset(target, 1, count))))
+        let limit = if width >= 1180.0 { 6u64 } else if width >= 910.0 { 3u64 } else { 2u64 }
+        text_block(mut v, "held", keys_held(held, s.keyboard.now, limit), 12.5, if held.is_empty() { DIM } else { ACCENT }, ui.FACE_MEDIUM)
+        if width >= 1320.0 && s.keys.armed { caption(mut v, "pedal", "Z / X  Octave     C / V  Velocity     Tab  Sustain") }
+        if width >= 1020.0 { caption(mut v, "guides", "Guides") }
+        v.rect("scale-color", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: surface(mut v, if s.keyboard.scale && has_scale { BLUE } else { EDGE }) })
+        keys_control(mut v, "scale", "Scale", s.keyboard.scale && has_scale, has_scale, .Scale)
+        v.rect("chord-color", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: surface(mut v, if s.keyboard.chord && has_chord { MINT } else { EDGE }) })
+        keys_control(mut v, "chord", "Chord", s.keyboard.chord && has_chord, has_chord, .Chord)
+        keys_control(mut v, "strike", if has_chord { "Latch chord" } else { "Latch C major" }, false, true, .Strike)
+    }
+}
+
+priv fn keys_performance_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let state = s.keys
+    let wide = width >= 1020.0
+    v.row("performance", ui.Box { h: .Fixed(42.0), gap: if wide { 8.0 } else { 5.0 }, align: .Center }) { mut v =>
+        keys_control(mut v, "arm", if state.armed { "Keys armed" } else { "Arm keys" }, state.armed, true, .Arm)
+        keys_control(mut v, "layout", if state.iso { "Isomorphic" } else { "Piano" }, false, true, .Layout)
+        v.space()
+        keys_control(mut v, "lower", "−", false, state.octave > -1, .Octave(-1))
+        label(mut v, "octave", if wide { "Octave ${state.octave}" } else { "Oct ${state.octave}" }, 13.0, INK, ui.FACE_MEDIUM)
+        keys_control(mut v, "raise", "+", false, state.octave < 8, .Octave(1))
+        keys_control(mut v, "softer", "−", false, state.velocity > 36, .Velocity(false))
+        label(mut v, "velocity", if wide { "Velocity ${state.velocity}" } else { "Vel ${state.velocity}" }, 13.0, INK, ui.FACE_MEDIUM)
+        keys_control(mut v, "louder", "+", false, state.velocity < 120, .Velocity(true))
+        v.space()
+        keys_control(mut v, "sustain", "Sustain", state.sustain, true, .Sustain)
+        keys_control(mut v, "latch", "Latch", state.latch, true, .Latch)
+        keys_control(mut v, "panic", if wide { "Panic   F8" } else { "Panic" }, false, true, .Panic)
+    }
+}
+
+priv fn keys_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    let held = keys.held(s.keys, s.keyboard.now)
+    let selected = keys.selected(s.keys)
+    let w = width - 24.0
+    let room = height - 42.0 * 3.0 - 40.0 - 10.0
+    let bed = (room * 0.53).min(294.0)
+    v.col("keys", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+        keys_capture_bar(mut v, s, width, selected)
+        keys_roll(mut v, s.keyboard, s.keys.captured, held, w, room - bed, s.keys.armed)
+        keys_edit_bar(mut v, s, width)
+        keys_live_bar(mut v, s, held, width)
+        keys_bed(mut v, s, w, bed)
+        keys_performance_bar(mut v, s, width)
+    }
+}

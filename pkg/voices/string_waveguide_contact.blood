@@ -1,0 +1,267 @@
+namespace voices
+
+priv const WAVE_TOUCH_RESISTANCE: f64 = 3.0
+priv const WAVE_TORSION_FLESH_LOSS: f64 = 0.36
+priv const WAVE_HAIR_CROSS_RESISTANCE: f64 = 0.4
+priv const WAVE_BEHIND_RESISTANCE: f64 = 2.0
+priv const WAVE_FINGERBOARD_STIFFNESS: f64 = 4.0e5
+priv const WAVE_FINGERBOARD_RESISTANCE: f64 = 2.0
+
+priv fn str_wave_scatter(mut s: PhysicalString, st: Stencil, scale: f64) {
+    for i in 0..2 {
+        let v = str_line_read(s.transverse[i], st)
+        str_line_inject(mut s.transverse[i], st, scale * v)
+    }
+}
+
+priv fn str_wave_meet_nut(mut s: PhysicalString, open: bool) {
+    if s.coarse {
+        // One cell and a fractional allpass. Behind a firm finger the hand
+        // absorbs the incident wave instead of feeding it to the allpass.
+        let gate = if open { 1.0f64 } else { 0.0f64 }
+        let at = s.nut_cell
+        let a = s.state.nut_a
+        let c = s.state.nut_c
+        for i in 0..2 {
+            let x = gate * str_line_take_toward_nut(mut s.transverse[i], at)
+            let old = s.state.nut_allpass[i]
+            let y = a * x + c * old
+            s.state.nut_allpass[i] = c * x - a * old
+            str_line_add_toward_bridge(mut s.transverse[i], at, -y)
+        }
+    } else {
+        let at = (s.nut_cells * s.state.shorten).max(s.floor)
+        let nut = str_placed_lagrange(mut s.nut, at, s.map)
+        str_wave_scatter(mut s, nut, -1.0 / nut.norm)
+    }
+}
+
+priv fn str_wave_resist(norm: f64, z: f64, r: f64) -> f64 {
+    let k = norm / (2.0 * z)
+    -r / (2.0 * z * (1.0 + k * r))
+}
+
+priv fn str_wave_stop(mut s: PhysicalString, d: StringDrive) {
+    let at = (d.stop_cells * s.state.shorten).max(s.floor)
+    let st = str_placed_lagrange(mut s.finger, at, s.map)
+    let pad = d.finger_pressure * str_wave_finger_resistance_at(s, d.stop_cells)
+    let scale = str_wave_resist(st.norm, s.z, pad)
+    str_wave_scatter(mut s, st, scale)
+    if !s.coarse || d.finger_pressure < 0.5 {
+        let position = (d.stop_cells + s.behind_cells).min(s.nut_cells - 2.0)
+        let behind = str_placed_linear(mut s.behind, position)
+        let r = d.finger_pressure * WAVE_BEHIND_RESISTANCE * s.z
+        let damping = str_wave_resist(behind.norm, s.z, r)
+        for i in 0..2 {
+            let v = str_line_read_pair(s.transverse[i], behind)
+            str_line_inject_pair(mut s.transverse[i], behind, damping * v)
+        }
+    }
+}
+
+priv fn str_wave_stop_torsion(mut s: PhysicalString, d: StringDrive, finger_stopped: bool) {
+    let end = if finger_stopped { d.stop_cells } else { s.nut_cells }
+    let st = str_placed_linear(mut s.torsion_stop, (end / s.torsion_ratio).max(1.0))
+    let v = str_line_read_pair(s.torsion, st)
+    let push = if finger_stopped {
+        let r = d.finger_pressure * (4.0 * s.z_torsion / WAVE_TORSION_FLESH_LOSS)
+        str_wave_resist(st.norm, s.z_torsion, r) * v
+    } else { -v / st.norm }
+    str_line_inject_pair(mut s.torsion, st, push)
+}
+
+// The ribbon sticks or slides as one contact. Sample and then inject through
+// the same force shares, accounting for both torsion and overlapping sites.
+priv fn str_wave_bow(mut s: PhysicalString, d: StringDrive, normal: f64, law: FrictionLawKind,
+                     friction: FrictionParams, mut diagnostics: Diagnostics) {
+    let centre = 0.5 * (s.sites - 1).to_f64()
+    let reach = (if d.finger_pressure > 0.0 { d.stop_cells } else { s.nut_cells }) - 2.0
+    let middle = d.bow_cells.min(reach).max(1.0)
+    let places = [Pair {}; 3]
+    let shares = [0.0f64; 3]
+    let v_free = 0.0f64
+    for site in 0..s.sites {
+        let at = (d.bow_cells + (site.to_f64() - centre) * s.site_spacing).min(reach).max(1.0)
+        places[site] = str_placed_linear(mut s.bow[site], at)
+        shares[site] = d.site_force[site] / normal
+        v_free += shares[site] * str_line_read_pair(s.transverse[0], places[site])
+    }
+    let spread = str_wave_ribbon_norm(places, shares, s.sites)
+    let twist = str_placed_linear(mut s.bow_torsion, middle / s.torsion_ratio)
+    let give = if s.coarse { 0.0 } else { twist.norm }
+    let turning = if s.coarse { 0.0 } else { str_line_read_pair(s.torsion, twist) }
+    let admittance = spread / (2.0 * s.z) + give / (2.0 * s.z_torsion)
+    let contact = ContactState { sliding: s.state.sliding, rel_velocity: s.state.rel_velocity,
+        bristle: s.state.bristle, heat: s.state.heat, slide_m: s.state.slide_m }
+    let input = ContactInput { v_free: v_free + turning, admittance, v_bow: d.bow_velocity,
+        normal_force: normal, dt: s.dt, roughness_seed: s.roughness_seed }
+    let force = str_solve_contact(law, friction, mut contact, input, mut diagnostics)
+    for site in 0..s.sites {
+        str_line_inject_pair(mut s.transverse[0], places[site], shares[site] * force / (2.0 * s.z))
+    }
+    if !s.coarse { str_line_inject_pair(mut s.torsion, twist, force / (2.0 * s.z_torsion)) }
+    s.state.sliding = contact.sliding
+    s.state.rel_velocity = contact.rel_velocity
+    s.state.bristle = contact.bristle
+    s.state.heat = contact.heat
+    s.state.slide_m = contact.slide_m
+
+    // The hair also damps the polarization across the bowing plane.
+    let st = str_placed_linear(mut s.bow_cross, middle)
+    let r = WAVE_HAIR_CROSS_RESISTANCE * s.z
+    let k = st.norm / (2.0 * s.z)
+    let v = str_line_read_pair(s.transverse[1], st) / (1.0 + k * r)
+    str_line_inject_pair(mut s.transverse[1], st, -r * v / (2.0 * s.z))
+    s.state.bow_samples += 1
+    // The player's slip cue is string motion against the bow, not creep.
+    let string_velocity = contact.rel_velocity + d.bow_velocity
+    if string_velocity * d.bow_velocity < 0.0 && contact.rel_velocity.abs() > 1e-4 { s.state.slip_samples += 1 }
+    s.state.bowed = 1
+}
+
+priv fn str_wave_pluck(mut s: PhysicalString, d: StringDrive, plucking: bool, snapping: bool) {
+    let st = str_placed_linear(mut s.pluck, d.pluck_cells.min(s.nut_cells).max(1.0))
+    let k = st.norm / (2.0 * s.z)
+    if plucking {
+        for i in 0..2 {
+            let pull = d.pluck_force[i]
+            let v = (str_line_read_pair(s.transverse[i], st) + k * pull) / (1.0 + k * d.pluck_damping)
+            str_line_inject_pair(mut s.transverse[i], st, (pull - d.pluck_damping * v) / (2.0 * s.z))
+        }
+    }
+    if snapping {
+        // A one-sided spring and dashpot. Storing the square root of spring
+        // energy makes the contact passive even at a crossing of the gap.
+        let free = str_line_read_pair(s.transverse[1], st)
+        let v = free
+        if s.state.collide_x < -d.fingerboard_gap_m {
+            let g = -WAVE_FINGERBOARD_STIFFNESS.sqrt()
+            let r = WAVE_FINGERBOARD_RESISTANCE * s.z
+            v = (free - k * g * s.state.collide_psi) / (1.0 + k * (0.5 * g * g * s.dt + r))
+            let force = -g * (s.state.collide_psi + 0.5 * s.dt * g * v) - r * v
+            s.state.collide_psi = (s.state.collide_psi + s.dt * g * v).max(0.0)
+            str_line_inject_pair(mut s.transverse[1], st, force / (2.0 * s.z))
+        } else { s.state.collide_psi = 0.0 }
+        s.state.collide_x += s.dt * v
+    }
+}
+
+priv fn str_wave_is_free(s: PhysicalString) -> bool {
+    s.state.bowed == 0 && s.state.torsion_live == 0 && s.state.collide_x == 0.0 && s.state.collide_psi == 0.0
+}
+
+// Each stiffness section rotates a wave and its stored state. This keeps
+// energy continuous even while the player varies the sounding length.
+priv fn str_wave_arrive(mut s: PhysicalString, a: f64) -> [f64; 2] {
+    if a != s.dispersion_seen {
+        s.dispersion_seen = a
+        s.dispersion_cos = (1.0 - a * a).sqrt()
+    }
+    let c = s.dispersion_cos
+    let arriving = [0.0f64; 2]
+    for i in 0..2 {
+        let x = str_line_arriving(s.transverse[i])
+        for j in 0..s.sections {
+            let old = s.state.dispersion[i][j]
+            let y = a * x + c * old
+            s.state.dispersion[i][j] = c * x - a * old
+            x = y
+        }
+        arriving[i] = x
+    }
+    arriving
+}
+
+priv fn str_wave_ring(mut s: PhysicalString, dispersion: f64) -> [f64; 2] {
+    str_wave_meet_nut(mut s, true)
+    str_wave_arrive(mut s, dispersion)
+}
+
+priv fn str_wave_excite(mut s: PhysicalString, d: StringDrive, law: FrictionLawKind,
+                        friction: FrictionParams, mut diagnostics: Diagnostics) -> [f64; 2] {
+    let stopped = d.finger_pressure > 0.0
+    let normal = d.site_force[0] + d.site_force[1] + d.site_force[2]
+    let plucking = d.pluck_force[0] != 0.0 || d.pluck_force[1] != 0.0 || d.pluck_damping > 0.0
+    let snapping = d.fingerboard_gap_m > 0.0
+    let idle = !(stopped || plucking || snapping) && d.touch_cells == 0.0 && normal <= 0.0 && str_wave_is_free(s)
+    if idle { return str_wave_ring(mut s, d.dispersion) }
+    let firm = stopped && d.finger_pressure >= 0.5
+    str_wave_meet_nut(mut s, !firm)
+    if stopped { str_wave_stop(mut s, d) }
+    if d.touch_cells > 0.0 {
+        let at = (d.touch_cells * s.state.shorten).max(s.floor)
+        let st = str_placed_lagrange(mut s.touch, at, s.map)
+        let scale = str_wave_resist(st.norm, s.z, WAVE_TOUCH_RESISTANCE * s.z)
+        str_wave_scatter(mut s, st, scale)
+    }
+    if normal > 0.0 && !s.coarse { s.state.torsion_live = s.torsion_hold }
+    if s.state.torsion_live > 0 { str_wave_stop_torsion(mut s, d, firm) }
+    if normal > 0.0 {
+        str_wave_bow(mut s, d, normal, law, friction, mut diagnostics)
+    } else if s.state.bowed == 1 {
+        s.state.bowed = 0
+        s.state.sliding = 0
+        s.state.rel_velocity = 0.0
+        s.state.bristle = 0.0
+        s.state.heat = [0.0; 2]
+    }
+    if plucking || snapping { str_wave_pluck(mut s, d, plucking, snapping) }
+    if !snapping {
+        s.state.collide_x = 0.0
+        s.state.collide_psi = 0.0
+    }
+    str_wave_arrive(mut s, d.dispersion)
+}
+
+priv fn str_wave_advance(mut s: PhysicalString, leaving: [f64; 2]) {
+    str_line_advance(mut s.transverse[0], leaving[0])
+    str_line_advance(mut s.transverse[1], leaving[1])
+    if s.state.torsion_live > 0 {
+        let twist = str_line_arriving(s.torsion)
+        str_line_advance(mut s.torsion, -s.torsion_reflect * twist)
+        if s.state.bowed == 0 {
+            s.state.torsion_live -= 1
+            if s.state.torsion_live == 0 { str_line_clear(mut s.torsion) }
+        }
+    }
+}
+
+// The running energy estimate drives tension; it is distinct from the
+// exact stored energy of the delay lines, allpasses and fingerboard below.
+priv fn str_wave_weigh(mut s: PhysicalString, arriving: [f64; 2], leaving: [f64; 2], sounding_cells: f64, samples: f64) {
+    let passing = arriving[0] * arriving[0] + arriving[1] * arriving[1] + leaving[0] * leaving[0] + leaving[1] * leaving[1]
+    let estimate = s.z * s.dt * sounding_cells * passing
+    s.state.energy += samples * s.energy_rate * (estimate - s.state.energy)
+}
+
+priv fn str_wave_stored_energy(s: PhysicalString) -> f64 {
+    let waves = str_line_square_sum(s.transverse[0]) + str_line_square_sum(s.transverse[1])
+    let allpass = 0.0f64
+    for i in 0..2 {
+        for j in 0..8 {
+            let x = s.state.dispersion[i][j]
+            allpass += x * x
+        }
+    }
+    for i in 0..2 {
+        let x = s.state.nut_allpass[i]
+        allpass += x * x
+    }
+    let transverse = s.z * s.dt * (waves + allpass)
+    transverse + s.z_torsion * s.dt * str_line_square_sum(s.torsion) + 0.5 * s.state.collide_psi * s.state.collide_psi
+}
+
+priv fn str_wave_take_slip_counts(mut s: PhysicalString) -> (u64, u64) {
+    let counts = (s.state.bow_samples, s.state.slip_samples)
+    s.state.bow_samples = 0
+    s.state.slip_samples = 0
+    counts
+}
+
+priv fn str_wave_any_non_finite(s: PhysicalString) -> bool {
+    str_line_any_non_finite(s.transverse[0]) || str_line_any_non_finite(s.transverse[1]) || str_line_any_non_finite(s.torsion)
+}
+
+priv fn str_wave_seems_finite(s: PhysicalString) -> bool {
+    s.state.energy.is_finite() && str_line_arriving(s.torsion).is_finite()
+}

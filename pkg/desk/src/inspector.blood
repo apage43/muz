@@ -1,0 +1,150 @@
+namespace desk
+
+priv fn consumes(node: patch.Node, index: u64) -> bool {
+    for port in node.inputs { if port == index { return true } }
+    for writer in node.feedback { if writer == index { return true } }
+    false
+}
+
+priv fn initial_node(graph: patch.Graph) -> u64 {
+    for i in 0..graph.nodes.len() { if graph.nodes[i].overridden { return i } }
+    0
+}
+
+// Keep navigation strictly separate from the immutable inspection map. An
+// index is rebuilt when opening a call, never shared across target revisions.
+priv struct Inspector {
+    index: InspectIndex = InspectIndex {}
+    query: str = ""
+    focus: Option<ui.Id> = .None
+    list: bool = false
+    details: bool = false
+    zoom: i64 = 0
+    input: u64 = 0
+    consumer: u64 = 0
+    incoming: Vec<InspectEdge> = []
+    outgoing: Vec<InspectEdge> = []
+    cursor: u64 = 0
+    rows: Vec<u64> = []
+    expanded: u64 = std.u64.MAX
+    isolate: InspectPath = .All
+    anchor: u64 = 0
+    path: Vec<bool> = []
+}
+
+@derive(Copy, Eq)
+priv enum InspectPath { All, Upstream, Downstream }
+
+priv enum InspectAction {
+    Search
+    Blur
+    Query { text: str }
+    Select { index: u64 }
+    Step { delta: i64 }
+    Isolate { direction: InspectPath }
+    Port { incoming: bool, delta: i64 }
+    Fold
+    List
+    Details
+    Zoom { delta: i64 }
+}
+
+priv fn inspector_open(mut s: Studio, index: u64) {
+    if index >= s.live.devices.len() { return }
+    s.device = index
+    let d = s.live.devices[index]
+    if inspect_opaque(d) {
+        s.node = 0
+        s.inspector = Inspector {}
+    } else {
+        s.node = initial_node(d.graph)
+        s.inspector = Inspector { index: inspect_index(d.graph) }
+    }
+    inspect_filter(mut s.inspector, d, mut s.node)
+}
+
+priv fn inspector_focus(mut s: Studio) -> Option<ui.Id> {
+    let target = s.inspector.focus.take()
+    if s.page != .Patch { return .None }
+    target
+}
+
+priv fn inspector_escape(mut s: Studio) -> bool {
+    if s.inspector.details { s.inspector.details = false; return true }
+    if !s.inspector.query.is_empty() {
+        inspector_action(mut s, .Query(""))
+        s.inspector.focus = .Some(ui.Id.none())
+        return true
+    }
+    if s.inspector.isolate != .All {
+        inspector_action(mut s, .Isolate(.All))
+        return true
+    }
+    false
+}
+
+priv fn inspector_action(mut s: Studio, move action: InspectAction) {
+    if s.device >= s.live.devices.len() { return }
+    inspect_update(mut s.inspector, s.live.devices[s.device], mut s.node, move action)
+}
+
+priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u64, move action: InspectAction) {
+    match move action {
+        .Search => x.focus = .Some(ui.key("desk").child("body").child("patch").child("tools").child("search"))
+        .Blur => x.focus = .Some(ui.Id.none())
+        .Query(text) => {
+            if text.trim().is_empty() && !x.query.trim().is_empty() && !inspect_opaque(d) {
+                x.expanded = x.index.vertices[selected].head
+            }
+            x.query = move text
+            inspect_filter(mut x, d, mut selected)
+        }
+        .List => { x.list = !x.list; x.details = false }
+        .Details => x.details = !x.details
+        .Zoom(delta) => x.zoom = if delta == 0 { 0 } else { std.num.clamp(x.zoom + delta, -2, 3) }
+        .Step(delta) => {
+            if x.rows.is_empty() { return }
+            x.cursor = offset(x.cursor, delta, x.rows.len())
+            selected = x.rows[x.cursor]
+            inspect_peers(mut x, selected)
+        }
+        .Select(index) => {
+            if x.rows.contains(index) {
+                selected = index
+                for k in 0..x.rows.len() { if x.rows[k] == selected { x.cursor = k; break } }
+                inspect_peers(mut x, selected)
+                return
+            }
+            if inspect_opaque(d) {
+                if index >= d.controls.len() { return }
+            } else {
+                if index >= d.graph.nodes.len() || !inspect_in_path(x, index) { return }
+                let group = x.index.vertices[index].head
+                if group != std.u64.MAX && index != group { x.expanded = group }
+            }
+            selected = index
+            x.query = ""
+            inspect_filter(mut x, d, mut selected)
+        }
+        .Isolate(direction) => {
+            if inspect_opaque(d) { return }
+            x.isolate = if direction == x.isolate { InspectPath.All } else { direction }
+            x.anchor = selected
+            x.path = inspect_path(x.index, x.anchor, x.isolate)
+            inspect_filter(mut x, d, mut selected)
+        }
+        .Fold => {
+            if inspect_opaque(d) { return }
+            let head = x.index.vertices[selected].head
+            if head == std.u64.MAX { return }
+            x.expanded = if head == x.expanded { std.u64.MAX } else { head }
+            x.query = ""
+            inspect_filter(mut x, d, mut selected)
+        }
+        .Port { incoming, delta } => {
+            if inspect_opaque(d) { return }
+            if incoming && !x.incoming.is_empty() { x.input = offset(x.input, delta, x.incoming.len()) }
+            if !incoming && !x.outgoing.is_empty() { x.consumer = offset(x.consumer, delta, x.outgoing.len()) }
+        }
+    }
+}

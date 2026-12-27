@@ -1,0 +1,256 @@
+namespace muse
+
+/// Numbers carry canonical magnitudes, not parameter storage units. For a
+/// literal `text` retains the original suffix, including the loudness role.
+/// Pattern handles never refer to a slot of an evictable computation cache.
+@derive(std.Json)
+pub struct Value {
+    kind: str = "null"
+    n: f64 = 0.0
+    dim: str = ""
+    text: str = ""
+    keys: Vec<str> = []
+    items: Vec<Value> = []
+    id: u64 = 0
+    site: roll.Site = roll.Site {}
+}
+
+pub struct Arg { name: str = "", value: Value, site: roll.Site = roll.Site {}, start: u64 = 0 }
+
+pub struct Dependency { use_site: roll.Site, declaration: roll.Site }
+
+priv struct NoteProjection { value: Value, cost: u64 }
+
+pub struct Env {
+    sources: Vec<roll.Source> = []
+    clock: conductor.Clock = conductor.Clock {}
+    patterns: Vec<roll.Pattern> = []
+    note_cache: Map<u64, NoteProjection> = Map.new<u64, NoteProjection>()
+    parts: Map<str, Value> = Map.new<str, Value>()
+    audio: Vec<roll.Audio> = []
+    warnings: Vec<roll.Error> = []
+    dependencies: Vec<Dependency> = []
+    next_group: u64 = 1
+    part: str = ""
+    start: u64 = 0
+    nodes: Vec<Expr> = []
+    globals: Vec<Global> = []
+    scopes: Vec<Scope> = []
+    tracks: Map<str, roll.Site> = Map.new<str, roll.Site>()
+    buses: Map<str, roll.Site> = Map.new<str, roll.Site>()
+    routes: Map<str, roll.Site> = Map.new<str, roll.Site>()
+    depth: u64 = 0
+    steps: u64 = 0
+    visits: u64 = 0
+    calls: u64 = 0
+    limit: u64 = 10000000
+}
+
+pub fn num(n: f64) -> Value { Value { kind: "num", n } }
+pub fn qty(n: f64, dim: str) -> Value { Value { kind: "num", n, dim: dim.clone() } }
+pub fn boolean(b: bool) -> Value { Value { kind: "bool", n: if b { 1.0 } else { 0.0 } } }
+pub fn string(s: str) -> Value { Value { kind: "str", text: s.clone() } }
+pub fn list(move items: Vec<Value>) -> Value { Value { kind: "list", items: move items } }
+pub fn record() -> Value { Value { kind: "record" } }
+
+pub fn pattern(mut env: Env, move p: roll.Pattern) -> Value {
+    let id = env.patterns.len()
+    env.patterns.push(move p)
+    Value { kind: "pattern", id }
+}
+
+pub fn problem(site: roll.Site, code: str, message: str) -> roll.Error {
+    roll.Error { site, code: code.clone(), message: message.clone() }
+}
+
+priv fn field_slot(r: Value, key: str) -> u64 {
+    for i in 0..r.keys.len() {
+        if r.keys[i] == key { return i }
+    }
+    r.keys.len()
+}
+
+pub fn has_field(r: Value, key: str) -> bool { field_slot(r, key) < r.keys.len() }
+
+pub fn field(r: Value, key: str) -> Value {
+    let i = field_slot(r, key)
+    if i < r.keys.len() { return r.items[i].clone() }
+    Value {}
+}
+
+pub fn put(mut r: Value, key: str, move v: Value) {
+    let i = field_slot(r, key)
+    if i < r.keys.len() {
+        r.items[i] = move v
+        return
+    }
+    r.keys.push(key.clone())
+    r.items.push(move v)
+}
+
+priv fn decimal(n: f64) -> str {
+    if n.abs() < 9.0e15 && n.trunc() == n { return "${n.to_i64()}" }
+    std.json.encode(n)
+}
+
+priv fn device_name(env: Env, v: Value) -> str {
+    if patch_site(env, v).is_some() { return "patch.${v.text}" }
+    v.text.clone()
+}
+
+priv fn json_device(env: Env, v: Value) -> str {
+    let id = device_name(env, v)
+    let s = "{\"kind\":\"device\",\"type_id\":${std.json.encode(id)},\"params\":{"
+    let bpm = conductor.bpm(env.clock, env.start)
+    let builtin = device.known(id)
+    let any = false
+    for i in 0..v.keys.len() {
+        let key = v.keys[i].clone()
+        let value = v.items[i]
+        let number = if builtin {
+            let .Some(p) = device.param(id, key) else { continue }
+            let converted = try device.convert(id, key, device_arg(key, value), bpm, value.site)
+            key = move p.id
+            match move converted {
+                .Ok(x) => decimal(x), .Err(e) => std.json.encode(e),
+            }
+        } else if numeric(value) { decimal(value.n) } else { continue }
+        if any { s.push(",") }
+        any = true
+        s.push(std.json.encode(key))
+        s.push(":")
+        s.push(number)
+    }
+    s.push("},\"asset_path\":")
+    s.push(json(env, field(v, "path")))
+    s.push("}")
+    move s
+}
+
+priv fn formatted(env: Env, v: Value, nested: bool, encoded: bool) -> str {
+    if v.kind == "null" { return "null" }
+    if v.kind == "bool" { return if v.n == 0.0 { "false" } else { "true" } }
+    if v.kind == "str" {
+        if nested || encoded { return std.json.encode(v.text) }
+        return v.text.clone()
+    }
+    if v.kind == "num" || v.kind == "pitch" {
+        let s = decimal(v.n)
+        if !encoded && v.dim != "ratio" { s.push(v.dim) }
+        return s
+    }
+    if encoded && v.kind == "range" {
+        return "{\"start\":${json(env, v.items[0])},\"end\":${json(env, v.items[1])}}"
+    }
+    if v.kind == "send" {
+        if encoded { return "{\"kind\":\"send\",\"target\":${std.json.encode(v.text)},\"gain_db\":${decimal(v.n)}}" }
+        return "${v.text} @ ${decimal(v.n)}dB"
+    }
+    if v.kind == "module" {
+        let fields = record()
+        for name in env.scopes[v.id].own.keys_view() {
+            if env.scopes[v.id].own.lookup(name) is .Some(i) {
+                if env.globals[i].ready { put(mut fields, name, env.globals[i].value.clone()) }
+            }
+        }
+        return formatted(env, fields, nested, encoded)
+    }
+    if v.kind == "curve" {
+        let points = formatted(env, list(v.items.clone()), true, encoded)
+        if encoded { return "{\"kind\":\"curve\",\"interp\":${std.json.encode(v.text)},\"points\":$points}" }
+        return "<curve ${v.text}: $points>"
+    }
+    if encoded && v.kind == "pattern" {
+        let p = env.patterns[v.id]
+        let s = "{\"kind\":\"pattern\",\"span_beats\":${decimal(p.span.to_f64() / roll.PPQ.to_f64())},\"notes\":["
+        for i in 0..p.notes.len() {
+            if i > 0 { s.push(",") }
+            let note = try pat_record(p.notes[i])
+            match move note {
+                .Ok(value) => s.push(json(env, value)),
+                .Err(error) => s.push(std.json.encode(error)),
+            }
+        }
+        s.push("]}")
+        return move s
+    }
+    if encoded && v.kind == "device" { return json_device(env, v) }
+    if v.kind == "fn" && patch_site(env, v).is_some() {
+        if encoded { return "{\"kind\":\"patch\",\"name\":${std.json.encode(v.text)}}" }
+        return "<patch ${v.text}>"
+    }
+    if v.kind == "record" || v.kind == "list" || v.kind == "range" {
+        let map = v.kind == "record"
+        let range = v.kind == "range" && !encoded
+        let s = if map { "{" } else if range { "" } else { "[" }
+        for i in 0..v.items.len() {
+            if i > 0 { s.push(if range { " .. " } else if encoded { "," } else { ", " }) }
+            if map {
+                if encoded { s.push(std.json.encode(v.keys[i])); s.push(":") }
+                else { s.push(v.keys[i]); s.push(": ") }
+            }
+            s.push(formatted(env, v.items[i], true, encoded))
+        }
+        if !range { s.push(if map { "}" } else { "]" }) }
+        return s
+    }
+    let text = if v.kind == "pattern" {
+        let p = env.patterns[v.id]
+        "<pattern: ${p.notes.len()} notes over ${decimal(p.span.to_f64() / roll.PPQ.to_f64())}beats>"
+    } else if v.kind == "device" { "<device ${device_name(env, v)}>" }
+    else if v.kind == "fn" { "<function>" }
+    else { "<${v.kind}>" }
+    if encoded {
+        let kind = if v.kind == "fn" { "function" } else if v.kind == "ir" { "impulse response" } else { v.kind }
+        return "{\"kind\":${std.json.encode(kind)}}"
+    }
+    text
+}
+
+pub fn display(env: Env, v: Value) -> str { formatted(env, v, false, false) }
+pub fn json(env: Env, v: Value) -> str { formatted(env, v, false, true) }
+pub fn render(env: Env, v: Value) -> str { formatted(env, v, true, false) }
+
+priv fn data_kind(v: Value) -> str {
+    if v.kind == "num" && v.dim != "" { return v.dim.clone() }
+    if v.kind == "device" { return "${v.text} device" }
+    v.kind.clone()
+}
+
+priv fn type_key(name: str) -> str {
+    match name {
+        "Freq" | "Hz" => "Hz",
+        "Seconds" | "Time" | "Duration" => "s",
+        "Db" | "Gain" | "Level" => "dB",
+        "Ratio" | "Percent" => "ratio",
+        "Bpm" | "Tempo" => "bpm",
+        "Semitones" | "Cents" | "Interval" => "st",
+        "ScoreTick" | "Ticks" | "Beats" => "beats",
+        "Float" | "Number" | "Scalar" => "scalar",
+        "List" | "Array" | "FxChain" => "list",
+        "Record" | "Map" => "record",
+        "Bool" => "bool", "String" => "str", "Modifier" => "modifier",
+        "Curve" => "curve", "Fn" => "fn", "Pattern" => "pattern",
+        "Int" | "Instrument" | "Fx" | "Device" | "Pitch" => name.clone(),
+        "Signal" | "Audio" | "Stereo" | "Any" | "" => "any",
+        _ => "unknown",
+    }
+}
+
+priv fn annotation(name: str, ty: str, value: Value, site: roll.Site) fails { roll.Error } {
+    if ty == "" || value.kind == "null" { return }
+    let k = type_key(ty)
+    let plain = value.kind == "num" && value.dim == ""
+    let patch = value.kind == "fn" && (value.dim == "Instrument" || value.dim == "Fx")
+    let fits = match k {
+        "any" => true,
+        "Device" => value.kind == "device" || patch,
+        "Instrument" | "Fx" => (value.kind == "device" || patch) && (value.dim == k || value.dim == "Device"),
+        "Int" => plain && value.n.trunc() == value.n,
+        "scalar" => plain || (value.kind == "num" && value.dim == "ratio"),
+        "Pitch" => plain || value.kind == "pitch" || (value.kind == "str" && pitch_word(value.text)),
+        "Hz" | "s" | "dB" | "st" | "ratio" | "bpm" | "beats" => plain || (value.kind == "num" && value.dim == k),
+        _ => value.kind == k,
+    }
+    if !fits { fail problem(site, "E0350", "`$name` is declared `$ty` but got ${data_kind(value)}") }
+}

@@ -1,0 +1,358 @@
+namespace perform
+
+/// A small stack program travels with a modifier, so pattern composition can
+/// carry a closure without borrowing any evaluator state. The only permitted
+/// jumps are forward. Loads of other notes always have a literal signed radius.
+priv struct Compiler {
+    site: roll.Site
+    words: Vec<str> = []
+    pos: u64 = 0
+    depth: u64 = 0
+    code: Vec<roll.Arg> = []
+    note: str = ""
+    index: str = ""
+    collection: str = ""
+    offsets: Map<str, i64> = Map.new<str, i64>()
+    locals: Map<str, u64> = Map.new<str, u64>()
+    units: Vec<str> = []
+}
+
+priv fn peek(c: Compiler) -> view str {
+    if c.pos == c.words.len() { "" } else { c.words[c.pos] }
+}
+
+priv fn eat(mut c: Compiler, word: str) -> bool {
+    if c.pos == c.words.len() || c.words[c.pos] != word { return false }
+    c.pos += 1
+    true
+}
+
+priv fn next(mut c: Compiler) -> str fails { roll.Error } {
+    if c.pos == c.words.len() { fail issue(c.site, "E0552", "unexpected end of performance function") }
+    c.pos += 1
+    c.words[c.pos - 1].clone()
+}
+
+priv fn expect(mut c: Compiler, word: str) fails { roll.Error } {
+    if !eat(mut c, word) { fail issue(c.site, "E0552", "expected `$word` in performance function, found `${peek(c)}`") }
+}
+
+priv fn emit(mut c: Compiler, op: str, text: str, value: f64) fails { roll.Error } {
+    if c.code.len() >= 4096 { fail issue(c.site, "E0550", "performance function exceeds 4096 instructions") }
+    c.code.push(roll.Arg { name: op.clone(), text: text.clone(), value })
+}
+
+priv fn nest(mut c: Compiler) fails { roll.Error } {
+    c.depth += 1
+    if c.depth > 64 { fail issue(c.site, "E0550", "performance expression exceeds 64 nested values") }
+}
+
+priv fn local(mut c: Compiler, name: str, unit: str) fails { roll.Error } {
+    if c.units.len() >= 64 { fail issue(c.site, "E0550", "too many live values in performance function") }
+    let k = c.units.len()
+    emit(mut c, "save", "", k.to_f64())?
+    c.locals.insert(name.clone(), k)
+    c.units.push(unit.clone())
+}
+
+priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
+    match name {
+        "onset" | "release" => "s",
+        "at" | "end" | "dur" | "in_bar" | "bar_len" | "in_section" => "beats",
+        "velocity" | "index" | "bar" | "occurrence" => "",
+        "pitch" => "pitch",
+        "tied" => "bool",
+        _ => fail issue(site, "E0554", "a performance note has no `$name` field"),
+    }
+}
+
+priv fn offset(mut c: Compiler) -> i64 fails { roll.Error } {
+    expect(mut c, "[")?
+    let i = c.index.clone()
+    if i.is_empty() || !eat(mut c, i) { fail issue(c.site, "E0553", "notes must be indexed at a fixed offset from `$i`") }
+    if eat(mut c, "]") { return 0 }
+    let sign = next(mut c)?
+    let n = std.num.parse_i64(next(mut c)?) ?? 9
+    if (sign != "-" && sign != "+") || n > 8 || n < 0 || !eat(mut c, "]") {
+        fail issue(c.site, "E0553", "performance neighbor must be within eight notes at a fixed offset")
+    }
+    if sign == "-" { -n } else { n }
+}
+
+priv fn literal(mut c: Compiler, word: str) -> str fails { roll.Error } {
+    let split = word.len()
+    while split > 0 && (std.text.is_ascii_alpha(word.byte(split - 1)) || word.byte(split - 1) == '%') { split -= 1 }
+    let number = word[0..split].clone().replace("_", "")
+    let suffix = word[split..word.len()]
+    let slash = number.find("/") ?? number.len()
+    let v = std.num.parse_f64(number[0..slash]) ?? std.f64.NAN
+    if slash < number.len() {
+        let d = std.num.parse_f64(number[slash + 1..number.len()]) ?? 0.0
+        if d == 0.0 { fail issue(c.site, "E0552", "invalid literal denominator") }
+        v = v / d
+    }
+    let unit = match suffix {
+        "ms" => { v *= 0.001; "s" },
+        "ticks" => { v = v / 960000.0; "beats" },
+        "kHz" => { v *= 1000.0; "Hz" },
+        "c" => { v *= 0.01; "st" },
+        "%" => { v *= 0.01; "" },
+        _ => suffix.clone(),
+    }
+    if !v.is_finite() { fail issue(c.site, "E0552", "invalid performance literal `$word`") }
+    emit(mut c, "const", "", v)?
+    unit
+}
+
+priv fn precedence(s: str) -> u64 {
+    match s {
+        "||" | "or" => 1,
+        "&&" | "and" => 2,
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => 3,
+        "+" | "-" => 4,
+        "*" | "/" | "%" => 5,
+        "^" | "**" => 6,
+        _ => 0,
+    }
+}
+
+priv fn result_unit(op: str, a: str, b: str, site: roll.Site) -> str fails { roll.Error } {
+    if a == "pitch" && (b.is_empty() || b == "st") && (op == "+" || op == "-") { return "pitch" }
+    if a == "pitch" && b == "pitch" && op == "-" { return "st" }
+    if a == "bool" || b == "bool" {
+        if a == b && (op == "if" || op == "==" || op == "!=") { return "bool" }
+        fail issue(site, "E0342", "expected numeric operands for `$op`")
+    }
+    if op == "*" {
+        if a.is_empty() { return b.clone() }
+        if b.is_empty() { return a.clone() }
+        if (a == "Hz" && b == "s") || (a == "s" && b == "Hz") { return "" }
+    } else if op == "/" {
+        if a == b { return "" }
+        if b.is_empty() { return a.clone() }
+        if a.is_empty() && b == "Hz" { return "s" }
+        if a.is_empty() && b == "s" { return "Hz" }
+    } else if op == "pow" || op == "^" || op == "**" {
+        if a.is_empty() && b.is_empty() { return "" }
+    } else if a == b {
+        if precedence(op) == 3 { return "bool" }
+        if op == "atan2" { return "" }
+        if a != "bool" || op == "if" { return a.clone() }
+    }
+    fail issue(site, "E0342", "incompatible units `$a` and `$b` for `$op`")
+}
+
+priv fn branch(mut c: Compiler, record: bool) -> str fails { roll.Error } {
+    let condition = expression_value(mut c, 1)?
+    if condition != "bool" { fail issue(c.site, "E0552", "performance condition must be boolean") }
+    let skip = c.code.len()
+    emit(mut c, "false", "", 0.0)?
+    expect(mut c, "{")?
+    let a = if record { changes(mut c)?; "" } else { expression_value(mut c, 1)? }
+    expect(mut c, "}")?
+    expect(mut c, "else")?
+    let done = c.code.len()
+    emit(mut c, "jump", "", 0.0)?
+    c.code[skip].value = c.code.len().to_f64()
+    let block = eat(mut c, "{")
+    let b = if record { changes(mut c)?; "" } else { expression_value(mut c, 1)? }
+    if block { expect(mut c, "}")? }
+    c.code[done].value = c.code.len().to_f64()
+    result_unit("if", a, b, c.site)?
+}
+
+priv fn call(mut c: Compiler, name: str) -> str fails { roll.Error } {
+    if name == "len" {
+        let list = c.collection.clone()
+        if list.is_empty() || !eat(mut c, list) { fail issue(c.site, "E0552", "len must read the scoped note list") }
+        expect(mut c, ")")?
+        emit(mut c, "count", "", 0.0)?
+        return ""
+    }
+    let a = expression_value(mut c, 1)?
+    if name == "min" || name == "max" {
+        while eat(mut c, ",") {
+            let b = expression_value(mut c, 1)?
+            let _ = result_unit(name, a, b, c.site)?
+            emit(mut c, "binary", name, 0.0)?
+        }
+        expect(mut c, ")")?
+        return a
+    }
+    if name == "atan2" || name == "pow" || name == "clamp" || name == "mod" {
+        expect(mut c, ",")?
+        let b = expression_value(mut c, 1)?
+        let u = result_unit(name, a, b, c.site)?
+        if name == "clamp" {
+            expect(mut c, ",")?
+            let high = expression_value(mut c, 1)?
+            let _ = result_unit(name, b, high, c.site)?
+            emit(mut c, "clamp", "", 0.0)?
+        } else { emit(mut c, "binary", if name == "mod" { "%" } else { name.clone() }, 0.0)? }
+        expect(mut c, ")")?
+        return u
+    }
+    expect(mut c, ")")?
+    if name == "float" || name == "num" { return "" }
+    if name == "int" { emit(mut c, "unary", "trunc", 0.0)?; return "" }
+    match name {
+        "abs" | "floor" | "ceil" | "round" | "trunc" => {},
+        "sqrt" | "exp" | "exp2" | "ln" | "log" | "log2" | "sin" | "cos" | "tan" | "tanh" | "atan" => {
+            if !a.is_empty() { fail issue(c.site, "E0342", "`$name` requires a dimensionless argument") }
+        },
+        _ => fail issue(c.site, "E0552", "`$name` is not a bounded pure performance operation"),
+    }
+    emit(mut c, "unary", name, 0.0)?
+    a
+}
+
+priv fn primary(mut c: Compiler) -> str fails { roll.Error } {
+    let token = next(mut c)?
+    if token == "(" {
+        let unit = expression_value(mut c, 1)?
+        expect(mut c, ")")?
+        return unit
+    }
+    if token == "if" { return branch(mut c, false)? }
+    if token == "-" || token == "!" || token == "not" || token == "+" {
+        let unit = expression_value(mut c, 7)?
+        if (token == "!" || token == "not") != (unit == "bool") { fail issue(c.site, "E0342", "invalid unary operand") }
+        if token != "+" { emit(mut c, "unary", token, 0.0)? }
+        return unit
+    }
+    if token == "true" || token == "false" { emit(mut c, "const", "", if token == "true" { 1.0 } else { 0.0 })?; return "bool" }
+    if std.text.is_ascii_digit(token.byte(0)) { return literal(mut c, token)? }
+    if token.len() >= 2 && token.byte(0) >= 'A' && token.byte(0) <= 'G' && std.text.is_ascii_digit(token.byte(token.len() - 1)) && !c.locals.contains(token) {
+        let midi = conductor.pitch(token, c.site)?
+        emit(mut c, "const", "", midi.to_f64())?
+        return "pitch"
+    }
+    if eat(mut c, "(") { return call(mut c, token)? }
+    if token == c.index { emit(mut c, "index", "", 0.0)?; return "" }
+    if token == c.collection || c.offsets.contains(token) {
+        let delta = if token == c.collection { offset(mut c)? } else { c.offsets.lookup(token) ?? 0 }
+        expect(mut c, ".")?
+        let field = next(mut c)?
+        let unit = field_unit(field, c.site)?
+        emit(mut c, "load", field, delta.to_f64())?
+        return unit
+    }
+    if c.locals.lookup(token) is .Some(slot) {
+        emit(mut c, "get", "", slot.to_f64())?
+        return c.units[slot].clone()
+    }
+    fail issue(c.site, "E0552", "unbound or impure performance value `$token`")
+}
+
+priv fn expression_value(mut c: Compiler, minimum: u64) -> str fails { roll.Error } {
+    nest(mut c)?
+    let unit = primary(mut c)?
+    while precedence(peek(c)) >= minimum {
+        let op = next(mut c)?
+        let level = precedence(op)
+        if level <= 2 {
+            let skip = c.code.len()
+            emit(mut c, if level == 1 { "or" } else { "and" }, "", 0.0)?
+            let rhs = expression_value(mut c, level + 1)?
+            if unit != "bool" || rhs != "bool" { fail issue(c.site, "E0342", "logical operands must be boolean") }
+            c.code[skip].value = c.code.len().to_f64()
+        } else {
+            let rhs = expression_value(mut c, if level == 6 { level } else { level + 1 })?
+            unit = result_unit(op, unit, rhs, c.site)?
+            emit(mut c, "binary", op, 0.0)?
+        }
+    }
+    c.depth -= 1
+    unit
+}
+
+priv fn changes(mut c: Compiler) fails { roll.Error } {
+    nest(mut c)?
+    if eat(mut c, "if") { let _ = branch(mut c, true)? }
+    else if eat(mut c, "{") {
+        let seen = Set.new<str>()
+        while !eat(mut c, "}") {
+            if eat(mut c, "...") {
+                let note = c.note.clone()
+                expect(mut c, note)?
+            } else {
+                let field = next(mut c)?
+                if (field != "onset" && field != "release" && field != "pitch" && field != "velocity") || !seen.insert(field.clone()) {
+                    fail issue(c.site, "E0554", "cannot write `$field` in a performance note")
+                }
+                expect(mut c, ":")?
+                let unit = expression_value(mut c, 1)?
+                if !unit.is_empty() && unit != field_unit(field, c.site)? { fail issue(c.site, "E0554", "wrong unit written to `$field`") }
+                emit(mut c, "write", field, 0.0)?
+            }
+            if !eat(mut c, ",") { expect(mut c, "}")?; break }
+        }
+    } else {
+        let note = c.note.clone()
+        if !eat(mut c, note) || peek(c) == "." { fail issue(c.site, "E0554", "performance function must return a note or note changes") }
+    }
+    c.depth -= 1
+}
+
+pub fn lower(name: str, source: str, site: roll.Site) -> roll.Modifier fails { roll.Error } {
+    captured(name, source, site, [])?
+}
+
+pub fn captured(name: str, source: str, site: roll.Site, captures: Vec<roll.Arg>) -> roll.Modifier fails { roll.Error } {
+    let c = Compiler { site }
+    for token in syntax.lex(source) {
+        if token.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+        if token.start < token.end { c.words.push(source[token.start..token.end].clone()) }
+        if c.words.len() > 16384 { fail issue(site, "E0550", "performance function is too large") }
+    }
+    if eat(mut c, "fn") && peek(c) != "(" { let _ = next(mut c)? }
+    let pipe = eat(mut c, "|")
+    if !pipe { expect(mut c, "(")? }
+    let close = if pipe { "|" } else { ")" }
+    let names = Vec.new<str>()
+    while !eat(mut c, close) {
+        let param = next(mut c)?
+        if names.len() >= 3 || names.contains(param) { fail issue(site, "E0552", "expected distinct note, index and list parameters") }
+        names.push(move param)
+        if eat(mut c, ":") { let _ = next(mut c)? }
+        if !eat(mut c, ",") { expect(mut c, close)?; break }
+    }
+    if names.is_empty() { fail issue(site, "E0552", "performance function needs a note parameter") }
+    c.note = names[0].clone()
+    c.offsets.insert(c.note.clone(), 0)
+    if names.len() >= 2 { c.index = names[1].clone() }
+    if names.len() >= 3 { c.collection = names[2].clone() }
+    if eat(mut c, ":") || eat(mut c, "->") { let _ = next(mut c)? }
+    for arg in captures {
+        if names.contains(arg.name) || !c.words.contains(arg.name) { continue }
+        if !arg.value.is_finite() || !arg.list.is_empty() || !arg.text.is_empty() { fail issue(site, "E0552", "performance captures must be numeric") }
+        emit(mut c, "const", "", arg.value)?
+        local(mut c, arg.name, if arg.unit == "ratio" { "" } else { arg.unit.clone() })?
+    }
+    let block = !pipe && !eat(mut c, "=") && !eat(mut c, "=>")
+    if block { expect(mut c, "{")? }
+    while eat(mut c, "let") {
+        let key = next(mut c)?
+        expect(mut c, "=")?
+        let before = c.pos
+        if !c.collection.is_empty() && peek(c) == c.collection {
+            c.pos += 1
+            let delta = offset(mut c)?
+            if peek(c) != "." {
+                c.offsets.insert(move key, delta)
+                emit(mut c, "require", "", delta.to_f64())?
+                eat(mut c, ";")
+                continue
+            }
+            c.pos = before
+        }
+        let unit = expression_value(mut c, 1)?
+        local(mut c, key, unit)?
+        eat(mut c, ";")
+    }
+    if c.pos + 1 < c.words.len() && c.words[c.pos + 1] == "(" && peek(c) != "if" { fail issue(site, "E0552", "performance functions cannot invoke effects") }
+    changes(mut c)?
+    if block { expect(mut c, "}")? }
+    if c.pos != c.words.len() { fail issue(site, "E0552", "unexpected `${peek(c)}` after performance result") }
+    roll.Modifier { name: "fn:$name", site, args: move c.code }
+}

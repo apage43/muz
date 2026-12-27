@@ -1,0 +1,123 @@
+namespace session
+
+priv fn inventory_options(dev: muse.Value, key: str) -> Map<str, str> {
+    let values = Map.new<str, str>()
+    let .Some(record) = inventory_field(dev, [key.clone()]) else { return values }
+    for i in 0..record.keys.len() {
+        let v = record.items[i]
+        let text = if v.kind == "str" { v.text.clone() }
+            else if v.n.abs() < 9.0e15 && v.n.trunc() == v.n { "${v.n.to_i64()}" }
+            else { std.json.encode(v.n) }
+        values.insert(record.keys[i].clone(), move text)
+    }
+    values
+}
+
+priv fn inventory_articulations(mut w: std.json.Writer, dev: muse.Value) {
+    w.key("articulations")
+    w.begin_array()
+    if inventory_field(dev, ["articulations"]) is .Some(arts) {
+        let active = muse.field(dev, "default_articulation").text
+        for i in 0..arts.keys.len() {
+            let value = arts.items[i]
+            w.begin_object()
+            w.field_str("id", std.enc.hex_32(std.crypto.sha256(arts.keys[i])))
+            w.field_bool("default", active == arts.keys[i])
+            if value.kind != "record" { w.field_f64("switch", inventory_number(value)) }
+            else if inventory_field(value, ["key"]) is .Some(k) { w.field_f64("switch", inventory_number(k)) }
+            else { w.field_null("switch") }
+            w.key("cc")
+            w.begin_array()
+            if inventory_field(value, ["cc"]) is .Some(cc) {
+                for pair in cc.items {
+                    w.begin_array()
+                    w.f64(inventory_number(pair.items[0]))
+                    w.f64(inventory_number(pair.items[1]))
+                    w.end_array()
+                }
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn inventory_program(mut w: std.json.Writer, mut text: std.text.Builder, mut media: InventoryMedia, root: str, dev: muse.Value)
+        needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let path = book.asset(root, muse.field(dev, "path").text)
+    let parsed = samples.inspect_sfz(path, inventory_options(dev, "defines"), inventory_options(dev, "source_overlays"))
+    let program = parsed.program
+    w.begin_object()
+    let kind = if program.directory || dev.text == "sampler.dir" { "directory" } else { "program" }
+    w.field_str("kind", kind)
+    let ids = Map.new<str, u64>()
+    w.key("sources")
+    w.begin_array()
+    for file in program.files {
+        if ids.contains(file.path) { continue }
+        let id = ids.len()
+        ids.insert(file.path.clone(), id)
+        w.begin_object()
+        w.field_str("kind", if id == 0 { "program" } else { "include" })
+        w.field_str("sha256", file.digest)
+        w.field_bool("overlay", file.overlay)
+        w.field_str("status", "readable")
+        w.end_object()
+    }
+    w.end_array()
+    inventory_articulations(mut w, dev)
+    if !parsed.failure.is_empty() {
+        w.field_str("status", "unavailable")
+        w.key("failure")
+        w.begin_object()
+        w.field_str("reason", parsed.failure)
+        w.field("source", ids.lookup(parsed.origin.path))
+        w.field_u64("line", parsed.origin.line)
+        w.end_object()
+        w.end_object()
+        text.push_line("  $kind: unavailable · ${parsed.failure} · line ${parsed.origin.line}")
+        return
+    }
+    let switches: Vec<i32> = []
+    let status = "silent"
+    w.key("zones")
+    w.begin_array()
+    for z in program.regions {
+        w.begin_object()
+        w.field("source", ids.lookup(z.origin.path))
+        w.field_u64("line", z.origin.line)
+        if samples.sfz_keyed(z) {
+            w.key("range")
+            w.begin_array()
+            w.value(z.keys.low)
+            w.value(z.keys.high)
+            w.u64(z.keys.soft)
+            w.u64(z.keys.loud)
+            w.end_array()
+        } else { w.field_null("range") }
+        w.field_bool("disabled", z.keys.disabled)
+        let switch = samples.sfz_switch(z)
+        if switch is .Some(key) {
+            w.field("switch", key)
+            if !switches.contains(key) { switches.push(key) }
+        } else { w.field_null("switch") }
+        if z.path.is_empty() {
+            w.field_bool("explicit", true)
+            w.field_str("status", "silent")
+        } else {
+            let id = inventory_sample(mut media, samples.sfz_sample_path(z.path))
+            inventory_reference(mut w, media, id)
+            let sample = media.samples[id]
+            if sample.status == "unavailable" { status = "unavailable" }
+            else if sample.status == "verified" && status == "silent" { status = "verified" }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    switches.sort()
+    w.field("switches", switches)
+    w.field_str("status", status)
+    w.end_object()
+    text.push_line("  $kind: $status · ${ids.len()} sources · ${program.regions.len()} zones")
+}

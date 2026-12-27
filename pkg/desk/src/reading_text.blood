@@ -1,0 +1,178 @@
+namespace desk
+
+// Source positions are bytes. Only the horizontal viewport is measured in
+// display cells. A tab expands to four spaces; don't split a UTF-8 cluster.
+@derive(Copy)
+priv struct ReadSize { rows: u64, cols: u64 }
+
+@derive(Copy)
+priv struct ReadOffset { top: u64 = 0, left: u64 = 0 }
+
+priv fn read_start(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    if std.bytes.rfind_byte(bytes[0..at], '\n') is .Some(i) { return i + 1 }
+    0
+}
+
+priv fn read_line(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    std.bytes.count_byte(bytes[0..at], '\n') + 1
+}
+
+priv fn read_eol(text: str, at: u64) -> u64 {
+    std.text.find_byte_in(text, at, text.len(), '\n')
+}
+
+priv fn read_back(text: str, start: u64, n: u64) -> u64 {
+    let p = start
+    for _ in 0..n {
+        if p == 0 { break }
+        p = read_start(text, p - 1)
+    }
+    p
+}
+
+priv fn read_cells(line: str) -> u64 {
+    std.text.str_width(line) + 4 * std.bytes.count_byte(line, '\t')
+}
+
+priv fn read_cut(line: str, limit: u64) -> u64 {
+    let col = 0u64
+    let at = 0u64
+    while at < line.len() {
+        let cluster = std.text.cluster_in(line, at, line.len())
+        col += if line.byte(at) == '\t' { 4u64 } else { cluster.width }
+        if col > limit { break }
+        at = cluster.end
+    }
+    at
+}
+
+// Left clipping rounds forward so the last column remains reachable when
+// the requested left edge runs through a wide glyph or an expanded tab.
+priv fn read_left(line: str, limit: u64) -> u64 {
+    let cut = read_cut(line, limit)
+    if cut < line.len() && read_cells(line[0..cut]) < limit { return std.text.next_grapheme(line, cut) }
+    cut
+}
+
+priv fn read_comment(line: str) -> bool {
+    let p = 0u64
+    while p < line.len() && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1 }
+    p + 1 < line.len() && line.byte(p) == '/' && line.byte(p + 1) == '/'
+}
+
+// Start at a declaration boundary so the editor lexer sees the enclosing
+// score/drums mode, string or block comment. Never reparse a long prefix
+// just to paint a viewport inside a very large declaration.
+priv const READ_CONTEXT: u64 = 4096
+priv const READ_WINDOW: u64 = 8192
+
+priv fn read_lex_start(decls: [roll.Decl], top: u64, end: u64) -> u64 {
+    let lo = 0u64
+    let hi = decls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if decls[mid].end <= top { lo = mid + 1 } else { hi = mid }
+    }
+    let inside = lo < decls.len() && decls[lo].start <= top
+    let start = if inside { decls[lo].start } else if lo > 0 { decls[lo - 1].end } else { 0u64 }
+    if top - start <= READ_CONTEXT { return start }
+    if inside { return std.num.min(end, decls[lo].end) }
+    if lo < decls.len() { return std.num.min(end, decls[lo].start) }
+    end
+}
+
+priv fn read_token_ink(kind: str) -> u32 {
+    if kind.starts_with("Kw") { return ACCENT }
+    match kind {
+        "LineComment" | "BlockComment" | "RestLit" => DIM
+        "StringLit" | "PitchLit" | "ChordLit" | "DegreeLit" | "DrumStepLit" => MINT
+        "IntLit" | "FloatLit" | "UnitLit" | "DurationLit" | "EndingLit" => 0xc3b4ef
+        "Arrow" | "FatArrow" | "TildeArrow" | "Pipe" | "HashLBrace" => BLUE
+        "ErrorToken" => ROSE
+        _ => INK
+    }
+}
+
+priv fn read_token_at(tokens: [syntax.Token], at: u64) -> u64 {
+    let lo = 0u64
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tokens[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn read_last(text: str, size: ReadSize) -> u64 {
+    read_back(text, read_start(text, text.len()), size.rows - 1)
+}
+
+priv fn read_reveal(text: str, at: u64, size: ReadSize) -> ReadOffset {
+    if at == 0 { return ReadOffset {} }
+    let first = read_start(text, at)
+    let col = read_cells(text[first..at])
+    let top = std.num.min(read_back(text, first, size.rows / 3), read_last(text, size))
+    ReadOffset { top, left: if col + 8 < size.cols { 0 } else { col - size.cols / 3 } }
+}
+
+priv fn read_scroll(text: str, size: ReadSize, pos: ReadOffset, y: i64, x: i64) -> ReadOffset {
+    let next = pos
+    if y < 0 { next.top = read_back(text, pos.top, (-y).to_u64()) }
+    if y > 0 {
+        let last = read_last(text, size)
+        for _ in 0..y.to_u64() {
+            if next.top >= last { break }
+            next.top = read_eol(text, next.top) + 1
+        }
+    }
+    if x != 0 {
+        let width = 0u64
+        let p = next.top
+        for _ in 0..size.rows {
+            let end = read_eol(text, p)
+            width = std.num.max(width, read_cells(text[p..end]))
+            if end == text.len() { break }
+            p = end + 1
+        }
+        let last = std.num.max(width, size.cols) - size.cols
+        next.left = std.num.clamp(pos.left.to_i64() + x, 0, last.to_i64()).to_u64()
+    }
+    next
+}
+
+@derive(Copy, Eq)
+priv enum ReadTab { Trace, Piece, Modules, Library, Packs, Diff, Evidence }
+
+priv fn read_group(src: roll.Source) -> ReadTab {
+    match src.role {
+        "library" | "embedded_library" => {
+            if src.path.starts_with("embedded:packs/") || src.path.contains("/packs/") { .Packs } else { .Library }
+        }
+        "import" => .Modules
+        _ => .Piece
+    }
+}
+
+priv fn read_valid(files: [roll.Source], site: roll.Site) -> bool {
+    site.file < files.len() && site.start < site.end && site.end <= files[site.file].text.len()
+}
+
+// The same part can have multiple section placements. Prefer the declaration
+// enclosing this occurrence, not the first declaration with a matching name.
+priv fn read_decl(files: [roll.Source], kind: str, name: str, near: roll.Site) -> roll.Site {
+    let found = roll.Site {}
+    if name.is_empty() { return found }
+    for i in 0..files.len() {
+        let file = files[i]
+        if !file.active { continue }
+        for d in file.decls {
+            if d.kind != kind || d.name != name { continue }
+            let site = roll.Site { file: i, start: d.start, end: d.end }
+            if near.file == i && near.end > near.start && near.start >= d.start && near.start < d.end { return site }
+            if found.end == 0 { found = site }
+        }
+    }
+    found
+}

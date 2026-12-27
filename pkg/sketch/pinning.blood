@@ -1,0 +1,95 @@
+namespace sketch
+
+priv struct Exception {
+    section: str = ""
+    first: u64 = 1
+    past: u64 = 0
+    bracket: bool = false
+    insert: u64 = 0
+    policy: Option<Span> = .None
+}
+
+// Read the same range and optional policy for ownership checks and for the
+// eventual splice. The syntax parser has already checked the punctuation.
+priv fn exception(source: str, tokens: [Span], file: u64) -> Exception fails { roll.Error } {
+    let h = Exception {}
+    let i = 1u64
+    while i < tokens.len() && word(source, tokens[i]) != "/" {
+        h.section.push(word(source, tokens[i]))
+        i += 1
+    }
+    i += 2
+    if i >= tokens.len() { fail roll.problem(file, tokens[0].start, "E0364", "Incomplete override header") }
+    h.bracket = word(source, tokens[i]) == "["
+    if h.bracket {
+        i += 1
+        if word(source, tokens[i]) == "bars" { i += 1 }
+        if word(source, tokens[i]) != "incoming" {
+            h.first = number(source, tokens[i], file)?
+            h.past = number(source, tokens[i + 2], file)?
+            if h.first == 0 || h.past <= h.first { fail roll.problem(file, tokens[i].start, "E0363", "Invalid override bar range") }
+            i += 3
+            if word(source, tokens[i]) == "," { i += 1 }
+        }
+        if word(source, tokens[i]) == "incoming" { h.policy = .Some(tokens[i + 2]); i += 3 }
+    }
+    h.insert = i
+    h
+}
+
+priv fn overlaps(a: Scope, h: Exception) -> bool {
+    h.past == 0 || (h.first < a.first + a.bars.len() - 1 && h.past > a.first)
+}
+
+priv fn rank(source: str, tokens: [Span], occurrence: str, section: str) -> u64 {
+    if tokens.len() < 4 || word(source, tokens[2]) != "in" { return 1 }
+    let name = word(source, tokens[3]).to_owned()
+    if tokens.len() > 5 && word(source, tokens[4]) == "#" { name.push("#"); name.push(word(source, tokens[5])) }
+    if name == occurrence { 3 } else if name == section { 2 } else { 0 }
+}
+
+// Bind the owner header and overlapping replacement policies, not file
+// offsets, comments, unrelated bars or the order of other declarations.
+pub fn pin(a: Scope, sources: [roll.Source], file: u64) -> str fails { roll.Error } {
+    let section = std.text.split_views(a.occurrence, "#")[0]
+    let best = 0u64
+    let owners = 0u64
+    let owner = 0u64
+    let found = false
+    let context = std.hash.Blake3.new()
+    for i in 0..sources.len() {
+        let src = sources[i]
+        if !src.active { continue }
+        for d in src.decls {
+            if d.name != a.part || !(d.kind is "part" | "override") { continue }
+            let tokens = significant(src.text, d)
+            if d.kind == "part" {
+                if i == file { found = true }
+                let priority = if a.direct { 1u64 } else { rank(src.text, tokens, a.occurrence, section) }
+                if priority == 0 { continue }
+                if priority > best { best = priority; owners = 0 }
+                if priority == best { owners += 1; owner = i }
+            } else {
+                if a.direct { fail roll.problem(i, d.start, "E0364", "Direct notation would be shadowed by an existing override") }
+                let h = exception(src.text, tokens, i)?
+                if h.section != a.occurrence && h.section != section || !overlaps(a, h) { continue }
+                if h.section == a.occurrence && i != file {
+                    fail roll.problem(i, d.start, "E0364", "This occurrence already has an override in another file")
+                }
+            }
+            let depth = 0u64
+            for token in tokens {
+                let t = word(src.text, token)
+                if depth == 0 && (t is "{" | "=" | "with") { break }
+                if t == "(" || t == "[" { depth += 1 }
+                if depth > 0 && (t == ")" || t == "]") { depth -= 1 }
+                context.update("${t.len()}:")
+                context.update(t)
+            }
+        }
+    }
+    if !found || owners > 1 || owners == 1 && owner != file {
+        fail roll.problem(file, 0, "E0364", "Choose a unique part declaration for ${a.part} in ${a.occurrence}")
+    }
+    std.enc.hex_32(context.finish())
+}

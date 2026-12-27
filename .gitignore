@@ -1,0 +1,6 @@
+/.tools/
+/.blood/
+/build/
+.bmz/
+.bmz-freeze/
+/pkg/ui/sdk/

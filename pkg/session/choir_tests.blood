@@ -1,0 +1,26 @@
+namespace session
+
+test "vocal alignment keeps signed pickup padding, extends the word over a slur, and never lends cached timing to a preview" {
+    let plan = perform.Plan { part: "part", mode: "Melody", instrument: "vocal.synth", syllables: [
+        perform.Syllable { text: "home", start: 0, text_at: 0, end: 2, onset: 0.0, release: 1.0, tones: [12, 14], site: roll.Site {} }
+    ] }
+    let events = Map.new<u64, u64>()
+    events.insert(12, 0); events.insert(14, 1)
+    let lyrics = Map.new<u64, u64>()
+    lyrics.insert(12, 0); lyrics.insert(14, 0)
+    let phrase = singer.PhraseInfo { group: 1, start_s: -0.3, end_s: 1.35, notes: 2, digest: "digest", status: "verified", cached: true, aligned: true,
+        score: [
+            singer.ScoreNote { tone_id: 12, onset_s: 0.3, release_s: 0.8, phones: [], slur: false },
+            singer.ScoreNote { tone_id: 14, onset_s: 0.8, release_s: 1.3, phones: [], slur: true }
+        ],
+        alignment: [
+            singer.AlignedNote { note: 0, start_us: 325000, end_us: 800000, phones: [], syllables: [], selection: "g2p", default_vowel: false },
+            singer.AlignedNote { note: 1, start_us: 800000, end_us: 1350000, phones: [], syllables: [], selection: "slur", default_vowel: false }
+        ] }
+    let heard = choir_words(plan, events, lyrics, phrase, true)
+    assert heard.words.len() == 1 && heard.words[0].text == "home" && heard.words[0].aligned
+    assert heard.words[0].start == 1200 && heard.words[0].end == 50400
+    let preview = choir_words(plan, events, lyrics, phrase, false)
+    assert preview.words.len() == 1 && !preview.words[0].aligned
+    assert preview.words[0].start == 0 && preview.words[0].end == 48000
+}

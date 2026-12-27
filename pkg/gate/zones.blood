@@ -1,0 +1,230 @@
+namespace gate
+
+priv struct Zone {
+    path: str
+    root: f64
+    low: i32
+    high: i32
+    soft: i32
+    loud: i32
+    offset: f64
+    end: f64
+    stretch: f64
+    sustaining: bool
+}
+
+priv fn field(v: muse.Value, key: str) -> Option<view muse.Value> {
+    for i in 0..v.keys.len() { if v.keys[i] == key { return .Some(v.items[i]) } }
+    .None
+}
+
+priv fn parameter(v: muse.Value, keys: [str], fallback: f64) -> f64 {
+    for k in keys { if field(v, k) is .Some(x) { return x.n } }
+    fallback
+}
+
+priv fn midi(n: f64) -> i32 { n.round().clamp(0.0, 127.0).to_i32() }
+
+priv fn zone(v: muse.Value) -> Zone {
+    let lo = 0.0
+    let hi = 127.0
+    if field(v, "keys") is .Some(keys) {
+        if !keys.items.is_empty() { lo = keys.items[0].n }
+        if keys.items.len() > 1 { hi = keys.items[1].n }
+    }
+    if field(v, "key") is .Some(key) { lo = key.n; hi = key.n }
+    let soft = 0.0
+    let loud = 127.0
+    for name in ["velocity", "vel"] {
+        if field(v, name) is .Some(vel) {
+            if !vel.items.is_empty() { soft = vel.items[0].n }
+            if vel.items.len() > 1 { loud = vel.items[1].n }
+            break
+        }
+    }
+    let sustaining = parameter(v, ["one_shot"], 0.0) == 0.0
+    for name in ["loop_bounds_s", "loop_seconds", "loop"] {
+        if field(v, name) is .Some(bounds) { if bounds.items.len() >= 2 { sustaining = false }; break }
+    }
+    Zone {
+        path: muse.field(v, "path").text,
+        root: parameter(v, ["root_midi", "root"], 60.0),
+        low: midi(parameter(v, ["lokey"], lo)), high: midi(parameter(v, ["hikey"], hi)),
+        soft: midi(parameter(v, ["lovel"], soft)), loud: midi(parameter(v, ["hivel"], loud)),
+        offset: parameter(v, ["offset_s", "offset_seconds", "offset"], 0.0).max(0.0),
+        end: parameter(v, ["end_s", "end_seconds", "end"], std.f64.MAX).max(0.0),
+        stretch: parameter(v, ["stretch"], 1.0).max(0.01), sustaining,
+    }
+}
+
+priv fn table(device: muse.Value) -> Vec<Zone> {
+    let rows: Vec<Zone> = []
+    if field(device, "zones") is .Some(list) {
+        for v in list.items {
+            if !muse.has_field(v, "song_seconds") { rows.push(zone(v)) }
+        }
+    }
+    rows
+}
+
+priv fn options(device: muse.Value, key: str) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    if field(device, key) is .Some(record) {
+        for i in 0..record.keys.len() {
+            let v = record.items[i]
+            let text = if v.kind == "str" { v.text.clone() } else if v.kind == "bool" { if v.n == 0.0 { "0" } else { "1" } } else { decimal(v.n) }
+            result.insert(record.keys[i].clone(), move text)
+        }
+    }
+    result
+}
+
+priv fn hit(mut m: Finding, tone: perform.Tone) {
+    m.value += 1.0
+    let key = midi(tone.pitch)
+    if !m.keys.contains(key) { m.keys.push(key) }
+    remember(mut m.notes, note(tone))
+}
+
+priv fn remember(mut notes: Vec<Note>, n: Note) {
+    if notes.len() == 8 && notes[7].tick <= n.tick { return }
+    if notes.len() < 8 { notes.push(n) }
+    let i = notes.len() - 1
+    while i > 0 && notes[i - 1].tick > n.tick {
+        notes[i] = notes[i - 1]
+        i -= 1
+    }
+    notes[i] = n
+}
+
+priv fn sfz_coverage(mut m: Finding, root: str, device: muse.Value, plan: perform.Plan) needs { std.sys.Fs, std.sys.Env } {
+    let path = samples.resolve(root, muse.field(device, "path").text)
+    let profile = try { samples.sfz(path, options(device, "defines"), options(device, "source_overlays"))? }
+        catch { roll.Error { message, .. } => { m.reason = "SfzUnreadable"; m.message = move message; return } }
+    m.consumed = SAMPLE_LANES
+    if profile.brightness { m.consumed |= 1u64 << 6 }
+    if profile.pressure { m.consumed |= 1u64 << 7 }
+    m.switched_regions = !profile.keyswitches.is_empty()
+    // At a shared frame, all switches precede attacks; source order breaks
+    // ties, even for controls that began at slightly different seconds.
+    let cursor = 0u64
+    let last = 0.0
+    let sequence = 0u64
+    let unmatched = false
+    for t in plan.tones {
+        if t.legato { continue }
+        if !samples.answers(profile, midi(t.pitch), midi(t.velocity * 127.0)) { hit(mut m, t); continue }
+        if !m.switched_regions { continue }
+        let frame = (t.onset * COVERAGE_RATE.to_f64()).round()
+        while cursor < plan.controls.len() {
+            let c = plan.controls[cursor]
+            if c.kind != "ks" { cursor += 1; continue }
+            let at = (c.at * COVERAGE_RATE.to_f64()).round()
+            if at > frame { break }
+            if at != last || c.sequence >= sequence {
+                unmatched = !profile.keyswitches.contains(c.number)
+                last = at
+                sequence = c.sequence
+            }
+            cursor += 1
+        }
+        if unmatched { m.switched_notes += 1 }
+    }
+    m.switches = move profile.keyswitches
+}
+
+priv fn matches(z: Zone, key: i32, velocity: i32) -> bool {
+    z.low <= key && key <= z.high && z.soft <= velocity && velocity <= z.loud
+}
+
+priv fn coverage(mut m: Finding, zones: [Zone], tones: [perform.Tone]) {
+    for t in tones {
+        if t.legato { continue }
+        let key = midi(t.pitch)
+        let velocity = midi(t.velocity * 127.0)
+        let found = false
+        for z in zones { if matches(z, key, velocity) { found = true; break } }
+        if !found { hit(mut m, t) }
+    }
+}
+
+priv fn duration(mut cache: Map<str, f64>, root: str, path: str) -> f64 needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    if cache.lookup(path) is .Some(seconds) { return seconds }
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext != "wav" && ext != "flac" { return -1.0 }
+    let seconds = try {
+        let audio = samples.read(book.recording(root, path), false)?
+        audio.frames.to_f64() / audio.rate.to_f64()
+    } catch { roll.Error { .. } => -1.0 }
+    cache.insert(path.clone(), seconds)
+    seconds
+}
+
+@derive(Copy)
+priv struct Playback { root: f64, available: f64, used: f64 = 0.0, pitch: f64 }
+
+priv fn rate(pitch: f64, root: f64) -> f64 { ((pitch - root) / 12.0).exp2() }
+
+/// Integrate a linear semitone ramp as an exponential playback rate. The
+/// logarithmic mean avoids both division by zero and cancellation for bends.
+priv fn consume(mut p: Playback, pitch: f64, seconds: f64, glide: f64) {
+    let speed = rate(pitch, p.root)
+    let ramp = glide.clamp(0.0, seconds)
+    let ratio = (pitch - p.pitch).abs() * 0.057762265046662105
+    if ramp > 0.0 && ratio > 0.0 {
+        let mean = rate(p.pitch, p.root).max(speed) * (-(-ratio).expm1() / ratio)
+        p.used += mean * ramp + speed * (seconds - ramp)
+    } else { p.used += speed * seconds }
+    p.pitch = pitch
+}
+
+priv fn overrun(mut m: Finding, root: str, zones: [Zone], tones: [perform.Tone], mut cache: Map<str, f64>) needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let voices = Map.new<u64, Playback>()
+    for t in tones {
+        let state: Option<Playback> = if t.legato { voices.lookup(t.voice) } else { .None }
+        if state.is_none() {
+            let key = midi(t.pitch)
+            let velocity = midi(t.velocity * 127.0)
+            let shortest = std.f64.MAX
+            for z in zones {
+                if !z.sustaining || !matches(z, key, velocity) { continue }
+                let file_s = duration(mut cache, root, z.path)
+                if file_s < 0.0 { m.reason = "SampleUnreadable"; continue }
+                let available = (file_s.min(z.end) - z.offset).max(0.0) * z.stretch
+                let seconds = available / rate(t.pitch, z.root)
+                if seconds < shortest {
+                    shortest = seconds
+                    state = .Some(Playback { root: z.root, available, pitch: t.pitch })
+                }
+            }
+        }
+        let .Some(p) = state else { let _ = voices.remove(t.voice); continue }
+        consume(mut p, t.pitch, (t.release - t.onset).max(0.0), if t.legato { t.glide_s } else { 0.0 })
+        if p.used > p.available + 0.001 { hit(mut m, t) }
+        voices.insert(t.voice, p)
+    }
+}
+
+priv fn sampler_rule(r: Rule, routing: wire.Routing, selected: u64, profiles: Map<u64, Survey>) -> Reading {
+    let check_length = r.name != "zone_coverage"
+    let id = if check_length { "sample.overrun" } else { "zone_coverage" }
+    let m = measured(r, id, 0.0, 0.0, "Pass")
+    let any = false
+    for i in 0..routing.tracks.len() {
+        let t = routing.tracks[i]
+        if selected < routing.tracks.len() { if i != selected { continue } }
+        else if t.part != r.target { continue }
+        let d = t.instrument
+        if d.text != "sampler.zones" && (check_length || d.text != "sampler.sfz") { continue }
+        any = true
+        let .Some(profile) = profiles.get_view(i) else { m.reason = "NoBoundPart"; continue }
+        let found = if check_length { profile.length } else { profile.coverage }
+        m.value += found.value
+        if !found.reason.is_empty() { m.reason = found.reason.clone() }
+        for n in found.notes { remember(mut m.notes, n) }
+    }
+    if !any { return unavailable(r, id, "NotZoneSampler") }
+    if m.value > 0.0 { m.severity = "Fail"; m.reason = "" }
+    else if !m.reason.is_empty() { m.threshold = .None }
+    m
+}

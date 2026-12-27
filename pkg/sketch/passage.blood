@@ -1,0 +1,42 @@
+namespace sketch
+
+// A review stores written gestures, not viewport/selection or editor IDs.
+// In particular, the editor does not grant itself permission to delete a
+// sustain or take by recording an empty list of replacement notes.
+@derive(std.Json)
+pub struct Strike { start: u64, end: u64, midi: u64, velocity: f64 = 0.8 }
+
+@derive(std.Json)
+pub struct Passage {
+    direct: bool
+    boundary: str = "protect"
+    grid: u64 = 240000
+    notes: Vec<Strike> = []
+}
+
+pub fn passage(s: Sketch) -> Passage {
+    let saved = Passage { direct: s.scope.direct, boundary: s.boundary.clone(), grid: s.grid,
+        notes: Vec.with_capacity<Strike>(s.notes.len()) }
+    for n in s.notes {
+        saved.notes.push(Strike { start: n.start, end: n.end, midi: n.midi, velocity: n.velocity })
+    }
+    saved
+}
+
+/// Rebuild the protected edges from the current compiled part. Keep even an
+/// invalid replacement in the roll: projection must reject it, never crop it.
+pub fn resume(scope: Scope, notes: [roll.Note], saved: Passage) -> Sketch {
+    let s = from_score(scope, notes)
+    for n in s.notes { if n.held { s.outgoing += 1 } }
+    s.notes.clear()
+    s.next = 1
+    for n in saved.notes {
+        s.notes.push(Note { id: s.next, start: n.start, end: n.end, midi: n.midi, velocity: n.velocity })
+        s.next += 1
+    }
+    s.boundary = saved.boundary.clone()
+    s.grid = saved.grid
+    s.dirty = true
+    fit(mut s)
+    s
+}

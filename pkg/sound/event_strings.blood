@@ -1,0 +1,54 @@
+namespace sound
+
+// Both the sounding instrument and the trace consume this schedule.
+// A seek restores only the lanes owned by a still-sounding tone, with
+// the bow direction shared across its span on a solo instrument.
+priv fn schedule_strings(mut events: Vec<Event>, plan: perform.Plan, first: u64, rate: u64, held: Map<u64, u64>) {
+    let shared = plan.player.players == 1
+    let spans = Map.new<u64, u64>()
+    if first != 0 {
+        if shared {
+            for note in plan.strings { if note.bow_span_id != 0 { spans.insert(note.tone, note.bow_span_id) } }
+        }
+        for e in mut events {
+            if e.chased && e.order == 4 && e.lane < 8 { e.sequence = (e.sequence / 16) * 32 + 16 + e.lane }
+        }
+    }
+    let turns = Map.new<u64, f64>()
+    let active = Map.new<u64, Chase>()
+    for i in 0..plan.controls.len() {
+        let c = plan.controls[i]
+        if c.kind != "string" { continue }
+        let at = sample_at(c.at, rate)
+        if c.lane == "bow_turn" {
+            if at < first { turns.insert(spans.lookup(c.tone) ?? c.tone, c.value) }
+            else { events.push(Event { frame: at, order: 8, index: i, sequence: c.sequence, value: c.value }) }
+            continue
+        }
+        let lane = match c.lane { "vibrato_depth" => 10u64, "vibrato_rate" => 11u64, _ => 12u64 }
+        let e = Event { frame: at, order: 9, index: i, lane, sequence: c.sequence, value: c.value.to_f32().to_f64(),
+            duration: std.num.min(4294967295u64, sample_at(c.duration, rate)) }
+        if at >= first { events.push(e); continue }
+        let .Some(owner) = held.lookup(c.tone) else { continue }
+        e.sequence = owner * 32 + lane
+        let from = if active.lookup(e.sequence) is .Some(p) { chase_value(p, at) }
+            else if lane == 10 { 22.0f32 } else if lane == 11 { 5.4f32 } else { 0.0f32 }
+        active.insert(e.sequence, Chase { event: e, from })
+    }
+    for prior in active.values_view() { append_chase(mut events, prior, first) }
+    if !turns.is_empty() {
+        for e in mut events {
+            if !e.chased || e.order != 3 { continue }
+            let id = plan.tones[e.index].id
+            e.value = turns.lookup(spans.lookup(id) ?? id) ?? 0.0
+        }
+    }
+    for i in 0..plan.strings.len() {
+        let note = plan.strings[i]
+        let at = sample_at(plan.tones[i].onset, rate)
+        if at < first && !held.contains(note.tone) { continue }
+        let direction = if at < first { turns.lookup(spans.lookup(note.tone) ?? note.tone) ?? 0.0 } else { 0.0 }
+        events.push(Event { frame: std.num.max(at, first), order: 7, index: i, sequence: std.u64.MAX,
+            chased: at < first, value: direction })
+    }
+}

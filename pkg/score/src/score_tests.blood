@@ -1,0 +1,489 @@
+namespace score
+
+priv fn exercise() -> str {
+    r#"piece study
+use "colour.mz" as devices
+meter 4/4
+tempo 137bpm
+form lift:1 gap:1 lift:1
+// winds = -12.5dB is shared; preserve accents: naïve
+let winds = -12.5dB
+part solo in lift : Poly { score { | f#4:q. r:e bb3:h | } }
+part answer in gap : Poly { score { | c5:w | } }
+bus room = [devices.tape_warmth(tone = 7.25kHz)] -> master
+track lead = solo -> synth.studio() -> room @ winds // keep winds here
+track reply = answer -> synth.studio() -> room @ winds
+track fixed = solo -> synth.studio() -> room @ -12.5dB
+"#
+}
+
+priv fn reading(src: str, prior: Option<view Score>) -> Score needs { dsp.Math } fails { roll.Error } {
+    let unit = roll.Source { path: "study.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+    let files: Vec<roll.Source> = []
+    if src.contains("use \"colour.mz\"") {
+        let fx = "patch tape_warmth(tone: Freq = 11kHz) : Fx { out stereo(audio.in_l, audio.in_r) }\n"
+        unit.imports.push(roll.Import { file: 1, alias: "devices", site: area(0, unit.decls[1]) })
+        files.push(move unit)
+        files.push(roll.Source { path: "colour.mz", text: fx.clone(), role: "import", active: false, clock: false,
+                                 decls: syntax.declarations(fx, 1)? })
+    } else { files.push(move unit) }
+    compile(move files, 0, false, [], prior)?
+}
+
+test "performed events retain written notes, placement sites and exact shared boundaries" {
+    provide { dsp.Math } {
+        let src = exercise()
+        let s = reading(src, .None)?
+        assert conductor.bpm(s.env.clock, 0) == 137.0 && s.tone_hz == 7250.0
+        assert s.patch_path == "colour.mz" && s.patch_name == "tape_warmth"
+        assert src[s.tone.start..s.tone.end] == "7.25kHz"
+        let sections = s.env.clock.sections
+        assert sections[2].id == "lift#2" && sections[0].site != sections[2].site
+        let site = sections[2].site
+        assert src[site.start..site.end] == "lift:1"
+        let notes = pattern(s, "solo")?.notes
+        assert notes.len() == 4
+        let first = notes[0]
+        let repeat = notes[2]
+        let bar = 4 * roll.PPQ
+        assert first.pitch == 66 && first.at == 0 && first.dur == roll.PPQ * 3 / 2
+        assert repeat.occurrence == 2 && repeat.at == 2 * bar
+        assert repeat.written == first.written && repeat.pitch_site == first.pitch_site
+        assert src[repeat.written.start..repeat.written.end] == "f#4:q."
+        assert src[repeat.pitch_site.start..repeat.pitch_site.end] == "f#4"
+        let flat = notes[1]
+        assert flat.pitch == 58 && flat.at == 2 * roll.PPQ && flat.at + flat.dur == bar
+        let middle = pattern(s, "answer")?.notes[0]
+        assert middle.at == flat.at + flat.dur && middle.at + middle.dur == repeat.at
+        assert conductor.frame(s.env.clock, repeat.at, 48000) == 168175
+        assert s.tracks[0].tones.len() + s.tracks[1].tones.len() + s.tracks[2].tones.len() == 9
+    }
+}
+
+test "local detach changes one level only and preserves surrounding source bytes" {
+    provide { dsp.Math } {
+        let src = exercise().replace("\n", "\r\n")
+        let (_, after) = edit(reading(src, .None)?, "lead", -9.25, false, [])?
+        assert after == src.replace("@ winds // keep", "@ -9.25dB // keep")
+        let s = reading(after, .None)?
+        assert s.routing.tracks[0].binding.is_empty() && s.routing.tracks[0].db == -9.25
+        assert s.routing.tracks[1].binding == "winds" && s.routing.tracks[1].db == -12.5
+        assert impact(s, "reply")? == ["reply"] && impact(s, "fixed")? == ["fixed"]
+        let (_, zero) = edit(s, "lead", 0.0, false, [])?
+        assert zero == after.replace("-9.25dB", "0dB")
+    }
+}
+
+test "linked review is scoped to the definition and expires on a new owner" {
+    provide { dsp.Math } {
+        let src = exercise()
+        let s = reading(src, .None)?
+        let ids = impact(s, "lead")?
+        assert ids == ["lead", "reply"]
+        let (_, linked) = edit(s, "reply", -8.0, true, ids)?
+        assert linked == src.replace("let winds = -12.5dB", "let winds = -8dB")
+        let revised = reading("${src}track alto = answer -> synth.studio() -> room @ winds\n", .Some(s))?
+        let stale = try edit(revised, "reply", -8.0, true, ids)
+        assert stale.is_err()
+        let reviewed = impact(revised, "reply")?
+        assert reviewed == ["lead", "reply", "alto"]
+        let (_, next) = edit(revised, "reply", -8.0, true, reviewed)?
+        let applied = reading(next, .Some(revised))?
+        assert applied.routing.tracks[3].db == -8.0 && applied.routing.tracks[2].db == -12.5
+        let unreviewed = try edit(s, "lead", -8.0, true, [])
+        assert unreviewed.is_err()
+    }
+}
+
+test "invalid times, lost attacks, unresolved names and routes do not silently pass" {
+    provide { dsp.Math } {
+        let src = exercise()
+        let bad = [
+            src.replace("137bpm", "0bpm"), src.replace("137bpm", "-30bpm"),
+            src.replace("bb3:h", "bb3:h c4:q"), src.replace("f#4:q.", "c10:q."),
+            src.replace("@ winds", "@ other"), src.replace("let winds", "let stale"),
+            src.replace("devices.", "other."), src.replace("-> room", "-> phantom"),
+            src.replace("track reply", "track lead"), src.replace("4/4\ntempo", "4/4tempo")
+        ]
+        for text in bad { let result = try reading(text, .None); assert result.is_err() }
+        let over = try edit(reading(src, .None)?, "lead", 25.0, false, [])
+        assert over.is_err()
+    }
+}
+
+test "multiline bars repeat without duplicating the written placement" {
+    provide { dsp.Math } {
+        let src = exercise().replace("lift:1", "lift:2").replace("bb3:h |", "bb3:h\n | r:h a4:h |")
+        let s = reading(src, .None)?
+        let notes = pattern(s, "solo")?.notes
+        let last = notes[notes.len() - 1]
+        assert last.at + last.dur == 20 * roll.PPQ && last.at == 18 * roll.PPQ
+        assert last.occurrence == 2 && src[last.written.start..last.written.end] == "a4:h"
+    }
+}
+
+test "moving source and changing a computed pattern input match cold results without invalidating unrelated parts" {
+    provide { dsp.Math } {
+        let src = "piece pivot\nform a:1 a:1\nlet row = [C4, F4]\nlet col = 1\nlet line = note(row[col], 1beats)\npart x in a = line\npart y in a { score { | d4:w | } }\ntrack t = x -> synth.studio() -> master @ -6dB\n"
+        let first = reading(src, .None)?
+        let moved = "// étude\n$src"
+        let next = reading(moved, .Some(first))?
+        assert next.reused == 2
+        assert std.json.encode(next.parts) == std.json.encode(reading(moved, .None)?.parts)
+        let changed = moved.replace("col = 1", "col = 0").replace("-6dB", "-5dB")
+        let warm = reading(changed, .Some(next))?
+        let cold = reading(changed, .None)?
+        assert warm.reused == 1 && pattern(warm, "x")?.notes[1].pitch == 60
+        assert std.json.encode(warm.parts) == std.json.encode(cold.parts)
+        assert std.json.encode(warm.env.warnings) == std.json.encode(cold.env.warnings)
+        assert wire.json(warm.routing) == wire.json(cold.routing)
+    }
+}
+
+test "reusing an earlier chord layer preserves written origins and later voicing IDs" {
+    provide { dsp.Math } {
+        let src = "piece layers\nform a:1\npart bed = stack([chord([A3, C4]), note(E4)])\npart reply = note(D5)\n"
+        let first = reading(src, .None)?
+        let changed = "// moved\n$src".replace("D5", "F5")
+        let warm = reading(changed, .Some(first))?
+        let cold = reading(changed, .None)?
+        assert warm.reused == 1
+        let notes = pattern(warm, "bed")?.notes
+        assert notes[0].group == notes[1].group && notes[1].group != notes[2].group
+        let origin = notes[0].written
+        assert changed[origin.start..origin.end] == "chord([A3, C4])"
+        assert std.json.encode(warm.parts) == std.json.encode(cold.parts)
+    }
+}
+
+test "drum lane labels and callback parameters do not create part dependencies" {
+    provide { dsp.Math } {
+        let src = r#"piece lanes
+form a:1
+let first = drums { | kick: x... | snare: .x.. | }
+let second = drums { | kick: ..x. | snare: ...x | }
+let kit = stack([first, second])
+fn shifted() = kick.transpose(12st)
+part high : Poly = shifted()
+part kick : Poly = filter_notes(kit, fn(snare) => snare.pitch == 36)
+part snare : Poly = filter_notes(kit, fn(kick) => kick.pitch == 38)
+part unrelated : Poly = note(F4, 1beats)
+"#
+        let first = reading(src, .None)?
+        assert pattern(first, "high")?.notes[0].pitch == 48
+        assert pattern(first, "kick")?.notes.len() == 2 && pattern(first, "snare")?.notes.len() == 2
+        let warm = reading("// moved\n$src", .Some(first))?
+        assert warm.reused == 4
+        let changed = src.replace("kick: ..x.", "kick: ....")
+        let updated = reading(changed, .Some(warm))?
+        assert updated.reused == 1 && pattern(updated, "high")?.notes.len() == 1
+        assert std.json.encode(updated.parts) == std.json.encode(reading(changed, .None)?.parts)
+    }
+}
+
+test "part dependency cycles through linked bindings are rejected" {
+    provide { dsp.Math } {
+        let between = try reading("piece cycle\nform a:1\nfn incoming() = right\npart left = incoming()\npart right = left\n", .None)
+        assert between is .Err(e) && e.code == "E0372"
+        let through_let = try reading("piece cycle\nform a:1\nlet shifted = phrase.transpose(1st)\npart phrase = shifted\n", .None)
+        assert through_let is .Err(e) && e.code == "E0372"
+    }
+}
+
+test "a narrow override can clip an incoming sustain but cannot double-own a written occurrence" {
+    provide { dsp.Math } {
+        let src = "piece clip\nform a:2 a:2\npart x in a = note(C4, 8beats)\npart x in a#2 = note(G4, 8beats)\noverride a#2 / x [bars 2..3, incoming = clip] { score { | a4:w | } }\n"
+        let s = reading(src, .None)?
+        let events = pattern(s, "x")?.notes
+        assert events.len() == 3 && events[0].dur == 8 * roll.PPQ
+        assert events[1].pitch == 67 && events[1].dur == 4 * roll.PPQ && events[2].pitch == 69
+        let overlap = try reading("${src}override a#2 / x [bars 1..3] { score { | r:w | } }\n", .None)
+        assert overlap is .Err(e) && e.code == "E0364"
+    }
+}
+
+test "replacing a tied successor does not relink a local chain into the new placement" {
+    provide { dsp.Math } {
+        let src = "piece tied\nform a:2\npart x in a : Poly { score { | c4~:h c4~:h | c4:w | } }\noverride a#1 / x [bars 2..3, incoming = clip] { score { | c4:w | } }\ntrack lead = x -> synth.studio() -> master\n"
+        let clipped = reading(src, .None)?
+        let notes = pattern(clipped, "x")?.notes
+        assert notes[0].tie && notes[1].tie && notes[1].dur == 2 * roll.PPQ
+        assert clipped.tracks[0].tones[1].tie_from == clipped.tracks[0].tones[0].id
+        assert clipped.tracks[0].tones[2].tie_from == 0
+        let ringing = reading(src.replace("= clip", "= ring"), .None)?
+        assert pattern(ringing, "x")?.notes[1].tie
+        assert ringing.tracks[0].tones[2].tie_from == 0
+    }
+}
+
+test "incoming clip catches the extension of a dangling tie, not its written attack" {
+    provide { dsp.Math } {
+        let src = "piece p\nmeter 4/4\nform a:2 b:1\npart p in a { score { | c4:w | e4~:w | } }\npart p in b { score { | r:w | } }\n"
+        let ring = reading("${src}override b / p { score { | r:h g4:h | } }\n", .None)?
+        let clip = reading("${src}override b / p [incoming = clip] { score { | r:h g4:h | } }\n", .None)?
+        let .Some(r) = ring.writing.get_view("p") else { assert false; return }
+        let .Some(c) = clip.writing.get_view("p") else { assert false; return }
+        assert r[1].dur == 6 * roll.PPQ && r[1].gate == 1.0
+        assert c[1].dur == 4 * roll.PPQ && c[1].gate == 1.0
+        assert pattern(ring, "p")?.notes[1].dur == 4 * roll.PPQ && pattern(clip, "p")?.notes[1].tie
+    }
+}
+
+test "lyrics assign syllables without inventing direct vocal options" {
+    provide { dsp.Math } {
+        let s = reading("piece song\nform a:1\npart p { score { | c4:h e4:h | } lyrics \"one two\" }\n", .None)?
+        let p = pattern(s, "p")?
+        assert p.notes[0].lyric == "one" && note_lyric(s, "p", p.notes[0]).is_empty()
+        assert s.parts[0].tones[1].lyric == "two" && s.parts[0].syllables[0].text == "one"
+    }
+}
+
+test "replacing attacks does not erase the existing channel gestures in that window" {
+    provide { dsp.Math } {
+        let src = "piece p\nform a:1\npart x in a = stack(note(C4), cc_event(1, 40%, 1beats))\noverride a / x { score { | g4:w | } }\n"
+        let s = reading(src, .None)?
+        let p = pattern(s, "x")?
+        assert p.notes.len() == 1 && p.notes[0].pitch == 67
+        assert p.controls.len() == 1 && p.controls[0].at == roll.PPQ && p.controls[0].number == 1
+    }
+}
+
+test "boundary options work on either side of the voice mode and allow spill attacks" {
+    provide { dsp.Math } {
+        let src = r#"piece spill_study
+meter 4/4
+form a:1 b:1
+tail 2beats
+let extra = 4beats
+part phrase : Poly [spill] = seq(rest(8beats), note(F4, 1beats))
+part line in a : Poly [spill = extra] { score { | e4:w | g4:w | } }
+"#
+        let no_tail_spill = try reading(src.replace(": Poly [spill]", ": Poly"), .None)
+        assert no_tail_spill is .Err(e) && e.code == "E0365"
+        let no_section_spill = try reading(src.replace("extra = 4beats", "extra = 0beats"), .None)
+        assert no_section_spill is .Err(e) && e.code == "E0365"
+        let before = src.replace(": Poly [spill]", "[spill] : Poly").replace(": Poly [spill = extra]", "[spill = extra] : Poly")
+        for text in [src, before] {
+            let s = reading(text, .None)?
+            let phrase = pattern(s, "phrase")?.notes
+            let line = pattern(s, "line")?.notes
+            assert phrase.len() == 1 && phrase[0].at == 8 * roll.PPQ && phrase[0].dur == roll.PPQ
+            assert line.len() == 2 && line[1].at == 4 * roll.PPQ && line[1].pitch == 67
+        }
+    }
+}
+
+test "boundary options after a voice mode still reject duplicate and invalid forms" {
+    provide { dsp.Math } {
+        let src = "piece constraints\nform a:1\npart line : Poly [spill] = note(F4, 1beats)\n"
+        let repeated = try reading(src.replace("[spill]", "[spill, spill = 1beats]"), .None)
+        assert repeated is .Err(e) && e.code == "E0144"
+        let split = try reading(src.replace(": Poly [spill]", "[pickup = 1beats] : Poly [spill]"), .None)
+        assert split is .Err(e) && e.code == "E0108"
+        let invalid = try reading(src.replace("[spill]", "[spill = -1beats]"), .None)
+        assert invalid is .Err(e) && e.code == "E0346"
+    }
+}
+
+test "repeated written siblings keep Rust placement identities on all instrument layers" {
+    provide { dsp.Math } {
+        let src = r#"piece identities
+form a:1 a:1
+part lead in a : MonoLegato { score { | [g3 d4]:h a4:h | } }
+track keys = lead -> synth.studio() -> master
+track bow = lead -> synth.string_instrument() -> master
+track wind = lead -> synth.woodwind() -> master
+"#
+        let s = reading(src, .None)?
+        let source = s.parts[0]
+        // FNV-1a placement vectors for lead / decl 0 in a#1 score and a#2.
+        assert source.tones[0].group == 144493125309836351 && source.tones[3].group == 756636093297170478
+        assert source.tones[0].id == 232211344440140297 && source.tones[1].id == 952693553691033042
+        assert source.tones[3].id == 401568331471656135 && source.tones[4].id == 834007626827610366
+        for layer in s.tracks {
+            assert layer.written_ids == source.written_ids && layer.voicing_ids == source.voicing_ids
+            assert layer.mode == "MonoLegato"
+            if layer.instrument == "synth.woodwind" {
+                assert layer.player.max_voices == 1 && layer.player.release_tail == 0.0
+                assert layer.stolen.len() == 2 && layer.stolen[0].held && layer.stolen[1].held
+            } else {
+                assert layer.player.max_voices == 16 && layer.player.release_tail < 0.0
+                assert layer.tones[5].voice == 5 && layer.stolen.is_empty()
+            }
+        }
+        let moved = reading("// offsets changed\n$src", .Some(s))?
+        assert moved.parts[0].written_ids == source.written_ids
+        assert moved.parts[0].tones[0].written.start > source.tones[0].written.start
+    }
+}
+
+test "a split kit allocates per pad with original IDs and carries channel controls through the boundary" {
+    provide { dsp.Math } {
+        let src = r#"piece taps
+form a:1
+part beat : Drums = stack([note(36, 2beats), note(38).shift(1beats), note(36).shift(2beats), cc_event(1, 64, 4beats)])
+track kit_line = beat -> kit({
+    kick: { source: synth.studio(), midi_note: 36, choke_group: 2, sends: { room: -8dB } },
+    snare: { source: synth.studio(), midi_note: 38, choke_group: 2 }
+}) -> master
+bus room = [] -> master
+"#
+        let s = reading(src, .None)?
+        let beat = playing(s, 0, "kit_line")
+        let kick = playing(s, 0, "kit_line.kick")
+        let snare = playing(s, 0, "kit_line.snare")
+        assert beat.tones.len() == 3 && kick.tones.len() == 2 && snare.tones.len() == 1
+        assert kick.mode == "Poly" && snare.mode == "Poly" && beat.mode == "Drums"
+        assert kick.tones[0].id == beat.tones[0].id && kick.tones[1].id == beat.tones[2].id
+        assert snare.tones[0].group == beat.tones[1].group
+        assert snare.tones[0].voice == 0 && kick.tones[1].voice == 1 && beat.tones[2].voice == 2
+        assert kick.tones[0].dur == roll.PPQ && beat.tones[0].dur == 2 * roll.PPQ
+        assert kick.controls[0].value == 64.0 && snare.controls[0].at == 2.0 && beat.controls[0].at == 2.0
+    }
+}
+
+test "annotation MIDI magnitudes and custom instrument knobs are not voice policy" {
+    provide { dsp.Math } {
+        let src = "piece amount\nform a:1\npart line : Mono { score { | c4:h@cc(1,64) d4:h | } }\ntrack t = line -> synth.studio() -> master\n"
+        let s = reading(src, .None)?
+        assert s.tracks[0].controls[0].value == 64.0 && s.tracks[0].controls[0].number == 1
+        let t = s.routing.tracks[0].clone()
+        t.instrument.text = "user_bank"
+        t.instrument.keys = ["voices", "release_tail", "players"]
+        t.instrument.items = [muse.num(1.0), muse.num(0.0), muse.num(2.0)]
+        let policy = player(t)
+        assert policy.max_voices == 16 && policy.release_tail < 0.0 && policy.players == 1
+    }
+}
+
+test "parts-only render keeps generic projections aligned by name without changing authored scores" {
+    provide { dsp.Math } {
+        let src = "piece still\npart upper : Mono = seq([note(72), note(74)])\npart bass = note(36)\n"
+        let s = reading(src, .None)?
+        assert s.tracks.is_empty() && s.parts.len() == 2
+        auto_route(mut s)?
+        auto_route(mut s)?
+        assert s.tracks.len() == 2 && s.routing.tracks.len() == 2
+        for i in 0..s.tracks.len() {
+            let plan = s.tracks[i]
+            assert plan.part == s.routing.tracks[i].part && plan.instrument == "synth.studio"
+            let .Some(j) = s.parts.find_index({ p => p.part == plan.part }) else { assert false; return }
+            assert plan.written_ids == s.parts[j].written_ids && s.parts[j].instrument.is_empty()
+            if plan.part == "upper" { assert plan.mode == "Mono" && plan.tones[1].voice == 1 }
+            else { assert plan.part == "bass" && plan.tones[0].pitch == 36.0 }
+        }
+        let authored = reading("${src}track solo = upper -> synth.woodwind() -> master\n", .None)?
+        auto_route(mut authored)?
+        assert authored.tracks.len() == 1 && authored.tracks[0].instrument == "synth.woodwind"
+    }
+}
+
+test "part-wide modifiers wrap section clauses without taking a placement ordinal" {
+    provide { dsp.Math } {
+        let body = "piece defaults\nform a:1 a:1\npart line in a : Poly { score { | c4:w | } with gate(50%) }\ntrack t = line -> synth.studio() -> master\n"
+        let plain = reading(body, .None)?
+        let with_defaults = body.replace("part line in", "part line : Poly with gate(46%)\npart line in")
+        let s = reading(with_defaults, .None)?
+        assert s.parts[0].written_ids == plain.parts[0].written_ids
+        assert !s.env.warnings.any({ e => e.code == "W0316" })
+        for i in 0..s.tracks[0].tones.len() {
+            let a = s.tracks[0].tones[i]
+            let b = plain.tracks[0].tones[i]
+            assert (a.release - a.onset - (b.release - b.onset) * 0.5).abs() < 0.000001
+        }
+    }
+}
+
+test "score and drum blocks retain independent voicings but share the enclosing clause" {
+    provide { dsp.Math } {
+        let src = "piece layers\nform a:1\npart line : Poly { drums { | kick: x... | } score { | c4:w | } with displace(10ms) }\n"
+        let s = reading(src, .None)?
+        let p = s.parts[0]
+        assert p.tones.len() == 2 && p.tones[0].pitch == 60.0 && p.tones[1].pitch == 36.0
+        assert p.tones[0].onset == 0.01 && p.tones[1].onset == 0.01
+        assert p.tones[0].group != p.tones[1].group
+        let score_only = reading(src.replace("drums { | kick: x... | } ", ""), .None)?
+        let drums_only = reading(src.replace("score { | c4:w | } ", ""), .None)?
+        assert p.tones[0].id == score_only.parts[0].tones[0].id
+        assert p.tones[1].id == drums_only.parts[0].tones[0].id
+    }
+}
+
+test "explicit group order survives a numeric notes round-trip without merging simultaneous voices" {
+    provide { dsp.Math } {
+        let src = r#"piece grouping
+part line = stack([note(C4), note(C5)]).map_notes(fn(n) => { group: if n.pitch == C4 { 2 } else { 1 } })
+part echo = from_notes(notes(line))
+"#
+        let s = reading(src, .None)?
+        let p = pattern(s, "line")?
+        assert p.notes[0].group != p.notes[1].group
+        for plan in s.parts {
+            assert plan.tones[0].group != plan.tones[1].group
+            if plan.part == "line" { assert plan.tones[0].pitch == 72.0 && plan.tones[1].pitch == 60.0 }
+        }
+    }
+}
+
+test "stack groups shared copies while reversed independent layers keep producer order" {
+    provide { dsp.Math } {
+        let src = r#"piece layers
+form a:2
+let early = score { | g4:w | }
+let late = note(C4, 4beats)
+part separate = stack(late, early)
+part doubles = stack(early.repeat(2), early.transpose(12st).repeat(2))
+part combined = stack(separate, note(D5, 4beats))
+"#
+        let s = reading(src, .None)?
+        let p = pattern(s, "separate")?
+        assert p.notes[1].group < p.notes[0].group
+        let d = pattern(s, "doubles")?
+        assert d.notes[0].group == d.notes[1].group && d.notes[2].group == d.notes[3].group
+        assert d.notes[0].group != d.notes[2].group
+        for plan in s.parts {
+            if plan.part == "doubles" {
+                assert plan.tones[0].group == plan.tones[1].group && plan.tones[2].group == plan.tones[3].group
+            } else {
+                assert plan.tones[0].pitch == 67.0 && plan.tones[1].pitch == 60.0
+                assert plan.tones[0].group != plan.tones[1].group
+            }
+        }
+        let edit = src.replace("D5", "E5")
+        let warm = reading(edit, .Some(s))?
+        let cold = reading(edit, .None)?
+        assert std.json.encode(warm.parts) == std.json.encode(cold.parts)
+    }
+}
+
+test "coincident inline notation and separately constructed drum grids stay independent" {
+    provide { dsp.Math } {
+        let src = r#"piece grids
+form a:1
+let kit = drums { | kick: x... | snare: x... | }
+let hat = drums { | hat: x... | }
+track kit_track = stack(hat, kit) -> synth.studio() -> master
+"#
+        let s = reading(src, .None)?
+        let t = s.tracks[0].tones
+        assert t.len() == 3 && t[0].pitch == 36.0 && t[1].pitch == 38.0 && t[2].pitch == 42.0
+        assert t[0].group == t[1].group && t[1].group != t[2].group
+    }
+}
+
+test "flat-map and sequence transform a shared group without erasing its producer order" {
+    provide { dsp.Math } {
+        let src = r#"piece layers
+form a:1
+let a = note(A4)
+let b = note(C4)
+let voice = seq(stack(b, a), rest())
+part x = stack(voice, note(C5).flat_map_notes(fn(n) => voice.transpose(12st)))
+"#
+        let s = reading(src, .None)?
+        let t = s.parts[0].tones
+        assert t.len() == 4 && t[0].pitch == 69.0 && t[1].pitch == 81.0
+        assert t[2].pitch == 60.0 && t[3].pitch == 72.0
+        assert t[0].group == t[1].group && t[1].group != t[2].group && t[2].group == t[3].group
+    }
+}

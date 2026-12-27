@@ -1,0 +1,134 @@
+namespace notate
+
+@derive(Copy)
+priv struct Voice { index: u64, at: u64, end: u64, tie: bool, slur: bool }
+
+priv fn voices(mut notes: Vec<roll.Note>) -> Vec<Voice> {
+    let result = Vec.new<Voice>()
+    let start: u64 = 0
+    let groups = Map.new<u64, u64>()
+    for i in 0..notes.len() {
+        notes[i].lyric = ""
+        let n = notes[i]
+        if n.grace || n.tags.contains("grace") { continue }
+        if n.at != start { start = n.at; groups.clear() }
+        if groups.lookup(n.dur) is .Some(k) {
+            result[k].slur = result[k].slur || n.slur
+            result[k].tie = result[k].tie || n.tie
+            result[k].end = std.num.max(result[k].end, n.at + n.dur)
+        } else {
+            groups.insert(n.dur, result.len())
+            result.push(Voice { index: i, at: n.at, end: n.at + n.dur, tie: n.tie, slur: n.slur })
+        }
+    }
+    result
+}
+
+priv fn lyric_tokens(words: str, site: roll.Site, mut warnings: Vec<roll.Error>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for word in std.text.split_whitespace(words) {
+        for c in word.chars() {
+            if c > 127 && std.text.is_alphabetic(c) {
+                warn(mut warnings, site, "W0315", "lyric `$word` has letters outside English pronunciation spelling")
+                break
+            }
+        }
+        let begin: u64 = 0
+        for i in 0..word.len() {
+            if word.byte(i) == '-' || word.byte(i) == '|' {
+                if i > begin {
+                    let end = if word.byte(i) == '-' { i + 1 } else { i }
+                    out.push(word[begin..end].clone())
+                }
+                if word.byte(i) == '|' { out.push("|") }
+                begin = i + 1
+            }
+        }
+        if begin < word.len() { out.push(word[begin..word.len()].clone()) }
+    }
+    out
+}
+
+// A pickup placement begins partway through a conductor bar. Written scores
+// keep a full first bar there. Sliced and generated phrases count only the
+// remaining pickup before moving to the next host bar.
+priv fn written_pickup(pat: roll.Pattern, clock: conductor.Clock, part: str, start: u64) -> bool {
+    if pat.bars.is_empty() || pat.bars.len() != pat.music.len() || conductor.bar(clock, part, start).start >= start { return false }
+    for i in 0..pat.bars.len() {
+        let b = grid_bar(clock, part, start + pat.bars[i])
+        if pat.music[i] > b.end - b.start + 64 { return false }
+    }
+    true
+}
+
+priv fn next_bar(clock: conductor.Clock, part: str, start: u64, at: u64, written: bool) -> u64 {
+    let pos = start + at
+    if pos >= clock.end { return at + conductor.meter_length(clock.num, clock.den) }
+    let b = conductor.bar(clock, part, pos)
+    if written { at + (b.end - b.start) } else { b.end - start }
+}
+
+/// Attach a syllable once per voicing; performance expands its span over
+/// leading grace notes, extensions and choir siblings. Explicit stress digits
+/// and hyphens are part of the text consumed by pronunciation and prosody.
+pub fn lyrics(mut pat: roll.Pattern, words: str, site: roll.Site, clock: conductor.Clock, part: str, start: u64, mut warnings: Vec<roll.Error>) {
+    let tokens = lyric_tokens(words, site, mut warnings)
+    let per_bar = tokens.contains("|")
+    let written = per_bar && !pat.detached && written_pickup(pat, clock, part, start)
+    let events = voices(mut pat.notes)
+    let i: u64 = 0
+    let j: u64 = 0
+    let bar: u64 = 1
+    let at: u64 = 0
+    let reported = false
+    let sung = false
+    loop {
+        let end = if per_bar { next_bar(clock, part, start, at, written) } else { std.u64.MAX }
+        let needed: u64 = 0
+        let provided: u64 = 0
+        let mismatch = if per_bar || events.is_empty() { at } else { events[events.len() - 1].at }
+        while i < events.len() && events[i].at < end {
+            let v = events[i]
+            if j < tokens.len() && tokens[j] != "|" {
+                let extend = tokens[j] == "~" || tokens[j] == "_"
+                pat.notes[v.index].lyric = tokens[j].clone()
+                if !extend { sung = true }
+                provided += 1
+                needed += 1
+                j += 1
+            } else if sung && i > 0 && ((v.slur && events[i - 1].end >= v.at) || (events[i - 1].tie && events[i - 1].end == v.at)) {
+                pat.notes[v.index].lyric = "~"
+            } else {
+                if needed == provided { mismatch = v.at }
+                needed += 1
+            }
+            i += 1
+        }
+        while j < tokens.len() && tokens[j] != "|" { provided += 1; j += 1 }
+        if !reported && provided != needed {
+            let location = if per_bar { "bar $bar" } else { "bar ${mismatch / conductor.meter_length(clock.num, clock.den) + 1}" }
+            if !clock.sections.is_empty() {
+                let beyond = mismatch >= pat.span
+                let point = if beyond && pat.span > 0 { pat.span - 1 } else { mismatch }
+                let b = conductor.bar(clock, part, start + point)
+                let section = clock.sections[b.section]
+                let index = if b.number >= section.start_bar { b.number - section.start_bar + 1 } else { b.number }
+                location = if beyond { "past the end of the part in section `${section.id}`" }
+                    else { "bar $index of section `${section.id}`" }
+            }
+            let joiner = if per_bar { "for" } else { "but" }
+            warn(mut warnings, site, "W0302", "part `$part`: $needed notes $joiner $provided lyric syllables; mismatch at $location")
+            reported = true
+        }
+        if j < tokens.len() { j += 1 }
+        if (i >= events.len() && j >= tokens.len()) || !per_bar { break }
+        at = end
+        bar += 1
+        if j >= tokens.len() && i < events.len() && events[i].at > at && at >= clock.end {
+            let width = conductor.meter_length(clock.num, clock.den)
+            let skip = (events[i].at - at) / width
+            at += skip * width
+            bar += skip
+        }
+    }
+}

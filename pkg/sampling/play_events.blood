@@ -1,0 +1,263 @@
+namespace sampling
+
+priv fn sample_up(mut p: Player, b: Bank, key: u64) {
+    p.down[key] -= 1
+    if !b.program.switch_keys[key] { p.musical -= 1 }
+}
+
+priv fn sample_off(mut p: Player, b: Bank, index: u64, pedal: bool, triggers: bool) {
+    let h = p.held[index]
+    if !h.pedal {
+        sample_up(mut p, b, h.key)
+        if triggers && !b.zones { dispatch_sample(mut p, b, h, .ReleaseKey, false, -1, true, .Fresh) }
+    }
+    let sustained = false
+    for v in mut p.voices {
+        if !v.active || v.released || v.note.tone != h.tone || v.note.owner != index { continue }
+        if !b.zones { v.note.active = false }
+        if b.spans[v.zone].once { continue }
+        let r: view Region = b.program.regions[v.zone]
+        if r.trigger is .Release | .ReleaseKey { continue }
+        if pedal && p.cc[r.sustain_cc] >= 0.5 { sustained = true; continue }
+        if v.delay > 0 { v.active = false; p.dirty = true }
+        else { v.released = true; v.release_env = true }
+    }
+    p.held[index].active = sustained
+    p.held[index].pedal = sustained
+    if !sustained && triggers && !b.zones { dispatch_sample(mut p, b, h, .Release, false, -1, true, .Fresh) }
+}
+
+pub fn release(mut state: Player, bank: Bank, tone: perform.Tone) {
+    let slot = if state.mono { 0u64 } else { tone.voice }
+    let i = sample_hold(state, slot)
+    let h = state.held[i]
+    if h.active && !h.pedal && h.tone == tone.id && h.slot == slot { sample_off(mut state, bank, i, true, true) }
+}
+
+priv fn sample_cc(mut p: Player, b: Bank, cc: u64, value: f64) {
+    if p.pad || b.kit { return }
+    if b.zones && cc != 64 && cc != 120 && cc != 123 { return }
+    let old = p.cc[cc]
+    p.cc[cc] = value.clamp(0.0, 1.0)
+    if b.zones && (cc == 120 || cc == 123) {
+        for v in mut p.voices {
+            if !v.active { continue }
+            v.released = true
+            v.choked = cc == 120
+        }
+        for h in mut p.held { h.active = false }
+        p.down = [0; 128]
+        p.musical = 0
+        return
+    }
+    if cc == 120 {
+        // All Sound Off silences voices without changing held keys or switches.
+        for v in mut p.voices { v.active = false }
+        p.count = 0
+        p.dirty = false
+        return
+    }
+    if cc == 123 {
+        for i in 0..p.held.len() { if p.held[i].active && !p.held[i].pedal { sample_off(mut p, b, i, true, true) } }
+        return
+    }
+    if old >= 0.5 && p.cc[cc] < 0.5 {
+        for i in 0..p.held.len() { if p.held[i].active && p.held[i].pedal { sample_off(mut p, b, i, true, true) } }
+    }
+    if !b.controllers[cc].is_empty() {
+        let h = HeldSample { frame: p.frame, velocity: p.cc[cc], key: 60, pitch: 60.0, slot: std.u64.MAX, owner: std.u64.MAX }
+        dispatch_sample(mut p, b, h, .Attack, false, cc.to_i32(), old != p.cc[cc], .Fresh)
+    }
+}
+
+pub fn control(mut state: Player, bank: Bank, event: perform.Control) {
+    if event.kind is "cc" | "ks" {
+        if event.number < 0 || event.number > 127 { return }
+        if event.kind == "cc" { sample_cc(mut state, bank, event.number.to_u64(), event.value) }
+        else { state.switch = event.number; state.previous = event.number }
+        return
+    }
+    let frames = (state.rate * event.duration).round().to_u64()
+    if event.kind == "bend" { set_sample_ramp(mut state.bend, event.value, if bank.zones { 0u64 } else { frames }); return }
+    if !(event.kind is "expression" | "lane") { return }
+    expression(mut state, bank, event.tone, event.lane, event.value, frames)
+}
+
+pub fn expression(mut state: Player, bank: Bank, tone: u64, lane: str, value: f64, frames: u64) {
+    if bank.zones && (lane is "pressure" | "brightness") { return }
+    // Only volume, expression and level interpolate inside the zone kernel.
+    let step = if bank.zones { 0u64 } else { frames }
+    for v in mut state.voices {
+        if !v.active || v.released || !v.note.active || (tone != 0 && v.note.tone != tone) { continue }
+        match lane {
+            "volume" => set_sample_ramp(mut v.lanes.volume, value.max(0.0), frames),
+            "expression" | "expr" => set_sample_ramp(mut v.lanes.expression, value, frames),
+            "level" => set_sample_ramp(mut v.lanes.level, value.max(0.0), frames),
+            "pan" => set_sample_ramp(mut v.lanes.pan, value.clamp(-1.0, 1.0), step),
+            "tuning" | "tune" => set_sample_ramp(mut v.lanes.tuning, value, step),
+            "pressure" => set_sample_ramp(mut v.lanes.pressure, value.clamp(0.0, 1.0), frames),
+            "brightness" => set_sample_ramp(mut v.lanes.brightness, value.clamp(0.0, 1.0), frames),
+            _ => {},
+        }
+    }
+}
+
+/// Reapply the physical mono owner's expression without manufacturing events.
+pub fn restore(mut state: Player, bank: Bank, tone: u64, values: [f64; 8]) {
+    for v in mut state.voices {
+        if !v.active || v.released || !v.note.active || v.note.tone != tone { continue }
+        v.lanes = Lanes {}
+        if values[0].is_finite() { v.lanes.volume.now = values[0].max(0.0) }
+        if values[1].is_finite() { v.lanes.pan.now = values[1].clamp(-1.0, 1.0) }
+        if values[2].is_finite() { v.lanes.expression.now = values[2] }
+        if values[3].is_finite() { v.lanes.tuning.now = values[3] }
+        if values[4].is_finite() { v.lanes.level.now = values[4].max(0.0) }
+        if !bank.zones {
+            if values[6].is_finite() { v.lanes.brightness.now = values[6].clamp(0.0, 1.0) }
+            if values[7].is_finite() { v.lanes.pressure.now = values[7].clamp(0.0, 1.0) }
+        }
+    }
+}
+
+priv fn sample_hold(p: Player, slot: u64) -> u64 {
+    if p.mono { return 0 }
+    let home = slot % p.held.len()
+    let owner = p.held[home]
+    if owner.active && !owner.pedal && owner.slot == slot { return home }
+    let free = p.held.len()
+    let oldest = 0u64
+    for i in 0..p.held.len() {
+        let h = p.held[i]
+        if !h.active { if free == p.held.len() { free = i }; continue }
+        if !h.pedal && h.slot == slot { return i }
+        if h.frame < p.held[oldest].frame { oldest = i }
+    }
+    if !owner.active { return home }
+    if free < p.held.len() { free } else { oldest }
+}
+
+priv fn zone_answers(b: Bank, h: HeldSample) -> bool {
+    let velocity = sample_midi(h.velocity * 127.0)
+    for index in b.keys[h.key] {
+        if velocity_match(b.program.regions[index], velocity) { return true }
+    }
+    false
+}
+
+// Continue a sampled voice through a glide. A slur out of the current map
+// instead crosses into the new recording past its recorded attack.
+priv fn sample_join(mut p: Player, b: Bank, old: HeldSample, h: HeldSample, seconds: f64) -> SampleJoin {
+    let change = seconds == 0.0 && (!b.zones || zone_answers(b, h))
+    let elapsed: f64 = -1.0
+    for v in p.voices {
+        if !v.active || v.released || v.note.tone != old.tone || v.note.owner != old.owner { continue }
+        let s = b.spans[v.zone]
+        elapsed = elapsed.max((v.pos - initial_frame(s)).abs() / s.rate)
+        if b.keys[h.key].contains(v.zone) { change = false }
+    }
+    if elapsed < 0.0 { return if b.zones { .Fresh } else { .Preserve } }
+    for v in mut p.voices {
+        if !v.active || v.released || v.note.tone != old.tone || v.note.owner != old.owner { continue }
+        if change {
+            if b.zones { zone_choke(mut v) } else { sample_fade(mut v, 0.006, p.rate) }
+            p.dirty = true
+            continue
+        }
+        if old.tone != h.tone { v.lanes = Lanes {} }
+        if b.zones { v.note = h; v.tracking = -1.0 }
+        else { v.note.tone = h.tone; v.note.slot = h.slot }
+        set_sample_ramp(mut v.pitch, h.pitch, (seconds * p.rate).round().to_u64())
+    }
+    if change { .Cross(elapsed) } else { .Preserve }
+}
+
+// Physical legato is a second pass after allocation. An ordinary note-on
+// can still join a sounding note in a different canonical slot.
+priv fn sample_poly_source(p: Player, b: Bank, tone: perform.Tone) -> u64 {
+    let best = p.held.len()
+    let distance = std.f64.MAX
+    for v in p.voices {
+        if !v.active || v.released || !v.note.active { continue }
+        let h = p.held[v.note.owner]
+        if !h.active || h.pedal || h.tone != v.note.tone || h.group == tone.group { continue }
+        let delta = (h.pitch - tone.pitch).abs()
+        if delta < distance || (!b.zones && delta == distance && v.note.owner < best) {
+            distance = delta
+            best = v.note.owner
+        }
+    }
+    best
+}
+
+pub fn attack(mut state: Player, bank: Bank, tone: perform.Tone) {
+    let tied = tone.legato && !state.pad && !bank.kit
+    sample_attack(mut state, bank, tone, tone.voice, tied, tone.glide_s, false)
+}
+
+/// The host retains the canonical held-note stack. Only the sounding owner
+/// enters the physical mono slot, including when a previous key resumes.
+pub fn attack_mono(mut state: Player, bank: Bank, tone: perform.Tone, previous: u64, glide_s: f64, retrigger: bool) {
+    state.mono = true
+    sample_attack(mut state, bank, tone, 0, previous != 0, glide_s, retrigger)
+}
+
+priv fn sample_attack(mut state: Player, bank: Bank, tone: perform.Tone, slot: u64, tied: bool, glide_s: f64, retrigger: bool) {
+    if !tone.articulation.is_empty() {
+        if bank.program.articulations.get_view(tone.articulation) is .Some(a) {
+            if a.key >= 0 { state.switch = a.key; state.previous = a.key }
+            for c in a.cc { sample_cc(mut state, bank, c.cc, c.value) }
+        }
+    }
+    let i = sample_hold(state, slot)
+    let overlap = false
+    if state.poly_legato && !tied {
+        let from = sample_poly_source(state, bank, tone)
+        if from < state.held.len() {
+            let displaced = state.held[i]
+            if from != i && displaced.active && !displaced.pedal && displaced.slot == slot {
+                sample_off(mut state, bank, i, false, false)
+            }
+            i = from
+            overlap = true
+        }
+    }
+    let old = state.held[i]
+    let h = HeldSample { active: true, frame: state.frame, slot, owner: i, group: tone.group, tone: tone.id, key: sample_midi(tone.pitch),
+        pitch: tone.pitch, velocity: tone.velocity.clamp(0.0, 1.0) }
+    let join: SampleJoin = .Fresh
+    if state.mono && (!tied || retrigger) {
+        // An unanswered key still reaches the host's held-note stack, but
+        // cannot replace a sounding zone, even in its release or one-shot tail.
+        if bank.zones && !bank.kit && !state.pad && state.voices[0].active && !zone_answers(bank, h) {
+            state.unanswered += 1
+            return
+        }
+        for v in mut state.voices {
+            if !v.active || v.note.slot != slot { continue }
+            if tied && !v.released && join is .Fresh {
+                let ramp = SampleRamp { now: v.pitch.now }
+                set_sample_ramp(mut ramp, h.pitch, (glide_s * state.rate).round().to_u64())
+                join = .Retrigger(ramp)
+            }
+            v.active = false
+            state.dirty = true
+        }
+    }
+    if old.active {
+        if overlap || (tied && !retrigger && !old.pedal && old.slot == h.slot) {
+            sample_up(mut state, bank, old.key)
+            let seconds = if overlap { (0.03 * state.rate).floor().max(1.0) / state.rate } else { glide_s }
+            join = sample_join(mut state, bank, old, h, seconds)
+            if !(join is .Fresh) { h.frame = old.frame }
+        } else { sample_off(mut state, bank, i, false, false) }
+    }
+    let legato = state.musical > 0 || join is .Cross(_)
+    state.held[i] = h
+    state.down[h.key] += 1
+    if !bank.program.switch_keys[h.key] { state.musical += 1 }
+    if join is .Preserve { return }
+    if bank.program.switch_keys[h.key] && !(join is .Cross(_)) { state.switch = h.key.to_i32() }
+    dispatch_sample(mut state, bank, h, .Attack, legato, -1, true, join)
+    state.previous = h.key.to_i32()
+    if !bank.program.switch_keys[h.key] { state.musical_previous = state.previous }
+}

@@ -1,0 +1,176 @@
+namespace fx
+
+// The room and the stage hall have different delay arithmetic: the room's
+// phase accumulators, interpolators and recirculating state all round to f32.
+priv const ROOM_LEN: [f32; 8] = [1423.0, 1559.0, 1747.0, 1999.0, 2137.0, 2411.0, 2683.0, 2953.0]
+priv const ROOM_MOD: [f32; 8] = [0.31, 0.37, 0.43, 0.47, 0.53, 0.59, 0.67, 0.71]
+priv const ROOM_DIFF: [f32; 4] = [149.0, 211.0, 263.0, 293.0]
+priv const ROOM_EARLY_FRAC: [f32; 12] = [0.07, 0.19, 0.33, 0.49, 0.67, 0.88, 0.13, 0.26, 0.41, 0.58, 0.77, 1.0]
+priv const ROOM_EARLY_GAIN: [f32; 12] = [0.90, -0.75, 0.60, -0.50, 0.40, -0.32, 0.85, -0.70, 0.56, -0.46, 0.37, -0.30]
+priv const ROOM_QUIET: f32 = 1e-9
+
+priv struct RoomLine {
+    cells: Vec<f32>
+    pos: u64 = 0
+}
+
+priv fn room_line(n: u64) -> RoomLine { RoomLine { cells: Vec.filled<f32>(n, 0.0) } }
+priv fn room_flush(x: f32) -> f32 { if x.abs() < 1e-20 { 0.0 } else { x } }
+
+priv fn room_push(mut line: RoomLine, x: f32) {
+    line.cells[line.pos] = x
+    line.pos += 1
+    if line.pos == line.cells.len() { line.pos = 0 }
+}
+
+priv fn room_read(line: RoomLine, back: u64) -> f32 {
+    let i = if line.pos >= back { line.pos - back } else { line.pos + line.cells.len() - back }
+    line.cells[i]
+}
+
+priv fn room_tap(line: RoomLine, back: f32) -> f32 {
+    let n = back.to_u64()
+    let a = room_read(line, n)
+    a + (back - n.to_f32()) * (room_read(line, n + 1) - a)
+}
+
+priv struct SpaceRoom {
+    rate: f32
+    depth: f32
+    high: f32
+    lines: Vec<RoomLine> = []
+    scatter: Vec<RoomLine> = []
+    pre: Vec<RoomLine> = []
+    phase: [f32; 8] = [0.0; 8]
+    delta: [f32; 8] = [0.0; 8]
+    length: [f32; 8] = [0.0; 8]
+    gain: [f32; 8] = [0.0; 8]
+    damp: [f32; 8] = [0.0; 8]
+    hp: [f32; 2] = [0.0; 2]
+    early: [u64; 12] = [0; 12]
+    early_lp: [f32; 2] = [0.0; 2]
+    size: f32 = -1.0
+    feedback: f32 = -1.0
+    damping: f32 = -1.0
+    alpha: f32 = 0.0
+    pre_ms: f32 = -1.0
+    early_ms: f32 = -1.0
+    predelay: u64 = 0
+    tail: u64 = 0
+    quiet: u64 = 0
+    settle: u64
+}
+
+priv fn space_room(rate: f32, p: [f64]) -> SpaceRoom needs { dsp.Math } {
+    let scale = rate / 48000.0
+    let pre = (rate * 0.601).ceil().to_u64() + 2
+    let s = SpaceRoom {
+        rate, depth: 1.5 * rate / 48000.0, high: 1.0 - dsp.Math.exp(-std.f32.TAU * 180.0 / rate), settle: pre + 1,
+    }
+    for i in 0..8 {
+        let n = (ROOM_LEN[i] * 2.5 * scale + 1.5 * scale).ceil().max(1.0).to_u64() + 3
+        s.lines.push(room_line(n))
+        s.settle = std.num.max(s.settle, n + 1)
+        s.scatter.push(room_line((ROOM_DIFF[i % 4] * scale).round().max(1.0).to_u64()))
+        s.phase[i] = i.to_f32() / 8.0
+        s.delta[i] = ROOM_MOD[i] / rate
+    }
+    for _ in 0..2 { s.pre.push(room_line(pre)) }
+    space_room_tune(mut s, p)
+    s
+}
+
+priv fn space_room_tune(mut s: SpaceRoom, p: [f64]) needs { dsp.Math } {
+    let feedback = p[0].to_f32().clamp(0.0, 1.0)
+    let size = p[3].to_f32().clamp(0.25, 2.5)
+    let retune = s.feedback != feedback
+    if s.size != size || retune {
+        s.size = size
+        s.feedback = feedback
+        for i in 0..8 {
+            let delay = (ROOM_LEN[i] * size * s.rate / 48000.0).max(s.depth + 1.0)
+            s.length[i] = delay
+            s.gain[i] = dsp.Math.pow(feedback, delay * 48000.0 / (s.rate * ROOM_LEN[0]))
+        }
+    }
+    let pre_ms = p[4].to_f32().clamp(0.0, 500.0)
+    if retune || s.pre_ms != pre_ms {
+        s.pre_ms = pre_ms
+        s.predelay = (pre_ms / 1000.0 * s.rate).round().to_u64()
+        // Musical tail, not transport latency: -90 dB plus diffusion and the
+        // longest return. Feedback is per 1423 frames at 48 kHz.
+        let duration = if feedback > 0.0 && feedback < 1.0 { -10.361632918473205 * 1423.0 / (48000.0 * dsp.Math.log64(feedback.to_f64())) } else { 0.0f64 }
+        let frames = (duration + 0.4) * s.rate.to_f64() + s.predelay.to_f64()
+        s.tail = if feedback >= 1.0 || frames >= std.u64.MAX.to_f64() { std.u64.MAX } else { frames.ceil().to_u64() }
+    }
+    let damping = p[1].to_f32().clamp(0.0, 1.0)
+    if s.damping != damping {
+        s.damping = damping
+        s.alpha = 1.0 - dsp.Math.pow(damping, 48000.0 / s.rate)
+    }
+    let early_ms = p[6].to_f32().clamp(1.0, 100.0)
+    if s.early_ms != early_ms {
+        s.early_ms = early_ms
+        for i in 0..12 { s.early[i] = (ROOM_EARLY_FRAC[i] * (early_ms / 1000.0) * s.rate).round().max(1.0).to_u64() }
+    }
+}
+
+priv fn room_diffuse(mut s: SpaceRoom, ch: u64, x: f32, mut peak: f32) -> f32 {
+    s.hp[ch] = room_flush(s.hp[ch] + s.high * (x - s.hp[ch]))
+    let pre = x - s.hp[ch]
+    peak = peak.max(pre.abs())
+    room_push(mut s.pre[ch], pre)
+    let diffuse = room_read(s.pre[ch], s.predelay + 1)
+    for j in 0..4 {
+        let i = 4 * ch + j
+        let y = s.scatter[i].cells[s.scatter[i].pos] - 0.6 * diffuse
+        let write = room_flush(diffuse + 0.6 * y)
+        peak = peak.max(write.abs())
+        room_push(mut s.scatter[i], write)
+        diffuse = y
+    }
+    diffuse
+}
+
+priv fn space_room_tick(mut s: SpaceRoom, p: [f64], x: Frame) -> (f32, f32) needs { dsp.Math } {
+    let mix = p[2].to_f32().clamp(0.0, 1.0)
+    let peak = x.left.abs().max(x.right.abs())
+    if s.quiet >= s.settle && peak < ROOM_QUIET { return (x.left * (1.0 - mix), x.right * (1.0 - mix)) }
+    space_room_tune(mut s, p)
+    let left = room_diffuse(mut s, 0, x.left, mut peak)
+    let right = room_diffuse(mut s, 1, x.right, mut peak)
+    let taps = [0.0f32; 8]
+    let sum = 0.0f32
+    for i in 0..8 {
+        let phase = s.phase[i]
+        let lfo = 4.0 * (phase - 0.5).abs() - 1.0
+        s.phase[i] = (phase + s.delta[i]).fract()
+        taps[i] = room_tap(s.lines[i], s.length[i] + s.depth * lfo)
+        sum += taps[i]
+    }
+    sum *= 0.25
+    for i in 0..8 {
+        s.damp[i] = room_flush(s.damp[i] + s.alpha * (taps[i] - sum - s.damp[i]))
+        let input = if i % 2 == 0 { left } else { right }
+        let write = room_flush(input * 0.35 + s.damp[i] * s.gain[i])
+        peak = peak.max(write.abs())
+        room_push(mut s.lines[i], write)
+    }
+    let wet = [(taps[0] + taps[2] - taps[4] + taps[6]) * 0.5, (taps[1] + taps[3] - taps[5] + taps[7]) * 0.5]
+    let early = p[5].to_f32().clamp(0.0, 1.0)
+    if early > 0.0 {
+        for ch in 0..2 {
+            let reflections = 0.0f32
+            for j in 0..6 {
+                let k = 6 * ch + j
+                reflections += ROOM_EARLY_GAIN[k] * room_read(s.pre[ch], s.predelay + s.early[k] + 1)
+            }
+            s.early_lp[ch] = room_flush(s.early_lp[ch] + s.alpha * (reflections * 0.66 - s.early_lp[ch]))
+            wet[ch] += early * s.early_lp[ch]
+        }
+    }
+    // Only input and writes can replenish the network. Freeze after a full
+    // overwrite, not in the silent interval before the first return.
+    if peak < ROOM_QUIET { s.quiet += 1 } else { s.quiet = 0 }
+    (x.left * (1.0 - mix) + wet[0] * mix, x.right * (1.0 - mix) + wet[1] * mix)
+}

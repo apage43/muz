@@ -1,0 +1,180 @@
+namespace sampling
+
+// Eight zero crossings per side at 256 phases. Prepare the Kaiser window
+// in double precision; the reference stores and accumulates weights in f32.
+priv fn sample_bessel(x: f64) -> f64 {
+    let sum = 1.0
+    let term = 1.0
+    for k in 1..40 {
+        let ratio = x / (2.0 * k.to_f64())
+        term *= ratio * ratio
+        let next = sum + term
+        if next == sum { break }
+        sum = next
+    }
+    sum
+}
+
+priv fn resample_table() -> Vec<f32> {
+    let table = Vec.with_capacity<f32>(2049)
+    let norm = sample_bessel(8.0)
+    table.push(1.0)
+    for i in 1..2048 {
+        let u = i.to_f64() / 256.0
+        let x = std.f64.PI * u
+        let r = u / 8.0
+        let window = sample_bessel(8.0 * (1.0 - r * r).sqrt())
+        table.push((x.sin() / x * window / norm).to_f32())
+    }
+    table.push(0.0)
+    table
+}
+
+priv fn initial_frame(s: Span) -> f64 { if s.reverse { (s.end - 1.0).max(s.start) } else { s.start } }
+
+priv fn wrap_frame(s: Span, mut pos: f64, looping: bool) -> bool {
+    if looping && (if s.reverse { pos < s.lo } else { pos >= s.hi }) {
+        pos = s.lo + (pos - s.lo).rem_euclid(s.hi - s.lo)
+        return true
+    }
+    false
+}
+
+priv fn tap(s: Span, index: f64, looping: bool, below: bool, last: f64) -> u64 {
+    let x = index
+    if looping && (index >= s.hi || (index < s.lo && below)) {
+        x = s.lo + (index - s.lo).rem_euclid(s.hi - s.lo)
+    }
+    x.clamp(0.0, last).to_u64() * 2
+}
+
+priv fn cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+priv fn read_frame(b: Bank, zone: u64, pos: f64, step: f64, looping: bool, wrapped: bool) -> (f64, f64) {
+    if b.reader {
+        let (l, r) = linear_frame(b, zone, pos, looping)
+        return (l.to_f64(), r.to_f64())
+    }
+    let s = b.spans[zone]
+    let clip: view waves.Clip = b.program.clips[b.program.regions[zone].sample]
+    let pcm: view Vec<f32> = clip.pcm
+    let last = (clip.frames - 1).to_f64()
+    let base = pos.floor()
+    let t = (pos - base).to_f32()
+    let j = base.to_u64() * 2
+    let narrow_l = pcm[j]
+    let narrow_r = pcm[j + 1]
+    if t != 0.0 {
+        // The first SFZ traversal sees the intro until the four-tap
+        // interpolator reaches the loop end. Zone callers pass both edges.
+        let loop_taps = looping && (wrapped || pos >= s.hi - 2.0)
+        let i = tap(s, base - 1.0, loop_taps, true, last)
+        j = tap(s, base, loop_taps, true, last)
+        let k = tap(s, base + 1.0, loop_taps, true, last)
+        let l = tap(s, base + 2.0, loop_taps, true, last)
+        narrow_l = cubic(pcm[i], pcm[j], pcm[k], pcm[l], t)
+        narrow_r = cubic(pcm[i + 1], pcm[j + 1], pcm[k + 1], pcm[l + 1], t)
+    }
+    if step <= 1.0 { return (narrow_l.to_f64(), narrow_r.to_f64()) }
+    let blend = ((step - 1.0) / 0.25).min(1.0).to_f32()
+    let cutoff = 0.9 / step.min(8.0)
+    let radius = 8.0 / cutoff
+    let left = 0.0f32
+    let right = 0.0f32
+    let weight = 0.0f32
+    let index = (pos - radius).ceil()
+    let end = (pos + radius).floor()
+    while index <= end {
+        let x = ((index - pos).abs() * cutoff * 256.0).to_f32()
+        let k = x.to_u64()
+        if k < 2048 {
+            let w = b.kernel[k] + (x - k.to_f32()) * (b.kernel[k + 1] - b.kernel[k])
+            let i = tap(s, index, looping, wrapped, last)
+            left += w * pcm[i]
+            right += w * pcm[i + 1]
+            weight += w
+        }
+        index += 1.0
+    }
+    if weight.abs() < 1.0e-12 { left = 0.0; right = 0.0 }
+    else { left /= weight; right /= weight }
+    ((narrow_l + blend * (left - narrow_l)).to_f64(), (narrow_r + blend * (right - narrow_r)).to_f64())
+}
+
+priv fn velocity_match(r: Region, velocity: u64) -> bool { r.lovel <= velocity && velocity <= r.hivel }
+priv fn sample_midi(n: f64) -> u64 { n.round().clamp(0.0, 127.0).to_u64() }
+
+@derive(Copy)
+pub struct Reader {
+    selected: bool = false
+    zone: u64 = 0
+    pos: f64 = 0.0
+    wrapped: bool = false
+}
+
+pub fn same_reader(a: Reader, b: Reader) -> bool {
+    a.selected == b.selected && a.zone == b.zone && a.pos.to_bits() == b.pos.to_bits() && a.wrapped == b.wrapped
+}
+
+// Patch zones use f32 linear interpolation, including at the loop boundary.
+// Position and the pitch/stretch step stay in source-frame f64 coordinates.
+priv fn linear_frame(b: Bank, zone: u64, pos: f64, looping: bool) -> (f32, f32) {
+    let s = b.spans[zone]
+    let pcm: view Vec<f32> = b.program.clips[b.program.regions[zone].sample].pcm
+    let i = pos.to_u64()
+    let next = if looping && (i + 1).to_f64() >= s.hi { s.lo.to_u64() }
+               else { std.num.min(i + 1, s.end.ceil().to_u64() - 1) }
+    let j = 2 * i
+    let k = 2 * next
+    let t = (pos - i.to_f64()).to_f32()
+    (pcm[j] + (pcm[k] - pcm[j]) * t, pcm[j + 1] + (pcm[k + 1] - pcm[j + 1]) * t)
+}
+
+priv fn reader_key(x: f32) -> u64 { x.round().clamp(0.0, 255.0).to_u64() }
+
+/// Every matching zone participates in note-off classification, not just
+/// the first one selected by a reader on the original note-on.
+pub fn one_shot(bank: Bank, pitch: f64, velocity: f64) -> bool {
+    let key = reader_key(pitch.to_f32())
+    if key >= bank.keys.len() { return false }
+    let vel = reader_key(velocity.to_f32() * 127.0)
+    for i in bank.keys[key] {
+        if bank.spans[i].once && velocity_match(bank.program.regions[i], vel) { return true }
+    }
+    false
+}
+
+pub fn playing(bank: Bank, r: Reader) -> bool {
+    if !r.selected || r.zone >= bank.spans.len() { return false }
+    let s = bank.spans[r.zone]
+    r.pos >= s.start && r.pos < s.end
+}
+
+/// Patch readers bind the first matching zone on trigger and keep it through
+/// pitch changes. Each channel has its own cursor and speed signal.
+pub fn read_zone(mut r: Reader, bank: Bank, rate: f64, pitch: f64, velocity: f64, speed: f64, gate: bool, channel: u64) -> f64 {
+    if !r.selected {
+        r.selected = true
+        r.zone = bank.spans.len()
+        let key = reader_key(pitch.to_f32())
+        if key >= bank.keys.len() { return 0.0 }
+        let vel = reader_key(velocity.to_f32() * 127.0)
+        for i in bank.keys[key] {
+            if velocity_match(bank.program.regions[i], vel) { r.zone = i; r.pos = initial_frame(bank.spans[i]); break }
+        }
+    }
+    if r.zone == bank.spans.len() { return 0.0 }
+    let s = bank.spans[r.zone]
+    let looping = s.hi > s.lo && (gate || s.once)
+    if wrap_frame(s, mut r.pos, looping) { r.wrapped = true }
+    if r.pos < s.start || r.pos >= s.end { return 0.0 }
+    let root = bank.program.regions[r.zone].root
+    let step = s.rate / rate * speed.to_f32().clamp(0.0, 64.0).to_f64()
+        * ((pitch.to_f32().to_f64() - root) / 12.0).clamp(-12.0, 12.0).exp2() / s.stretch
+    let (left, right) = linear_frame(bank, r.zone, r.pos, looping)
+    r.pos += if s.reverse { -step } else { step }
+    let sample = if channel == 1 { left } else if channel == 2 { right } else { 0.5 * (left + right) }
+    (s.gain.to_f32() * sample).to_f64()
+}

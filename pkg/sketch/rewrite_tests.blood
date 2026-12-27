@@ -1,0 +1,93 @@
+namespace sketch
+
+test "blank direct notation, edits and a second identical projection preserve other bytes" {
+    let before = "piece p\r\nform main:2\r\n// π and score { ignored }\r\npart keys in main : Poly {\r\n  score { | r:q r /* stay */ r r | * 2 }"
+    let tail = " // keep\r\n  with gate(85%)\r\n}\r\ntrack piano = keys -> synth.studio() -> master\r\n"
+    let source = "$before$tail"
+    let scope = two_bars()
+    scope.direct = true
+    scope.occurrence = "main#1"
+    let s = open(scope, [])
+    let id = draw(mut s, Note { start: 0, end: 960000, midi: 60 }, true)
+    let first = rewrite(s, source, 1)?
+    assert !first.contains("override") && first.contains("c4:q") && first.contains("/* stay */") && first.ends_with(tail)
+    assert first.starts_with("piece p\r\nform main:2\r\n// π and score { ignored }\r\npart keys in main : Poly {")
+    assert drag(mut s, id, 0, 62, true)
+    let second = rewrite(s, first, 1)?
+    assert second == first.replace("c4:q", "d4:q")
+    assert rewrite(s, second, 1)? == second
+    bind(mut s, second)
+    assert (try rewrite(s, first, 1)).is_err() && s.dirty && s.notes[0].midi == 62
+    assert rewrite(s, second, 1)? == second
+}
+
+test "only the exact exception changes, once, with comments, ring semantics and modifiers intact" {
+    let base = "piece p\nform verse:2 verse:2\npart keys in verse : Poly = note(C4, 1beats)\n"
+    let shared = "override verse / keys [bars 1..2] { score { | e4:w | } }\n"
+    let prior = "override verse#1 / keys [bars 1..3] { score { | f4:w | r:w | } }\n"
+    let header = "override verse#2 / keys [bars 1..3, incoming /* to preserve */ = ring] {\n  score { | "
+    let tail = " /*comment*/ | r:w | }\n  with gate(91%)\n}\n"
+    let source = "$base$shared$prior${header}a4:w$tail"
+    let s = open(two_bars(), [Note { start: 0, end: 3840000, midi: 57 }])
+    let result = rewrite(s, source, 0)?
+    assert result == "$base$shared$prior${header}a3:w$tail"
+    s.boundary = "clip"
+    let clipped = rewrite(s, result, 0)?
+    assert clipped == result.replace("= ring", "= clip")
+    assert rewrite(s, clipped, 0)? == clipped
+    s.boundary = "ring"
+    assert rewrite(s, clipped, 0)? == result
+    assert (try rewrite(s, source.replace("1..3,", "2..3,"), 0)).is_err()
+}
+
+test "a new occurrence exception appends once, ties every tone and remains re-editable" {
+    let source = "piece p\nform verse:2 verse:2\npart keys in verse : Poly = note(C4, 1beats) // rule"
+    let s = open(two_bars(), [Note { start: 1920000, end: 5760000, midi: 60 }, Note { start: 1920000, end: 5760000, midi: 64 }])
+    let first = rewrite(s, source, 0)?
+    assert first.starts_with("$source\n\noverride verse#2 / keys [bars 1..3]")
+    assert first.contains("| r:h [c4~ e4~]:h |\n    | [c4 e4]:h r:h |")
+    assert rewrite(s, first, 0)? == first
+    select_all(mut s)
+    assert erase(mut s)
+    let second = rewrite(s, first, 0)?
+    assert second.starts_with(source) && !second.contains("c4~") && second.split("override").len() == 2
+    assert rewrite(s, second, 0)? == second
+}
+
+test "one tick, a loose velocity and arbitrary subsequent rests remain parseable" {
+    let s = open(two_bars(), [Note { start: 1, end: 1742863, midi: 0, velocity: 65.0 / 127.0 }])
+    let source = "piece p\nform verse:2 verse:2\npart keys in verse : Poly { score { | r:w | * 2 } }\n"
+    let candidate = rewrite(s, source, 0)?
+    assert candidate.contains("r:1/60000/16") && candidate.contains("c-1~:") && candidate.contains("@vel(0.51")
+    assert rewrite(s, candidate, 0)? == candidate
+}
+
+test "free edges and independent chord velocities round trip through notation and tie reconstruction" {
+    let s = open(two_bars(), [
+        Note { start: 1, end: 4890195, midi: 63, velocity: 65.0 / 127.0 },
+        Note { start: 1, end: 4890195, midi: 67, velocity: 0.49 },
+        Note { start: 5000001, end: 5051123, midi: 72 }
+    ])
+    let text = "score { ${notation(render_bars(s, 0)?, "\n")} }"
+    let warnings = Vec.new<roll.Error>()
+    let music = notate.block(text, roll.Site { end: text.len() }, conductor.Clock {}, "keys", 0, [], mut warnings)?
+    assert warnings.is_empty() && music.span == 7680000
+    let loaded = from_score(two_bars(), music.notes)
+    assert loaded.notes.len() == 3 && loaded.notes[0].start == 1 && loaded.notes[0].end == 4890195
+    assert loaded.notes[0].midi == 63 && (loaded.notes[0].velocity - s.notes[0].velocity).abs() < 0.000000001
+    assert loaded.notes[1].midi == 67 && loaded.notes[1].velocity == 0.49 && loaded.notes[1].end == 4890195
+    assert loaded.notes[2].start == 5000001 && loaded.notes[2].end == 5051123 && loaded.notes[2].velocity == 0.8
+}
+
+test "direct or scoped writes refuse accidental expansion of consent" {
+    let s = open(two_bars(), [])
+    let source = "piece p\nform verse:2 verse:2\npart keys in verse : Poly { score { | r:w | * 2 } }\n"
+    s.scope.direct = true
+    assert (try rewrite(s, source, 6)).is_err()
+    s.scope.direct = false
+    s.scope.occurrence = "verse"
+    assert (try rewrite(s, source, 6)).is_err()
+    s.scope.occurrence = "verse#2"
+    s.scope.bars[1] = 2880000
+    assert (try rewrite(s, source, 6)).is_err()
+}

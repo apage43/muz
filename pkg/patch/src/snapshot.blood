@@ -1,0 +1,52 @@
+namespace patch
+
+/// Owned DSP history, without executable handles, scratch registers or assets.
+/// All registers are defined before use in each verified evaluation.
+pub struct Checkpoint {
+    priv digest: str
+    priv scope: str
+    priv revision: str
+    priv rate: u64
+    priv history: History
+}
+
+pub fn checkpoint(p: Program, s: State) -> Checkpoint {
+    assert p.digest == s.digest
+    Checkpoint {
+        digest: s.digest.clone(), scope: p.graph.scope.clone(), revision: p.graph.revision.clone(),
+        rate: s.rate, history: s.history.clone(),
+    }
+}
+
+pub fn restore(p: Program, mut s: State, saved: Checkpoint) fails { std.Malformed } {
+    if saved.rate != s.rate || saved.digest != s.digest || saved.digest != p.digest
+        || saved.history.memory.fast.len() != s.history.memory.fast.len()
+        || saved.scope != p.graph.scope || saved.revision != p.graph.revision {
+        fail std.Malformed { at: 0 }
+    }
+    s.history = saved.history.clone()
+}
+
+priv fn same_stage(a: Stage, b: Stage) -> bool {
+    if a.cursor != b.cursor { return false }
+    for i in 0..16 {
+        if !same_frame(a.up[i], b.up[i]) || !same_frame(a.even[i], b.even[i]) || !same_frame(a.odd[i], b.odd[i]) { return false }
+    }
+    true
+}
+
+priv fn same_frame(a: Frame32, b: Frame32) -> bool {
+    a.left.to_bits() == b.left.to_bits() && a.right.to_bits() == b.right.to_bits()
+}
+
+priv fn same_pair(a: Stereo, b: Stereo) -> bool {
+    a.left.to_bits() == b.left.to_bits() && a.right.to_bits() == b.right.to_bits()
+}
+
+pub fn same_state(a: State, b: State) -> bool {
+    a.rate == b.rate && a.digest == b.digest && a.history.frames == b.history.frames
+        && a.history.gate == b.history.gate && a.history.tail == b.history.tail && a.history.drain == b.history.drain
+        && same_stage(a.history.filters.outer, b.history.filters.outer)
+        && same_stage(a.history.filters.inner, b.history.filters.inner)
+        && same_memory(a.history.memory, b.history.memory)
+}

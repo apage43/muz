@@ -1,0 +1,5 @@
+Package {
+    name: "notate"
+    caps: []
+    deps: [Dep { name: "roll" }, Dep { name: "syntax" }, Dep { name: "conductor", allow_ffi: true }]
+}

@@ -1,0 +1,9 @@
+namespace session
+
+pub fn midi_next(mut s: Desk) -> Option<output.Midi> needs { output.Linux } {
+    output.midi(mut s.player)
+}
+
+pub fn midi_key(mut s: Desk, pitch: u64, velocity: u64) needs { output.Linux, patch.Jit, host.Worker } {
+    perform_key(mut s, pitch, velocity, false, true)
+}

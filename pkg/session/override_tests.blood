@@ -1,0 +1,122 @@
+namespace session
+
+priv fn pin_song() -> str {
+    "piece test\nmeter 4/4\ntempo 120bpm\nform a:1 a:1\npart line in a : Poly { score { | c4:q r:h. | } }\ntrack lead = line -> synth.studio() -> master @ -6dB\n"
+}
+
+priv fn pin_draft(p: Project, midi: u64, direct: bool) -> Draft needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let clock = p.music.env.clock
+    let start = if direct { 0u64 } else { clock.sections[1].start }
+    let a = try { sketch.window(clock, "line", start, clock.end, direct)? } catch { e => fail invalid(e) }
+    let saved = sketch.Passage { direct, notes: [sketch.Strike { start, end: start + roll.PPQ, midi }] }
+    let pad = sketch.resume(a, score_pattern(p.music, "line")?.notes, saved)
+    let body = try { sketch.rewrite(pad, p.source, 0)? } catch { e => fail invalid(e) }
+    let target = revise(p, 0, body)?.revision.clone()
+    Draft { base: p.revision.clone(), target, path: p.file.clone(), part: "line", track: "lead", section: a.occurrence.clone(),
+        start, end: a.end, body, passage: .Some(move saved) }
+}
+
+test "pinned Sketch supersedes, reopens and publishes only the previewed bytes after a safe rebase" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pinning")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = pin_song()
+        std.sys.write_text(path, source)?
+        let p = project(path)?
+        let first = stage_override(p, pin_draft(p, 62, false)?)?
+        let again = project(path)?
+        let draft = pin_draft(again, 65, false)?
+        let id = stage_override(again, draft)?
+        let reopened = project(path)?
+        assert stage_override(reopened, draft)? == id
+        assert change_state(tmp.path(), first)? == ("superseded", id.clone())
+        assert resolve(reopened, id)?.source == draft.body && text(path)? == source
+        let moved = source.replace("c4:q", "/* hold */ c4:q")
+        std.sys.write_text(path, moved)?
+        let later = project(path)?
+        assert (try resolve(later, id)).is_err()
+        let reply = rebase_changes(later, [id.clone()])?
+        let batch = std.json.decode<ChangeBatch>(reply.json)?
+        assert batch.complete && batch.steps[0].status == "rebased"
+        let by = batch.steps[0].by
+        let now = project(path)?
+        let c = load_change(tmp.path(), by)?
+        let .Some(r) = c.rewrite else { assert false; return }
+        assert r.needs_generalize && r.draft.body == draft.body.replace("c4:q", "/* hold */ c4:q")
+        let preview = resolve(now, by)?
+        let edits = Vec.new<journal.Edit>()
+        std.sys.write_text(path, "$moved// outside writer\n")?
+        assert (try apply_override(now, r.draft, by, mut edits, preview)).is_err()
+        assert pending(tmp.path(), by)? && text(path)?.ends_with("// outside writer\n")
+        std.sys.write_text(path, moved)?
+        let approved = Vec.new<journal.Edit>()
+        let _ = apply_override(now, r.draft, by, mut approved, preview)?
+        assert text(path)? == preview.source && text(path)? == r.draft.body && !pending(tmp.path(), by)?
+    }
+}
+
+test "rewriting a later base leaves the older passage available for explicit rebase" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-two-pins")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = pin_song()
+        std.sys.write_text(path, source)?
+        let original = project(path)?
+        let old = stage_override(original, pin_draft(original, 62, false)?)?
+        std.sys.write_text(path, "// revised independently\n$source")?
+        let now = project(path)?
+        let id = stage_override(now, pin_draft(now, 65, false)?)?
+        assert id != old && pending(tmp.path(), old)? && pending(tmp.path(), id)?
+        assert (try resolve(project(path)?, old)).is_err()
+    }
+}
+
+test "a changed event, a new owner and an unreviewed edit cannot ride a saved override" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pin-conflict")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = pin_song()
+        std.sys.write_text(path, source)?
+        let p = project(path)?
+        let draft = pin_draft(p, 62, false)?
+        let forged = draft.clone()
+        forged.body = forged.body.replace("-6dB", "-9dB")
+        assert (try stage_override(p, forged)).is_err()
+        let id = stage_override(p, draft)?
+        for changed in [source.replace("c4:q", "e4:q"), source.replace("120bpm", "110bpm"),
+                "${source}track copy = line -> synth.studio() -> master\n"] {
+            std.sys.write_text(path, changed)?
+            let reply = rebase_changes(project(path)?, [id.clone()])?
+            let report = std.json.decode<ChangeBatch>(reply.json)?
+            assert !report.complete && report.steps[0].status == "conflict" && pending(tmp.path(), id)?
+            assert text(path)? == changed
+        }
+        let before = text(path)?
+        let _ = discard_change(project(path)?, id)?
+        assert !pending(tmp.path(), id)? && text(path)? == before
+    }
+}
+
+test "direct score and fader decisions compose in either order without overwriting the other edit" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-direct")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = pin_song().replace("form a:1 a:1", "form a:1")
+        std.sys.write_text(path, source)?
+        let p = project(path)?
+        let draft = pin_draft(p, 64, true)?
+        let id = stage_override(p, draft)?
+        let c = load_change(tmp.path(), id)?
+        assert c.rewrite is .Some(r) && !r.needs_generalize
+        let gain = stage(project(path)?, Request { job: .Stage, node: "lead", param: "gain_db", before: -6.0, after: -9.0 })?
+        let reopened = project(path)?
+        let expected = draft.body.replace("-6dB", "-9dB")
+        assert resolve(reopened, "$id,${gain.change}")?.source == expected
+        assert resolve(reopened, "${gain.change},$id")?.source == expected
+        assert text(path)? == source
+    }
+}

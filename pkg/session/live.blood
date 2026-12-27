@@ -1,0 +1,120 @@
+namespace session
+
+priv fn authorize_review(mut p: Project, trust: bool) {
+    p.trust = trust
+    for device in mut p.rig.devices { if device.hosted { device.authorized = trust && device.unavailable.is_none() } }
+}
+
+pub fn configure(mut s: Desk, sink: str, source: str, trust: bool, mode: str) -> bool {
+    s.sink = sink.clone(); s.midi_source = source.clone(); s.trust = trust; s.daemon = mode.clone()
+    if s.saved.take() is .Some(p) { authorize_review(mut p, trust); s.saved = .Some(move p) }
+    if !output.configure(mut s.player, sink, source) {
+        s.silent = .None; s.output_name = "Unavailable"
+        s.status = "Use BMZ_OUTPUT=pulse, pipewire, alsa, alsa:null or null · MIDI requires a live output"
+        return false
+    }
+    s.output_name = match sink {
+        "pulse" => "PulseAudio", "pipewire" => "PipeWire", "alsa" => "ALSA",
+        "alsa:null" => "ALSA · null", _ => "Silent · paced"
+    }
+    s.silent = .Some(sink == "null")
+    true
+}
+
+pub fn listen_midi(mut s: Desk) needs { output.Linux } {
+    if s.midi_source.is_empty() || s.worker_failed || !s.playable { return }
+    if !output.listen(mut s.player) { refresh(mut s); return }
+    s.active = true
+}
+
+// A queued block, an installed graph and a block consumed by the sink are
+// three distinct events. A blend is never credited to either comparison slot.
+priv fn submitted(mut s: Desk, label: str) {
+    s.sequence += 1
+    s.submitted_mix = "${s.sequence} · $label"
+    s.reconciling = true
+}
+
+priv fn confirm_output(mut s: Desk, now: output.Status) {
+    if now.failed || now.stale || now.pending || now.blending || !now.playing || !s.requested { return }
+    if s.reconciling {
+        s.reconciling = false
+        let silent = s.sink == "null" || s.sink == "alsa:null"
+        s.consumed_mix = if silent { "Paced · ${s.submitted_mix}" } else { s.submitted_mix.clone() }
+        s.consumed_revision = s.revision.clone()
+    }
+    if s.review.active || s.comparing || !s.history_playing.is_empty() { return }
+    s.consumed_frame = s.origin + now.frame
+    s.confirmed_start = s.loop_start; s.confirmed_end = s.loop_end
+    s.confirmed_revision = s.revision.clone()
+}
+
+// A new project connection cannot inherit evidence or authorization from
+// an earlier reviewer. Preserve the score, drafts and absolute controls.
+pub fn disconnected(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
+    stop(mut s)
+    review_lost(mut s)
+    s.review.played.clear()
+    forget_comparison(mut s)
+    s.review_generation = 0
+    s.submitted_mix = ""
+}
+
+priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if !s.worker_failed { return }
+    // A restart never opens the file as a replacement document; an unsaved
+    // score belongs to this Desk even if its intended destination now exists.
+    let .Some(base) = s.saved else { fail conflict("No installed score to restore") }
+    let snap = book.Snapshot { root: base.root.clone(), entry: base.music.entry, files: base.music.env.sources.clone(), isolated: base.music.isolated,
+        assumed_parts: base.music.assumed_parts.clone(), assumed_tracks: base.music.assumed_tracks.clone(), assumed_buses: base.music.assumed_buses.clone() }
+    let checked = from_snapshot(move snap, base.generation, .None)?
+    if checked.revision != base.revision || checked.rig.digest != base.rig.digest {
+        fail conflict("Audio inputs changed · reopen and review before restarting")
+    }
+    let interrupted = s.reconciling || updating(s)
+    stop(mut s)
+    review_lost(mut s)
+    s.recorder.active = ""; s.recorder.mode = .Live
+    if s.confirmed_revision == s.revision && s.confirmed_end > s.confirmed_start {
+        s.loop_start = s.confirmed_start; s.loop_end = s.confirmed_end
+        s.frame = std.num.clamp(s.consumed_frame, s.loop_start, s.loop_end - 1)
+        for i in 0..s.sections.len() { if s.sections[i].start <= s.frame { s.section = i } }
+    }
+    // Mixer edits are absolute; their current values are the single source
+    // for the next Play. Never reapply a delta or resume a held key or trial.
+    s.worker_failed = false; s.reconciling = false; s.submitted_mix = ""
+    s.telemetry = output.Status {}; s.cached_loop = .None
+    listen_midi(mut s)
+    if !s.worker_failed {
+        s.status = if interrupted { "Engine reset · interrupted controls retained once · press Play" }
+            else { "Engine reset · buffers and mix retained · press Play" }
+    }
+}
+
+pub fn seek_mode(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
+    let fast = !s.fast_seek
+    if s.requested || updating(s) { stop(mut s) }
+    s.fast_seek = fast; s.cached_loop = .None; s.skipped_checkpoints = 0
+    s.status = if fast { "Fast seek · four-second pre-roll with chased notes and controls" }
+        else { "Exact seek · replay from the start for opaque processors; untouched loops can be reused" }
+}
+
+// A metering scene uses one actual, bounded native excerpt, never a hardware
+// output, synthetic level or claim that the passage was heard.
+pub fn meter_scene(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("Choose a playable piece for the metering scene") }
+    let opts = listen_options(s)
+    opts.end = std.num.min(opts.end, opts.first + RATE)
+    let audio = collect(p, move opts, s.cuts)?
+    for i in 0..audio.meters.len() {
+        let value = 0.0f32
+        for peak in audio.meters[i] { value = value.max(peak) }
+        if i < s.strips.len() { s.strips[i].peak = value }
+        if i < s.tracks.len() { s.tracks[i].peak = value }
+    }
+    for i in 0..audio.pcm.len() / 2 {
+        s.left = s.left.max(audio.pcm[2 * i].abs()); s.right = s.right.max(audio.pcm[2 * i + 1].abs())
+    }
+    for t in mut s.strips { if t.kind == "master" { t.peak = s.left.max(s.right) } }
+    s.status = "Measured excerpt · no device playback"
+}

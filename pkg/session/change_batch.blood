@@ -1,0 +1,194 @@
+namespace session
+
+@derive(std.Json)
+priv struct ChangeStep { id: str, status: str, by: str = "", reason: str = "", diff: str = "", impact: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct ChangeBatch { base: str, target: str = "", complete: bool = true, steps: Vec<ChangeStep> = [], diff: str = "" }
+
+priv fn unique_changes(ids: [str]) fails { Error } {
+    let seen = Set.new<str>()
+    for id in ids {
+        verify_id(id)?
+        if !seen.insert(id.clone()) { fail conflict("duplicate change $id in ordered batch") }
+    }
+}
+
+priv fn replay_change(p: Project, mut c: Change, old: Change) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if old.version == 3 { return project_override(p, mut c)? }
+    let next = project_change(p, mut c)?
+    check_scope(old, c)?
+    next
+}
+
+priv fn step_result(p: Project, base: str, id: str) -> (Project, ChangeStep)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if !pending(p.root, id)? { fail conflict("change $id is no longer staged") }
+    let old = load_change(p.root, id)?
+    if old.base != base { fail conflict("saved score or patch changed; rebase or restage the change") }
+    let c = old.clone()
+    let next = replay_change(p, mut c, old)?
+    if p.revision == base && old.target != next.revision { fail conflict("staged source differs from the approved edit") }
+    (move next, ChangeStep { id: id.clone(), status: "resolved", diff: scope_text(c), impact: move c.impact })
+}
+
+// The CLI preview can explain every rejected item. A listening/render/apply
+// request, however, never receives a successfully resolved subset.
+priv fn ordered(p: Project, ids: [str], explain: bool) -> (Option<Project>, ChangeBatch)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if ids.is_empty() { fail conflict("select changes in review order") }
+    unique_changes(ids)?
+    let report = ChangeBatch { base: p.revision.clone() }
+    let state: Option<Project> = .None
+    for id in ids {
+        let step = if state is .Some(prev) { try step_result(prev, p.revision, id) } else { try step_result(p, p.revision, id) }
+        match move step {
+            .Ok((next, result)) => { state = .Some(move next); report.steps.push(move result) }
+            .Err(e) => {
+                if !explain { fail conflict("change $id: ${e.message}; no batch changes applied") }
+                report.complete = false
+                report.steps.push(ChangeStep { id: id.clone(), status: "conflict", reason: move e.message })
+            }
+        }
+    }
+    if report.complete && state is .Some(next) { report.target = next.revision.clone(); report.diff = difference(p, next) }
+    (move state, move report)
+}
+
+priv fn resolve(p: Project, id: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let (state, _) = ordered(p, std.text.split(id, ","), false)?
+    let .Some(next) = move state else { fail conflict("select a pending change") }
+    move next
+}
+
+priv fn batch_reply(report: ChangeBatch) -> Reply {
+    let out = ""
+    for step in report.steps {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${step.id}: ${step.status}")
+        if !step.by.is_empty() { out.push(" -> ${step.by}") }
+        if !step.reason.is_empty() { out.push(" · ${step.reason}") }
+        if !step.diff.is_empty() { out.push("\n${step.diff}") }
+    }
+    if out.is_empty() { out = "No staged changes needed rebasing" }
+    if !report.complete { out.push("\nIncomplete · conflicts stay pending; no combined candidate approved") }
+    Reply { text: move out, json: std.json.encode(report) }
+}
+
+priv fn restage(p: Project, id: str, mut edits: Vec<journal.Edit>) -> ChangeStep
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    if !pending(p.root, id)? { fail conflict("no longer pending") }
+    let old = load_change(p.root, id)?
+    if old.base == p.revision { return ChangeStep { id: id.clone(), status: "current" } }
+    if old.version == 1 { fail conflict("no stored scope; review again before staging") }
+    let c = old.clone()
+    let _ = replay_change(p, mut c, old)?
+    let data = std.json.encode(c)
+    let by = digest(data)
+    retire(p, id, by, mut edits)?
+    edits.push(journal.create(change_path(by), data))
+    ChangeStep { id: id.clone(), status: "rebased", by, diff: scope_text(c), impact: move c.impact }
+}
+
+priv fn rebase_changes(p: Project, selected: [str]) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+    let ids = Vec.new<str>()
+    if selected.is_empty() {
+        for row in change_rows(p, false)? { if row.stale { ids.push(row.id.clone()) } }
+    } else { unique_changes(selected)?; ids = selected.to_vec() }
+    let report = ChangeBatch { base: p.revision.clone() }
+    let edits = Vec.new<journal.Edit>()
+    for id in ids {
+        match try restage(p, id, mut edits) {
+            .Ok(step) => report.steps.push(move step)
+            .Err(e) => {
+                report.complete = false
+                report.steps.push(ChangeStep { id: id.clone(), status: "conflict", reason: move e.message })
+            }
+        }
+    }
+    let reply = batch_reply(report)
+    if edits.is_empty() && p.operation.id.is_empty() { return reply }
+    publish_reply(p, "rebase:${p.generation}:${digest(reply.json)}", mut edits, .None, move reply)?
+}
+
+priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+    match req.action {
+        "list" => {
+            let reply = list_changes(p, req.history)?
+            consistent(p.root, p.generation)?
+            reply
+        }
+        "discard" => discard_change(p, req.id)?
+        "rebase" => rebase_changes(p, req.changes)?
+        "preview" => {
+            let (_, report) = ordered(p, req.changes, true)?
+            consistent(p.root, p.generation)?
+            batch_reply(report)
+        }
+        _ => fail Error { code: 2, message: "changes: choose list, preview, rebase or discard" }
+    }
+}
+
+@derive(std.Json)
+priv struct Publication { change: str, revision: str, reviewed: Receipt }
+
+priv fn apply(p: Project, id: str, receipt: Receipt) -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    apply_checked(p, id, receipt, .None)?
+}
+
+// Only Desk can supply the independent rendering from its authenticated
+// worker. CLI receipts, including operation retries, never fill this slot.
+priv fn apply_checked(p: Project, id: str, receipt: Receipt, move verified: Option<Receipt>)
+        -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let ids = std.text.split(id, ",")
+    unique_changes(ids)?
+    if receipt.change != id { fail conflict("receipt is for a different change or batch order") }
+    let applied = Publication { change: id.clone(), revision: receipt.revision.clone(), reviewed: receipt.clone() }
+    let data = std.json.encode(applied)
+    let edits = Vec.new<journal.Edit>()
+    let installed = 0u64
+    for key in ids {
+        let path = std.path.join(p.root, applied_path(key))
+        if !exists(path)? { continue }
+        let draft = load_change(p.root, key)?
+        if draft.base != receipt.base || ids.len() == 1 && draft.target != receipt.revision || receipt.revision != p.revision ||
+                receipt.engine != p.engine || receipt.rig != p.rig.digest {
+            fail conflict("applied change no longer matches the saved score and patch")
+        }
+        if data != text(path)? { fail conflict("different review already applied") }
+        if !p.operation.id.is_empty() { guard_change(p.root, key, mut edits)?; edits.push(journal.replace(applied_path(key), data, data)) }
+        installed += 1
+    }
+    if installed > 0 {
+        if installed != ids.len() { fail conflict("incomplete batch publication") }
+        let committed = try { journal.committed(p.root, "apply:${digest(data)}")? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+        if !committed { fail conflict("applied result has no committed journal operation") }
+        let reply = Reply { text: "Already applied $id · ${p.file}", json: move data }
+        if p.operation.id.is_empty() { return reply }
+        return publish_reply(p, "retry:${p.generation}:${digest(reply.json)}", mut edits, .None, move reply)?
+    }
+    if receipt.base != p.revision { fail conflict("receipt is for a different base") }
+    let next = resolve(p, id)?
+    authorize_review(mut next, p.trust)
+    let proof = match move verified {
+        .Some(check) => {
+            if check.base != p.revision || check.change != id || check.revision != next.revision ||
+                    check.engine != next.engine || check.rig != next.rig.digest || check.files.len() != 1 {
+                fail conflict("Verified candidate changed · compare again")
+            }
+            move check
+        }
+        .None => {
+            let audio = render(next, receipt.section)?
+            evidence(next, audio, receipt.section, p.revision, id)
+        }
+    }
+    if !matches_review(move proof, receipt) { fail conflict("receipt does not match the current candidate, range or audio") }
+    for key in ids {
+        guard_change(p.root, key, mut edits)?
+        edits.push(journal.create(applied_path(key), data))
+    }
+    let reply = Reply { text: "Applied $id · ${next.file}", json: move data }
+    publish_reply(p, "apply:${digest(reply.json)}", mut edits, .Some(next), move reply)?
+}

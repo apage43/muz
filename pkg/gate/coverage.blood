@@ -1,0 +1,192 @@
+namespace gate
+
+// Bit positions are the per-note expression slots, not MIDI CC numbers.
+priv const LANES: [str; 8] = ["volume", "pan", "expression", "tuning", "level", "vibrato", "brightness", "pressure"]
+priv const PATCH_GAINS: u64 = (1u64 << 0) | (1u64 << 1) | (1u64 << 4)
+priv const SAMPLE_LANES: u64 = 0x1f
+priv const COVERAGE_RATE: u64 = 48000
+
+priv struct Finding {
+    value: f64 = 0.0
+    notes: Vec<Note> = []
+    keys: Vec<i32> = []
+    switches: Vec<i32> = []
+    consumed: u64 = 0
+    switched_regions: bool = false
+    switched_notes: u64 = 0
+    reason: str = ""
+    message: str = ""
+}
+
+priv struct Survey { coverage: Finding = Finding {}, length: Finding = Finding {} }
+
+priv fn key_list(keys: [i32]) -> str {
+    let s = ""
+    for key in keys {
+        if !s.is_empty() { s.push(", ") }
+        s.push("$key")
+    }
+    s
+}
+
+priv fn warn_lanes(mut warnings: Vec<roll.Error>, site: roll.Site, device: str, part: str, missing: u64) {
+    let names = ""
+    let multiple = false
+    for i in 0..LANES.len() {
+        if (missing & (1u64 << i)) == 0 { continue }
+        if !names.is_empty() { names.push(", "); multiple = true }
+        names.push("`${LANES[i]}`")
+    }
+    let noun = if multiple { "lanes" } else { "lane" }
+    let verb = if multiple { "they change" } else { "it changes" }
+    warnings.push(muse.problem(site, "W0351", "$device does not use the per-note $names expression $noun from part `$part`, so $verb nothing"))
+}
+
+priv fn warn_switches(mut warnings: Vec<roll.Error>, site: roll.Site, device: str, part: str, missing: [i32], found: Finding) {
+    let one = missing.len() == 1
+    let noun = if one { "keyswitch" } else { "keyswitches" }
+    let sent = "$noun ${key_list(missing)} sent by part `$part` to $device"
+    let select = if one { "selects" } else { "select" }
+    let message = if found.switches.is_empty() {
+        let verb = if one { "changes" } else { "change" }
+        "$sent $verb nothing: the instrument has no keyswitched articulations"
+    } else if !found.switched_regions {
+        let verb = if one { "it changes" } else { "they change" }
+        "$sent $select no articulation (its keyswitches are ${key_list(found.switches)}), so $verb nothing"
+    } else {
+        let notes = if found.switched_notes == 1 { "note" } else { "notes" }
+        let pronoun = if one { "it" } else { "them" }
+        "$sent $select no articulation of its program (its keyswitches are ${key_list(found.switches)}), so no keyswitched region answers the ${found.switched_notes} $notes struck after $pronoun"
+    }
+    warnings.push(muse.problem(site, "W0352", message))
+}
+
+priv fn warn_coverage(mut warnings: Vec<roll.Error>, site: roll.Site, path: str, id: str, plan: perform.Plan, mut found: Finding) {
+    if !found.reason.is_empty() {
+        warnings.push(muse.problem(site, "W0350", "`$path` (`$id`): ${found.message}"))
+        return
+    }
+    let missing: Vec<i32> = []
+    let unused = 0u64
+    for c in plan.controls {
+        if c.kind == "ks" {
+            if !found.switches.contains(c.number) && !missing.contains(c.number) { missing.push(c.number) }
+        } else if c.kind == "expression" && found.consumed != 0xff {
+            let .Some(slot) = LANES.find_index({ name => name == c.lane }) else { continue }
+            let bit = 1u64 << slot
+            if ((unused | found.consumed) & bit) == 0 && perform.sampled(c, COVERAGE_RATE).is_some() { unused |= bit }
+        }
+    }
+    if unused == 0 && missing.is_empty() && found.keys.is_empty() { return }
+    let device = "`$path` (`$id`)"
+    if unused != 0 { warn_lanes(mut warnings, site, device, plan.part, unused) }
+    if !missing.is_empty() {
+        missing.sort()
+        warn_switches(mut warnings, site, device, plan.part, missing, found)
+    }
+    if found.value > 0.0 {
+        found.keys.sort()
+        let count = found.value.to_u64()
+        let name = if count == 1 { "note" } else { "notes" }
+        let verb = if count == 1 { "it is" } else { "they are" }
+        warnings.push(muse.problem(site, "W0353", "$device has no zone, region, or pad for $count $name in part `${plan.part}`, so $verb silent (MIDI ${key_list(found.keys)})"))
+    }
+}
+
+priv fn kit_coverage(mut m: Finding, pads: [wire.Pad], patches: Map<str, u64>, tones: [perform.Tone]) {
+    let keys = std.BitSet128.empty()
+    m.consumed = PATCH_GAINS
+    for pad in pads {
+        let _ = keys.set(pad.midi_note)
+        m.consumed |= patches.lookup(pad.id) ?? 0
+    }
+    for t in tones { if !t.legato && !keys.get(midi(t.pitch).to_u64()) { hit(mut m, t) } }
+}
+
+// The renderable topology supplies a studio per part only if there are no
+// declared tracks. Do not add those virtual tracks to the source inventory.
+priv fn automatic_coverage(mut warnings: Vec<roll.Error>, parts: [perform.Plan], entry: u64) {
+    let order = Vec.new<u64>()
+    for i in 0..parts.len() {
+        if !parts[i].controls.is_empty() { order.push(i) }
+    }
+    order.sort_by { a, b => parts[a].part.cmp(parts[b].part) }
+    for i in order {
+        let profile = Finding { consumed: 1 }
+        warn_coverage(mut warnings, roll.Site { file: entry }, "${parts[i].part}.inst", "synth.studio", parts[i], mut profile)
+    }
+}
+
+priv fn survey(mut warnings: Vec<roll.Error>, root: str, owner: str, site: roll.Site, d: muse.Value, plan: perform.Plan,
+               pads: [wire.Pad], patches: Map<str, u64>, check_length: bool, mut lengths: Map<str, f64>) -> Survey
+               needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let result = Survey {}
+    if patches.lookup(owner) is .Some(reads) {
+        result.coverage.consumed = PATCH_GAINS | reads
+        warn_coverage(mut warnings, site, "$owner.instrument", "patch.${d.text}", plan, mut result.coverage)
+        return result
+    }
+    if (d.text is "sampler.sfz" | "sampler.dir") || (d.text == "sampler.clean_strat" && muse.has_field(d, "path")) {
+        sfz_coverage(mut result.coverage, root, d, plan)
+    } else if d.text == "synth.kit" {
+        kit_coverage(mut result.coverage, pads, patches, plan.tones)
+    } else if d.text == "sampler.zones" {
+        let zones = table(d)
+        result.coverage.consumed = SAMPLE_LANES
+        coverage(mut result.coverage, zones, plan.tones)
+        if check_length {
+            overrun(mut result.length, root, zones, plan.tones, mut lengths)
+            if !result.length.reason.is_empty() {
+                warnings.push(muse.problem(site, "W0350", "`$owner.instrument` could not read a sustaining WAV or FLAC sample for `${plan.part}`"))
+            }
+        }
+    } else {
+        if plan.controls.is_empty() { return result }
+        result.coverage.consumed = match d.text {
+            "synth.studio" | "vocal.synth" | "sampler.clean_strat" => 1,
+            "synth.waveguide" => (1u64 << 0) | (1u64 << 4),
+            "synth.string_instrument" | "synth.woodwind" => 0xff,
+            "synth.drums" => 0,
+            _ if device.known(d.text) && (d.text.starts_with("fx.") || d.text.starts_with("bus.")) => 0,
+            // Hosted devices receive every expression and keyswitch.
+            _ => return result,
+        }
+        if d.text == "synth.string_instrument" { result.coverage.switches = [0, 1, 2, 3, 4, 5, 24, 25, 26, 27, 28, 29] }
+    }
+    warn_coverage(mut warnings, site, "$owner.instrument", d.text, plan, mut result.coverage)
+    result
+}
+
+/// Resolve each profile once. Explicit coverage and implicit warnings must be
+/// based on the very same zones, options and player, even on a layered part.
+priv fn surveys(mut warnings: Vec<roll.Error>, root: str, routing: wire.Routing, tracks: [perform.Plan], rules: [Rule],
+                patches: Map<str, u64> = Map.new<str, u64>(), pads: Map<str, perform.Plan> = Map.new<str, perform.Plan>())
+                -> Map<u64, Survey> needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let out = Map.new<u64, Survey>()
+    let lengths = Map.new<str, f64>()
+    for i in 0..routing.tracks.len() {
+        let t = routing.tracks[i]
+        if t.part.is_empty() || i >= tracks.len() || tracks[i].part != t.part { continue }
+        // An expanded kit is a sum, not an instrument. The actual devices
+        // play the split parts, each at the parent kit expression's site.
+        if t.expanded {
+            for pad in t.pads {
+                let .Some(p) = pads.get_view(pad.id) else { continue }
+                let _ = survey(mut warnings, root, pad.id, t.device_site, pad.source, p, [], patches, false, mut lengths)
+            }
+            continue
+        }
+        let check_length = false
+        if t.instrument.text == "sampler.zones" {
+            for r in rules {
+                if !(r.name is "overrun" | "sample_overrun") { continue }
+                if r.target != t.id && (r.target != t.part || track_index(routing, r.target) < routing.tracks.len()) { continue }
+                check_length = true
+                break
+            }
+        }
+        let result = survey(mut warnings, root, t.id, t.device_site, t.instrument, tracks[i], t.pads, patches, check_length, mut lengths)
+        if t.instrument.text is "sampler.sfz" | "sampler.zones" { out.insert(i, move result) }
+    }
+    out
+}

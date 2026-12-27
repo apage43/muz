@@ -1,0 +1,126 @@
+namespace wire
+
+priv fn explicit_form(env: muse.Env) -> bool {
+    for source in env.sources {
+        if !source.clock { continue }
+        for d in source.decls { if d.kind == "form" { return true } }
+    }
+    false
+}
+
+priv fn declaration(env: muse.Env, site: roll.Site) -> Option<view roll.Decl> from { env } {
+    let lo = 0u64
+    let hi = env.sources[site.file].decls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = env.sources[site.file].decls[mid].start
+        if start == site.start { return .Some(env.sources[site.file].decls[mid]) }
+        if start < site.start { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn inline_mode(env: muse.Env, site: roll.Site) -> str {
+    // Follow resolved reads through called functions and let expressions;
+    // parameter names and record fields are not themselves dependencies.
+    let pending: Vec<roll.Site> = [site]
+    let cursor = 0u64
+    let mode = ""
+    while cursor < pending.len() {
+        let scope = pending[cursor]
+        cursor += 1
+        for dep in env.dependencies {
+            let use = dep.use_site
+            if use.file != scope.file || use.start < scope.start || use.end > scope.end { continue }
+            let origin = dep.declaration
+            if declaration(env, origin) is .Some(d) {
+                if d.kind == "part" {
+                    if env.parts.get_view(d.name) is .Some(v) {
+                        let role = role_of(v)
+                        if mode != "" && mode != role { return "Poly" }
+                        mode = role
+                    }
+                } else if (d.kind == "let" || d.kind == "fn") && !pending.contains(origin) {
+                    pending.push(origin)
+                }
+            }
+        }
+    }
+    if mode.is_empty() { inherited(env, site) } else { mode }
+}
+
+priv fn place_inline(mut env: muse.Env, move v: muse.Value, part: str, site: roll.Site, explicit: bool) fails { roll.Error } {
+    // Pattern handles can refer to shared, cached values. Never stamp an
+    // occurrence or truncate an event in the producing expression's copy.
+    let pat = env.patterns[v.id].clone()
+    notate.relayout(mut pat, site, env.clock, part, 0, mut env.warnings)
+    notate.resolve(mut pat, env.clock, part, 0)?
+    let end = env.clock.end
+    let outer = false
+    for m in mut pat.modifiers {
+        if m.scope == 0 { m.scope = std.u64.MAX; outer = true }
+    }
+    for i in 0..pat.notes.len() {
+        let at = pat.notes[i].at
+        if explicit && at >= end {
+            let err = issue(pat.notes[i].written, "E0365", "A note of `$part` starts beyond the form.")
+            err.related.push(site)
+            fail err
+        }
+        pat.notes[i].placement = site
+        pat.notes[i].occurrence = conductor.bar(env.clock, "", at).section
+        pat.notes[i].identity = i + 1
+        if outer { pat.notes[i].scopes.push(std.u64.MAX) }
+        if pat.notes[i].written.end == 0 { pat.notes[i].written = site }
+        if pat.notes[i].pitch_site.end == 0 { pat.notes[i].pitch_site = pat.notes[i].written }
+    }
+    if explicit {
+        if pat.span > end {
+            env.warnings.push(issue(site, "W0311", "Trailing duration of `$part` extends beyond the form."))
+            pat.span = end
+        }
+        pat.controls.retain { c => c.at <= end }
+        pat.lanes.retain { lane => !lane.points.is_empty() && lane.points[0].at <= end }
+        for lane in mut pat.lanes {
+            if lane.points[lane.points.len() - 1].at <= end { continue }
+            lane = muse.pat_cut_lane(lane, 0, end)
+        }
+    }
+    env.warnings.append_move(std.mem.take(mut pat.warnings))
+    let value = muse.pattern(mut env, move pat)
+    value.dim = inline_mode(env, site)
+    value.site = site
+    muse.bind(mut env, site.file, part, move value)
+}
+
+priv fn evaluate_first(mut env: muse.Env, part: str, site: roll.Site) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+    let saved = std.mem.take(mut env.part)
+    let offset = env.start
+    defer { env.part = move saved; env.start = offset }
+    env.part = part.clone()
+    env.start = 0
+    muse.eval(mut env, site)?
+}
+
+/// Lower inline sources before inferring the form and applying holds. A
+/// non-pattern first stage is a generator and never creates a score part.
+pub fn inline_parts(mut env: muse.Env) needs { dsp.Math } fails { roll.Error } {
+    let explicit = explicit_form(env)
+    for file in 0..env.sources.len() {
+        if !env.sources[file].active { continue }
+        for i in 0..env.sources[file].decls.len() {
+            let d = env.sources[file].decls[i]
+            if d.kind != "track" { continue }
+            let part = "${d.name}.part"
+            if env.parts.contains(part) { continue }
+            let p = pipeline(env, decl_site(file, d), true)?
+            if p.stages.len() < 2 { continue }
+            let site = p.stages[0]
+            if name(text_at(env, site)) { continue }
+            let warnings = env.warnings.len()
+            let value = evaluate_first(mut env, part, site)?
+            if value.kind == "pattern" { place_inline(mut env, move value, part, site, explicit)? }
+            else { env.warnings.truncate(warnings) }
+        }
+    }
+}

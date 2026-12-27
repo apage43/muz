@@ -1,0 +1,197 @@
+namespace dsp
+
+/// Native values in synth.studio catalogue order. This fixed-size bank also
+/// travels with an attack; changing tracks cannot retune a held voice.
+@derive(Copy)
+pub struct Studio { values: [f64; 12] }
+
+@derive(Copy)
+priv struct StudioFilter {
+    hz: f32 = 0.0
+    q: f32 = 0.0
+    g: f32 = 0.0
+    k: f32 = 0.0
+    divisor: f32 = 1.0
+    ic1: f32 = 0.0
+    ic2: f32 = 0.0
+}
+
+@derive(Copy)
+priv enum StudioStage { Attack, Decay, Sustain, Release }
+
+@derive(Copy)
+pub struct StudioVoice {
+    active: bool = false
+    priv rate: f32 = 0.0
+    priv pitch: f64 = 0.0
+    priv target: f64 = 0.0
+    priv glide: u64 = 0
+    priv phase: f32 = 0.0
+    priv wave: u64 = 0
+    priv depth: f32 = 0.0
+    priv lfo: f32 = 0.0
+    priv lfo_step: f32 = 0.0
+    priv live_gain: f32 = 1.0
+    priv velocity: f32 = 0.0
+    priv stage: StudioStage = .Attack
+    priv level: f32 = 0.0
+    priv attack: f32 = 0.0
+    priv decay: f32 = 0.0
+    priv sustain: f32 = 0.0
+    priv release: f32 = 0.0
+    priv release_level: f32 = 0.0
+    priv drive: f32 = 0.0
+    priv mode: u64 = 0
+    priv filter: StudioFilter = StudioFilter {}
+    priv formant: StudioFilter = StudioFilter {}
+}
+
+pub fn studio_voice() -> StudioVoice { StudioVoice {} }
+
+/// Apply once after the slot-ordered sum, not to each summand.
+pub fn studio_gain(db: f64) -> f32 { 10.0f32.pow(db.to_f32().clamp(-160.0, 60.0) * 0.05) }
+
+// Cache the divisor rather than its reciprocal: rounding the band value
+// differently changes both integrator histories on every following sample.
+priv fn tune(mut f: StudioFilter, rate: f32, hz: f32, q: f32) {
+    if f.hz == hz && f.q == q { return }
+    if f.hz != hz {
+        f.g = (std.f32.PI * (hz / rate).clamp(0.00001, 0.48)).tan()
+        f.hz = hz
+    }
+    f.q = q
+    f.k = 1.0 / q.clamp(0.1, 30.0)
+    f.divisor = 1.0 + f.g * (f.g + f.k)
+}
+
+priv fn filter(mut f: StudioFilter, x: f32, mode: u64) -> f32 {
+    let band = (f.ic1 + f.g * (x - f.ic2)) / f.divisor
+    let low = f.ic2 + f.g * band
+    f.ic1 = 2.0 * band - f.ic1
+    f.ic2 = 2.0 * low - f.ic2
+    if mode == 1 { x - f.k * band - low } else if mode == 2 { band } else { low }
+}
+
+priv fn controls(mut v: StudioVoice, p: [f64]) {
+    v.wave = p[3].to_f32().round().to_u64()
+    v.attack = (p[4].to_f32() * v.rate).max(1.0)
+    v.decay = (p[5].to_f32() * v.rate).max(1.0)
+    v.sustain = p[6].to_f32().clamp(0.0, 1.0)
+    v.release = (p[7].to_f32() * v.rate).max(1.0)
+    v.drive = p[8].to_f32()
+    v.mode = p[9].to_f32().round().to_u64()
+    v.lfo_step = p[10].to_f32().clamp(0.0, 30.0) / v.rate
+    v.depth = p[11].to_f32()
+    tune(mut v.filter, v.rate, p[1].to_f32(), p[2].to_f32())
+    if v.wave == 4 { tune(mut v.formant, v.rate, 1800.0, 5.0) }
+}
+
+pub fn studio_start(mut v: StudioVoice, p: [f64], rate: f32, pitch: f64, velocity: f32, legato: bool, glide_frames: u64) {
+    if !legato {
+        v = StudioVoice { active: true, rate, pitch, target: pitch, velocity }
+    } else {
+        // A glide can arrive on a released or even silent slot. It does not
+        // reset its oscillators or filters, unlike an ordinary note-on.
+        if !v.active {
+            v.active = true
+            v.rate = rate
+            v.stage = .Attack
+            v.pitch = pitch
+        } else if v.stage is .Release { v.stage = .Decay }
+        v.target = pitch
+        v.glide = glide_frames
+        v.velocity = velocity
+        if glide_frames == 0 { v.pitch = pitch }
+    }
+    controls(mut v, p)
+}
+
+pub fn studio_velocity(mut v: StudioVoice, velocity: f32) { v.velocity = velocity }
+
+pub fn attack(mut v: StudioVoice, patch: Studio, rate: f64, pitch: f64, velocity: f32) {
+    studio_start(mut v, patch.values, rate.to_f32(), pitch, velocity, false, 0)
+    v.live_gain = studio_gain(patch.values[0])
+}
+
+pub fn release(mut v: StudioVoice) {
+    if !v.active { return }
+    v.stage = .Release
+    v.release_level = v.level
+}
+
+priv fn blep(phase: f32, step: f32) -> f32 {
+    if phase < step {
+        let x = phase / step
+        return 2.0 * x - x * x - 1.0
+    }
+    if phase > 1.0 - step {
+        let x = (phase - 1.0) / step
+        return x * x + 2.0 * x + 1.0
+    }
+    0.0
+}
+
+priv fn cycle(x: f32) -> f32 { if x >= 1.0 { x - 1.0 } else { x } }
+
+priv fn sample(wave: u64, x: f32, width: f32) -> f32 {
+    match wave {
+        1 => {
+            let sign = if x < 0.5 { 1.0f32 } else { -1.0f32 }
+            sign + blep(x, width) - blep(cycle(x + 0.5), width)
+        }
+        2 => (std.f32.TAU * x).sin()
+        3 => 1.0 - 4.0 * (x - 0.5).abs()
+        _ => 2.0 * x - 1.0 - blep(x, width)
+    }
+}
+
+priv fn studio_frame(mut v: StudioVoice) -> f32 {
+    // Integrate the envelope itself in single precision. A duration is not
+    // an integer countdown, and release starts at the actual current level.
+    match v.stage {
+        .Attack => {
+            v.level += 1.0 / v.attack
+            if v.level >= 1.0 { v.level = 1.0; v.stage = .Decay }
+        }
+        .Decay => {
+            v.level -= (1.0 - v.sustain) / v.decay
+            if v.level <= v.sustain { v.level = v.sustain; v.stage = .Sustain }
+        }
+        .Sustain => v.level = v.sustain
+        .Release => {
+            v.level -= v.release_level / v.release
+            if v.level <= 0.0 { v.level = 0.0; v.active = false; return 0.0 }
+        }
+    }
+    if v.glide > 0 {
+        v.pitch += (v.target - v.pitch) / v.glide.to_f64()
+        v.glide -= 1
+    }
+    let pitch = v.pitch.to_f32() + v.depth * (std.f32.TAU * v.lfo).sin()
+    let step = (440.0 * 2.0f32.pow((pitch - 69.0) / 12.0) / v.rate).clamp(1e-8, 0.48)
+    let x = sample(v.wave, v.phase, step)
+    v.phase = cycle(v.phase + step)
+    v.lfo = cycle(v.lfo + v.lfo_step)
+    let y = filter(mut v.filter, x, v.mode)
+    if v.wave == 4 { y += filter(mut v.formant, x, 2) }
+    (y * v.drive).tanh() * v.level * v.velocity.clamp(0.0, 1.0)
+}
+
+pub fn studio_tick(mut v: StudioVoice, p: [f64]) -> f32 {
+    if !v.active { return 0.0 }
+    controls(mut v, p)
+    studio_frame(mut v)
+}
+
+/// The same voice is used for live attacks, Sketch preview and score playback.
+/// No block-local phase or envelope restart, and no heap state on the worker.
+pub fn studio_block(mut v: StudioVoice, mut left: [f32], mut right: [f32], gain_l: f32, gain_r: f32) {
+    assert left.len() == right.len()
+    if !v.active { return }
+    for i in 0..left.len() {
+        let signal = studio_frame(mut v) * v.live_gain
+        if !v.active { break }
+        left[i] += signal * gain_l
+        right[i] += signal * gain_r
+    }
+}

@@ -1,0 +1,65 @@
+namespace output
+
+priv const PULSE: u64 = 0
+priv const PIPEWIRE: u64 = 1
+priv const ALSA: u64 = 2
+priv const ALSA_NULL: u64 = 3
+// Only the worker protocol can select the loopback driver, never a project.
+priv const LOOPBACK: u64 = 4
+
+@derive(Copy)
+priv struct Device {
+    backend: u64 = PULSE
+    silent: bool = false
+    quantum: u64 = 0
+    source: [u64; 13] = [0; 13]
+}
+
+/// Select once while stopped. No device probes; even a failed configuration
+/// cannot fall through to the default physical device on the next attack.
+pub fn configure(mut p: Player, sink: str, source: str) -> bool {
+    if p.state.active { return false }
+    let d = Device { silent: sink == "null" }
+    if sink == "pipewire" { d.backend = PIPEWIRE }
+    else if sink == "alsa" { d.backend = ALSA }
+    else if sink == "alsa:null" { d.backend = ALSA_NULL }
+    else if !d.silent && sink != "pulse" { d.backend = LOOPBACK }
+    if !source.is_empty() && (d.silent || d.backend == ALSA_NULL || source.len() >= 104) { d.backend = LOOPBACK }
+    if d.backend < LOOPBACK {
+        for i in 0..source.len() {
+            let b = source.byte(i)
+            if b == 0 { d.backend = LOOPBACK; break }
+            d.source[i / 8] |= b.to_u64() << (8 * (i % 8))
+        }
+    }
+    p.device = d
+    d.backend < LOOPBACK
+}
+
+/// Clocked callback for engine profiling. There is no ALSA, PipeWire, MIDI
+/// or real-time promotion on this path, even if BMZ_OUTPUT is audible.
+pub fn paced_sink(mut p: Player, period: u64) -> bool {
+    if p.state.active || (period != 480 && period != 512) { return false }
+    p.device = Device { silent: true, quantum: period }
+    true
+}
+
+priv fn select_device(d: Device, mut words: [u64], silent: bool) -> bool {
+    if d.backend >= LOOPBACK || (d.silent && !silent) { return false }
+    if silent {
+        if d.quantum != 0 { words[4] = LOOPBACK; words[5] = d.quantum }
+        return d.source[0] == 0
+    }
+    words[4] = d.backend
+    for i in 0..d.source.len() { words[5 + i] = d.source[i] }
+    true
+}
+
+/// Boot the sink paused for an explicitly requested hardware MIDI source.
+/// Unlike play(), this cannot lazily open an unconfigured default device.
+pub fn listen(mut p: Player) -> bool needs { Linux } {
+    if p.device.source[0] == 0 || p.device.silent || p.device.backend >= ALSA_NULL { return false }
+    if poll(mut p).failed { return false }
+    if p.state.active { return !p.silent }
+    launch(mut p, [], 0, false)
+}

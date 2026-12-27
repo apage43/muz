@@ -1,0 +1,153 @@
+namespace sketch
+
+priv fn divisor(ticks: u64) -> u64 {
+    let a = ticks
+    let b = roll.PPQ
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+// Each number in a duration token is a positive u16. Split a large odd
+// numerator into whole thousandths of a beat and a short tied remainder.
+priv fn piece(start: u64, end: u64) -> u64 {
+    let ticks = end - start
+    if ticks > 65535 * roll.PPQ { return start + 65535 * roll.PPQ }
+    if ticks / divisor(ticks) <= 65535 { return end }
+    if ticks / 960 > 65535 { return end - ticks % roll.PPQ }
+    end - ticks % 960
+}
+
+priv fn duration(ticks: u64) -> str {
+    match ticks {
+        5760000 => "w."
+        3840000 => "w"
+        2880000 => "h."
+        1920000 => "h"
+        1440000 => "q."
+        960000 => "q"
+        720000 => "e."
+        480000 => "e"
+        360000 => "s."
+        240000 => "s"
+        120000 => "t"
+        _ => {
+            let g = divisor(ticks)
+            let n = ticks / g
+            let d = roll.PPQ / g
+            // Every divisor of PPQ above 65535 contains at least four twos.
+            if d > 65535 { "$n/${d / 16}/16" } else if d == 1 { "$n" } else { "$n/$d" }
+        }
+    }
+}
+
+priv fn level(v: f64) -> str {
+    let percent = (100.0 * v).round().to_u64()
+    if percent.to_f64() / 100.0 == v { "$percent%" } else { std.json.encode(v) }
+}
+
+priv fn check_window(s: Sketch, file: u64) fails { roll.Error } {
+    let a = s.scope
+    if a.start >= a.end || a.first == 0 || a.bars.len() < 2 || a.bars[0] != a.start || a.bars[a.bars.len() - 1] != a.end {
+        fail roll.problem(file, 0, "E0363", "Choose a nonempty range of whole bars")
+    }
+    if a.first > 4294967295 || a.bars.len() - 1 > 4294967295 - a.first {
+        fail roll.problem(file, 0, "E0363", "Bar range exceeds the notation limit")
+    }
+    if s.unrepresented != 0 {
+        fail roll.problem(file, 0, "E0373", "This passage contains a muted, drum, detuned or take-specific note that chromatic notation cannot preserve")
+    }
+    for i in 1..a.bars.len() {
+        if a.bars[i] <= a.bars[i - 1] { fail roll.problem(file, 0, "E0363", "Bar boundaries must increase") }
+        if !a.direct && a.bars[i] - a.bars[i - 1] != a.bars[1] - a.start {
+            fail roll.problem(file, 0, "E0385", "Cannot override across a meter change")
+        }
+    }
+    if a.direct && (a.start != 0 || a.first != 1) {
+        fail roll.problem(file, 0, "E0363", "Direct notation requires the whole part from its first bar")
+    }
+    if s.boundary != "protect" && s.boundary != "clip" && s.boundary != "ring" {
+        fail roll.problem(file, 0, "E0144", "Choose protect, ring or clip for incoming sustains")
+    }
+    if !s.incoming.is_empty() && s.boundary == "protect" {
+        fail roll.problem(file, 0, "E0365", "${s.incoming.len()} held entries: include the attacks, let them ring, or explicitly clip them")
+    }
+    if s.outgoing != 0 {
+        fail roll.problem(file, 0, "E0365", "Include the end of each outgoing sustain before rewriting this passage")
+    }
+    for n in s.notes {
+        if !valid(n) || n.start < a.start || n.end > a.end {
+            fail roll.problem(file, 0, "E0365", "Note at tick ${n.start} is held, invalid or outside the edit window")
+        }
+    }
+}
+
+/// Overlapping voices and unequal releases cannot be projected as a single
+/// chord. Independent velocities can: annotate those on individual tones.
+priv fn chord_end(notes: [Note], i: u64, file: u64) -> u64 fails { roll.Error } {
+    let first = notes[i]
+    let j = i + 1
+    while j < notes.len() && notes[j].start == first.start {
+        let n = notes[j]
+        if n.midi == notes[j - 1].midi {
+            fail roll.problem(file, 0, "E0364", "Duplicate ${pitch(n.midi)} at tick ${n.start}")
+        }
+        if n.end != first.end {
+            fail roll.problem(file, 0, "E0364", "Notes of one written chord need the same release at tick ${n.start}")
+        }
+        j += 1
+    }
+    if j < notes.len() && notes[j].start < first.end {
+        fail roll.problem(file, 0, "E0364", "Overlapping voices at tick ${notes[j].start}: shorten a note or separate the parts")
+    }
+    j
+}
+
+/// One entry per bar. Always split at the actual boundaries, with an outgoing
+/// tie on every chord member. The running velocity persists across barlines.
+pub fn render_bars(s: Sketch, file: u64) -> Vec<str> fails { roll.Error } {
+    check_window(s, file)?
+    let notes = s.notes.clone()
+    notes.sort_by { a, b => if a.start == b.start { a.midi.cmp(b.midi) } else { a.start.cmp(b.start) } }
+    let bars = Vec.with_capacity<str>(s.scope.bars.len() - 1)
+    let cursor = s.scope.start
+    let running = 0.8f64
+    let i: u64 = 0
+    let next: u64 = 0
+    for b in 1..s.scope.bars.len() {
+        let end = s.scope.bars[b]
+        let text = ""
+        while cursor < end {
+            if !text.is_empty() { text.push(" ") }
+            if i == notes.len() || cursor < notes[i].start {
+                let stop = piece(cursor, if i == notes.len() { end } else { std.num.min(end, notes[i].start) })
+                text.push("r:${duration(stop - cursor)}")
+                cursor = stop
+                continue
+            }
+            let n = notes[i]
+            if cursor == n.start { next = chord_end(notes, i, file)? }
+            let stop = piece(cursor, std.num.min(end, n.end))
+            if next > i + 1 { text.push("[") }
+            for j in i..next {
+                if j != i { text.push(" ") }
+                text.push(pitch(notes[j].midi))
+                if stop < n.end { text.push("~") }
+                if notes[j].velocity != n.velocity { text.push("@vel(${level(notes[j].velocity)})") }
+            }
+            if next > i + 1 { text.push("]") }
+            text.push(":${duration(stop - cursor)}")
+            if cursor == n.start && running != n.velocity {
+                text.push("@vel(${level(n.velocity)})")
+                running = n.velocity
+            }
+            cursor = stop
+            if cursor == n.end { i = next }
+        }
+        bars.push(move text)
+    }
+    bars
+}

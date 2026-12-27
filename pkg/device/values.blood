@@ -1,0 +1,99 @@
+namespace device
+
+priv fn label(labels: str, text: str) -> Option<f64> {
+    let start = 0u64
+    let choice = 0.0f64
+    for i in 0..=labels.len() {
+        if i == labels.len() || labels.byte(i) == 32 || labels.byte(i) == 124 {
+            if std.text.eq_ignore_ascii_case(labels[start..i], text) { return .Some(choice) }
+            if i < labels.len() && labels.byte(i) == 32 { choice += 1.0 }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+priv fn missing(d: Spec, name: str, code: str, site: roll.Site) -> roll.Error {
+    let message = "No parameter `$name` on `${d.id}`. Available:"
+    for p in d.params { message.push(" ${p.id}") }
+    issue(site, code, move message)
+}
+
+/// Unadorned numbers are native. All quantities from the score have already
+/// been normalized to seconds, semitones, ratios, hertz, dB or beats.
+priv fn number(id: str, name: str, unit: str, arg: roll.Arg, site: roll.Site) -> f64 fails { roll.Error } {
+    let x = arg.value
+    if !x.is_finite() { fail issue(site, "E0347", "`$id.$name` must be finite.") }
+    if arg.unit == "" || arg.unit == unit || (unit == "" && arg.unit == "ratio") { return x }
+    if unit == "ms" && arg.unit == "s" { return x * 1000.0 }
+    if unit == "c" && arg.unit == "st" { return x * 100.0 }
+    let expected = if unit.is_empty() { "a scalar or ratio" } else { unit.clone() }
+    let code = if arg.unit is "s" | "st" | "ratio" | "Hz" | "dB" | "bpm" | "beats" | "pitch" { "E0346" } else { "E0327" }
+    fail issue(site, code, "`$id.$name` expects $expected, got ${arg.unit}.")
+}
+
+priv fn native(d: Spec, p: Param, name: str, arg: roll.Arg, beats: bool, bpm: f64, site: roll.Site) -> f64 fails { roll.Error } {
+    if arg.unit == "str" && !p.labels.is_empty() {
+        if label(p.labels, arg.text) is .Some(n) { return n }
+        fail issue(site, "E0348", "Unknown `${d.id}.$name` value `${arg.text}`. Choose from ${p.labels}.")
+    }
+    let synced = p.synced && beats
+    let factor = if synced { bpm / 60.0 } else { 1.0 }
+    if !(factor > 0.0 && factor.is_finite()) { fail issue(site, "E0347", "A beat-synced parameter requires a finite positive tempo.") }
+    let x = match name {
+        "drive_db" if d.id == "fx.drive" => {
+            // This alias uses physical gain, not the native knob's 0..36 range.
+            // Keep the value for automation; the shaper limits the gain it uses.
+            let db = number(d.id, name, "dB", arg, site)?
+            let gain = 10.0f64.pow(db / 20.0)
+            if !gain.to_f32().is_finite() {
+                fail issue(site, "E0347", "`${d.id}.$name` is $db dB, outside the representable gain range.")
+            }
+            return gain
+        },
+        "decay" | "decay_s" if d.id == "fx.reverb" => {
+            let seconds = number(d.id, name, "s", arg, site)?
+            (-6.9078 * 1423.0 / (std.num.max(seconds, 0.01) * 48000.0)).exp()
+        },
+        "damping_hz" if d.id == "fx.reverb" => {
+            let hz = number(d.id, name, "Hz", arg, site)?
+            (-6.283185307179586 * std.num.max(hz, 0.0) / 48000.0).exp()
+        },
+        "release_ms" if d.id == "sampler.zones" => number(d.id, name, "ms", arg, site)? * 0.001,
+        _ if arg.unit == "bool" && p.unit.is_empty() => arg.value,
+        _ if synced => number(d.id, name, "beats", arg, site)?,
+        _ => number(d.id, name, p.unit, arg, site)?,
+    }
+    if p.scale == "boolean" || !p.labels.is_empty() {
+        if x != x.round() || x < p.min || x > p.max {
+            fail issue(site, "E0348", "`$name` must select a whole index from ${p.min} to ${p.max}.")
+        }
+    } else if p.scale != "stepped" {
+        let lo = p.min * factor
+        let hi = p.max * factor
+        if !x.is_finite() || x < lo - 0.000001 || x > hi + 0.000001 {
+            let unit = if synced { "beats" } else { p.unit.clone() }
+            fail issue(site, "E0347", "`${d.id}.$name` is $x$unit, outside $lo..$hi$unit.")
+        }
+    }
+    x
+}
+
+/// The written argument name can select a conversion as well as a slot.
+pub fn convert(id: str, name: str, arg: roll.Arg, bpm: f64, site: roll.Site) -> f64 fails { roll.Error } {
+    let i = require(id, site)?
+    let .Some(j) = find_slot(CATALOGUE[i], name) else { fail missing(CATALOGUE[i], name, "E0341", site) }
+    if arg.unit == "null" { return CATALOGUE[i].params[j].default_value }
+    native(CATALOGUE[i], CATALOGUE[i].params[j], name, arg, arg.unit == "beats", bpm, site)?
+}
+
+/// Automation inherits its clock from the constructor, never the endpoint.
+pub fn automate(id: str, name: str, arg: roll.Arg, beats: bool, bpm: f64, site: roll.Site) -> f64 fails { roll.Error } {
+    let i = require(id, site)?
+    let .Some(j) = find_slot(CATALOGUE[i], name) else { fail missing(CATALOGUE[i], name, "E0306", site) }
+    if !CATALOGUE[i].params[j].automatable {
+        fail issue(site, "E0244", "`$id.$name` is fixed when the device is built and cannot be automated.")
+    }
+    if arg.unit == "null" { fail issue(site, "E0338", "Automation endpoints cannot be null.") }
+    native(CATALOGUE[i], CATALOGUE[i].params[j], name, arg, beats, bpm, site)?
+}

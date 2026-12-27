@@ -1,0 +1,57 @@
+namespace singer
+
+// Breath noise is seeded from the original request, not from a cache key:
+// the build, source IDs and dependency fingerprints must not retune a voice.
+// JSON numbers in that request preserve the distinction between a floating
+// point control and an integer, and use the precision of the wire field.
+priv fn formant_number(value: f64) -> str {
+    if value == 0.0 { return if value.to_bits() == 0 { "0.0" } else { "-0.0" } }
+    let s = std.json.encode(value)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { s.push(".0") }
+    s
+}
+
+priv fn formant_float(value: f64) -> str {
+    let x = value.to_f32()
+    let exact = x.to_f64()
+    if exact == exact.trunc() { return formant_number(exact) }
+    // Find the shortest decimal that rounds back to the control's f32, not
+    // the long expansion of that f32 after widening to the score's f64.
+    let scale = 1.0f64
+    loop {
+        let short = (exact * scale).round() / scale
+        if short.to_f32() == x { return formant_number(short) }
+        scale *= 10.0
+    }
+}
+
+priv fn formant_digest(profile: Profile, p: Phrase) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(profile.voice_id)
+    let sizes = std.bytes.Bytes.with_capacity(12)
+    sizes.push_u32_le(48000); sizes.push_u64_le(p.frames)
+    h.update(sizes.view_of())
+    h.update(std.json.encode(profile.prompt_wav))
+    h.update(std.json.encode(profile.prompt_text))
+    h.update(std.json.encode(profile.control_mode))
+    if profile.cfg is .Some(cfg) { h.update(formant_float(cfg)) } else { h.update("null") }
+    h.update(std.json.encode(profile.steps))
+    h.update(std.json.encode(profile.seed))
+    if profile.phrase_gap_s is .Some(gap) { h.update(formant_number(gap)) } else { h.update("null") }
+    h.update("[")
+    for i in 0..p.notes.len() {
+        let line = ""
+        let n = p.notes[i]
+        if i > 0 { line.push(",") }
+        line.push("{\"onset_s\":${formant_number(n.onset_s)},\"release_s\":${formant_number(n.release_s)},\"pitch_midi\":${formant_number(n.pitch_midi)},\"glide_from_midi\":")
+        if n.glide_from_midi is .Some(from) { line.push(formant_number(from)) } else { line.push("null") }
+        line.push(",\"glide_s\":${formant_number(n.glide_s)},\"phones\":${std.json.encode(n.phones)},\"vibrato_rate_hz\":${formant_float(n.vibrato_rate_hz)}")
+        line.push(",\"vibrato_depth_cents\":${formant_float(n.vibrato_depth_cents)},\"vibrato_delay_s\":${formant_float(n.vibrato_delay_s)},\"velocity\":${formant_float(n.velocity)}")
+        line.push(",\"lyric\":${std.json.encode(n.lyric)},\"slur\":${n.slur},\"scoop_cents\":${formant_float(n.scoop_cents)},\"fall_cents\":${formant_float(n.fall_cents)}")
+        if n.take is .Some(take) { line.push(",\"take\":$take") }
+        line.push("}")
+        h.update(line)
+    }
+    h.update("]")
+    std.enc.hex_32(h.finish())
+}

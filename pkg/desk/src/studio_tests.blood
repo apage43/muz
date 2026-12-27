@@ -1,0 +1,214 @@
+namespace desk
+
+priv fn draw_fake(mut scene: ui.Scene<Msg>, s: Studio) needs { dsp.Math } {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, studio_draw)
+}
+
+priv fn key_in(mut scene: ui.Scene<Msg>, mut s: Studio, key: ui.KeyIn)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    scene.input_with(mut s, .Key { key }, studio_draw, enqueue)
+    dispatch(mut s)
+    scene.invalidate()
+    draw_fake(mut scene, s)
+}
+
+test "trace and inspect the second occurrence without changing source, transport or selection" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-desk")?
+        defer dir.close_quiet()
+        let src = std.sys.Fs.read("examples/decision/spine.mz")?
+        let graph = std.sys.Fs.read("examples/decision/tape_warmth.mz")?
+        let path = dir.join("spine.mz")?
+        let body = dir.join("tape_warmth.mz")?
+        std.sys.Fs.write(path, src)?
+        std.sys.Fs.write(body, graph)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+        let desk_id = ui.key("desk")
+        let .Some(title) = scene.rect_of(desk_id.child("top").child("titlebar")) else { assert false; return }
+        let .Some(tab) = scene.rect_of(desk_id.child("top").child("arrange")) else { assert false; return }
+        let .Some(home) = scene.rect_of(desk_id.child("transport").child("start")) else { assert false; return }
+        assert title.w >= 100.0 && title.x + title.w <= tab.x && title.y + title.h <= home.y
+        assert s.live.frame == 0 && s.live.section == 0 && !tl_looped(s) && !s.live.requested
+        key_in(mut scene, mut s, .Char(']'))
+        assert s.live.frame == s.live.sections[1].start && s.live.loop_end == s.live.sections[1].end
+        scene.input_with(mut s, .Down { x: home.x + 8.0, y: home.y + 8.0 }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x: home.x + 8.0, y: home.y + 8.0 }, studio_draw, enqueue)
+        dispatch(mut s)
+        assert s.live.frame == 0 && !s.live.requested && s.client.edit == 0 && s.client.transport == 0
+        key_in(mut scene, mut s, .End)
+        assert s.live.frame > 0
+        key_in(mut scene, mut s, .Home)
+        assert s.live.frame == 0 && s.live.section == 0 && !s.live.requested
+        assert s.client.edit == 0 && s.client.transport == 0
+        key_in(mut scene, mut s, .Char('['))
+        assert s.live.section == 0 && s.live.frame == 0
+        key_in(mut scene, mut s, .Char(']'))
+        key_in(mut scene, mut s, .Right)
+        let frame = s.live.frame
+        let selected = s.event
+        assert s.live.section == 1 && frame > 0
+        assert s.live.tracks[s.live.selected].events[selected].start >= frame
+        key_in(mut scene, mut s, .Char('t'))
+        assert s.page == .Source
+        assert s.live.trace.contains(s.live.sections[1].name)
+        assert s.live.trace.contains("spine.mz:")
+        assert s.live.excerpt[3].number == s.live.tracks[s.live.selected].events[selected].line
+        assert s.live.excerpt[3].text.contains("d4:q f4:e")
+        key_in(mut scene, mut s, .Char('p'))
+        key_in(mut scene, mut s, .End)
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Source && s.event == selected && s.live.section == 1
+        key_in(mut scene, mut s, .Char('p'))
+        key_in(mut scene, mut s, .Home)
+        key_in(mut scene, mut s, .Down)
+        key_in(mut scene, mut s, .Escape)
+        key_in(mut scene, mut s, .Char('3'))
+        let .Some(air) = s.live.strips.find_index({ r => r.id == "air" }) else { assert false; return }
+        select_strip(mut s, air)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert s.page == .Mix
+        let patch_id = ui.key("desk").child("body").child("insert").child("patch")
+        let .Some(button) = scene.rect_of(patch_id) else { assert false; return }
+        assert button.w > 0.0 && button.x + button.w <= 800.0
+        let x = button.x + button.w / 2.0
+        let y = button.y + button.h / 2.0
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        dispatch(mut s)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert s.page == .Patch && geometry_ok(scene)
+        let tone = s.node
+        assert s.live.devices[s.device].graph.nodes[tone].overridden
+        let consumers = 0u64
+        for n in s.live.devices[s.device].graph.nodes { if consumes(n, tone) { consumers += 1 } }
+        assert consumers == 2
+        key_in(mut scene, mut s, .Down)
+        assert s.node == tone + 1
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Mix && s.event == selected
+        assert s.live.frame == frame && s.live.section == 1 && !s.live.requested
+        assert std.sys.Fs.read(path)? == src
+        assert std.sys.Fs.read(body)? == graph
+    }
+}
+
+test "source to instrument to expression restores both source selections and the staged loop" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-desk-links")?
+        defer dir.close_quiet()
+        let path = dir.join("links.mz")?
+        let source = r#"piece links
+tempo 120bpm
+form a:1 a:1
+tail 0s
+patch solo(amount: Ratio = 25%) : Instrument {
+  node tone = osc.sine(note.freq)
+  out stereo(tone * amount)
+}
+patch unused(amount: Ratio = 75%) : Fx { out stereo(audio.in_l * amount, audio.in_r * amount) }
+part line in a : Poly { score { | c4:q r:h. | } }
+track one = line -> solo(amount = 15%) -> master @ -3dB
+track two = line -> solo(amount = 60%) -> master @ -6dB
+"#
+        std.sys.write_text(path, source)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable
+        let scene = ui.Scene.open<Msg>(512, 1024.0, 700.0)
+        draw_fake(mut scene, s)
+        let sequence: [ui.KeyIn; 6] = [.Char(']'), .Char('3'), .Char('='), .Char('s'), .Enter, .Char('3')]
+        for key in sequence { key_in(mut scene, mut s, key) }
+        assert s.page == .Mix && s.live.staged
+        let event = s.event
+        let frame = s.live.frame
+        let start = s.live.loop_start
+        let end = s.live.loop_end
+        let camera = s.timeline.camera
+        key_in(mut scene, mut s, .Char('t'))
+        let .Some(link) = s.link else { assert false; return }
+        let site = link.site
+        key_in(mut scene, mut s, .Char('p'))
+        assert s.page == .Patch && s.live.devices[s.device].instrument
+        let first = s.device
+        let amount = inspect_index_of(s.live.devices[first].graph, "amount", "")?
+        assert s.live.devices[first].graph.nodes[amount].value == 0.15
+        key_in(mut scene, mut s, .Char('.'))
+        assert s.device != first && s.live.devices[s.device].graph.nodes[amount].value == 0.6
+        key_in(mut scene, mut s, .Tab)
+        assert s.live.devices[s.device].definition && !s.live.devices[s.device].instrument
+        let knob = inspect_index_of(s.live.devices[s.device].graph, "amount", "")?
+        assert s.live.devices[s.device].graph.nodes[knob].value == 0.75
+        key_in(mut scene, mut s, .Tab)
+        assert s.device == first && s.live.devices[first].graph.nodes[amount].value == 0.15
+        key_in(mut scene, mut s, .Right)
+        let node = s.node
+        let nested = s.live.devices[first].graph.nodes[node].site
+        key_in(mut scene, mut s, .Enter)
+        assert s.page == .Source && s.link is .Some(inner) && inner.site == nested
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Patch && s.device == first && s.node == node
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Source && s.link is .Some(outer) && outer.site == site
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Mix && s.strip == 0 && s.live.selected == 0 && s.live.staged
+        assert s.event == event && s.live.frame == frame && s.live.loop_start == start && s.live.loop_end == end
+        assert s.timeline.camera.left == camera.left && s.timeline.camera.span == camera.span
+        read_action(mut s, .Tab(.Piece))
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Tab)
+        let .Some(second) = s.reader.device else { assert false; return }
+        assert second != first && s.live.devices[second].path == "two.instrument"
+        let call = read_document(s, ReadTrace {})
+        assert call.site == s.live.devices[second].site
+        key_in(mut scene, mut s, .Char('p'))
+        assert s.device == second && s.live.devices[second].graph.nodes[amount].value == 0.6
+        key_in(mut scene, mut s, .Escape)
+        key_in(mut scene, mut s, .Tab)
+        key_in(mut scene, mut s, .Char('p'))
+        assert s.live.devices[s.device].definition && s.live.devices[s.device].graph.name == "unused"
+        key_in(mut scene, mut s, .Escape)
+        let definition = read_document(s, ReadTrace {})
+        assert definition.site == s.live.devices[s.device].origin
+        assert s.page == .Source && s.live.staged && s.live.selected == 0 && s.live.frame == frame
+        assert std.sys.Fs.read_text(path)? == source
+    }
+}
+
+test "First note skips an empty opening to the earliest performed track without editing or starting playback" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-desk-opening")?
+        defer dir.close_quiet()
+        let path = dir.join("empty.mz")?
+        std.sys.write_text(path, r#"piece empty_intro
+tempo 120bpm
+form intro:1 entry:1
+part slow in entry : Mono { score { | r:h g4:h | } }
+part quick in entry : Mono { score { | r:q d4:q e4:h | } }
+track late = slow -> synth.studio() -> master
+track early = quick -> synth.studio() -> master
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable && s.live.frame == 0 && !tl_looped(s)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let id = ui.key("desk").child("body").child("form").child("summary").child("song").child("first")
+        let .Some(r) = scene.rect_of(id) else { assert false; return }
+        let x = r.x + r.w / 2.0
+        let y = r.y + r.h / 2.0
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        dispatch(mut s)
+        assert s.live.frame == 120000 && s.live.section == 1 && !tl_looped(s)
+        assert !s.live.requested && s.client.edit == 0 && s.client.transport == 0
+    }
+}

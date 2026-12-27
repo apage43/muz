@@ -1,0 +1,85 @@
+namespace desk
+
+priv fn mix_scene_draw(s: Studio, mut v: ui.View<Msg>) {
+    v.col("console", ui.Box { h: .Fill }) { mut v =>
+        mix_keys(mut v, s)
+        mix(mut v, s, v.width(), v.height())
+    }
+}
+
+priv fn mix_scene_paint(mut scene: ui.Scene<Msg>, s: Studio) {
+    scene.invalidate()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, mix_scene_draw)
+}
+
+test "mix narrow last bank keeps master fixed and routes a drag to the correct strip, not its visible ordinal" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        mix_scene_last(Studio { live: session.open("") })
+    }
+}
+
+priv fn mix_scene_last(move s: Studio) {
+    for i in 0..31u64 {
+        s.live.strips.push(session.StripView { id: "long_track_name_$i", kind: "track", output: "master", group: "ensemble" })
+    }
+    s.live.strips.push(session.StripView { id: "master", kind: "master" })
+    let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+    mix_scene_paint(mut scene, s)
+    let strips = ui.key("console").child("strips")
+    let .Some(master) = scene.rect_of(strips.index(31).child("level")) else { assert false; return }
+    assert master.x > 680.0 && master.x + master.w <= 800.0
+    s.strip = 30
+    mix_scene_paint(mut scene, s)
+    let .Some(pinned) = scene.rect_of(strips.index(31).child("level")) else { assert false; return }
+    assert pinned == master && geometry_ok(scene)
+    let .Some(last) = scene.rect_of(strips.index(30).child("level")) else { assert false; return }
+    assert last.x + last.w < master.x && last.h > 60.0
+    let x = last.x + last.w * 0.5
+    let y = last.y + last.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, mix_scene_draw, enqueue)
+    let .Some(.Console(.Begin(drag))) = s.pending.take() else { assert false; return }
+    assert drag.target == .Level(30)
+    s.console.drag = .Some(drag)
+    mix_scene_paint(mut scene, s)
+    scene.input_with(mut s, .Up { x, y: y - 12.0 }, mix_scene_draw, enqueue)
+    let .Some(.Console(.Change { target, value, finish })) = s.pending.take() else { assert false; return }
+    assert target == .Level(30) && value > 0.0 && finish
+}
+
+test "mix flow graph grows beyond one page, chain controls and inspector retain the ranked instance at minimum width" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        mix_scene_chain(Studio { live: session.open("") })
+    }
+}
+
+priv fn mix_scene_chain(move s: Studio) {
+    s.device = 1
+    s.live.strips.push(session.StripView { id: "master", kind: "master", devices: [0, 1] })
+    for i in 0..42u64 { s.live.strips.push(session.StripView { id: "route$i", kind: "track", output: "master" }) }
+    s.live.devices.push(mix_test_device(0, 100, 0))
+    let expensive = mix_test_device(0, 940, 0)
+    for i in 0..17u64 { expensive.controls.push(session.KnobView { id: "param$i", min: 0.0, max: 1.0, value: 0.25 }) }
+    s.live.devices.push(move expensive)
+    s.console.edge = 41
+    s.console.control = 16
+    let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+    for tab in [MixTab.List, MixTab.Graph, MixTab.Devices, MixTab.Chain] {
+        s.console.tab = tab
+        mix_scene_paint(mut scene, s)
+        assert geometry_ok(scene)
+        let .Some(patch) = scene.rect_of(ui.key("console").child("insert").child("patch")) else { assert false; return }
+        assert patch.x > 0.0 && patch.x + patch.w < 800.0
+        scene.input_with(mut s, .Key { key: .Char('p') }, mix_scene_draw, enqueue)
+        assert s.pending.take() is .Some(.Device(1))
+        if tab == .Graph {
+            scene.input_with(mut s, .Key { key: .Enter }, mix_scene_draw, enqueue)
+            assert s.pending.take() is .Some(.Console(.Follow(42)))
+        }
+        if tab == .Chain {
+            scene.input_with(mut s, .Key { key: .Char('=') }, mix_scene_draw, enqueue)
+            let .Some(.Knob { device, control, value }) = s.pending.take() else { assert false; return }
+            assert device == 1 && control == 16 && value > 0.25
+        }
+    }
+}

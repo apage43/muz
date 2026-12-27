@@ -1,0 +1,32 @@
+namespace keys
+
+/// Input has already passed through the per-channel pedal router. A new
+/// attack at the same pitch steals only the MIDI voice, including a deferred
+/// release. Return whether there was an old monitor voice to lift.
+pub fn midi(mut s: State, target: u64, pitch: u64, velocity: u64, tick: u64) -> bool {
+    let replaced = false
+    for i in 0..s.midi.len() {
+        if s.midi[i].pitch != pitch { continue }
+        let previous = s.midi[i]
+        let last = s.midi.len() - 1
+        if i != last { s.midi[i] = s.midi[last] }
+        s.midi.truncate(last)
+        record(mut s, previous, tick)
+        replaced = true
+        break
+    }
+    if velocity > 0 {
+        s.serial += 1
+        s.midi.push(Event { on: true, id: s.serial, target, pitch, velocity, tick })
+    }
+    replaced
+}
+
+/// A failed worker cannot promise more note-offs. Close each attack once,
+/// leaving keyboard, pointer, latch and preview ownership untouched.
+pub fn midi_release(mut s: State, tick: u64) {
+    loop {
+        let a = s.midi.pop() ?? break
+        record(mut s, a, tick)
+    }
+}

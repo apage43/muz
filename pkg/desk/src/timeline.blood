@@ -1,0 +1,231 @@
+namespace desk
+
+@derive(Copy)
+priv struct TimelineLane {
+    group: u64
+    row: u64 = 0
+    height: f32 = 0.0
+    vocal: bool = false
+    control: u64 = 0
+}
+
+priv struct TimelineGroup { members: Vec<u64> = [], folded: bool = false }
+
+priv struct Timeline {
+    camera: Camera = Camera { span: 0 }
+    follow: bool = true
+    snap: bool = true
+    unit: TimelineUnit = .Bar
+    drag: Option<TimelineDrag> = .None
+    listen: bool = false
+    details: bool = false
+    first_note: u64 = std.u64.MAX
+    resize_origin: f32 = 0.0
+    groups: Vec<TimelineGroup> = []
+    lanes: Vec<TimelineLane> = []
+    plots: Vec<TimelinePlots> = []
+    auxiliary: Vec<TimelineScale> = []
+    aux_index: u64 = 0
+    order: Vec<u64> = []
+}
+
+@derive(Copy)
+priv enum TimelineAction {
+    Unit
+    Seek { frame: u64 }
+    Mark { span: TimelineRange }
+    Drag { drag: TimelineDrag }
+    Cancel
+    Edge { start: bool }
+    ToggleLoop
+    Fit
+    Pan { forward: bool }
+    Zoom { inward: bool, pivot: u64 }
+    Follow
+    Snap
+    Listen
+    Fold { group: u64 }
+    Details
+    Control { track: u64 }
+    Auxiliary
+    ResizeStart { height: f32 }
+    Resize { track: u64, height: f32 }
+    Trace { track: u64, event: u64 }
+}
+
+// Index once per projection. Grouping does not reorder session tracks (which
+// are addressed by the source, mix and playback views as well).
+priv fn timeline_bind(mut s: Studio) {
+    let group = Map.new<str, u64>()
+    s.timeline.groups.clear()
+    s.timeline.lanes.clear()
+    s.timeline.plots.clear()
+    s.timeline.auxiliary.clear()
+    s.timeline.aux_index = 0
+    for a in s.live.auxiliary { s.timeline.auxiliary.push(tl_curve_axis(a)) }
+    s.timeline.drag = .None
+    s.timeline.first_note = std.u64.MAX
+    for i in 0..s.live.tracks.len() {
+        let events = s.live.tracks[i].events
+        if !events.is_empty() { s.timeline.first_note = std.num.min(s.timeline.first_note, events[0].start) }
+        let bus = s.live.tracks[i].output
+        let index = group.get(bus) ?? s.timeline.groups.len()
+        if index == s.timeline.groups.len() {
+            group.insert(bus.clone(), index)
+            s.timeline.groups.push(TimelineGroup {})
+        }
+        s.timeline.groups[index].members.push(i)
+        let plots = tl_plots(s.live.tracks[i], s.live.notes[i])
+        s.timeline.lanes.push(TimelineLane { group: index, vocal: plots.vocal })
+        s.timeline.plots.push(move plots)
+    }
+    tl_reorder(mut s.timeline)
+}
+
+priv fn tl_total(s: Studio) -> u64 { s.live.sections[s.live.sections.len() - 1].end }
+
+priv fn tl_hit(h: session.Hit) -> Mark { Mark { start: h.start, end: h.end, key: h.key } }
+
+priv fn tl_current(s: Studio) -> Camera {
+    if s.timeline.drag is .Some(d) { return d.camera }
+    let c = tl_camera(s.timeline.camera, tl_total(s), s.live.frame, s.timeline.follow)
+    c.track = s.live.selected
+    c.event = s.event
+    if !s.timeline.follow && c.track < s.live.tracks.len() && (c.track != s.timeline.camera.track || c.event != s.timeline.camera.event) {
+        let t = s.live.tracks[c.track]
+        if c.event < t.events.len() { reveal(mut c, tl_total(s), tl_hit(t.events[c.event])) }
+    }
+    c
+}
+
+priv fn tl_looped(s: Studio) -> bool { s.live.loop_start > 0 || s.live.loop_end < tl_total(s) }
+
+priv fn tl_loop(s: Studio) -> TimelineRange {
+    if s.timeline.drag is .Some(d) && d.moved { return tl_range(d.anchor, d.focus) }
+    TimelineRange { start: s.live.loop_start, end: s.live.loop_end }
+}
+
+priv fn tl_step_msg(s: Studio, forward: bool) -> Msg needs { dsp.Math } {
+    .Timeline(.Seek(tl_step(s.live.clock, s.live.frame, s.timeline.unit, forward)))
+}
+
+priv fn tl_zoom_msg(s: Studio, inward: bool) -> Msg {
+    let c = tl_current(s)
+    let head = s.live.frame
+    let pivot = if head >= c.left && head < c.left + c.span { head } else { c.left + c.span / 2 }
+    .Timeline(.Zoom { inward, pivot })
+}
+
+priv fn timeline_action(mut s: Studio, action: TimelineAction)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    let c = tl_current(s)
+    match action {
+        .Unit => s.timeline.unit = match s.timeline.unit {
+            .Beat => .Bar, .Bar => .Section, .Section => .Time, .Time => .Beat
+        }
+        .Seek(frame) => {
+            s.timeline.drag = .None
+            let at = std.num.min(frame, tl_total(s) - 1)
+            timeline_seek(mut s, at)
+            s.timeline.camera = tl_camera(c, tl_total(s), at, true)
+            s.timeline.camera.track = s.live.selected
+            s.timeline.camera.event = s.event
+        }
+        .Mark(span) => {
+            s.timeline.drag = .None
+            if span.start < span.end { timeline_loop(mut s, span.start, span.end) }
+        }
+        .Drag(drag) => s.timeline.drag = .Some(drag)
+        .Cancel => s.timeline.drag = .None
+        .Edge(start) => {
+            let at = tl_nearest(s.live.clock, s.live.frame, s.timeline.unit, s.timeline.snap)
+            let other = if start { s.live.loop_end } else { s.live.loop_start }
+            let span = tl_range(at, other)
+            if span.start < span.end { timeline_loop(mut s, span.start, span.end) }
+        }
+        .ToggleLoop => {
+            if tl_looped(s) { let end = tl_total(s); timeline_loop(mut s, 0, end) }
+            else {
+                let span = tl_cell(s.live.clock, s.live.frame, s.timeline.unit)
+                timeline_loop(mut s, span.start, span.end)
+            }
+        }
+        .Fit => { s.timeline.camera = Camera { span: 0 }; s.timeline.drag = .None }
+        .Pan(forward) => {
+            pan(mut c, tl_total(s), forward)
+            s.timeline.follow = false
+            s.timeline.camera = c
+            s.timeline.drag = .None
+        }
+        .Zoom { inward, pivot } => {
+            let next = tl_zoom(c, tl_total(s), pivot, inward)
+            if s.live.frame < next.left || s.live.frame >= next.left + next.span { s.timeline.follow = false }
+            s.timeline.camera = next
+            s.timeline.drag = .None
+        }
+        .Follow => { s.timeline.camera = c; s.timeline.follow = !s.timeline.follow }
+        .Snap => s.timeline.snap = !s.timeline.snap
+        .Listen => s.timeline.listen = !s.timeline.listen
+        .Fold(group) => {
+            s.timeline.groups[group].folded = !s.timeline.groups[group].folded
+            tl_reorder(mut s.timeline)
+        }
+        .Details => s.timeline.details = !s.timeline.details
+        .Control(track) => {
+            let channels = tl_channels(s.timeline.plots[track])
+            s.timeline.lanes[track].control = (s.timeline.lanes[track].control + 1) % channels
+        }
+        .Auxiliary => {
+            s.timeline.aux_index = offset(s.timeline.aux_index, 1, s.timeline.auxiliary.len())
+        }
+        .ResizeStart(height) => s.timeline.resize_origin = height
+        .Resize { track, height } => s.timeline.lanes[track].height = std.f32.clamp(height, 56.0, 400.0)
+        .Trace { track, event } => {
+            if track != s.live.selected { session.act(mut s.live, .Select(track)) }
+            if track == s.live.selected {
+                s.event = event
+                s.live.section = conductor.bar(s.live.clock, "", s.live.tracks[track].events[event].at).section
+                s.reader = Reader {}
+                s.page = .Source
+                session.act(mut s.live, .Trace(event))
+            }
+        }
+    }
+}
+
+priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
+    let m = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Home, m, .Timeline(.Seek(0)))
+    v.key(.End, m, .Timeline(.Seek(tl_total(s) - 1)))
+    v.key(.Left, shift, tl_step_msg(s, false))
+    v.key(.Right, shift, tl_step_msg(s, true))
+    v.key(.PageUp, m, .Timeline(.Pan(false)))
+    v.key(.PageDown, m, .Timeline(.Pan(true)))
+    v.key(.Char('u'), m, .Timeline(.Unit))
+    v.key(.Char('f'), m, .Timeline(.Follow))
+    v.key(.Char('0'), m, .Timeline(.Fit))
+    v.key(.Char('='), ctrl, tl_zoom_msg(s, true))
+    v.key(.Char('-'), ctrl, tl_zoom_msg(s, false))
+    v.key(.Char('n'), m, .Timeline(.Snap))
+    v.key(.Char('b'), m, .Timeline(.ToggleLoop))
+    v.key(.Char('i'), m, .Timeline(.Edge(true)))
+    v.key(.Char('k'), m, .Timeline(.Edge(false)))
+    v.key(.Char('r'), ctrl, .Read(.Meter))
+    if s.live.tracks.is_empty() { return }
+    let i = s.live.selected
+    let lane = s.timeline.lanes[i]
+    let h = if lane.height == 0.0 { 84.0f32 } else { lane.height }
+    v.key(.Char('d'), m, .Timeline(.Details))
+    v.key(.Char('e'), m, .Timeline(.Control(i)))
+    if s.timeline.details && s.timeline.auxiliary.len() > 1 { v.key(.Char('e'), shift, .Timeline(.Auxiliary)) }
+    v.key(.Char('g'), m, .Timeline(.Fold(lane.group)))
+    v.key(.Char('h'), m, .Timeline(.Listen))
+    v.key(.Char('m'), m, .Act(.Mute(i)))
+    v.key(.Char('j'), m, .Act(.Solo(i)))
+    v.key(.Up, shift, .Timeline(.Resize { track: i, height: h + 16.0 }))
+    v.key(.Down, shift, .Timeline(.Resize { track: i, height: h - 16.0 }))
+    let bus = s.live.tracks[i].bus
+    if read_valid(s.live.files, bus) { v.key(.Char('j'), ctrl, .Read(.Bus(bus))) }
+}

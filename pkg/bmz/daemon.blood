@@ -1,0 +1,143 @@
+namespace bmz
+
+priv const DAEMON_HELP: str = "Usage: bmz daemon [serve|status|stop|restart|cancel CLIENT] [ROOT | --root DIR] [--force] [--json]\n\nServe the current project in the foreground by default. Restart starts a detached supervisor.\nStop and restart refuse active jobs and leases unless --force is given.\nUse status to find a job's connection ID for cancel."
+
+priv fn daemon_status(s: relay.Status) -> str {
+    if !s.running { return "no bmz daemon is running for ${s.root}" }
+    if !s.responding { return "daemon: not responding (pid ${s.pid}) for ${s.root}; use bmz daemon restart --force" }
+    let message = "daemon: running (pid ${s.pid}) on ${s.socket}\nproject: ${s.root}\nprotocol: ${s.protocol}\nbuild: ${s.build}"
+    if s.other_build { message.push(" (incompatible; use bmz daemon restart)") }
+    if s.program_replaced { message.push(" (executable replaced; restart required)") }
+    message.push("\nclients: ${s.clients.len()}  jobs: ${s.jobs}  completed: ${s.completed}  failed: ${s.failed}  cancelled: ${s.cancelled}")
+    for a in s.activity {
+        message.push("\n  ${a.client_id} ${a.label} (pid ${a.pid}) edit=${a.edit_epoch} transport=${a.transport_epoch}")
+        if !a.job.is_empty() { message.push(" ${a.job} worker=${a.worker_pid} ${a.elapsed_ms}ms / ${a.deadline_ms}ms") }
+    }
+    move message
+}
+
+priv fn daemon_command(raw: [std.bytes.Bytes]) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, relay.Os } {
+    if raw.is_empty() || !std.bytes.eq(raw[0], "daemon") { return .None }
+    let json = wants_json(raw)
+    let force = false
+    let root = ""
+    let action = ""
+    let id = 0u64
+    let i = 1u64
+    while i < raw.len() {
+        let arg = std.bytes.to_str(raw[i]) ?? ""
+        i += 1
+        if arg is "--help" | "-h" { return .Some(diagnostic(json, 0, DAEMON_HELP)) }
+        if arg == "--json" { continue }
+        if arg == "--force" && !force { force = true; continue }
+        if action.is_empty() && (arg is "serve" | "status" | "stop" | "restart" | "cancel") {
+            action = move arg
+            continue
+        }
+        if action == "cancel" && id == 0 && !arg.starts_with("-") {
+            id = std.num.parse_u64(arg) ?? 0
+            if id == 0 { return .Some(diagnostic(json, 2, "cancel requires a nonzero client ID")) }
+            continue
+        }
+        if !root.is_empty() { return .Some(diagnostic(json, 2, "unexpected daemon argument '$arg'")) }
+        if arg == "--root" && i < raw.len() {
+            root = std.bytes.to_str(raw[i]) ?? ""
+            i += 1
+            if root.starts_with("-") { return .Some(diagnostic(json, 2, "--root requires a directory")) }
+        } else if arg.starts_with("--root=") { root = arg[7..].clone() }
+        else if arg.starts_with("-") { return .Some(diagnostic(json, 2, "unexpected daemon argument '$arg'")) }
+        else { root = move arg }
+        if root.trim().is_empty() { return .Some(diagnostic(json, 2, "expected a UTF-8 project directory")) }
+    }
+    if root.is_empty() { root = "." }
+    if action.is_empty() { action = "serve" }
+    if (force && !(action is "stop" | "restart")) || (action == "cancel" && id == 0) {
+        return .Some(diagnostic(json, 2, DAEMON_HELP))
+    }
+    let dir = if (try std.sys.Fs.stat(root)) is .Ok(info) { info.kind == .Dir } else { false }
+    if !dir { return .Some(diagnostic(json, 4, "not a project directory: $root")) }
+    let status = relay.Status {}
+    let error = if action == "serve" { relay.serve(root) } else { relay.control(root, action, force, id, false, mut status) }
+    if !error.is_empty() { return .Some(diagnostic(json, 4, error)) }
+    if action == "serve" { return .Some(0) }
+    if action == "cancel" { return .Some(diagnostic(json, 0, "cancelled job $id")) }
+    if json { return .Some(output(std.json.encode(status))) }
+    if action == "stop" { return .Some(output("bmz daemon stopped for ${status.root}")) }
+    .Some(output(daemon_status(status)))
+}
+
+priv fn supervise_job(path: str, mode: str, label: str, edit: bool, json: bool) -> Option<u8>
+        needs { std.sys.Stdio, std.sys.Env, relay.Os } {
+    if relay.worker() { return .None }
+    let c = relay.client()
+    let error = relay.connect(mut c, path, mode, label)
+    if !edit && label != "feedback" && mode == "auto" && error.contains("daemon.incompatible") {
+        std.sys.Stdio.eprintln("warning: $error; running in a standalone worker")
+        error = relay.connect(mut c, path, "forbidden", label)
+    }
+    if error.is_empty() && edit { error = relay.acquire(mut c, false) }
+    if !error.is_empty() { relay.close(mut c); return .Some(diagnostic(json, 4, error)) }
+    let rc = relay.command(move c, label, std.os.args_bytes(), mut error)
+    if !error.is_empty() { return .Some(diagnostic(json, 4, error)) }
+    .Some(rc)
+}
+
+priv fn supervise(req: session.Request, json: bool) -> Option<u8>
+        needs { std.sys.Stdio, std.sys.Env, relay.Os } {
+    let edit = (req.job is .Apply | .Stage) || (req.job is .Changes && (req.action is "discard" | "rebase"))
+    let label = match req.job {
+        .Render => "render", .Stems => "stems", .Vocals => "vocals",
+        .Changes => if edit { "edit" } else if req.action == "preview" { "preview" } else { "inspect" },
+        .Stage | .Apply => "edit",
+        .Note => if req.action == "add" { "feedback" } else { "inspect" },
+        .Answer | .Request => "feedback",
+        .Check => if req.audio || !req.section.is_empty() || !req.references.is_empty() || !req.baseline.is_empty() || !req.save_baseline.is_empty() { "check" } else { "inspect" },
+        .Requests | .Eval | .Trace | .Migrate => "inspect"
+    }
+    if label == "inspect" && req.daemon != "required" { return .None }
+    if label is "render" | "stems" | "check" {
+        let profile = std.sys.Env.var_non_empty("BMZ_PROFILE") ?? (std.sys.Env.var("MZ_PROFILE") ?? "")
+        if req.profile || !profile.is_empty() {
+            if req.daemon == "required" {
+                return .Some(diagnostic(json, 2, "error[E0543] profiling measures a standalone render and cannot be used with --daemon"))
+            }
+            return supervise_job(req.path, "forbidden", label, false, json)
+        }
+    }
+    supervise_job(req.path, req.daemon, label, edit, json)
+}
+
+priv fn release_formats(mut clients: Vec<relay.Client>) needs { relay.Os } {
+    for client in mut clients { relay.close(mut client) }
+}
+
+// A recursive fmt may cross project boundaries. Never lock only the command's
+// top-level argument and write into a nested project owned by another actor.
+priv fn supervise_format(paths: [str], json: bool) -> u8
+        needs { std.sys.Stdio, std.sys.Fs, journal.Os, relay.Os } fails { cli.Usage } {
+    let clients: Vec<relay.Client> = []
+    defer release_formats(mut clients)
+    try {
+        let plan = fmt_plan(paths, false)?
+        let roots = Map<str, bool>.new()
+        for batch in plan.batches {
+            let _ = roots.ensure_str(batch.root, true)
+            for edit in batch.edits {
+                let path = std.path.join(batch.root, edit.path)
+                let _ = roots.ensure(std.path.parent(path) ?? batch.root.clone(), true)
+            }
+        }
+        for (root, _) in std.Map.into_entries(move roots) {
+            let client = relay.client()
+            let error = relay.connect(mut client, root, "auto", "format")
+            if error.is_empty() { error = relay.acquire(mut client, false) }
+            if !error.is_empty() { relay.close(mut client); return diagnostic(json, 4, error) }
+            clients.push(move client)
+        }
+        fmt_publish(mut plan)?
+        output("formatted ${plan.changed.len()} of ${plan.count} `.mz` file(s)")
+    } catch {
+        SyntaxFailure { status, message } => diagnostic(json, status, message),
+        _ => ?
+    }
+}

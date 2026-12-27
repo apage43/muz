@@ -1,0 +1,225 @@
+namespace plugs
+
+priv fn invalid(detail: str) -> Error { Error { message: "invalid plugin state: $detail" } }
+
+priv fn json_document(data: [u8]) -> Option<std.json.Cursor> {
+    let stream = std.json.Cursor.new(data)
+    try {
+        if stream.next_doc()?.is_none() || stream.next_doc()?.is_some() { return .None }
+        .Some(std.json.Cursor.new(data))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// nih-plug reads the UTF-8 byte count, not a scalar count. Keep the original
+/// bytes (including whitespace and the plugin's spelling of numbers).
+pub fn nih(json: str) -> std.bytes.Bytes fails { Error } {
+    if json.len() > MAX_STATE - 8 { fail invalid("length-prefixed JSON exceeds limit") }
+    if json_document(json).is_none() { fail invalid("state_nih_json must be one JSON document") }
+    let out = std.bytes.Bytes.with_capacity(json.len() + 8)
+    out.push_u64_le(json.len())
+    out.push_str(json)
+    out
+}
+
+priv fn space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+priv fn decode64(data: [u8]) -> std.bytes.Bytes fails { Error } {
+    let url = false
+    for b in data {
+        if space(b) {
+            let clean = std.bytes.Bytes.with_capacity(data.len())
+            for byte in data { if !space(byte) { clean.push_byte(byte) } }
+            return decode64(clean)?
+        }
+        if b == 45 || b == 95 { url = true }
+    }
+    let padded = !data.is_empty() && data[data.len() - 1] == 61
+    let alphabet: std.enc.Base64 = if url {
+        if padded { .Url } else { .UrlNoPad }
+    } else { if padded { .Standard } else { .StandardNoPad } }
+    let bytes = try { std.enc.base64_decode_vec(data, alphabet)? } catch {
+        std.Malformed { at } => fail invalid("bad base64 at byte $at")
+    }
+    std.bytes.Bytes.from_vec(move bytes)
+}
+
+priv fn blob(entry: std.json.Cursor, keys: [str]) -> Option<std.bytes.Bytes> fails { std.json.Bad, Error } {
+    for key in keys {
+        if entry.get_field(key)? is .Some(value) {
+            if value.kind()? == .Null { return .None }
+            let raw = value.as_str_raw()?
+            for b in raw { if b == 92 { return .Some(decode64(value.as_str()?)?) } }
+            return .Some(decode64(raw)?)
+        }
+    }
+    .None
+}
+
+pub fn same_id(written: str, plugin_id: str, format: str) -> bool {
+    if !(format is "Vst3" | "vst3" | "VST3") { return written == plugin_id }
+    std.text.ascii_lower_str(written.replace("-", "")) == std.text.ascii_lower_str(plugin_id.replace("-", ""))
+}
+
+priv struct Envelope { component: std.bytes.Bytes, controller: Option<std.bytes.Bytes>, id: str }
+
+// A plugin may itself persist JSON. An extra key, a missing discriminator,
+// or opaque bytes beginning with '{' must not change that state stream.
+priv fn envelope(data: [u8], format: str, plugin_id: str) -> Option<Envelope> fails { Error, std.json.Bad } {
+    let start = 0u64
+    while start < data.len() && space(data[start]) { start += 1 }
+    if start == data.len() || data[start] != 123 { return .None }
+    let .Some(doc) = json_document(data) else { return .None }
+    let tagged = doc.get_field("state_base64")?.is_some()
+    if !tagged {
+        let .Some(tag) = doc.get_field("format")? else { return .None }
+        if tag.kind()? != .Str || tag.as_str()? != "mz-plugin-state" { return .None }
+    }
+    let iter = doc
+    while iter.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !(key is "format" | "version" | "plugin_id" | "class" | "component" | "controller" | "state" | "state_base64" | "controller_base64") {
+            return .None
+        }
+    }
+    let id = text(doc, ["plugin_id", "class"])?
+    if !id.is_empty() && !plugin_id.is_empty() && !same_id(id, plugin_id, format) { fail invalid("envelope is for a different plugin") }
+    let .Some(component) = blob(doc, ["state_base64", "component", "state"])? else { fail invalid("missing component") }
+    let controller = blob(doc, ["controller_base64", "controller"])?
+    .Some(Envelope { component, controller, id })
+}
+
+priv fn clap_header(data: [u8], plugin_id: str) -> (u64, str) fails { Error } {
+    if data.len() < 8 || std.bytes.load_u32_be(data, 0) != 0x636c6170 { fail invalid("bad .clap-preset header") }
+    let n = std.bytes.load_u32_be(data, 4).to_u64()
+    if n == 0 || n > data.len() - 8 { fail invalid("bad .clap-preset ID length") }
+    let id = std.text.from_utf8_slice(data[8..8 + n]) ?? ""
+    if id.is_empty() || id.contains("\0") || (!plugin_id.is_empty() && !same_id(id, plugin_id, "Clap")) {
+        fail invalid("invalid or mismatched CLAP plugin ID")
+    }
+    (8 + n, move id)
+}
+
+priv struct Chunks {
+    comp: u64 = 0, end: u64 = 0
+    ctrl: u64 = 0, last: u64 = 0
+    id: str = ""
+}
+
+priv fn preset(data: [u8], plugin_id: str) -> Chunks fails { Error } {
+    if data.len() < 56 || std.bytes.load_u32_le(data, 4) != 1 { fail invalid("bad .vstpreset header") }
+    let id = std.text.from_utf8_slice(data[8..40]) ?? ""
+    if id.len() != 32 || (!plugin_id.is_empty() && !same_id(id, plugin_id, "Vst3")) { fail invalid("invalid or mismatched VST3 class ID") }
+    for i in 0..32 {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 70) && !(b >= 97 && b <= 102) { fail invalid("bad VST3 class ID") }
+    }
+    let list = std.bytes.load_u64_le(data, 40)
+    if list < 48 || list > data.len() - 8 || std.bytes.load_u32_be(data, list) != 0x4c697374 { fail invalid("bad .vstpreset List offset") }
+    let count = std.bytes.load_u32_le(data, list + 4).to_u64()
+    if count > 1024 || count > (data.len() - list - 8) / 20 { fail invalid("invalid .vstpreset chunk count") }
+    let chunks = Chunks { id }
+    for i in 0..count {
+        let at = list + 8 + 20 * i
+        let tag = std.bytes.load_u32_be(data, at)
+        let pos = std.bytes.load_u64_le(data, at + 4)
+        let size = std.bytes.load_u64_le(data, at + 12)
+        if pos < 48 || pos > list || size > list - pos { fail invalid("bad .vstpreset chunk bounds") }
+        if tag == 0x436f6d70 {
+            if chunks.comp != 0 { fail invalid("duplicate Comp chunk") }
+            chunks.comp = pos
+            chunks.end = pos + size
+        } else if tag == 0x436f6e74 {
+            if chunks.ctrl != 0 { fail invalid("duplicate Cont chunk") }
+            chunks.ctrl = pos
+            chunks.last = pos + size
+        }
+    }
+    if chunks.comp == 0 { fail invalid("missing Comp chunk") }
+    if chunks.comp < chunks.last && chunks.ctrl < chunks.end { fail invalid("overlapping Comp and Cont chunks") }
+    chunks
+}
+
+priv fn frame(component: [u8], controller: [u8]) -> std.bytes.Bytes fails { Error } {
+    let len = 8 + component.len() + controller.len()
+    if len > MAX_STATE { fail invalid("MZV3 frame exceeds limit") }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_str("MZV3")
+    out.push_u32_le(component.len().to_u32())
+    out.push_bytes(component)
+    out.push_bytes(controller)
+    out
+}
+
+priv fn vst_frame(data: [u8], chunks: Chunks, override_ctrl: Option<std.bytes.Bytes>) -> std.bytes.Bytes fails { Error } {
+    let component = data[chunks.comp..chunks.end]
+    if override_ctrl is .Some(ctrl) { return frame(component, ctrl)? }
+    frame(component, data[chunks.ctrl..chunks.last])?
+}
+
+priv fn tag(data: [u8]) -> u32 { if data.len() < 4 { 0u32 } else { std.bytes.load_u32_be(data, 0) } }
+
+/// CLAP receives the exact state stream; VST3 receives one MZV3 frame. Keep
+/// a validated frame in place rather than double-framing a re-saved state.
+pub fn normalize(move data: std.bytes.Bytes, path: str, format: str, plugin_id: str) -> std.bytes.Bytes fails { Error } {
+    let required = plugin_id.clone()
+    decode(move data, path, format, mut required)?
+}
+
+priv fn decode(move data: std.bytes.Bytes, path: str, format: str, mut plugin_id: str) -> std.bytes.Bytes fails { Error } {
+    if data.len() > MAX_STATE { fail invalid("file exceeds limit") }
+    let ext = extension(path)
+    if ext == "clap-preset" || (format == "Clap" && tag(data) == 0x636c6170) {
+        if format != "Clap" { fail invalid("CLAP preset for a non-CLAP device") }
+        let (offset, id) = clap_header(data, plugin_id)?
+        plugin_id = move id
+        data.consume(offset)
+    }
+    let wrapped = try { envelope(data, format, plugin_id)? } catch {
+        std.json.Bad { .. } => fail invalid("invalid JSON envelope fields"),
+        _ => ?
+    }
+    let controller: Option<std.bytes.Bytes> = .None
+    if move wrapped is .Some(parts) {
+        data = move parts.component
+        controller = move parts.controller
+        if !parts.id.is_empty() { plugin_id = move parts.id }
+    }
+    let magic = tag(data)
+    if magic == 0x43636e4b { fail invalid("legacy VST2 .fxp/.fxb presets are not supported") }
+    if ext == "vstpreset" && (format != "Vst3" || magic != 0x56535433) { fail invalid("expected a VST3 preset") }
+    if format == "Clap" { return data }
+    if format != "Vst3" { fail invalid("unknown plugin format") }
+    let chunks = Chunks { end: data.len() }
+    if magic == 0x4d5a5633 {
+        if data.len() < 8 { fail invalid("truncated MZV3 header") }
+        let size = std.bytes.load_u32_le(data, 4).to_u64()
+        if size > data.len() - 8 { fail invalid("truncated MZV3 component") }
+        if controller.is_none() { return data }
+        chunks = Chunks { comp: 8, end: 8 + size, ctrl: 8 + size, last: data.len() }
+    } else if magic == 0x56535433 {
+        chunks = preset(data, plugin_id)?
+        plugin_id = move chunks.id
+        chunks.id = ""
+    }
+    vst_frame(data, chunks, controller)?
+}
+
+priv fn read_state(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let data = try { bounded(path, MAX_STATE)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cannot read plugin state $path ($kind)" },
+        _ => ?
+    }
+    data
+}
+
+/// Keep the required ID with the verified bytes for callers that cannot know
+/// the actual plugin until after a trusted host selects a class by name.
+pub fn instrument_state(path: str, format: str) -> (std.bytes.Bytes, str) needs { std.sys.Fs } fails { Error } {
+    let required = ""
+    let state = decode(read_state(path)?, path, format, mut required)?
+    (move state, move required)
+}
+
+pub fn load(path: str, format: str, plugin_id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    normalize(read_state(path)?, path, format, plugin_id)?
+}

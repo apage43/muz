@@ -1,0 +1,92 @@
+namespace desk
+
+priv fn browse_number(mut v: ui.View<Msg>, id: str, title: str, value: str, field: BrowseField) {
+    v.col(id, ui.Box { gap: 6.0 }) { mut v =>
+        caption(mut v, "label", title)
+        browse_field(mut v, "value", title, value, field)
+    }
+}
+
+priv fn browse_blank_form(mut v: ui.View<Msg>, blank: BrowseBlank) {
+    caption(mut v, "fileLabel", "First save  /  Standalone score")
+    browse_field(mut v, "name", "Filename.mz", blank.path, .Name)
+    caption(mut v, "partLabel", "Part name")
+    browse_field(mut v, "part", "Part identifier", blank.part, .Part)
+    v.row("clock", ui.Box { gap: 10.0 }) { mut v =>
+        browse_number(mut v, "bars", "Bars", blank.bars, .Bars)
+        browse_number(mut v, "beats", "Beats", blank.top, .Top)
+        browse_number(mut v, "unit", "Beat unit", blank.bottom, .Bottom)
+        browse_number(mut v, "tempo", "BPM", blank.bpm, .Tempo)
+    }
+}
+
+priv fn browse_form_info(mut v: ui.View<Msg>, shelf: Shelf, width: f32) {
+    v.scroll("info", ui.Box { w: .Fixed(width), h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0), style: surface(mut v, PLANE) }) { mut v =>
+        match shelf.mode {
+            .New => {
+                caption(mut v, "type", "BLANK FORM   /   STUDIO SYNTH")
+                text_block(mut v, "help", "Start with one empty part. Play a phrase in Keys, select the notes to keep, then send them to Sketch.", 14.0, INK, ui.FACE_REGULAR)
+                text_block(mut v, "meter", "For 6/8, set Beats to 6 and Beat unit to 8. Use letters, numbers and underscores for the part name; start with a letter or underscore.", 13.0, DIM, ui.FACE_REGULAR)
+                text_block(mut v, "save", "Nothing is written until you save.", 13.0, MINT, ui.FACE_MEDIUM)
+            }
+            .Open => {
+                caption(mut v, "type", "OPEN A SCORE")
+                text_block(mut v, "help", "Enter the path to a standalone .mz file, an isolated part, or a project directory. Use Add root to browse a folder of pieces.", 14.0, INK, ui.FACE_REGULAR)
+            }
+            .Root => {
+                caption(mut v, "type", "LIBRARY ROOTS")
+                text_block(mut v, "help", "Add a directory to the tree. Discovery reads source without playing it. Archived revisions stay searchable even when collapsed.", 14.0, INK, ui.FACE_REGULAR)
+                browse_button(mut v, "examples", "Browse examples", false, .Examples)
+            }
+            .Split => {
+                caption(mut v, "type", "DIRECTORY PREVIEW")
+                for i in 0..shelf.preview.paths.len() {
+                    browse_path(mut v, "file$i", shelf.preview.paths[i], width - 42.0, if i == 0 { MINT } else { INK })
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn browse_form(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let shelf = s.shelf
+    let (title, submit) = match shelf.mode {
+        .New => ("New piece", "Create piece")
+        .Open => ("Open a score", "Open")
+        .Root => ("Add a library root", "Add root")
+        .Split => ("Split into parts", "Check and split")
+        _ => return
+    }
+    let side = std.f32.min(440.0, width * 0.365)
+    v.row("form", ui.Box { h: .Fill, gap: 1.0, style: surface(mut v, HAIRLINE) }) { mut v =>
+        v.scroll("editor", ui.Box { h: .Fill, style: surface(mut v, PANEL), gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            label(mut v, "title", title, 18.0, INK, ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            match shelf.mode {
+                .New => browse_blank_form(mut v, shelf.blank)
+                .Open => {
+                    caption(mut v, "path", "File or project directory")
+                    browse_field(mut v, "open", "Score path", shelf.open_path, .Open)
+                }
+                .Root => {
+                    caption(mut v, "path", "Library directory")
+                    browse_field(mut v, "root", "Folder path", shelf.root, .Root)
+                }
+                .Split => if !shelf.preview.paths.is_empty() {
+                    browse_path(mut v, "source", shelf.preview.project, width - side - 44.0, DIM)
+                    caption(mut v, "path", "New project directory")
+                    browse_field(mut v, "destination", "Directory path", shelf.destination, .Destination)
+                    text_block(mut v, "policy", "Create a spine and one file per part. The performed score must match before publication. Your original file stays in place.", 14.0, INK, ui.FACE_MEDIUM)
+                }
+                _ => ()
+            }
+            if shelf.error != "" { text_block(mut v, "error", shelf.error, 13.5, ROSE, ui.FACE_MEDIUM) }
+            v.row("confirm", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if shelf.mode != .Split || !shelf.preview.paths.is_empty() { browse_button(mut v, "accept", submit, true, .Submit) }
+                browse_button(mut v, "back", "Cancel", false, .Cancel)
+            }
+        }
+        browse_form_info(mut v, shelf, side)
+    }
+}

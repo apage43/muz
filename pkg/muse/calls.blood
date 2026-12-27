@@ -1,0 +1,373 @@
+namespace muse
+
+pub fn patch_site(env: Env, v: Value) -> Option<roll.Site> {
+    if v.kind == "fn" && v.id < env.nodes.len() && env.nodes[v.id].kind == "patch" { return .Some(env.nodes[v.id].site) }
+    if v.kind == "device" && v.id > 0 && v.id <= env.nodes.len() && env.nodes[v.id - 1].kind == "patch" {
+        return .Some(env.nodes[v.id - 1].site)
+    }
+    .None
+}
+
+// A direct loan points into an immutable caller frame. A list owned by Env
+// instead travels by global slot, optionally with a callback's item index:
+// callbacks may force other globals, so no view into Env spans evaluation.
+priv struct Loan {
+    value: view Value
+    index: u64 = std.u64.MAX
+}
+
+priv fn global_loan(env: Env, slot: u64, index: u64) -> view Value from { env } {
+    if index == std.u64.MAX { return env.globals[slot].value }
+    env.globals[slot].value.items[index]
+}
+
+priv fn loan_value(env: Env, loan: Loan) -> view Value from { env, loan } {
+    if loan.value.kind != "global_list" { return loan.value }
+    global_loan(env, loan.value.id, loan.index)
+}
+
+priv fn own_loan(mut env: Env, loan: Loan, site: roll.Site) -> Value fails { roll.Error } {
+    if loan.value.kind != "global_list" { return own_value(mut env, loan.value, site)? }
+    let cost = copy_cost(loan_value(env, loan), env.limit - env.steps)
+    check_cost(mut env, cost, site)?
+    loan_value(env, loan).to_owned()
+}
+
+priv fn item_loan(xs: Value, index: u64) -> Loan from { xs } {
+    if xs.kind == "global_list" { return Loan { value: xs, index } }
+    Loan { value: xs.items[index] }
+}
+
+priv struct CallArg {
+    loan: Loan
+    name: view str
+    site: roll.Site
+    start: u64 = 0
+}
+
+priv fn arg_slots(node: Expr, args: [CallArg], site: roll.Site) -> Vec<u64> fails { roll.Error } {
+    let size = node.labels.len()
+    let patch = node.kind == "patch"
+    let slots = Vec.filled<u64>(size + (if patch { 1u64 } else { 0u64 }), args.len())
+    let pos: u64 = 0
+    for i in 0..args.len() {
+        let key = args[i].name
+        let slot = 0u64
+        if key == "" {
+            if pos >= size { fail problem(site, "E0325", "`${node.text}` takes at most $size positional arguments, found ${pos + 1}") }
+            slot = pos
+            pos += 1
+        } else {
+            while slot < size && node.labels[slot] != key { slot += 1 }
+            if slot == size && (!patch || key != "voice_mode") {
+                fail problem(site, "E0323", "unknown argument `$key` for `${node.text}`; expected ${std.text.join(node.labels, ", ")}")
+            }
+        }
+        if slots[slot] != args.len() {
+            let label = if slot < size { node.labels[slot] } else { "voice_mode" }
+            let at = args[i].site
+            if key != "" { at.start = args[i].start }
+            fail problem(at, "E0324", "argument `$label` of `${node.text}` is given more than once")
+        }
+        slots[slot] = i
+    }
+    move slots
+}
+
+priv fn patch_argument(param: Expr, mut v: Value, site: roll.Site) fails { roll.Error } {
+    let dim = type_key(param.ty)
+    if v.kind == "num" && v.dim != "" && dim != "any" && dim != v.dim && !(dim == "scalar" && v.dim == "ratio") {
+        fail problem(site, "E0346", "patch parameter `${param.text}` expects ${param.ty}, found ${v.dim}")
+    }
+    annotation(param.text, param.ty, v, site)?
+    if v.kind == "num" {
+        if v.dim == "" && (dim is "Hz" | "s" | "ratio" | "st" | "dB" | "beats" | "bpm") { v.dim = dim.clone() }
+        if (dim == "ratio" && (v.n < 0.0 || v.n > 1.0)) || ((dim == "s" || dim == "Hz") && v.n < 0.0) {
+            fail problem(site, "E0347", "`${param.text}` is outside its declared ${param.ty} domain")
+        }
+    }
+}
+
+// A required patch argument still has a type-specific baseline for any
+// later declaration that refers to it. The caller must supply its value.
+priv fn patch_baseline(ty: str) -> Value {
+    let dim = type_key(ty)
+    match dim {
+        "Hz" => qty(1000.0, "Hz"), "s" => qty(0.1, "s"), "ratio" => qty(0.5, "ratio"),
+        "st" | "beats" | "bpm" | "dB" => qty(0.0, dim),
+        "bool" => boolean(false), "Pitch" => Value { kind: "pitch" },
+        _ => num(0.0),
+    }
+}
+
+priv fn function_body(mut env: Env, f: Value, args: [CallArg], positional: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    let id = f.id
+    let slots = if positional { [] } else { arg_slots(env.nodes[id], args, site)? }
+    let local = Local { capture_keys: f.keys, captures: f.items, args }
+    let count = env.nodes[id].labels.len()
+    let patch = env.nodes[id].kind == "patch"
+    for i in 0..count {
+        let param = env.nodes[id].children[i]
+        let arg = if positional { i } else { slots[i] }
+        if arg < args.len() && !patch {
+            annotation(env.nodes[param].text, env.nodes[param].ty, loan_value(env, args[arg].loan), args[arg].site)?
+            local.bindings.push(Binding { name: env.nodes[param].text.clone(), slot: arg, argument: true })
+            continue
+        }
+        if env.nodes[param].children.is_empty() {
+            if !patch || arg >= args.len() { fail problem(site, "E0326", "`${f.text}` requires argument `${env.nodes[param].text}`") }
+            bind_value(mut local, env.nodes[param].text, patch_baseline(env.nodes[param].ty))
+            continue
+        }
+        let expr = env.nodes[param].children[0]
+        let v = evaluate(mut env, expr, mut local)?
+        if patch {
+            patch_argument(env.nodes[param], mut v, env.nodes[expr].site)?
+            // An alias may carry the earlier value's source location.
+            // Mark this declaration, not the value it happened to read.
+            v.site = env.nodes[param].site
+        } else { annotation(env.nodes[param].text, env.nodes[param].ty, v, env.nodes[expr].site)? }
+        bind_value(mut local, env.nodes[param].text, move v)
+    }
+    if patch {
+        // Unlike ordinary function defaults, patch defaults form a bank
+        // independent of the call. Overlay explicit arguments only now.
+        for i in 0..count {
+            let arg = if positional { i } else { slots[i] }
+            if arg >= args.len() { continue }
+            let v = own_loan(mut env, args[arg].loan, args[arg].site)?
+            v.site = args[arg].site
+            patch_argument(env.nodes[env.nodes[id].children[i]], mut v, args[arg].site)?
+            local.values[i] = move v
+        }
+        let device = Value { kind: "device", dim: f.dim.clone(), text: f.text.clone(), id: id + 1, site }
+        for i in 0..f.keys.len() {
+            device.keys.push(f.keys[i].clone())
+            device.items.push(own_value(mut env, f.items[i], site)?)
+        }
+        for binding in move local.bindings { device.keys.push(move binding.name) }
+        for v in move local.values { device.items.push(move v) }
+        if !positional && slots[count] < args.len() {
+            let mode: view Value = loan_value(env, args[slots[count]].loan)
+            if mode.kind != "str" || !(mode.text is "Mono" | "MonoLegato" | "Poly" | "PolyLegato") {
+                fail problem(site, "E0327", "expected a voice mode for `${f.text}`")
+            }
+            put(mut device, "voice_mode", mode.to_owned())
+        }
+        return move device
+    }
+    let body = env.nodes[id].children[count]
+    let result = evaluate(mut env, body, mut local)?
+    if env.nodes[id].ty != "" { annotation("${f.text}(...)", env.nodes[id].ty, result, site)? }
+    move result
+}
+
+priv fn apply_fn(mut env: Env, f: Value, args: [CallArg], positional: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
+    if env.calls >= 96 { fail problem(site, "E0357", "recursion limit reached in `${f.text}`") }
+    check_cost(mut env, 1, site)?
+    env.calls += 1
+    defer env.calls -= 1
+    let first = env.patterns.len()
+    let warnings = env.warnings.len()
+    let result = try { function_body(mut env, f, args, positional, site)? } catch {
+        roll.Error { code, message, site: origin, related, recording, mono } => {
+            if origin != site && !related.contains(site) { related.push(site) }
+            let file = env.nodes[f.id].site.file
+            if code == "E0325" && file != site.file && file < env.sources.len() && env.sources[file].role == "spine" && (builtin_known(f.text) || pattern_known(f.text)) {
+                message.push("; the built-in `${f.text}` is shadowed by the declaration in ${env.sources[file].path}")
+                related.push(env.nodes[f.id].site)
+            }
+            fail roll.Error { code, message, site: origin, related, recording, mono }
+        },
+    }
+    if result.kind == "pattern" {
+        // Reused patterns are immutable; relabelling one occurrence cannot
+        // rewrite the provenance of a cached binding or another invocation.
+        if result.id < first {
+            let copy = env.patterns[result.id].clone()
+            result.id = env.patterns.len()
+            env.patterns.push(move copy)
+        }
+        for n in mut env.patterns[result.id].notes { n.call = site }
+        result.site = site
+    }
+    for i in warnings..env.warnings.len() {
+        if env.warnings[i].site.file != site.file && !env.warnings[i].related.contains(site) {
+            env.warnings[i].related.push(site)
+        }
+    }
+    move result
+}
+
+/// Higher-order builtins offer optional trailing context (e.g. index).
+/// Explicit source calls, in contrast, must reject surplus arguments.
+pub fn invoke(mut env: Env, f: Value, args: [Value], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if env.depth == 0 && env.calls == 0 { reset_cost(mut env) }
+    if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
+    let count = std.num.min(args.len(), env.nodes[f.id].labels.len())
+    let actual = Vec.with_capacity<CallArg>(count)
+    let name = ""
+    for i in 0..count { actual.push(CallArg { name, loan: Loan { value: args[i] }, site: args[i].site }) }
+    apply_fn(mut env, f, actual, true, site)?
+}
+
+priv fn invoke_one(mut env: Env, f: Value, item: Loan, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    let name = ""
+    let args = [CallArg { name, loan: item, site: loan_value(env, item).site }]
+    apply_fn(mut env, f, args, true, site)?
+}
+
+priv fn invoke_two(mut env: Env, f: Value, a: Loan, b: Loan, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    let name = ""
+    let args = [CallArg { name, loan: a, site: loan_value(env, a).site }, CallArg { name, loan: b, site: loan_value(env, b).site }]
+    apply_fn(mut env, f, args, true, site)?
+}
+
+priv fn dispatch(mut env: Env, name: str, receiver: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    let free = receiver.kind == "null"
+    let pattern_free = free && pattern_known(name) && (name != "slice" || (args.len() > 0 && args[0].value.kind == "pattern"))
+    if receiver.kind == "pattern" || pattern_free { return pattern_call(mut env, name, receiver, args, site)? }
+    builtin_call(mut env, name, receiver, args, site)?
+}
+
+priv fn frame_arg(a: Arg, local: Local) -> CallArg from { a, local } {
+    CallArg { name: a.name, loan: call_operand(a, local), site: a.site, start: a.start }
+}
+
+priv fn user_call(mut env: Env, f: Value, local: Local, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    let call = Vec.with_capacity<CallArg>(args.len())
+    for i in 0..args.len() { call.push(frame_arg(args[i], local)) }
+    apply_fn(mut env, f, call, false, site)?
+}
+
+priv fn global_argument(mut env: Env, child: u64) -> Value needs { dsp.Math } fails { roll.Error } {
+    let site = env.nodes[child].site
+    let slot = env.nodes[child].slot
+    if env.depth >= 256 { fail problem(site, "E0357", "expression expansion is too deep") }
+    visit(mut env, site)?
+    env.depth += 1
+    defer env.depth -= 1
+    if !env.globals[slot].ready { force(mut env, slot, site)? }
+    if env.globals[slot].value.kind == "list" { return Value { kind: "global_list", id: slot, site } }
+    let value = read_global(mut env, slot, site)?
+    if value.site.end == 0 { value.site = site }
+    move value
+}
+
+priv fn eval_call(mut env: Env, id: u64, move receiver: Value, mut local: Local, count_only: bool = false) -> Value needs { dsp.Math } fails { roll.Error } {
+    let site = env.nodes[id].site
+    let callee = env.nodes[id].children[0]
+    let count = env.nodes[id].labels.len()
+    let f = Value {}
+    let method = env.nodes[callee].kind == "field"
+    let builtin = env.nodes[callee].kind == "builtin"
+    let name = env.nodes[callee].text.clone()
+    if method {
+        if receiver.kind == "null" { fail problem(site, "E0322", "null has no method `$name`") }
+        if receiver.kind == "module" || (receiver.kind == "record" && has_field(receiver, name)) {
+            f = access(mut env, receiver, string(name), true, site)?
+            method = false
+        }
+    } else if !builtin { f = std.mem.replace(mut receiver, Value {}) }
+    let args = Vec.with_capacity<Arg>(count)
+    let higher = builtin && (name == "len" || higher_order_known(name))
+    let can_lend = higher || (!method && !builtin)
+    let lending = count_only
+    for i in 0..count {
+        let child = env.nodes[id].children[i + 1]
+        // A count consumes every predicate result in order, but never needs
+        // an owned copy of the selected records.
+        if builtin && name == "len" && count == 1 && env.nodes[id].labels[0] == "" && env.nodes[child].kind == "call" {
+            let inner = env.nodes[child].children[0]
+            if env.nodes[inner].kind == "builtin" && env.nodes[inner].text == "filter" {
+                if env.depth >= 256 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
+                visit(mut env, env.nodes[child].site)?
+                env.depth += 1
+                defer env.depth -= 1
+                return eval_call(mut env, child, Value {}, mut local, true)?
+            }
+        }
+        // A list loan addresses one item level. Materialize that item if it
+        // becomes the input to another traversal, not the enclosing list.
+        let value = if can_lend && env.nodes[child].kind == "global" {
+            let arg = global_argument(mut env, child)?
+            if arg.kind == "global_list" { lending = true }
+            move arg
+        } else if can_lend && env.nodes[child].kind == "local" && (!higher || name == "len" || local_loan(local, env.nodes[child].text).index == std.u64.MAX) {
+            if env.depth >= 256 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
+            visit(mut env, env.nodes[child].site)?
+            lending = true
+            // Defer the read, not evaluation: other arguments can grow the
+            // frame while they run. Resolve all loans after it is stable.
+            Value { kind: "local", text: env.nodes[child].text.clone() }
+        } else { evaluate(mut env, child, mut local)? }
+        args.push(Arg { name: env.nodes[id].labels[i].clone(), value: move value, site: env.nodes[child].site, start: env.nodes[child].arg_start })
+    }
+    if higher && lending { return lend_builtin(mut env, name, local, args, site, count_only)? }
+    if method || builtin { return dispatch(mut env, name, receiver, args, site)? }
+    user_call(mut env, f, local, args, site)?
+}
+
+priv fn global_captures(env: Env, node: Expr, mut captures: Vec<roll.Arg>) {
+    if node.kind == "global" {
+        let global = env.globals[node.slot]
+        let x = global.value
+        if global.ready && (numeric(x) || x.kind == "bool") {
+            for arg in captures { if arg.name == global.name { return } }
+            captures.push(roll.Arg { name: global.name.clone(), value: x.n, unit: x.dim.clone() })
+        }
+        return
+    }
+    for child in node.children { global_captures(env, env.nodes[child], mut captures) }
+}
+
+pub fn user_modifier(env: Env, v: Value, site: roll.Site) -> roll.Modifier fails { roll.Error } {
+    if v.kind != "fn" || env.nodes[v.id].kind != "fn" { fail problem(site, "E0353", "expected a pure note function") }
+    let node = env.nodes[v.id]
+    let captures = Vec.new<roll.Arg>()
+    for i in 0..v.keys.len() {
+        let x = v.items[i]
+        if numeric(x) || x.kind == "bool" { captures.push(roll.Arg { name: v.keys[i].clone(), value: x.n, unit: x.dim.clone() }) }
+    }
+    global_captures(env, node, mut captures)
+    let src = if node.source != "" { node.source } else { env.sources[node.site.file].text }
+    perform.captured(node.text, src[node.site.start..node.site.end], site, captures)?
+}
+
+priv fn eval_notation(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+    let site = env.nodes[id].site
+    let count = env.nodes[id].children.len()
+    let splices = Vec.with_capacity<notate.Splice>(count)
+    for i in 0..count {
+        let child = env.nodes[id].children[i]
+        let v = evaluate(mut env, child, mut local)?
+        let at = env.nodes[child].site
+        let splice = env.nodes[id].labels[i] == "splice"
+        let input = notate.Splice { site: at, kind: "number", value: v.n, unit: v.dim.clone() }
+        if v.kind == "pattern" && splice {
+            input.kind = "pattern"
+            input.pattern = env.patterns[v.id].clone()
+        } else if v.kind == "list" && splice {
+            input.kind = "list"
+            for p in v.items {
+                input.pitches.push(pat_midi(p, at)?)
+                input.origins.push(p.site)
+            }
+        } else if v.kind == "str" {
+            input.kind = "string"
+            input.text = v.text.clone()
+        } else if numeric(v) {
+            if splice {
+                input.kind = "pitch"
+                input.value = pat_midi(v, at)?
+                input.origins.push(v.site)
+            }
+        } else { fail problem(at, if splice { "E0375" } else { "E0376" }, "invalid ${v.kind} inside notation") }
+        splices.push(move input)
+    }
+    let text = if env.nodes[id].source != "" { env.nodes[id].source } else { env.sources[site.file].text }
+    let named = env.calls > 0
+    let p = notate.grouped_block(text, site, env.clock, if named { "" } else { env.part }, if named { 0u64 } else { env.start }, splices, mut env.warnings, mut env.next_group)?
+    pattern(mut env, move p)
+}

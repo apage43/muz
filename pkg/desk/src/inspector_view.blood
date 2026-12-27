@@ -1,0 +1,184 @@
+namespace desk
+
+priv const INSPECT_BARS: f32 = 126.0
+
+priv fn inspect_summary_height(area: f32) -> f32 { if area >= 330.0 { 88.0 } else { 75.0 } }
+
+priv fn inspect_cell(mut v: ui.View<Msg>, id: str, text: str, width: ui.Sizing, pt: f32, ink: u32, face: u8) {
+    let font = ui.Font { size_pt: pt, face, explicit_face: true, tabular_digits: face != ui.FACE_MONO }
+    v.text_box(id, text, width, .Fixed(pt + 5.0), v.style(ui.Style {
+        color: .Some(rgb(ink)), font, clip_children: true, skip_text_measure: true
+    }))
+}
+
+priv fn inspect_line(mut v: ui.View<Msg>, id: str, text: str, pt: f32, ink: u32, face: u8) {
+    inspect_cell(mut v, id, text, .Fill, pt, ink, face)
+}
+
+priv fn inspect_fit(mut v: ui.View<Msg>, id: str, text: str, cells: u64, pt: f32, ink: u32, face: u8) {
+    if text.len() > cells { inspect_line(mut v, id, mix_abbrev(text, cells), pt, ink, face) }
+    else { inspect_line(mut v, id, text, pt, ink, face) }
+}
+
+priv fn inspect_field_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(BASE)), hover_bg: .Some(rgb(PANEL)), color: .Some(rgb(INK)), caret_ink: .Some(rgb(ACCENT)),
+        border_w: 1.0, border: .Some(rgb(EDGE)), hover_border: .Some(rgb(DIM)), pressed_border: .Some(rgb(ACCENT)),
+        pad: ui.Insets.xy(9.0, 4.0), radius: 3.0, font: ui.Font { size_pt: 12.5, face: ui.FACE_MONO, explicit_face: true }
+    })
+}
+
+priv fn inspect_button(mut v: ui.View<Msg>, id: str, text: str, active: bool, move msg: Msg) {
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+    let style = control_style(mut v, active, true)
+    let width = std.f32.max(28.0, v.measure_text(text, font) + 20.0)
+    v.button_box(id, text, .Fixed(width), .Fixed(28.0), style, msg.clone())
+    v.on_key(.Enter, ui.Mods {}, move msg)
+}
+
+priv fn inspect_source_button(mut v: ui.View<Msg>, s: Studio, id: str, text: str, site: roll.Site) {
+    if read_valid(s.live.files, site) { inspect_button(mut v, id, text, false, .Expression(site)) }
+}
+
+priv fn inspect_header(mut v: ui.View<Msg>, s: Studio, wide: bool) {
+    let live = s.live
+    let d = live.devices[s.device]
+    let g = d.graph
+    let frozen = d.strip < live.strips.len() && (live.strips[d.strip].frozen || !live.strips[d.strip].captured.is_empty())
+    let history = !live.history_playing.is_empty()
+    let revision = if g.revision.is_empty() { live.revision } else { g.revision }
+    v.row("header", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 7.0, style: surface(mut v, PANEL) }) { mut v =>
+        inspect_button(mut v, "back", "Back  Esc", false, .View(s.patch_return))
+        let mode = if d.definition { "Defaults" } else if d.instrument { "Instrument" } else { "FX" }
+        let name = if inspect_opaque(d) { d.id } else { g.name }
+        v.col("identity", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            inspect_line(mut v, "name", "$mode   /   $name", 13.0, INK, ui.FACE_SEMIBOLD)
+            inspect_line(mut v, "path", d.path, 11.5, BLUE, ui.FACE_MONO)
+        }
+        if inspect_failed(live) { inspect_button(mut v, "failed", if wide { "Last valid · Error" } else { "Error" }, false, .Read(.Evidence)) }
+        if frozen { label(mut v, "frozen", "FROZEN", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        if history { label(mut v, "history", "HISTORY", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        let mode_text = if inspect_opaque(d) { "INTERFACE" } else { "${g.oversample}×" }
+        caption(mut v, "rev", if wide { "READ ONLY   $mode_text   ${short_id(revision)}" } else { "READ ONLY   $mode_text" })
+        let next = inspect_sibling(live.devices, s.device, true)
+        let other = inspect_next_patch(live.devices, s.device, true)
+        if other != s.device { inspect_button(mut v, "other", if wide { "Next patch  Tab" } else { "Patch  ›" }, false, .Device(other)) }
+        if next != s.device {
+            inspect_button(mut v, "prev", "‹", false, .Device(inspect_sibling(live.devices, s.device, false)))
+            inspect_button(mut v, "instance", if wide { "Next instance  ›" } else { "Next  ›" }, false, .Device(next))
+        }
+    }
+}
+
+priv fn inspect_toolbar(mut v: ui.View<Msg>, s: Studio, wide: bool) {
+    let x = s.inspector
+    let d = s.live.devices[s.device]
+    let opaque = inspect_opaque(d)
+    v.row("tools", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, style: surface(mut v, PLANE) }) { mut v =>
+        let style = inspect_field_style(mut v)
+        inspect_button(mut v, "find", "Find  /", false, .Inspect(.Search))
+        let prompt = if opaque { "Control name" } else if wide { "Node, group or expression" } else { "Search patch" }
+        v.field("search", prompt, x.query, ui.FieldSpec { style }) { move text =>
+            .Inspect(.Query(move text))
+        }
+        v.on_key(.Up, ui.Mods {}, .Inspect(.Step(-1)))
+        v.on_key(.Down, ui.Mods {}, .Inspect(.Step(1)))
+        v.on_key(.Enter, ui.Mods {}, .Inspect(.Blur))
+        v.on_key(.Escape, ui.Mods {}, .Inspect(.Blur))
+        inspect_button(mut v, "clear", "Clear", false, .Inspect(.Query("")))
+        if !opaque {
+            inspect_button(mut v, "list", if x.list { "Graph" } else { "List" }, x.list, .Inspect(.List))
+            inspect_button(mut v, "upstream", "Upstream", x.isolate == .Upstream, .Inspect(.Isolate(.Upstream)))
+            inspect_button(mut v, "downstream", "Downstream", x.isolate == .Downstream, .Inspect(.Isolate(.Downstream)))
+            if !x.rows.is_empty() && x.isolate == .All {
+                let head = x.index.vertices[s.node].head
+                if head != std.u64.MAX {
+                    inspect_button(mut v, "expand", if head == x.expanded { "Fold" } else { "Expand" }, head == x.expanded, .Inspect(.Fold))
+                }
+            }
+        }
+        inspect_button(mut v, "minus", "−", false, .Inspect(.Zoom(-1)))
+        inspect_button(mut v, "fit", if wide { "Fit  F" } else { "Fit" }, x.zoom == 0, .Inspect(.Zoom(0)))
+        inspect_button(mut v, "plus", "+", false, .Inspect(.Zoom(1)))
+    }
+}
+
+priv fn inspect_footer(mut v: ui.View<Msg>, s: Studio, wide: bool) needs { dsp.Math } {
+    let x = s.inspector
+    let d = s.live.devices[s.device]
+    v.row("footer", ui.Box { h: .Fixed(42.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        if !x.rows.is_empty() {
+            inspect_button(mut v, "prev", "‹", false, .Inspect(.Step(-1)))
+            caption(mut v, "cursor", "${x.cursor + 1} / ${x.rows.len()}")
+            inspect_button(mut v, "next", "›", false, .Inspect(.Step(1)))
+        }
+        inspect_button(mut v, "info", "Details  I", x.details, .Inspect(.Details))
+        if x.isolate != .All {
+            inspect_line(mut v, "anchor", "Path: ${d.graph.nodes[x.anchor].name}", 12.0, LIME, ui.FACE_MONO)
+        } else if wide && !inspect_opaque(d) {
+            inspect_line(mut v, "hint", "Left / Right  Follow ports     G  Graph / list", 12.0, DIM, ui.FACE_MEDIUM)
+        } else { v.space() }
+        if !x.rows.is_empty() {
+            if !inspect_opaque(d) {
+                let n = d.graph.nodes[s.node]
+                inspect_source_button(mut v, s, "source", if wide { "Expression  Enter" } else { "Expression" }, n.site)
+                inspect_source_button(mut v, s, "binding", if n.overridden { "Binding" } else { "Expansion" }, n.caller)
+            }
+            if inspect_parameter(d, s.node) is .Some(slot) {
+                if session.automation_site(s.live, s.device, slot) is .Some(site) {
+                    inspect_source_button(mut v, s, "lane", "Automation", site)
+                }
+            }
+        }
+        if !d.definition { inspect_source_button(mut v, s, "call", "Call", d.site) }
+        inspect_source_button(mut v, s, "definition", "Definition", inspect_definition(d))
+    }
+}
+
+priv fn inspector(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+    if s.device >= s.live.devices.len() {
+        v.col("missing", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 12.0 }) { mut v =>
+            label(mut v, "empty", "No device selected", 16.0, INK, ui.FACE_SEMIBOLD)
+            button(mut v, "back", "Back", false, .View(s.patch_return))
+        }
+        return
+    }
+    let x = s.inspector
+    let d = s.live.devices[s.device]
+    let wide = width >= 1100.0
+    let area = height - INSPECT_BARS
+    let summary = inspect_summary_height(area)
+    v.col("patch", ui.Box { h: .Fill }) { mut v =>
+        inspect_header(mut v, s, wide)
+        inspect_toolbar(mut v, s, wide)
+        v.row("body", ui.Box { h: .Fixed(area), gap: 2.0 }) { mut v =>
+            if x.details || inspect_opaque(d) {
+                if !x.rows.is_empty() && (!x.details || wide) {
+                    v.col("index", ui.Box { w: .Fixed(width * 0.50), h: .Fill }) { mut v => inspect_list(mut v, s, area, !inspect_opaque(d)) }
+                }
+                inspect_details(mut v, s)
+            } else if x.rows.is_empty() {
+                v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                    label(mut v, "message", "No matching nodes in this path", 16.0, INK, ui.FACE_MEDIUM)
+                    inspect_button(mut v, "clear", "Clear search", false, .Inspect(.Query("")))
+                }
+            } else {
+                let aside = if wide && !x.list { std.f32.min(300.0, width * 0.23) } else { 0.0f32 }
+                if aside > 0.0 {
+                    v.col("index", ui.Box { w: .Fixed(aside), h: .Fill }) { mut v => inspect_list(mut v, s, area, true) }
+                }
+                v.col("main", ui.Box { h: .Fill }) { mut v =>
+                    if x.list { inspect_list(mut v, s, area - summary, false) }
+                    else {
+                        let stereo = area >= 430.0 && !x.index.outputs.is_empty() && x.isolate == .All
+                        let graph_width = if wide { width - aside - 2.0 } else { width }
+                        if stereo { inspect_stereo(mut v, s, graph_width) }
+                        inspect_graph(mut v, s, graph_width, area - summary - (if stereo { 128.0f32 } else { 0.0f32 }))
+                    }
+                    inspect_summary(mut v, s, summary)
+                }
+            }
+        }
+        inspect_footer(mut v, s, wide)
+    }
+}

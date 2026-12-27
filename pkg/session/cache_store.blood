@@ -1,0 +1,249 @@
+namespace session
+
+priv const CACHE_LIMIT: u64 = 1073741824
+priv const CACHE_FOOTER: u64 = 192
+
+priv fn cache_dir(root: str, store: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !root.starts_with("/") { fail std.sys.io(.Invalid, root) }
+    std.sys.Fs.make_dir_all(root)?
+    let dir = root.clone()
+    for leaf in ["bmz", store.clone()] {
+        dir = std.path.join(dir, leaf)
+        if !std.sys.Fs.exists(dir)? {
+            try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+                e => if e.kind != .Exists { fail e }
+            }
+        }
+        let st = std.sys.Fs.lstat(dir)?
+        if st.kind != .Dir || (st.mode & 0o077) != 0 { fail std.sys.io(.Denied, dir) }
+    }
+    dir
+}
+
+priv fn cache_private(st: std.sys.Stat) -> bool {
+    st.kind == .File && st.nlink == 1 && (st.mode & 0o077) == 0
+}
+
+// A single non-blocking writer lease bounds pending work to one checkpoint,
+// and makes an interrupted stage safe to reclaim. Readers pin the old inode
+// without taking this lease, even during replacement or LRU eviction.
+priv fn cache_stage(mut c: RenderCache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(c.dir, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let stage = std.path.join(c.dir, ".pending")
+    if std.sys.Fs.exists(stage)? {
+        if !cache_private(std.sys.Fs.lstat(stage)?) { fail std.sys.io(.Denied, stage) }
+        std.sys.Fs.remove(stage)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+    cache_dispose(std.mem.replace(mut c.file, .Some(move fd)))
+    cache_dispose(std.mem.replace(mut c.lock, .Some(move lock)))
+    c.stage = move stage
+    // Verification may have left a damaged recording's last chunk here.
+    c.buffer.clear()
+    c.buffer.reserve(c.chunk)
+    c.writing = true
+    c.at = 0
+}
+
+priv struct CacheVictim { path: str, size: u64, modified: i64 }
+
+priv fn cache_name(name: str) -> bool {
+    if name.len() != 71 || !name.ends_with(".bmzpcm") { return false }
+    for i in 0..64 {
+        let b = name.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn cache_evict(dir: str, target: str, allowance: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let victims: Vec<CacheVictim> = []
+    let total = 0u64
+    for entry in std.sys.Fs.list(dir)? {
+        if !cache_name(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.lstat(path)?
+        if !cache_private(st) {
+            if path == target { fail std.sys.io(.Denied, path) }
+            continue
+        }
+        if path == target { continue }
+        total = total.saturating_add(st.len)
+        victims.push(CacheVictim { path, size: st.len, modified: st.modified.ns })
+    }
+    if total <= allowance { return }
+    victims.sort_by { a, b => a.modified.cmp(b.modified) }
+    for victim in victims {
+        std.sys.Fs.remove(victim.path)?
+        total = total.saturating_sub(victim.size)
+        if total <= allowance { break }
+    }
+}
+
+priv fn cache_flush(mut c: RenderCache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.buffer.is_empty() { return }
+    let .Some(fd) = c.file else { fail std.sys.io(.Invalid, c.path) }
+    std.sys.Fs.write_all(fd, c.buffer)?
+    c.sha.update(c.buffer)
+    c.buffer.clear()
+}
+
+// Time-major frames, in requested output order, left then right. Checkpoints
+// contain no encoder headers, clipping, quantization or dither.
+priv fn cache_append(mut c: RenderCache, signals: [sound.Signal], n: u64)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    for frame in 0..n {
+        for signal in signals {
+            c.buffer.push_u32_le(signal.pcm[2 * frame].to_bits())
+            c.buffer.push_u32_le(signal.pcm[2 * frame + 1].to_bits())
+        }
+        if c.buffer.len() == c.chunk { cache_flush(mut c)? }
+    }
+}
+
+priv fn cache_publish(mut c: RenderCache, latency: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    cache_flush(mut c)?
+    let pcm = c.sha.finish()
+    let footer = std.bytes.Bytes.with_capacity(CACHE_FOOTER)
+    footer.push_str("BMZPCM02")
+    footer.push_str(c.proof.key)
+    footer.push_u64_le(c.at)
+    footer.push_u64_le(latency)
+    footer.push_u64_le(if c.natural { 1u64 } else { 0u64 })
+    footer.push_bytes(pcm)
+    footer.push_u64_le(c.events.len())
+    footer.push_u64_le(c.graph_latency)
+    footer.push_u64_le(c.history)
+    footer.push_u64_le(c.last)
+    let seal = std.hash.Blake3.new()
+    seal.update(footer)
+    seal.update(c.events)
+    footer.push_bytes(seal.finish())
+    let .Some(fd) = std.mem.take(mut c.file) else { fail std.sys.io(.Invalid, c.stage) }
+    try {
+        if !c.events.is_empty() { std.sys.Fs.write_all(fd, c.events)? }
+        std.sys.Fs.write_all(fd, footer)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    std.sys.Fs.close(move fd)?
+    cache_evict(c.dir, c.path, CACHE_LIMIT - c.at * c.stride - CACHE_FOOTER - c.events.len())?
+    std.sys.Fs.rename(c.stage, c.path)?
+    c.stage = ""
+    c.proof.stored = true
+    c.proof.frames = c.at
+    c.proof.pcm_sha256 = std.enc.hex_32(pcm)
+}
+
+priv fn cache_fetch(fd: std.os.Fd, offset: u64, len: u64, mut buffer: std.bytes.Bytes)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    buffer.clear()
+    while buffer.len() < len {
+        let at = buffer.len()
+        let n = std.sys.Fs.read_at(fd, offset + at, len - at, mut buffer)?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "checkpoint") }
+    }
+}
+
+priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(c.path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    c.proof.status = "damaged"
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !cache_private(st) || st.len <= CACHE_FOOTER || st.len > CACHE_LIMIT {
+        fail std.sys.io(.Invalid, c.path)
+    }
+    let payload = st.len - CACHE_FOOTER
+    let footer = std.sys.Fs.read_exact_at(fd, payload, CACHE_FOOTER)?
+    if !std.bytes.eq(footer[0..8], "BMZPCM02") || !std.bytes.eq(footer[8..72], c.proof.key) {
+        fail std.sys.io(.Invalid, c.path)
+    }
+    let event_bytes = std.bytes.load_u64_le(footer, 128)
+    if event_bytes >= payload || event_bytes > EVENT_LIMIT || event_bytes % EVENT_BYTES != 0 { fail std.sys.io(.Invalid, c.path) }
+    let size = payload - event_bytes
+    let events = std.sys.Fs.read_exact_at(fd, size, event_bytes)?
+    let seal = std.hash.Blake3.new()
+    seal.update(footer[0..160])
+    seal.update(events)
+    if !std.bytes.eq(footer[160..192], seal.finish()) { fail std.sys.io(.Invalid, c.path) }
+    let frames = std.bytes.load_u64_le(footer, 72)
+    let natural = std.bytes.load_u64_le(footer, 88)
+    if size % c.stride != 0 || size / c.stride != frames || natural > 1 {
+        fail std.sys.io(.Invalid, c.path)
+    }
+    let latency = std.bytes.load_u64_le(footer, 80)
+    let same = std.bytes.eq(events, c.events)
+    // Include the full quantum containing the lookahead horizon. A processor
+    // is allowed to inspect the entire input block before emitting a sample.
+    let horizon = c.end.saturating_add(latency).saturating_add(c.block)
+    if c.first >= frames || c.end > frames || (c.natural && natural == 0) ||
+            (!same && (c.natural || cache_prefix(c.proof.key, events, horizon) != cache_prefix(c.proof.key, c.events, horizon))) {
+        c.proof.status = "miss"
+        std.sys.Fs.close_quiet(move fd)
+        return
+    }
+    // Check the entire recording before offering *any* hit. Retain a small
+    // checksum per chunk so in-place changes during export cannot slip past
+    // verification. Namespace changes cannot redirect the pinned descriptor.
+    let sha = std.crypto.Sha256.new()
+    let checks = Vec.with_capacity<[u8; 32]>((size + c.chunk - 1) / c.chunk)
+    let offset = 0u64
+    while offset < size {
+        let len = std.num.min(c.chunk, size - offset)
+        cache_fetch(fd, offset, len, mut c.buffer)?
+        sha.update(c.buffer)
+        checks.push(std.hash.blake3(c.buffer))
+        offset += len
+    }
+    let pcm = sha.finish()
+    if !std.bytes.eq(footer[96..128], pcm) { fail std.sys.io(.Invalid, c.path) }
+    let _ = try std.sys.Fs.set_times_fd(fd, .Omit, .Now)
+    c.proof.pcm_sha256 = std.enc.hex_32(pcm)
+    c.proof.status = "hit"
+    c.proof.frames = frames
+    c.proof.from_checkpoint = .Some(c.first)
+    c.proof.prefix_reused = !same
+    c.proof.requested_prefix = cache_prefix(c.proof.key, c.events, (c.first / c.block * c.block).saturating_add(latency))
+    c.latency = latency
+    c.graph_latency = std.bytes.load_u64_le(footer, 136)
+    c.history = std.bytes.load_u64_le(footer, 144)
+    c.last = std.bytes.load_u64_le(footer, 152)
+    c.checks = move checks
+    c.loaded = c.checks.len() - 1
+    if c.natural { c.end = frames }
+    for id in outputs { c.signals.push(sound.Signal { id: id.clone(), pcm: Vec.with_capacity<f32>(2 * c.block) }) }
+    cache_dispose(std.mem.replace(mut c.file, .Some(move fd)))
+    c.hit = true
+}
+
+priv fn cache_read(mut c: RenderCache) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(fd) = c.file else { fail Error { message: "checkpoint is not open" } }
+    for signal in mut c.signals { signal.pcm.clear() }
+    let n = std.num.min(c.block, c.end - c.at)
+    let until = c.at + n
+    while c.at < until {
+        let byte = c.at * c.stride
+        let chunk = byte / c.chunk
+        if chunk != c.loaded {
+            let offset = chunk * c.chunk
+            let len = std.num.min(c.chunk, c.proof.frames * c.stride - offset)
+            try { cache_fetch(fd, offset, len, mut c.buffer)? } catch { e => fail io_error(e) }
+            if !std.bytes.eq(c.checks[chunk], std.hash.blake3(c.buffer)) {
+                fail Error { message: "checkpoint changed during export" }
+            }
+            c.loaded = chunk
+        }
+        let offset = byte % c.chunk
+        let count = std.num.min(until - c.at, (c.buffer.len() - offset) / c.stride)
+        for _ in 0..count {
+            for signal in mut c.signals {
+                signal.pcm.push(std.f32.from_bits(std.bytes.load_u32_le(c.buffer, offset)))
+                signal.pcm.push(std.f32.from_bits(std.bytes.load_u32_le(c.buffer, offset + 4)))
+                offset += 8
+            }
+        }
+        c.at += count
+    }
+    n
+}

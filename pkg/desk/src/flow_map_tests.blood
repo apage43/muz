@@ -1,0 +1,57 @@
+namespace desk
+
+test "flow map keeps parallel send and key distinct from the selected dry route through a shared bus" {
+    let strips: Vec<session.StripView> = [
+        session.StripView { id: "dry", kind: "track", output: "master", sends: ["room"] },
+        session.StripView { id: "lead", kind: "track", output: "room" },
+        session.StripView { id: "room", kind: "bus", output: "master", sidechains: ["dry", "dry"] },
+        session.StripView { id: "master", kind: "master" }
+    ]
+    let links = flow_links(strips, 0)
+    let graph = flow_map(strips, 0, 2, 4, 3)
+    let grid = FlowGrid { h: 216.0, card: 200.0, gap: 78.0, pitch: 84.0, page: 4 }
+    let wires = flow_cables(graph, grid, 0, links, 1)
+    assert wires.len() == 5
+    assert wires.any({ c => c.kind == .Send && !c.hot })
+    assert wires.any({ c => c.kind == .Key && c.hot })
+    assert wires.any({ c => c.kind == .Main && c.hot && c.bypass })
+    assert !wires.any({ c => c.kind == .Main && c.hot && !c.bypass })
+    assert wires.any({ c => c.kind == .Main && !c.hot && c.x == grid.card })
+}
+
+test "flow map pages to a distant input while keeping its bus and master in view" {
+    let strips: Vec<session.StripView> = [
+        session.StripView { id: "master", kind: "master" },
+        session.StripView { id: "stem", kind: "bus", output: "master" },
+        session.StripView { id: "sub", kind: "bus", output: "stem" }
+    ]
+    for i in 0..21u64 { strips.push(session.StripView { id: "layer$i", kind: "track", output: "sub" }) }
+    let links = flow_links(strips, 2)
+    let graph = flow_map(strips, 2, 23, 4, 3)
+    let grid = FlowGrid { h: 216.0, card: 200.0, gap: 78.0, pitch: 44.0, page: 4 }
+    let wires = flow_cables(graph, grid, 2, links, 20)
+    assert graph.stages[graph.vertices[0].stage].visible
+    assert wires.len() == 1 && wires[0].hot && wires[0].x < wires[0].end
+    assert graph.stages[0].members[graph.stages[0].first] == 23
+}
+
+test "flow graph lets a click jump directly to a sibling on the same bus at compact width" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let s = Studio { live: session.open("") }
+        s.live.strips.push(session.StripView { id: "a", kind: "track", output: "group" })
+        s.live.strips.push(session.StripView { id: "b", kind: "track", output: "group" })
+        s.live.strips.push(session.StripView { id: "group", kind: "bus", output: "master" })
+        s.live.strips.push(session.StripView { id: "master", kind: "master" })
+        s.console.tab = .Graph
+        let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+        mix_scene_paint(mut scene, s)
+        let map = ui.key("console").child("graph").child("map").child("stages")
+        let .Some(peer) = scene.rect_of(map.index(0).child("nodes").index(1).child("node")) else { assert false; return }
+        let x = peer.x + peer.w * 0.5
+        let y = peer.y + peer.h * 0.5
+        assert x < 800.0 && y < 364.0 && geometry_ok(scene)
+        scene.input_with(mut s, .Down { x, y }, mix_scene_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, mix_scene_draw, enqueue)
+        assert s.pending.take() is .Some(.Console(.Follow(1)))
+    }
+}

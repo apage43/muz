@@ -1,0 +1,101 @@
+namespace desk
+
+test "mix filtered banks group interleaved routes, pin master and expose the last partial bank" {
+    let strips: Vec<session.StripView> = [
+        session.StripView { id: "master", kind: "master" },
+        session.StripView { id: "viola", kind: "track", group: "strings" },
+        session.StripView { id: "flute", kind: "track", group: "winds" },
+        session.StripView { id: "violin", kind: "track", group: "strings" },
+        session.StripView { id: "winds", kind: "bus", group: "returns" }
+    ]
+    let all = mix_strips(strips, [], .All, false, false)
+    assert all[0].index == 1 && all[1].index == 3 && all[2].index == 2 && all[4].index == 0
+    let grouped = mix_strips(strips, [], .Group(3), false, false)
+    assert grouped.len() == 3 && grouped[0].index == 1 && grouped[1].index == 3 && grouped[2].index == 0
+    let buses = mix_strips(strips, [], .Buses, false, false)
+    assert buses.len() == 2 && buses[0].index == 4 && buses[1].index == 0
+    for k in 0..51u64 { strips.push(session.StripView { id: "horn$k", kind: "track", group: "winds" }) }
+    let tracks = mix_strips(strips, [], .Tracks, false, false)
+    let n = tracks.len() - 1
+    let page = mix_bank(800.0)
+    let last = mix_position(tracks, strips.len() - 1)
+    let first = mix_first(last, n, page)
+    assert tracks[n].index == 0 && last == n - 1 && first <= last && first + page >= n
+    assert mix_first(first, n, page) == first && mix_first(n, n, page) == first
+    assert mix_abbrev("Violin section 17", 8) == "Violi…17"
+    assert mix_abbrev("弦楽器 グループ 09", 8).ends_with("…09")
+}
+
+test "mix graph separates audible paths, sidechains and sends, including several edges to one bus" {
+    let strips: Vec<session.StripView> = [
+        session.StripView { id: "kit.kick", kind: "pad", output: "kit", sends: ["space"] },
+        session.StripView { id: "kit", kind: "track", output: "band" },
+        session.StripView { id: "space", kind: "bus", output: "band", sidechains: ["kit.kick"] },
+        session.StripView { id: "band", kind: "bus", output: "master" },
+        session.StripView { id: "master", kind: "master" }
+    ]
+    let edges = flow_links(strips, 2)
+    assert edges.len() == 3
+    assert edges[0] == FlowLink { strip: 0, kind: .Send, input: true }
+    assert edges[1] == FlowLink { strip: 0, kind: .Key, input: true }
+    assert edges[2] == FlowLink { strip: 3, kind: .Main, input: false }
+    let outputs = flow_links(strips, 0)
+    assert outputs.len() == 3 && outputs[2] == FlowLink { strip: 2, kind: .Key, input: false }
+    assert flow_route(strips, 0) == "kit.kick  ›  kit  ›  band  ›  master"
+    assert flow_route(strips, 4) == "master"
+}
+
+priv fn mix_test_device(strip: u64, live_ns: u64, offline_ns: u64) -> session.DeviceView {
+    session.DeviceView { id: "eq", path: "strip$strip.eq", strip, live_ns, offline_ns,
+        graph: patch.Graph { scope: "", revision: "", oversample: 1, nodes: [] } }
+}
+
+test "mix cost order follows measured instance IDs and never passes frozen or historical costs off as live" {
+    let strips: Vec<session.StripView> = [
+        session.StripView { id: "keys", kind: "track", devices: [0, 1] },
+        session.StripView { id: "synth", kind: "track", devices: [2], frozen: true },
+        session.StripView { id: "master", kind: "master", devices: [3] }
+    ]
+    let devs: Vec<session.DeviceView> = [mix_test_device(0, 350, 50), mix_test_device(0, 0, 0),
+        mix_test_device(1, 900, 300), mix_test_device(2, 350, 770), mix_test_device(std.u64.MAX, 10000, 10000)]
+    devs[3].replay = "cannot save exact state"
+    devs[4].definition = true
+    let now = mix_devices(strips, devs, false)
+    assert now.len() == 4 && now[0].index == 3 && now[0].replay && now[1].index == 0 && now[1].cost.live
+    assert now[2].index == 2 && !now[2].cost.live && now[2].cost.ns == 300
+    assert now[3].index == 1 && flow_cost(now[3].cost) == "Unmeasured"
+    let history = mix_devices(strips, devs, true)
+    assert history[0].index == 3 && !history[0].cost.live && history[1].index == 2 && history[2].index == 0
+    let ranked = mix_strips(strips, devs, .All, true, true)
+    assert ranked[0].index == 1 && ranked[1].index == 0 && ranked[2].index == 2
+    devs[1].offline_ns = 700
+    assert mix_strip_cost(strips[0], devs, false).ns == 350
+    strips[0].captured = "band"
+    let captured = mix_strip_cost(strips[0], devs, false)
+    assert !captured.live && captured.ns == 750
+}
+
+test "mix relative drag has no click jump, fine motion, final release, cancellation and per-control reset" {
+    let e = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 70.0, y: 90.0,
+        rect: ui.Rect { x: 17.0, y: 120.0, w: 96.0, h: 256.0 }, mods: ui.Mods {}, time_ns: 0 }
+    let .Some(.Begin(d)) = mix_gesture(.None, .Level(2), -10.0, -6.0, -96.0, 24.0, e) else { assert false; return }
+    e.kind = .Move
+    assert mix_gesture(.Some(d), .Level(2), -10.0, -6.0, -96.0, 24.0, e).is_none()
+    e.y = 70.0
+    assert mix_move(d, e.x, e.y, false) == 0.0
+    assert mix_move(d, e.x, e.y, true) == -9.0
+    e.kind = .Cancel
+    let .Some(.Change { target, value, finish }) = mix_gesture(.Some(d), .Level(2), 0.0, -6.0, -96.0, 24.0, e) else { assert false; return }
+    assert target == .Level(2) && value == -10.0 && finish
+    e.kind = .Down { button: .Left, clicks: 2 }
+    let .Some(.Change { value: reset, .. }) = mix_gesture(.None, .Pan(2), 0.02, 0.3, -1.0, 1.0, e) else { assert false; return }
+    assert reset == 0.3
+    let knob = session.ControlPoint.Knob { device: 4, control: 8 }
+    e.kind = .Down { button: .Left, clicks: 1 }
+    let .Some(.Begin(k)) = mix_gesture(.None, knob, 50.0, 65.0, 20.0, 100.0, e) else { assert false; return }
+    e.kind = .Up { button: .Left }
+    e.x = 310.0
+    assert mix_gesture(.Some(k), .Knob { device: 3, control: 8 }, 50.0, 65.0, 20.0, 100.0, e).is_none()
+    let .Some(.Change { value: last, finish: release, .. }) = mix_gesture(.Some(k), knob, 70.0, 65.0, 20.0, 100.0, e) else { assert false; return }
+    assert release && last == 100.0
+}

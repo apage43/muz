@@ -1,0 +1,54 @@
+namespace session
+
+/// Persistent IDs outside the UI; indices only within this immutable revision.
+/// Track strips come first in score order. A pad is grouped under its kit.
+pub struct StripView {
+    id: str
+    kind: str
+    output: str = ""
+    group: str = ""
+    track: u64 = std.u64.MAX
+    site: roll.Site = roll.Site {}
+    devices: Vec<u64> = []
+    sends: Vec<str> = []
+    sidechains: Vec<str> = []
+    saved_db: f64 = 0.0
+    saved_pan: f64 = 0.0
+    db: f64 = 0.0
+    pan: f64 = 0.0
+    peak: f32 = 0.0
+    mute: bool = false
+    solo: bool = false
+    frozen: bool = false
+    freeze_reason: str = ""
+    captured: str = ""
+}
+
+pub struct DeviceView {
+    id: str
+    path: str
+    strip: u64 = std.u64.MAX
+    site: roll.Site = roll.Site {}
+    origin: roll.Site = roll.Site {}
+    graph: patch.Graph
+    live_ns: u64 = 0
+    offline_ns: u64 = 0
+    replay: str = ""
+    opaque: bool = false
+    definition: bool = false
+    instrument: bool = false
+    controls: Vec<KnobView> = []
+}
+
+pub struct KnobView {
+    id: str
+    unit: str = ""
+    value: f64
+    saved: f64 = 0.0
+    stepped: bool = false
+    min: f64
+    max: f64
+    fixed: bool = false
+    automated: bool = false
+    changed: bool = false
+}

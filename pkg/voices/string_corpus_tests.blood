@@ -1,0 +1,75 @@
+namespace voices
+
+test "a single radiation mode reaches each ear's gain in both bank precisions" {
+    provide { dsp.Math } {
+        for tier in [0u64, 1u64] {
+            let cal = str_calibration(2, tier, 0, false)
+            cal.residual.clear()
+            cal.radiation.clear()
+            cal.output_gain = 1.0
+            let mode = RadiationModeSpec { freq_hz: 3000.0, q: 12.5, drive_angle: 0.73,
+                gain_l: 0.15, gain_r: 0.67, phase_l: 0.73, phase_r: -1.24 }
+            cal.radiation.push(mode)
+            let c = str_corpus_new(cal, 48000.0)
+            let axis = sc_polar(1.0, mode.drive_angle)
+            let l = 0.0f64
+            let r = 0.0f64
+            let lr = 0.0f64
+            for n in 0..2048 {
+                let x = (STRING_TAU * mode.freq_hz * n.to_f64() / 48000.0).sin()
+                let (a, b) = str_corpus_tick(mut c, [0.0, 0.0, x * axis.re, x * axis.im])
+                if n >= 1024 {
+                    l += a.to_f64() * a.to_f64()
+                    r += b.to_f64() * b.to_f64()
+                    lr += a.to_f64() * b.to_f64()
+                }
+            }
+            assert ((l / 512.0).sqrt() / mode.gain_l - 1.0).abs() < 0.01
+            assert ((r / 512.0).sqrt() / mode.gain_r - 1.0).abs() < 0.01
+            assert lr.abs() < 0.9 * (l * r).sqrt()
+            assert !str_corpus_is_quiet(c, 1e-30)
+            str_corpus_clear(mut c)
+            assert str_corpus_is_quiet(c, 1e-30)
+            let (a, b) = str_corpus_tick(mut c, [0.0; 4])
+            assert a == 0.0 && b == 0.0
+        }
+    }
+}
+
+test "the stereo residual matches direct convolution across history wraps at 44.1 kHz" {
+    provide { dsp.Math } {
+        let cal = str_calibration(2, 1, 7, false)
+        cal.radiation.clear()
+        let rate = 44100.0f64
+        let c = str_corpus_new(cal, rate)
+        let stream = string_stream(11, 2)
+        let signal = Vec.filled<f64>(2 * c.taps + 35, 0.0)
+        let error = 0.0f64
+        let energy = 0.0f64
+        let dc = [0.0f64; 2]
+        let pole = STRING_TAU * 12.0 / rate
+        for n in 0..signal.len() {
+            let along = string_draw(mut stream)
+            let across = string_draw(mut stream)
+            signal[n] = (along + 0.6 * across).to_f32().to_f64()
+            let (left, right) = str_corpus_tick(mut c, [0.0, 0.0, along, across])
+            // Unwrapped f64 convolution and an equivalent DC estimator give a
+            // reference independent of the f32 lane order and ring addressing.
+            let expected = [0.0f64; 2]
+            for k in 0..std.num.min(n + 1, c.taps) {
+                expected[0] += signal[n - k] * c.fir_l[k].to_f64()
+                expected[1] += signal[n - k] * c.fir_r[k].to_f64()
+            }
+            for ear in 0..2 {
+                let ac = expected[ear] - dc[ear]
+                dc[ear] += pole * ac
+                let reference = cal.output_gain * ac
+                let actual = if ear == 0 { left.to_f64() } else { right.to_f64() }
+                let delta = actual - reference
+                error += delta * delta
+                energy += reference * reference
+            }
+        }
+        assert energy > 1e-12 && error < energy * 1e-10
+    }
+}

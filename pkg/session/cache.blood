@@ -1,0 +1,154 @@
+namespace session
+
+// Checkpoints are *outputs*, not images of the engine's heap. A checkpoint
+// contains the exact undithered streams from zero through a verified boundary.
+// Seek only within that coverage; never feed a PCM prefix to a cold processor
+// and pretend it can continue a sustained note or an effect tail.
+@derive(std.Json)
+priv struct CacheProof {
+    kind: str = "pcm_checkpoint"
+    status: str = "bypass"
+    key: str = ""
+    from_checkpoint: Option<u64> = .None
+    frames: u64 = 0
+    pcm_sha256: str = ""
+    stored: bool = false
+    issue: str = ""
+    requested_prefix: str = ""
+    prefix_reused: bool = false
+    stems: Vec<StemDecision> = []
+    fresh_stems: bool = false
+    fresh_vocals: bool = false
+    vocals: Vec<VocalDecision> = []
+}
+
+priv linear struct RenderCache {
+    proof: CacheProof = CacheProof {}
+    hit: bool = false
+    first: u64 = 0
+    at: u64 = 0
+    end: u64 = 0
+    latency: u64 = 0
+    graph_latency: u64 = 0
+    history: u64 = 0
+    last: u64 = 0
+    events: std.bytes.Bytes = std.bytes.Bytes.new()
+    signals: Vec<sound.Signal> = []
+    block: u64 = 0
+    stride: u64 = 0
+    chunk: u64 = 0
+    natural: bool = false
+    dir: str = ""
+    path: str = ""
+    stage: str = ""
+    lock: Option<std.os.Fd> = .None
+    file: Option<std.os.Fd> = .None
+    writing: bool = false
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    checks: Vec<[u8; 32]> = []
+    loaded: u64 = std.u64.MAX
+}
+
+priv fn cache_field(mut hash: std.hash.Blake3, field: str) {
+    hash.update("${field.len()}:")
+    hash.update(field)
+}
+
+// This entry point accepts only the CLI's uncut graph. Review recomputation,
+// gates, live controls and frozen Desk cuts never enter this cache. The rig
+// includes resolved sample, impulse and patch contents and availability.
+priv fn render_cache(p: Project, opts: sound.Options, fresh: bool, mut shape: CacheShape) -> RenderCache
+        needs { std.sys.Fs, std.sys.Env } {
+    if opts.preview || opts.profile || !opts.changes.is_empty() || !opts.muted.is_empty() ||
+            !shape.covered || shape.opaque || shape.fallback {
+        return RenderCache { first: opts.first, at: opts.first }
+    }
+    let root = std.sys.cache_dir() ?? ""
+    let hash = std.hash.Blake3.new()
+    cache_field(mut hash, p.root)
+    cache_field(mut hash, p.file)
+    cache_field(mut hash, shape.graph)
+    let key = std.enc.hex_32(hash.finish())
+    let events = std.mem.replace(mut shape.events, std.bytes.Bytes.new())
+    let c = cache_slot(root, "checkpoints", move key, opts, fresh, move events, true)
+    c
+}
+
+priv fn cache_open(root: str, move key: str, opts: sound.Options, fresh: bool) -> RenderCache
+        needs { std.sys.Fs } {
+    cache_slot(root, "checkpoints", move key, opts, fresh, std.bytes.Bytes.new(), true)
+}
+
+priv fn cache_slot(root: str, store: str, move key: str, opts: sound.Options, fresh: bool,
+        move events: std.bytes.Bytes, stage: bool) -> RenderCache needs { std.sys.Fs } {
+    let c = RenderCache { first: opts.first, at: opts.first, end: opts.end, natural: opts.end == 0, events,
+        proof: CacheProof { key, status: if fresh { "fresh" } else { "miss" } }, block: opts.block,
+        stride: 8 * opts.outputs.len() }
+    c.chunk = std.num.max(1u64, 65536 / c.stride) * c.stride
+    c.dir = try { cache_dir(root, store)? } catch { e => { c.proof.issue = io_error(e).message; return move c } }
+    c.path = std.path.join(c.dir, "${c.proof.key}.bmzpcm")
+    if !fresh {
+        try { cache_lookup(mut c, opts.outputs)? } catch {
+            e => if e.kind != .NotFound { c.proof.issue = io_error(e).message }
+        }
+        if c.hit { return move c }
+    }
+    if stage { try { cache_stage(mut c)? } catch { e => { c.proof.issue = io_error(e).message } } }
+    c
+}
+
+priv fn cache_origin(c: RenderCache, mut opts: sound.Options) {
+    if c.writing { opts.first = 0 }
+}
+
+// Feed all frames, including the normally discarded prefix. If the store
+// fills mid-stream we still crop to the original request on the very same
+// sample, without restarting the graph or changing the output.
+priv fn cache_block(mut c: RenderCache, mut signals: Vec<sound.Signal>) -> u64 needs { std.sys.Fs } {
+    let n = signals[0].pcm.len() / 2
+    if c.writing {
+        if c.at + n > (CACHE_LIMIT - CACHE_FOOTER - c.events.len()) / c.stride {
+            c.writing = false
+            c.proof.issue = "checkpoint exceeds storage allowance"
+        } else {
+            try { cache_append(mut c, signals, n)? } catch {
+                e => { c.writing = false; c.proof.issue = io_error(e).message }
+            }
+        }
+    }
+    let skip = if c.at < c.first { std.num.min(n, c.first - c.at) } else { 0u64 }
+    c.at += n
+    if skip > 0 && skip < n {
+        for signal in mut signals {
+            signal.pcm.copy_within(0, skip * 2, (n - skip) * 2)
+            signal.pcm.truncate((n - skip) * 2)
+        }
+    }
+    n - skip
+}
+
+priv fn cache_finish(mut c: RenderCache, end: u64, latency: u64) needs { std.sys.Fs } {
+    if !c.proof.key.is_empty() {
+        let boundary = c.first / c.block * c.block
+        c.proof.requested_prefix = cache_prefix(c.proof.key, c.events, boundary + latency)
+    }
+    if !c.writing { return }
+    c.writing = false
+    if end != c.at || end <= c.first || (!c.natural && end != c.end) {
+        c.proof.issue = "incomplete checkpoint coverage"
+        return
+    }
+    try { cache_publish(mut c, latency)? } catch { e => c.proof.issue = io_error(e).message }
+}
+
+priv fn cache_dispose(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move f is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn cache_close(move c: RenderCache) needs { std.sys.Fs } {
+    let RenderCache { file, lock, stage, .. } = move c
+    cache_dispose(move file)
+    if !stage.is_empty() { let _ = try std.sys.Fs.remove(stage) }
+    cache_dispose(move lock)
+}

@@ -1,0 +1,157 @@
+namespace gate
+
+// Channel-paired FFT: for X = FFT(L + iR), |X[k]|² + |X[-k]|² is
+// exactly the sum of the two one-sided powers. DC and Nyquist occur once.
+@derive(Copy)
+priv struct Pair { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv const WINDOW: u64 = 8192
+priv struct Spectrum {
+    samples: Vec<Pair> = []
+    fft: Vec<Pair> = []
+    roots: Vec<Pair> = []
+    window: Vec<f64> = []
+    power: Vec<f64> = []
+    total: f64 = 0.0
+    next: u64 = 0
+}
+
+priv fn spectrum_for(n: u64) -> Spectrum {
+    let length = 2u64
+    while length < n { length *= 2 }
+    let s = Spectrum {
+        samples: Vec.filled<Pair>(n, Pair {}), fft: Vec.filled<Pair>(length, Pair {}),
+        roots: Vec.with_capacity<Pair>(length / 2), window: Vec.with_capacity<f64>(n),
+        power: Vec.filled<f64>(length / 2 + 1, 0.0)
+    }
+    for i in 0..length / 2 {
+        let angle = -std.f64.TAU * i.to_f64() / length.to_f64()
+        s.roots.push(Pair { x: angle.cos(), y: angle.sin() })
+    }
+    for i in 0..n {
+        let angle = std.f64.TAU * i.to_f64() / n.to_f64()
+        s.window.push(if n > 2 { 0.5 - 0.5 * angle.cos() } else { 1.0 })
+    }
+    s
+}
+
+priv fn fft_window(mut s: Spectrum) {
+    let n = s.fft.len()
+    let source = s.next
+    let j = 0u64
+    for i in 0..n {
+        if i < s.window.len() {
+            let p = s.samples[source]
+            let w = s.window[i]
+            s.fft[j] = Pair { x: p.x * w, y: p.y * w }
+            source += 1
+            if source == s.samples.len() { source = 0 }
+        } else { s.fft[j] = Pair {} }
+        // Increment a bit-reversed index for the decimation-in-time FFT.
+        let bit = n / 2
+        while (j & bit) != 0 { j ^= bit; bit /= 2 }
+        j ^= bit
+    }
+    let half = 1u64
+    while half < n {
+        let stride = n / (2 * half)
+        let first = 0u64
+        while first < n {
+            for k in 0..half {
+                let a = s.fft[first + k]
+                let b = s.fft[first + k + half]
+                let root = s.roots[k * stride]
+                let x = root.x * b.x - root.y * b.y
+                let y = root.y * b.x + root.x * b.y
+                s.fft[first + k] = Pair { x: a.x + x, y: a.y + y }
+                s.fft[first + k + half] = Pair { x: a.x - x, y: a.y - y }
+            }
+            first += half * 2
+        }
+        half *= 2
+    }
+    for i in 0..n {
+        let v = s.fft[i]
+        let bin = if i > n / 2 { n - i } else { i }
+        s.power[bin] += v.x * v.x + v.y * v.y
+    }
+}
+
+priv fn spectral_sample(mut s: Spectrum, frames: u64, l: f64, r: f64) {
+    s.samples[s.next] = Pair { x: l, y: r }
+    s.next = (s.next + 1) % WINDOW
+    if frames >= WINDOW && frames % (WINDOW / 2) == 0 { fft_window(mut s) }
+}
+
+priv fn spectral_finish(mut s: Spectrum, frames: u64) {
+    if frames < WINDOW {
+        // A short clip has its own periodic Hann and zero-pads to the next
+        // radix-2 size. A partial final hop instead uses the last full window.
+        let short = spectrum_for(frames)
+        for i in 0..frames { short.samples[i] = s.samples[i] }
+        s = move short
+        fft_window(mut s)
+    } else if frames % (WINDOW / 2) != 0 { fft_window(mut s) }
+    for power in s.power { s.total += power }
+}
+
+priv fn band_db(s: Spectrum, rate: u64, low: f64, high: f64) -> f64 {
+    if s.total == 0.0 { return std.f64.NAN }
+    let spacing = rate.to_f64() / s.fft.len().to_f64()
+    let nyquist = rate.to_f64() * 0.5
+    let power = 0.0
+    for i in 0..s.power.len() {
+        let center = i.to_f64() * spacing
+        let start = (center - spacing * 0.5).max(0.0)
+        let end = (center + spacing * 0.5).min(nyquist)
+        if start >= high { break }
+        if end > low { power += s.power[i] * ((end.min(high) - start.max(low)) / (end - start)) }
+    }
+    10.0 * (power / s.total).clamp(1.0e-24, 1.0).log10()
+}
+
+// A 32-tap, 4× normalized Blackman-windowed sinc. Phase zero is the
+// sample peak. The quarter and three-quarter coefficient sets are mirrors.
+priv struct TruePeak {
+    samples: [Pair; 64] = [Pair {}; 64]
+    quarter: [f64; 32] = [0.0; 32]
+    half: [f64; 32] = [0.0; 32]
+    next: u64 = 0
+    peak: f64 = 0.0
+}
+
+priv fn kernel(fraction: f64) -> [f64; 32] {
+    let taps: [f64; 32] = [0.0; 32]
+    let sum = 0.0
+    for i in 0..32 {
+        let x = std.f64.PI * (i.to_f64() - 15.0 - fraction)
+        let weight = 0.42 + 0.5 * (x / 16.0).cos() + 0.08 * (x / 8.0).cos()
+        taps[i] = weight * x.sin() / x
+        sum += taps[i]
+    }
+    for i in 0..32 { taps[i] /= sum }
+    taps
+}
+
+priv fn peak_sample(mut state: TruePeak, l: f64, r: f64) {
+    let p = Pair { x: l, y: r }
+    state.samples[state.next] = p
+    state.samples[state.next + 32] = p
+    state.next = (state.next + 1) % 32
+    let a = Pair {}
+    let b = Pair {}
+    let c = Pair {}
+    for i in 0..32 {
+        let v = state.samples[state.next + i]
+        let first = state.quarter[i]
+        let middle = state.half[i]
+        let last = state.quarter[31 - i]
+        a.x += v.x * first
+        a.y += v.y * first
+        b.x += v.x * middle
+        b.y += v.y * middle
+        c.x += v.x * last
+        c.y += v.y * last
+    }
+    state.peak = state.peak.max(a.x.abs()).max(a.y.abs()).max(b.x.abs()).max(b.y.abs()).max(c.x.abs()).max(c.y.abs())
+}

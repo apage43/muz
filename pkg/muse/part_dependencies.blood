@@ -1,0 +1,78 @@
+namespace muse
+
+/// Follow linked references without forcing any values. Only notation splices
+/// and annotation arguments are expression children, never written lanes.
+pub fn part_dependencies(mut env: Env, site: roll.Site, modifier: bool, parts: Set<str>,
+                         mut globals: Set<u64>, mut needed: Set<str>) fails { roll.Error } {
+    let first = env.nodes.len()
+    let dependencies = env.dependencies.len()
+    defer { env.nodes.truncate(first); env.dependencies.truncate(dependencies) }
+    let todo: Vec<u64> = [input(mut env, site.file, site, "", false, modifier)?]
+    let _ = walk_reads(env, parts, mut globals, mut needed, mut todo, false)
+}
+
+priv fn visit_binding(env: Env, slot: u64, mut globals: Set<u64>, mut todo: Vec<u64>, wait: bool) -> bool {
+    if !globals.insert(slot) { return true }
+    let root = env.globals[slot].root
+    if wait && env.nodes[root].kind != "fn" { return env.globals[slot].ready }
+    todo.push(root)
+    true
+}
+
+priv fn walk_reads(env: Env, parts: Set<str>, mut globals: Set<u64>, mut needed: Set<str>, mut todo: Vec<u64>, wait: bool) -> bool {
+    loop {
+        let id = todo.pop() ?? break
+        let node = env.nodes[id]
+        if node.kind == "global" {
+            if !visit_binding(env, node.slot, mut globals, mut todo, wait) { return false }
+        } else if node.kind == "route" {
+            if parts.contains(node.text) {
+                if wait && !env.parts.contains(node.text) { return false }
+                if !wait && !needed.contains(node.text) { let _ = needed.insert(node.text.clone()) }
+            }
+        } else if node.kind == "index" {
+            let base = env.nodes[node.children[0]]
+            let key = env.nodes[node.children[1]]
+            if base.kind == "module" && key.kind == "str" {
+                if env.scopes[base.slot].own.lookup(key.text) is .Some(slot) {
+                    if !visit_binding(env, slot, mut globals, mut todo, wait) { return false }
+                } else if parts.contains(key.text) && !needed.contains(key.text) &&
+                          env.routes.lookup(key.text) is .Some(route) && route.file == base.slot {
+                    if wait && !env.parts.contains(key.text) { return false }
+                    if !wait { let _ = needed.insert(key.text.clone()) }
+                }
+            }
+        }
+        for child in node.children { todo.push(child) }
+    }
+    true
+}
+
+/// Pattern groups originate when a binding is evaluated, not when the
+/// layers of a stack first read it. Resolve ready declarations in source
+/// order, waiting for forward references and parts before their clients.
+pub fn bind_available(mut env: Env, parts: Set<str>) -> bool needs { dsp.Math } fails { roll.Error } {
+    let todo = Vec.new<u64>()
+    let globals = Set.new<u64>()
+    let needed = Set.new<str>()
+    loop {
+        let changed = false
+        let pending = false
+        for i in 0..env.globals.len() {
+            if env.globals[i].ready { continue }
+            let root = env.globals[i].root
+            if env.nodes[root].kind is "fn" | "patch" { continue }
+            todo.clear()
+            globals.clear()
+            todo.push(root)
+            if !walk_reads(env, parts, mut globals, mut needed, mut todo, true) {
+                pending = true
+                continue
+            }
+            let site = env.globals[i].site
+            force(mut env, i, site)?
+            changed = true
+        }
+        if !changed || !pending { return pending }
+    }
+}

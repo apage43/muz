@@ -1,0 +1,61 @@
+namespace session
+
+priv fn take_decode(task: relay.Task) -> TakeRendered fails { Error } {
+    if !task.error.is_empty() { fail conflict(task.error) }
+    if task.code != 0 {
+        let error = try { std.json.decode<WorkerFailure>(task.reply)? } catch { _ => fail conflict("Recording worker exited ${task.code} · Retry") }
+        fail conflict(error.error.message)
+    }
+    let reply = try { std.json.decode<Reply>(task.reply)? } catch { _ => fail conflict("Missing recording worker reply · Retry") }
+    if reply.exit != 0 { fail conflict("Recording worker failed · Retry") }
+    try { std.json.decode<TakeRendered>(reply.json)? } catch { _ => fail conflict("Invalid recording worker evidence · Retry") }
+}
+
+priv fn take_validate(s: Desk, result: TakeRendered, count: u64) fails { Error } {
+    let span = s.recorder.request.span
+    if result.mix != s.recorder.mix || result.first != span.first || result.frames == 0 || result.frames > MAX_FRAMES ||
+        (span.end != 0 && result.frames != span.end - span.first) || count != 2 * result.frames || !take_hex(result.pcm) {
+        fail conflict("Recording worker returned a different mix or incomplete audio · Retry")
+    }
+    if result.profiles.len() != s.devices.len() { fail conflict("Recording worker returned a different device list") }
+    for i in 0..result.profiles.len() {
+        if result.profiles[i].path != s.devices[i].path || result.profiles[i].lost != 0 {
+            fail conflict("Recording device changed or dropped events · take was not saved")
+        }
+    }
+}
+
+priv fn take_poll(mut s: Desk, mut w: TakeWork) needs { relay.Os } fails { Error } {
+    if !relay.poll(mut w.task) {
+        s.recorder.progress = 0.8 * w.task.progress.to_f32() / 100.0
+        return
+    }
+    let result = take_decode(w.task)?
+    w.task.reply = ""
+    take_validate(s, result, relay.audio_count(w.task))?
+    w.samples.reserve(2 * result.frames)
+    w.rendered = .Some(move result)
+    w.stage = .Receive
+    s.recorder.progress = 0.8
+    s.recorder.notice = "Verifying recording audio"
+}
+
+// The successful worker is gone and its output is sealed. Copy and verify
+// at most one cache chunk per UI turn before reserving any persistent file.
+priv fn take_receive(mut s: Desk, mut w: TakeWork) needs { std.sys.Clock, relay.Os } fails { Error } {
+    let .Some(result) = w.rendered.take() else { fail conflict("Recording worker evidence is missing") }
+    let total = 2 * result.frames
+    let first = w.samples.len()
+    let end = std.num.min(total, first + TAKE_CHUNK / 4)
+    for _ in first..end { w.samples.push(0.0) }
+    if !relay.read_audio(w.task, mut w.samples[first..end], first) { fail conflict("Cannot read recording audio · Retry") }
+    take_measure(w.samples[first..end], mut w.peak, mut w.bytes, mut w.hash)?
+    if end < total {
+        s.recorder.progress = 0.8 + 0.1 * end.to_f32() / total.to_f32()
+        w.rendered = .Some(move result)
+        return
+    }
+    relay.drop_audio(mut w.task)
+    if std.enc.hex_32(w.hash.finish()) != result.pcm { fail conflict("Recording audio failed verification · nothing saved") }
+    take_receipt(mut s, mut w, move result)?
+}

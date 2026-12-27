@@ -1,0 +1,143 @@
+namespace session
+
+// The graph and the output worker have distinct clocks. The producer renders
+// 256 frames; the worker mixes 480 and the device may pull another size.
+priv const ENGINE_BLOCK: u64 = 256
+priv const ENGINE_PACKET: u64 = 480
+priv const ENGINE_TIMEOUT: u64 = 2_000_000_000
+
+@derive(std.Json)
+priv struct EngineBlock { start: u64, ns: u64, node_ns: u64 }
+
+@derive(std.Json)
+priv struct EngineReport {
+    piece: str
+    profile: str
+    rate: u64 = RATE
+    period: u64
+    block: u64 = ENGINE_BLOCK
+    frames: u64 = 0
+    pcm_blake3: str = ""
+    reference_blake3: str = ""
+    warm_ns: u64 = 0
+    blocks: u64 = 0
+    mean_ns: u64 = 0
+    p50_ns: u64 = 0
+    p95_ns: u64 = 0
+    p99_ns: u64 = 0
+    max_ns: u64 = 0
+    overruns: u64 = 0
+    blocks_with_node_sum_over_budget: u64 = 0
+    slow_blocks: Vec<EngineBlock> = []
+    nodes: Vec<sound.Profile> = []
+    // This pass starts from frame zero with no checkpoint/cache request.
+    live_checkpoints_held: u64 = 0
+    live_checkpoints_skipped: u64 = 0
+    cached_blocks: u64 = 0
+    master_peak: f64 = 0.0
+    strip_peak: f64 = 0.0
+    noodle_peak: f64 = 0.0
+    sink_peak: f64 = 0.0
+    paced_frames: u64 = 0
+    pad_frames: u64 = 0
+    replayed_frames: u64 = 0
+    periods: u64 = 0
+    sink_underruns: u64 = 0
+    missing_frames: u64 = 0
+    cpu_ns: u64 = 0
+    peak_ns: u64 = 0
+    loop_wraps: u64 = 0
+    seeks: u64 = 0
+    mix_changes: u64 = 0
+    paused_periods: u64 = 0
+    recovery_ns: u64 = 0
+    seek: Option<SeekStats> = .None
+}
+
+priv fn engine_problem(what: str) -> Error { Error { message: "desk check-engine: $what", code: 4 } }
+
+priv fn engine_status(st: output.Status, r: EngineReport) fails { Error } {
+    if st.failed { fail engine_problem(output.describe(st.code)) }
+    if !st.active { fail engine_problem("silent worker stopped before completing playback") }
+    if st.heard || st.midi_connected || st.midi_lost { fail engine_problem("non-silent device receipt") }
+    if st.periods != 0 && (st.rate != r.rate || st.period != r.period) {
+        fail engine_problem("expected ${r.rate} Hz / ${r.period} frames, received ${st.rate} / ${st.period}")
+    }
+}
+
+priv fn engine_send(mut player: output.Player, ok: bool) needs { output.Linux } fails { Error } {
+    if ok { return }
+    let st = output.poll(mut player)
+    if st.failed { fail engine_problem(output.describe(st.code)) }
+    fail engine_problem("worker rejected a transport command")
+}
+
+// A timeout can fail a check. It never counts as a receipt, an advance, or
+// evidence that any sample was consumed, even when the sink is silent.
+priv fn engine_wait(mut player: output.Player, r: EngineReport, until: u64) -> output.Status
+        needs { output.Linux } fails { Error } {
+    if std.perf.now_ns() >= until { fail engine_problem("timed out waiting for consumption") }
+    let st = output.wait_receipt(mut player, 20)
+    engine_status(st, r)?
+    st
+}
+
+priv fn engine_summary(r: EngineReport) -> Reply {
+    let text = "desk check-engine ok: piece=`${r.piece}` profile=${r.profile} frames=${r.frames} rate=${r.rate} period=${r.period} periods=${r.periods} paced_frames=${r.paced_frames} pad_frames=${r.pad_frames} replayed_frames=${r.replayed_frames}"
+    text.push("\nmaster_peak=${r.master_peak} strip_peak=${r.strip_peak} sink_peak=${r.sink_peak} noodle_peak=${r.noodle_peak} loop_wrap=${r.loop_wraps > 0} loop_wraps=${r.loop_wraps} seeks=${r.seeks} mix_changes=${r.mix_changes} paused_periods=${r.paused_periods} recovery_ns=${r.recovery_ns}")
+    text.push("\nblocks=${r.blocks} mean_ns=${r.mean_ns} p50_ns=${r.p50_ns} p95_ns=${r.p95_ns} p99_ns=${r.p99_ns} max_ns=${r.max_ns} overruns=${r.overruns} blocks_with_node_sum_over_budget=${r.blocks_with_node_sum_over_budget}")
+    text.push("\ncpu_ns=${r.cpu_ns} peak_ns=${r.peak_ns} sink_underruns=${r.sink_underruns} missing_frames=${r.missing_frames} live_checkpoints_held=${r.live_checkpoints_held} live_checkpoints_skipped=${r.live_checkpoints_skipped} warm_s=${r.warm_ns.to_f64() / 1000000000.0} cached_blocks=${r.cached_blocks} pcm_blake3=${r.pcm_blake3}")
+    if !r.reference_blake3.is_empty() { text.push(" reference_blake3=${r.reference_blake3}") }
+    if r.seek is .Some(q) {
+        text.push("\nstart=${q.start} cue=${q.cue} end=${q.end} pages=${q.pages} lead_frames=${q.lead_frames} stress_frames=${q.stress_frames} pumps=${q.pumps} cancelled=${q.cancelled} stopped=${q.stopped}")
+        text.push("\nstartup_ns=${q.startup_ns} setup_ns=${q.setup_ns} repeat_setup_ns=${q.repeat_setup_ns} first_page_ns=${q.first_page_ns} prepared_ns=${q.prepared_ns} first_consumed_ns=${q.first_consumed_ns} first_signal_ns=${q.first_signal_ns}")
+        text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} starved_frames=${q.starved_frames}")
+    }
+    for i in 0..std.num.min(20u64, r.nodes.len()) {
+        let node = r.nodes[i]
+        text.push("\nnode=${node.path} frames=${node.frames} ns=${node.ns} backend=${node.backend}")
+    }
+    for b in r.slow_blocks { text.push("\nslow_block start_s=${b.start.to_f64() / RATE.to_f64()} ns=${b.ns} node_ns=${b.node_ns}") }
+    Reply { text, json: std.json.encode(r) }
+}
+
+/// No window, physical sink, MIDI device or review/approval flow. Full and
+/// audition stream the graph through EOF. Offline measures it unpaced before
+/// the same paced transport checks. A plain check stops after a sounding run.
+pub fn check_engine(path: str, profile: str, period: u64) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if period != 480 && period != 512 { fail Error { code: 2, message: "--period expects 480 or 512" } }
+    let mode = match profile {
+        "" => "check"
+        "1" | "full" => "full"
+        "audition" => "audition"
+        "offline" => "offline"
+        "seek" => "seek"
+        _ => fail Error { code: 2, message: "BMZ_PROFILE expects 1, full, audition, offline or seek" }
+    }
+    let launched = std.perf.now_ns()
+    let p = project(path)?
+    if p.music.tracks.is_empty() { fail engine_problem("select a score with a routed instrument") }
+    let r = EngineReport { piece: p.music.piece.clone(), profile: mode, period }
+    let s = Desk { project: path.clone(), silent: .Some(true) }
+    if !output.paced_sink(mut s.player, period) { fail engine_problem("cannot configure paced silent sink") }
+    defer output.stop(mut s.player)
+    if r.profile == "seek" {
+        check_seek(mut s, move p, mut r, launched)?
+        return engine_summary(r)
+    }
+    if r.profile == "audition" {
+        let began = std.perf.now_ns()
+        r.reference_blake3 = engine_reference(p)?
+        r.warm_ns = std.perf.now_ns() - began
+    }
+    let sample = engine_run(p, mut s.player, mut r)?
+    if !r.reference_blake3.is_empty() && r.reference_blake3 != r.pcm_blake3 {
+        fail engine_problem("audition differs from the independent offline render")
+    }
+    s.frame = sample.at
+    s.selected = sample.track
+    s.saved = .Some(move p)
+    engine_transport(mut s, sample, mut r)?
+    engine_summary(r)
+}

@@ -1,0 +1,135 @@
+namespace journal
+
+/// A digest of the bytes that were loaded, not of a later filesystem scan.
+/// Empty digest means absent. Absolute paths are read-only dependencies.
+@derive(std.Json)
+pub struct Input { path: str, digest: str }
+
+/// None selects a single-file closure. Some selects the exact root .mz set.
+@derive(std.Json)
+pub struct Guards { members: Option<Vec<str>> = .None, inputs: Vec<Input> = [] }
+
+priv fn hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+pub fn input(path: str, bytes: [u8]) -> Input {
+    Input { path: path.clone(), digest: hash(bytes) }
+}
+
+priv fn valid_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for c in digest.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn member(path: str) -> bool { path.ends_with(".mz") && !path.contains("/") }
+
+// Only the basename set is a dependency, not the directory timestamp or
+// unrelated files in an archive. List the already locked directory inode.
+priv fn membership(root: i32, names: [str], additions: [Edit]) needs { Os } fails { Error } {
+    let expected = Set<str>.new()
+    for name in names {
+        if !member(name) || !valid_path(name) || !expected.insert(name.clone()) {
+            fail problem(name, "invalid or duplicate project member")
+        }
+    }
+    let created = Set<str>.new()
+    for edit in additions {
+        if edit.before is .None && member(edit.path) { let _ = created.insert(edit.path.clone()) }
+    }
+    let dir = Os.directory(root, ".")
+    check(dir, ".", "open project membership")?
+    defer Os.close(dir)
+    let buffer = std.bytes.Bytes.zeroed(8192).into_vec()
+    let found = 0u64
+    loop {
+        let n = Os.entries(dir, mut buffer)
+        check(n, ".", "inspect project membership")?
+        if n == 0 { break }
+        let offset = 0u64
+        while offset < n.to_u64() {
+            let kind = buffer[offset]
+            let start = offset + 2
+            offset = start + buffer[offset + 1].to_u64()
+            if kind == 0 || offset - start < 3 || std.bytes.cmp(buffer[offset - 3..offset], ".mz") != .Equal { continue }
+            let name = std.bytes.to_str(buffer[start..offset]) ?? ""
+            if name.is_empty() || kind == 2 { fail problem(name, "unsafe project member name or alias") }
+            if expected.contains(name) { found += 1 }
+            else if !created.contains(name) { fail problem(name, "conflict: project member added") }
+        }
+    }
+    if found != names.len() { fail problem(".", "conflict: project member removed") }
+}
+
+priv fn dependency(root: i32, item: Input, mut buffer: [u8]) needs { Os } fails { Error } {
+    let path = item.path
+    let fd = if path.starts_with("/") { Os.external(path) } else { Os.open(root, path) }
+    if fd == -2 && item.digest.is_empty() { return }
+    check(fd, path, "open dependency without aliases")?
+    defer Os.close(fd)
+    if item.digest.is_empty() { fail problem(path, "conflict: expected dependency to be absent") }
+    let hasher = std.hash.Blake3.new()
+    let size = Os.size(fd)
+    let total = 0u64
+    loop {
+        let n = Os.chunk(fd, mut buffer)
+        check(n, path, "read dependency")?
+        if n == 0 { break }
+        total += n.to_u64()
+        if size < 0 || total > size.to_u64() { fail problem(path, "conflict: dependency changed while reading") }
+        hasher.update(buffer[..n.to_u64()])
+    }
+    if size < 0 || total != size.to_u64() || std.enc.hex_32(hasher.finish()) != item.digest {
+        fail problem(path, "conflict: loaded dependency changed")
+    }
+}
+
+// An edited file's own before/after pair takes over its guard during redo.
+// A relative path may only overlap an edit with the exact same precondition.
+priv fn verify_inputs(root: i32, guards: Guards, edits: [Edit], installing: bool) needs { Os } fails { Error } {
+    if guards.members is .Some(names) {
+        if installing { membership(root, names, edits)? } else { membership(root, names, [])? }
+    }
+    if guards.inputs.is_empty() { return }
+    let edited = Map<str, u64>.new()
+    for i in 0..edits.len() { edited.insert(edits[i].path.clone(), i) }
+    let buffer = std.bytes.Bytes.zeroed(65536).into_vec()
+    for item in guards.inputs {
+        let path = item.path
+        let absolute = path.starts_with("/")
+        if (!absolute && !valid_path(path)) || (absolute && (path.len() >= 4096 || path.contains("\0") || std.path.normalize(path) != path)) ||
+            (!item.digest.is_empty() && !valid_digest(item.digest)) {
+            fail problem(path, "invalid guarded path or digest")
+        }
+        if edited.lookup(path) is .Some(i) {
+            let before = if edits[i].before is .Some(bytes) { hash(bytes) } else { "" }
+            if before != item.digest { fail problem(path, "conflict: edit does not match loaded input") }
+        } else { dependency(root, item, mut buffer)? }
+    }
+}
+
+priv fn compare_revision(current: u64, expected: u64) fails { Error } {
+    if current != expected { fail problem(REVISION, "stale base $expected; current revision is $current") }
+}
+
+/// Early validation before computing a candidate; publish_guarded repeats it
+/// after compilation under the same lock that protects redo and receipts.
+pub fn check_base(root: str, expected: u64, guards: Guards) needs { Os } fails { Error } {
+    check_snapshot(root, .Some(expected), guards)?
+}
+
+/// A passive audio result depends on the loaded files and directory entries,
+/// not on whether another listener appended feedback during the render.
+pub fn check_sources(root: str, guards: Guards) needs { Os } fails { Error } {
+    check_snapshot(root, .None, guards)?
+}
+
+priv fn check_snapshot(root: str, expected: Option<u64>, guards: Guards) needs { Os } fails { Error } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock project directory")?
+    defer Os.close(fd)
+    let generation = resume(fd)?
+    if expected is .Some(base) { compare_revision(generation, base)? }
+    verify_inputs(fd, guards, [], false)?
+}

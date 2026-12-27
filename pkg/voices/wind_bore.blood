@@ -1,0 +1,210 @@
+namespace voices
+
+// Acoustic pressure and flow are normalized by the bore impedance. Flutes
+// use the dual port (velocity read, pressure injected). The two cylinders
+// overblow a twelfth; the open pipe and the two cones overblow an octave.
+@derive(Copy)
+priv struct WindProfile {
+    flute: bool = false
+    cylinder: bool = false
+    bottom: f64
+    register: f64
+    reed: f64 = 0.0
+    damping: f64 = 0.0
+    trim: f64 = 1.0
+    loss: f64
+    lattice: f64
+    formant: f64
+    prominence: f64
+    radiation: f64
+    gain: f64
+}
+
+priv const WIND_PROFILES: [WindProfile; 5] = [
+    WindProfile { flute: true, bottom: 60.0, register: 72.0, loss: 0.071, lattice: 2850.0,
+        formant: 2650.0, prominence: 0.28, radiation: 365.0, gain: 0.40 },
+    WindProfile { bottom: 58.0, register: 75.0, reed: 5150.0, damping: 1.06, trim: 0.99745,
+        loss: 0.055, lattice: 3200.0, formant: 1450.0, prominence: 1.65, radiation: 390.0, gain: 0.43 },
+    WindProfile { cylinder: true, bottom: 50.0, register: 69.0, reed: 3450.0, damping: 1.20, trim: 0.9987,
+        loss: 0.062, lattice: 2050.0, formant: 1800.0, prominence: 0.68, radiation: 205.0, gain: 0.50 },
+    WindProfile { cylinder: true, bottom: 38.0, register: 57.0, reed: 2280.0, damping: 1.28, trim: 0.9996,
+        loss: 0.064, lattice: 1360.0, formant: 1120.0, prominence: 0.80, radiation: 105.0, gain: 0.52 },
+    WindProfile { bottom: 34.0, register: 53.0, reed: 2090.0, damping: 1.11, trim: 0.9970,
+        loss: 0.058, lattice: 1540.0, formant: 520.0, prominence: 1.15, radiation: 116.0, gain: 0.48 },
+]
+
+@derive(Copy)
+priv struct WindMode {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    mouth: f64 = 0.0
+    hole: f64 = 0.0
+    vent: f64 = 0.0
+}
+
+priv struct WindBore {
+    modes: [WindMode; 21] = [WindMode {}; 21]
+    reed: WindReed = WindReed {}
+    fingering: u64 = 0
+    hole: f64 = 0.0
+    vent: f64 = 0.0
+    hole_target: f64 = 0.0
+    vent_target: f64 = 0.0
+    fast: f64 = 0.0
+    slow: f64 = 0.0
+    bell_dc: f64 = 0.0
+    mouth_dc: f64 = 0.0
+}
+
+// Equivalent first-open-hole chart. Fingering is determined by the target
+// note, independent of bends, ongoing glissandi, tuning and vibrato.
+priv fn wind_finger(mut b: WindBore, p: WindProfile, profile: u64, pitch: f32) {
+    let note = pitch.round().to_f64()
+    let fingering = 1 + (profile << 8) + note.to_u64()
+    if b.fingering == fingering { return }
+    let key = (note - p.bottom).max(0.0)
+    b.vent_target = 0.0
+    if note >= p.register {
+        let interval = if p.cylinder { 19.0 } else { 12.0 }
+        key = (key - interval).max(0.0)
+        if key >= interval { key -= interval }
+        b.vent_target = 1.0
+    }
+    b.hole_target = if key == 0.0 { 0.0 } else { (0.32 + 0.94 * (1.0 - (-key / 12.0).exp2())).min(1.0) }
+    if b.fingering == 0 { b.hole = b.hole_target; b.vent = b.vent_target }
+    b.fingering = fingering
+}
+
+@derive(Copy)
+priv struct WindAngle { s: f64, c: f64 }
+
+priv fn wind_angle(a: f64) -> WindAngle { WindAngle { s: a.sin(), c: a.cos() } }
+
+priv fn wind_add(a: WindAngle, b: WindAngle) -> WindAngle {
+    WindAngle { s: a.s * b.c + a.c * b.s, c: a.c * b.c - a.s * b.s }
+}
+
+// One damped rotation per mode. No free-running excitation oscillator: the
+// only sources of energy are at the mouth and the moving keys.
+priv fn wind_rotate(mut m: WindMode, r: WindAngle, loss: f64) {
+    let g = 1.0 / (1.0 + loss)
+    let a = m.a
+    m.a = g * (r.c * a + r.s * m.b)
+    m.b = g * (r.c * m.b - r.s * a)
+}
+
+priv fn wind_modes(mut b: WindBore, p: WindProfile, rate: f64, hz: f64, lip: f64,
+                   theta: f64, step: f64, loss: f64, formant: f64, warmth: f64) -> f64 {
+    let hole = b.hole
+    let vent = b.vent
+    let angle = wind_angle(theta)
+    let increment = if p.cylinder { wind_add(angle, angle) } else { angle }
+    let location = wind_angle(0.063 + 0.072 * hole)
+    let spacing = if p.cylinder { wind_add(location, location) } else { location }
+    // Retain the lower mode even in a vented register. It is strongly
+    // loaded by the register vent, unlike the selected standing wave.
+    let register = if p.cylinder { 3.0 } else { 2.0 }
+    wind_rotate(mut b.modes[0], wind_angle(theta / register), step * (loss + 0.22 * (1.0 - vent)))
+    b.modes[0].mouth = 0.83 * vent
+    b.modes[0].hole = 0.09 * hole
+    b.modes[0].vent = 1.0
+    let bell = 0.36 * vent * (if p.flute { b.modes[0].a } else { b.modes[0].b })
+    let center = if formant > 0.0 { formant } else { p.formant }
+    let width = center * (if p.flute || p.cylinder { 0.42 } else { 0.27 })
+    let prominence = p.prominence * (0.72 + 0.56 * warmth)
+    let lattice = p.lattice * (0.76 + 0.58 * lip - 0.17 * warmth + 0.12 * hole)
+    let sign = 1.0f64
+    let k = 1.0f64
+    let phase = angle
+    for i in 1..21 {
+        let freq = k * hz
+        let band = ((0.45 - freq / rate) * 10.0).clamp(0.0, 1.0)
+        let ratio = freq / lattice
+        let spread = if i == 1 { 0.0 } else { (0.017 + 0.009 * (1.0 - lip)) * (k - 1.0) + 0.060 * ratio * ratio }
+        wind_rotate(mut b.modes[i], phase, step * (loss + spread) + (1.0 - band) * 0.1)
+        let weight = if i == 1 { 1.0 } else { (0.70 + 0.11 * (lip - 0.5)) / (1.0 + 0.080 * (k - 2.0)) }
+        let end = if p.cylinder { sign } else { sign + vent * (1.0 - sign) }
+        b.modes[i].mouth = weight * band
+        b.modes[i].hole = end * location.s * band
+        b.modes[i].vent = sign * (0.018 * k).min(0.55) * band
+        let detune = (freq - center) / width
+        let peak = prominence / (1.0 + detune * detune)
+        let radiation = 1.0 + (if i == 1 { 0.18 * peak } else { peak })
+        bell += end * band * radiation * (if p.flute { b.modes[i].a } else { b.modes[i].b })
+        sign = -sign
+        k += if p.cylinder { 2.0 } else { 1.0 }
+        phase = wind_add(phase, increment)
+        location = wind_add(location, spacing)
+    }
+    bell
+}
+
+// A backward-Euler shunt contracts only the component parallel to the
+// pressure weights. Partially open keys therefore cannot create energy.
+priv fn wind_shunt(mut b: WindBore, flute: bool, vent: bool, conductance: f64) -> f64 {
+    if conductance == 0.0 { return 0.0 }
+    let pressure = 0.0f64
+    let norm = 0.0f64
+    for i in 0..21 {
+        let w = if vent { b.modes[i].vent } else { b.modes[i].hole }
+        pressure += w * (if flute { b.modes[i].b } else { b.modes[i].a })
+        norm += w * w
+    }
+    let loaded = pressure / (1.0 + conductance * norm)
+    let flow = conductance * loaded
+    for i in 0..21 {
+        let w = if vent { b.modes[i].vent } else { b.modes[i].hole }
+        if flute { b.modes[i].b -= w * flow } else { b.modes[i].a -= w * flow }
+    }
+    loaded
+}
+
+priv fn wind_pole(hz: f64, rate: f64) -> f64 { std.f64.TAU * hz / (rate + std.f64.TAU * hz) }
+
+priv fn wind_bore(mut v: WindVoice, profile: u64, hz: f64, supply: f64, tongue: f64, key: f64,
+                  noise: f64, air: f64, formant: f64, warmth: f64) -> f64 {
+    let p = WIND_PROFILES[profile]
+    let rate = v.rate
+    let lip = v.lip.to_f64()
+    wind_finger(mut v.bore, p, profile, v.target)
+    v.bore.hole += (v.bore.hole_target - v.bore.hole) / (1.0 + 0.0026 * rate)
+    v.bore.vent += (v.bore.vent_target - v.bore.vent) / (1.0 + 0.0014 * rate)
+    let hole = v.bore.hole
+    let vent = v.bore.vent
+    let movement = v.bore.hole_target - hole
+    v.bore.fast += wind_pole(7700.0, rate) * (noise - v.bore.fast)
+    v.bore.slow += wind_pole(0.48 * p.lattice, rate) * (v.bore.fast - v.bore.slow)
+    let eddies = v.bore.fast - v.bore.slow
+    let coupling = (0.058 + 53.0 / hz).clamp(0.09, 0.65)
+    let step = std.f64.TAU * hz / rate * coupling
+    let loss = p.loss + 0.01 * (0.5 - lip) + 0.12 * (1.0 - 18.0 * supply).max(0.0)
+    let mouth = if p.flute { wind_jet(rate, hz, supply, lip, coupling * loss) }
+        else { wind_valve(p, rate, hz, supply, lip, coupling, eddies * (0.009 + 0.11 * air + 0.16 * tongue)) }
+    let theta = std.f64.TAU * hz / rate * mouth.tuning * p.trim * (1.0 - 0.022 * movement)
+    let bell = wind_modes(mut v.bore, p, rate, hz, lip, theta, step, loss, formant, warmth)
+    let hole_pressure = wind_shunt(mut v.bore, p.flute, false, step * 0.15 * hole)
+    let vent_pressure = wind_shunt(mut v.bore, p.flute, true, step * 0.65 * vent)
+    let incident = 0.0f64
+    let norm = 0.0f64
+    for i in 0..21 {
+        let w = v.bore.modes[i].mouth
+        incident += w * v.bore.modes[i].a
+        norm += w * w
+    }
+    let source = if p.flute {
+        wind_jet_pressure(mut v, mouth.delay, incident, supply, lip, eddies * (0.038 + 0.44 * air + 0.8 * tongue))
+    } else { wind_flow(mut v.bore.reed, mouth, incident, 0.5 * step * norm) }
+    for i in 0..21 {
+        let blown = step * v.bore.modes[i].mouth * source
+        let tap = step * 0.08 * v.bore.modes[i].hole * key
+        v.bore.modes[i].a += blown
+        if p.flute { v.bore.modes[i].b += tap } else { v.bore.modes[i].a += tap }
+    }
+    let outlet = (1.0 - 0.25 * hole) * bell + 1.2 * hole * hole_pressure + 0.12 * vent * vent_pressure
+    v.bore.bell_dc += wind_pole(p.radiation, rate) * (outlet - v.bore.bell_dc)
+    v.bore.mouth_dc += wind_pole(0.63 * p.lattice, rate) * (source - v.bore.mouth_dc)
+    let edge = (source - v.bore.mouth_dc) * (if p.flute { 0.25 } else { 0.13 })
+    let hiss = if p.flute { supply * 0.19 } else { source.abs() * 0.14 }
+    let breath = eddies * (air * hiss + 0.07 * tongue * supply)
+    p.gain * (outlet - v.bore.bell_dc + edge + breath + 0.009 * key)
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "device"
+    caps: []
+    deps: [Dep { name: "roll" }]
+}

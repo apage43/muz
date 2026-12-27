@@ -1,0 +1,177 @@
+namespace sampling
+
+// Built-in curves are sampled on exactly the same grid as user curves.
+// A raw virtual source (notably the signed key delta) must not be clamped.
+priv struct SfzCurve { id: u64 = 0, points: Vec<f64> = [] }
+priv struct SfzRoute { cc: u64, amount: f64, curve: SfzCurve }
+priv struct SfzParam { base: f64 = 0.0, routes: Vec<SfzRoute> = [] }
+priv struct SfzFade { source: u64, low: f64, high: f64, power: bool, out: bool }
+priv struct SfzVar { values: SfzParam, mult: bool, cutoff: f64 }
+
+@derive(Copy)
+priv struct SfzSources { key: f64, velocity: f64, pressure: f64, brightness: f64, random: f64, interval: f64, attack_velocity: f64 }
+
+priv fn sfz_curve(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str) -> SfzCurve fails { roll.Error } {
+    let number = sfz_num(s, name, 0.0)?
+    if number < 0.0 || number > 255.0 || number != number.trunc() { fail sfz_bad(s, name) }
+    let id = number.to_u64()
+    if curves.get_view(id) is .Some(table) { return SfzCurve { id, points: table.to_owned() } }
+    if id > 6 { fail sfz_error(s, "$name: undefined curve $id") }
+    SfzCurve { id }
+}
+
+priv fn sfz_curve_at(c: SfzCurve, i: u64) -> f64 {
+    if !c.points.is_empty() { return c.points[i] }
+    let x = i.to_f32() / 127.0
+    let value: f32 = match c.id {
+        1 => 2.0 * x - 1.0, 2 => 1.0 - x, 3 => 1.0 - 2.0 * x,
+        4 => x * x, 5 => x.sqrt(), 6 => (1.0 - x).sqrt(), _ => x,
+    }
+    value.to_f64()
+}
+
+priv fn sfz_lookup(c: SfzCurve, x: f64) -> f64 {
+    let pos = x.to_f32().clamp(0.0, 1.0) * 127.0
+    let i = pos.to_u64()
+    let a = sfz_curve_at(c, i).to_f32()
+    if i == 127 || pos == i.to_f32() { return a.to_f64() }
+    (a + (sfz_curve_at(c, i + 1).to_f32() - a) * (pos - i.to_f32())).to_f64()
+}
+
+priv fn sfz_source(r: SfzRoute, cc: [f64], v: SfzSources) -> f64 {
+    let x = match r.cc {
+        74 if v.brightness >= 0.0 => v.brightness,
+        129 => std.num.max(v.pressure, 0.0), 131 => v.attack_velocity,
+        133 => v.key / 127.0, 135 => v.random, 140 => v.interval,
+        _ => cc[r.cc],
+    }
+    if r.cc >= 128 && r.curve.id == 0 { return x }
+    sfz_lookup(r.curve, x)
+}
+
+priv fn sfz_get(p: SfzParam, cc: [f64], v: SfzSources) -> f64 {
+    let n = p.base
+    for r in p.routes { n += r.amount * sfz_source(r, cc, v) }
+    n
+}
+
+priv fn sfz_param(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str, fallback: f64) -> SfzParam fails { roll.Error } {
+    let p = SfzParam { base: sfz_num(s, name, fallback)? }
+    for k in s.ops.keys_view() {
+        if k.len() <= name.len() || !k.starts_with(name) { continue }
+        let tail = k[name.len()..k.len()]
+        let start = if tail.starts_with("_oncc") { 5u64 } else if tail.starts_with("_cc") { 3u64 } else if tail.starts_with("cc") { 2u64 } else { continue }
+        let cc = std.num.parse_u64(tail[start..tail.len()]) ?? std.u64.MAX
+        if cc >= 128 && !(cc is 129 | 131 | 133 | 135 | 140) { fail sfz_bad(s, k) }
+        let curve = sfz_curve(s, curves, "${name}_curvecc$cc")?
+        p.routes.push(SfzRoute { cc, amount: sfz_num(s, k, 0.0)?, curve: move curve })
+    }
+    p
+}
+
+priv fn sfz_anchor(s: samples.SfzRegion, name: str, fallback: f64) -> f64 fails { roll.Error } {
+    let .Some(text) = s.ops.get_view(name) else { return fallback }
+    let key = samples.sfz_midi(text)
+    if key >= 0 { return key.to_f64() }
+    sfz_num(s, name, fallback)?
+}
+
+priv fn sfz_fades(s: samples.SfzRegion) -> Vec<SfzFade> fails { roll.Error } {
+    let fades = Vec.new<SfzFade>()
+    for k in s.ops.keys_view() {
+        if k is "xf_cccurve" | "xf_keycurve" | "xf_velcurve" {
+            let kind = s.ops.get(k) ?? ""
+            if !(kind is "gain" | "power") { fail sfz_bad(s, k) }
+        }
+        let out = k.starts_with("xfout_")
+        if !out && !k.starts_with("xfin_") { continue }
+        let prefix = if out { "xfout_" } else { "xfin_" }
+        let suffix = k[prefix.len()..k.len()]
+        if !suffix.starts_with("lo") && !suffix.starts_with("hi") { continue }
+        let tail = suffix[2..suffix.len()]
+        let low = "${prefix}lo$tail"
+        let high = "${prefix}hi$tail"
+        if k == high && s.ops.contains(low) { continue }
+        let source = if tail == "key" { 144u64 } else if tail == "vel" { 145u64 } else if tail.starts_with("cc") {
+            let n = std.num.parse_u64(tail[2..tail.len()]) ?? 128
+            if n > 127 { fail sfz_bad(s, k) }
+            n
+        } else { continue }
+        let curve = match source { 144 => "xf_keycurve", 145 => "xf_velcurve", _ => "xf_cccurve" }
+        let a = if source == 144 { sfz_anchor(s, low, 0.0)? } else { sfz_num(s, low, 0.0)? }
+        let b = if source == 144 { sfz_anchor(s, high, 127.0)? } else { sfz_num(s, high, 127.0)? }
+        if a < 0.0 || b > 127.0 || a > b { fail sfz_error(s, "$low/$high: invalid fade range") }
+        fades.push(SfzFade { source, low: a, high: b, out, power: (s.ops.get(curve) ?? "power") == "power" })
+    }
+    fades
+}
+
+priv fn sfz_fade(f: SfzFade, cc: [f64], v: SfzSources) -> f64 {
+    let x = match f.source {
+        144 => v.key, 145 => v.velocity * 127.0, 74 if v.brightness >= 0.0 => v.brightness * 127.0,
+        _ => cc[f.source] * 127.0,
+    }
+    let t = if f.high == f.low { if x >= f.high { 1.0f64 } else { 0.0f64 } } else { ((x - f.low) / (f.high - f.low)).clamp(0.0, 1.0) }
+    if f.out { t = 1.0 - t }
+    if f.power { t.sqrt() } else { t }
+}
+
+priv fn sfz_variable(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str) -> SfzVar fails { roll.Error } {
+    let method = s.ops.get("${name}_mod") ?? "add"
+    if !(method is "add" | "mult") { fail sfz_bad(s, "${name}_mod") }
+    let values = sfz_param(s, curves, name, 0.0)?
+    for r in values.routes {
+        if r.amount < 0.0 || r.amount > 1.0 { fail sfz_error(s, "$name: source depth must be in 0..1") }
+    }
+    SfzVar { values: move values, mult: method == "mult", cutoff: sfz_num(s, "${name}_cutoff", 0.0)? }
+}
+
+priv fn sfz_variable_value(var: SfzVar, cc: [f64], v: SfzSources) -> f64 {
+    let n = if var.mult { 1.0f64 } else { 0.0f64 }
+    for r in var.values.routes {
+        let value = r.amount * sfz_source(r, cc, v)
+        if var.mult { n *= value } else { n += value }
+    }
+    n * var.cutoff
+}
+
+priv fn sfz_prefix(s: samples.SfzRegion, prefix: str) -> bool {
+    for name in s.ops.keys_view() { if name.starts_with(prefix) { return true } }
+    false
+}
+
+// Normalize numbered aliases before preparing any routes. Reject contradictory
+// spellings rather than making the result depend on map traversal order.
+priv fn sfz_alias(name: str) -> str {
+    if name.starts_with("gain_cc") { return "volume${name[4..name.len()]}" }
+    if name.starts_with("tune_") { return "pitch${name[4..name.len()]}" }
+    let lfo = name.starts_with("lfo")
+    if !lfo && !name.starts_with("eg") { return name.clone() }
+    let start = if lfo { 3u64 } else { 2u64 }
+    let end = name.find_from("_", start) ?? name.len()
+    let n = std.num.parse_u64(name[start..end]) ?? 0
+    if n == 0 || end == name.len() { return name.clone() }
+    let field = name[end + 1..name.len()]
+    if !lfo { return "eg${n}_$field" }
+    if field.starts_with("freq_lfo") {
+        let last = field.find_from("_", 8) ?? field.len()
+        let target = std.num.parse_u64(field[8..last]) ?? 0
+        if target > 0 { return "lfo${n}_freq_lfo$target${field[last..field.len()]}" }
+    }
+    "lfo${n}_$field"
+}
+
+priv fn sfz_normalize(mut s: samples.SfzRegion) fails { roll.Error } {
+    let pairs = Map.new<str, str>()
+    for name in s.ops.keys_view() {
+        if !name.starts_with("eg") && !name.starts_with("lfo") && !name.starts_with("gain_cc") && !name.starts_with("tune_") { continue }
+        let canonical = sfz_alias(name)
+        if canonical == name { continue }
+        let value = s.ops.get(name) ?? ""
+        if (s.ops.get(canonical) ?? value.clone()) != value || (pairs.get(canonical) ?? value.clone()) != value {
+            fail sfz_error(s, "$name: conflicting modulation alias $canonical")
+        }
+        pairs.insert(move canonical, move value)
+    }
+    for name in pairs.keys_view() { s.ops.insert(name.clone(), pairs.get(name) ?? "") }
+}

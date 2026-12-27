@@ -1,0 +1,64 @@
+namespace gate
+
+test "CMUdict first pronunciation, punctuation, stress and spelling fallback" {
+    assert pronunciation("“MuSiC!”") == ["M", "Y", "UW1", "Z", "IH0", "K"]
+    assert pronunciation("you’ve") == pronunciation("you've")
+    let syllables = syllabify(pronunciation("about"))
+    assert syllables.len() == 2
+    assert syllables[0].accent == 0 && syllables[0].coda == 0
+    assert syllables[1].accent == 1 && syllables[1].onset == 1 && syllables[1].coda == 1
+    let guessed = syllabify(pronunciation("splavification"))
+    assert guessed.len() >= 4 && guessed[guessed.len() - 2].accent == 1
+    assert pronunciation("…") == ["AH1"]
+}
+
+test "performed phones split a hyphenated word and postpone a melisma's coda" {
+    provide { dsp.Math } {
+        let plan = perform_notes([roll.Note { lyric: "a1-" }, roll.Note { at: roll.PPQ, lyric: "bout0" }, roll.Note { at: 2 * roll.PPQ, lyric: "~" }, roll.Note { at: 3 * roll.PPQ, lyric: "ah2!" }])?
+        let rows = phones(plan)
+        assert rows.get(plan.tones[0].id)? == ["AH1"]
+        assert rows.get(plan.tones[1].id)? == ["B", "AW0"]
+        assert rows.get(plan.tones[2].id)? == ["AW0", "T"]
+        assert rows.get(plan.tones[3].id)? == ["AH2"]
+    }
+}
+
+test "A lowercase explicit vowel selects fragment spelling for the entire joined word" {
+    provide { dsp.Math } {
+        // Plain dictionary 'paper' is P EY1 / P ER0. The written ER0 is an
+        // explicit nucleus, so the P closing the first fragment stays there.
+        let plan = perform_notes([roll.Note { lyric: "pap1-" }, roll.Note { at: roll.PPQ, lyric: "er0!" }])?
+        let rows = phones(plan)
+        assert rows.get(plan.tones[0].id)? == ["P", "AE1", "P"]
+        assert rows.get(plan.tones[1].id)? == ["ER0"]
+    }
+}
+
+test "Writing more syllables than a word contains does not give the fragments dictionary stress" {
+    provide { dsp.Math } {
+        let plan = perform_notes([roll.Note { lyric: "ra-" }, roll.Note { at: roll.PPQ, lyric: "in" }])?
+        let rows = phones(plan)
+        assert rows.get(plan.tones[0].id)? == ["R", "AE"]
+        assert rows.get(plan.tones[1].id)? == ["IH", "N"]
+    }
+}
+
+test "A melisma sustains the first vowel and releases all following syllables on its last note" {
+    provide { dsp.Math } {
+        let plan = perform_notes([roll.Note { lyric: "fire" }, roll.Note { at: roll.PPQ, lyric: "~" },
+            roll.Note { at: 2 * roll.PPQ, lyric: "~" }])?
+        let rows = phones(plan)
+        assert rows.get(plan.tones[0].id)? == ["F", "AY1"]
+        assert rows.get(plan.tones[1].id)? == ["AY1"]
+        assert rows.get(plan.tones[2].id)? == ["AY1", "ER0"]
+    }
+}
+
+test "A note lyric may contain internal hyphens or a punctuation-separated phone sequence" {
+    provide { dsp.Math } {
+        let plan = perform_notes([roll.Note { lyric: "mu0-sic1" }, roll.Note { at: roll.PPQ, lyric: "hh,  ow1 l d!" }])?
+        let rows = phones(plan)
+        assert rows.get(plan.tones[0].id)? == ["M", "Y", "UW0", "Z", "IH1", "K"]
+        assert rows.get(plan.tones[1].id)? == ["HH", "OW1", "L", "D"]
+    }
+}

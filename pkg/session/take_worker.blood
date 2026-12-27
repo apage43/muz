@@ -1,0 +1,114 @@
+namespace session
+
+// Only the private snapshot channel carries these controls. Audio and editor
+// state never enter a daemon packet, a command line or the JSON envelope.
+@derive(std.Json)
+priv struct TakeCut { id: str, digest: str }
+
+@derive(std.Json)
+priv struct TakeJob {
+    mix: str, path: str, first: u64, end: u64, rate: u64, block: u64, interpreted: bool
+    changes: Vec<sound.Change>, muted: Vec<str>, only: Vec<str>
+    cuts: Vec<TakeCut> = [], capture: Option<TakeCapture>
+}
+
+@derive(std.Json)
+priv struct TakeRendered {
+    mix: str, first: u64, frames: u64, latency: u64, pcm: str, profiles: Vec<sound.Profile>
+}
+
+priv fn take_job(s: Desk, move opts: sound.Options) -> TakeJob {
+    let job = TakeJob { mix: s.recorder.mix.clone(), path: if s.unsaved { "" } else { s.project.clone() },
+        first: opts.first, end: opts.end, rate: opts.rate, block: opts.block, interpreted: opts.interpreted,
+        changes: move opts.changes, muted: move opts.muted, only: move opts.only, capture: take_capture(s) }
+    for cut in s.cuts { job.cuts.push(TakeCut { id: cut.id.clone(), digest: cut.digest.clone() }) }
+    job
+}
+
+priv fn take_launch(mut w: TakeWork, s: Desk, move opts: sound.Options) needs { relay.Os } fails { Error } {
+    let job = take_job(s, move opts)
+    if job.capture is .Some(c) {
+        let .Some(state) = s.plugin_preview.captures.get_view(c.path) else { fail conflict("Session capture no longer available") }
+        if !relay.stage_state(mut w.task, state.bytes) { fail conflict("Cannot send the session capture to the recording worker") }
+    }
+    let payload = snapshot_audio(s, "bounce", std.json.encode(job))
+    let error = relay.start_audio(mut w.task, s.project, s.daemon, payload, "bounce")
+    if !error.is_empty() { fail conflict(error) }
+    w.stage = .Worker
+}
+
+// A cut's immutable digest commits to its original key and sample bytes.
+// Do not rederive the key from today's faders/solos, or silently fall back to
+// rendering the live graph if a slot disappeared or was replaced on disk.
+priv fn take_cuts(p: Project, pins: [TakeCut]) -> Vec<sound.Cut> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cuts: Vec<sound.Cut> = []
+    if pins.is_empty() { return cuts }
+    let dir = freeze_folder(p.root, false)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let left = FREEZE_LIMIT
+    for pin in pins {
+        let slot = freeze_slot(p, pin.id)
+        let path = "${freeze_anchor(dir)}/$slot"
+        let key = {
+            let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if !cache_private(std.sys.Fs.stat_fd(fd)?) { fail freeze_invalid(path) }
+            std.bytes.to_str(std.sys.Fs.read_exact_at(fd, 0, FREEZE_HEADER)?)?
+        }
+        let .Some(audio) = freeze_read(dir, slot, key, left)? else { fail freeze_invalid(path) }
+        if audio.digest != pin.digest { fail freeze_invalid(path) }
+        left -= audio.pcm.len() * 4 + FREEZE_OVERHEAD
+        cuts.push(sound.Cut { id: pin.id.clone(), digest: move audio.digest, pcm: move audio.pcm })
+    }
+    cuts
+}
+
+priv fn take_options(mut job: TakeJob, p: Project) -> sound.Options needs { relay.Os } fails { Error } {
+    let opts = sound.Options { first: job.first, end: job.end, rate: job.rate, block: job.block,
+        interpreted: job.interpreted, trust: p.trust, profile: true, changes: std.mem.take(mut job.changes),
+        only: std.mem.take(mut job.only), muted: std.mem.take(mut job.muted) }
+    if job.capture is .Some(c) {
+        if !p.trust || c.size == 0 || c.size > plugs.MAX_STATE || !p.rig.devices.any({ d => d.hosted && d.path == c.path && sound.host_settings(d).format == c.format }) {
+            fail conflict("Session capture does not belong to a trusted device in this mix")
+        }
+        opts.plugin_state = Vec.filled<u8>(c.size, 0)
+        if !relay.read_state(mut opts.plugin_state) || digest(opts.plugin_state) != c.digest { fail conflict("Session capture changed before recording") }
+        opts.plugin_path = c.path.clone()
+        opts.plugin_class = c.class_id.clone()
+        opts.live = true
+    }
+    opts
+}
+
+priv fn take_worker(move p: Project, extra: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.sys.Clock, std.sys.Stdio, relay.Os, patch.Jit, host.Worker } fails { Error } {
+    let job = try { std.json.decode<TakeJob>(extra)? } catch { _ => fail conflict("Invalid recording snapshot") }
+    let opts = take_options(mut job, p)?
+    let cuts = try { take_cuts(p, job.cuts)? } catch { _ => fail conflict("Frozen audio changed · reopen before recording") }
+    if opts.rate != RATE || take_mix(p, opts, cuts, job.capture) != job.mix { fail conflict("Mix changed before recording") }
+    let w = TakeWork {}
+    let e = take_engine(p, move opts, cuts)?
+    let result = {
+        defer sound.close(mut e)
+        let progress = 0u64
+        while !e.done {
+            take_step(p, cuts, mut w, mut e)?
+            if !w.samples.is_empty() {
+                if !relay.write_audio(w.samples) { fail conflict("Cannot transfer recording audio") }
+                w.samples.clear()
+            }
+            let percent = (100.0 * e.at.to_f64() / (e.end + e.latency).to_f64()).to_u64()
+            if percent > progress { std.sys.Stdio.eprintln("BMZ_PROGRESS $percent"); progress = percent }
+        }
+        take_result(w, mut e, job.mix)?
+    }
+    // The snapshot resolved these inputs before the first block. A longer
+    // recording can outlive a sample, plug-in, preset or voice replacement.
+    if !job.path.is_empty() && (!p.music.env.audio.is_empty() || p.rig.devices.any({ d => !d.digest.is_empty() || d.unavailable.is_some() })) {
+        let current = load_project(job.path, .Some(p.music))?
+        if current.revision != p.revision || current.rig.digest != p.rig.digest || current.engine != p.engine {
+            fail conflict("Recording inputs changed · reopen before recording this mix")
+        }
+    }
+    Reply { text: "", json: std.json.encode(result) }
+}

@@ -1,0 +1,89 @@
+namespace session
+
+test "comparison replies reject incomplete stereo pairs, unrelated snapshots and audio masquerading as approval" {
+    let report = ComparisonReport { token: "one", frames: 3, rms: 0.2, alignment: "Unverified alignment · duration only" }
+    let reply = std.json.encode(Reply { text: "", json: std.json.encode(report) })
+    assert comparison_report(reply, 0, "one", "pair", 12)?.frames == 3
+    assert (try comparison_report(reply, 0, "one", "pair", 11)).is_err()
+    assert (try comparison_report(reply, 0, "other", "pair", 12)).is_err()
+    assert (try comparison_report(reply, 0, "one", "verify", 12)).is_err()
+    assert (try comparison_report(reply, 4, "one", "pair", 12)).is_err()
+}
+
+test "a late listening result cannot cross a reordered pair, batch, section, revision or trust decision" {
+    let s = Desk { project: "song.mz", revision: "base", change: "first,second", staged: true,
+        sections: [Section { name: "a", start: 0, end: 20 }], review: test_preference() }
+    let input = ComparisonInput { mode: "pair", path: "song.mz", revision: "base", change: "first,second", staged: true,
+        installed: 4, generation: 7, section: 0, name: "a", end: 20, unsaved: false, trust: false,
+        row: .Some(s.review.requests[0].clone()), a: 0, b: 2 }
+    assert same_comparison(s, input)
+    s.review.requests[0].candidates.swap(0, 2)
+    assert !same_comparison(s, input)
+    s.review.requests[0].candidates.swap(0, 2)
+    s.change = "second,first"
+    assert !same_comparison(s, input)
+    s.change = "first,second"; s.sections[0].end = 19
+    assert !same_comparison(s, input)
+    s.sections[0].end = 20; s.revision = "new"
+    assert !same_comparison(s, input)
+    s.revision = "base"; s.trust = true
+    assert !same_comparison(s, input)
+}
+
+test "a heard louder candidate is attested before leveling, not by lab playback or a different journal head" {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, patch.Jit, host.Worker, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-review-grant")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = "piece trial\nform a:1\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master @ -12dB\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        level(mut s, 0, -6.0)?
+        let scope = control_review(s, .Level(0), false)?
+        control_stage(mut s, scope, [])?
+        let input = comparison_input(s, "listen")?
+        let p = fresh(s)?
+        let pair = render_comparison(p, input)?
+        let .Some(proof) = pair.receipt else { assert false; return }
+        assert proof.rms > pair.rms && proof.pcm_blake3 != digest(wav(pair.right).view_of()[56..])
+        let lab = comparison_input(s, "lab")?
+        assert render_comparison(p, lab)?.receipt.is_none()
+        let verify = comparison_input(s, "verify")?
+        let extra = std.json.encode(verify)
+        let verified = comparison_worker(fresh(s)?, extra)?
+        let result = std.json.decode<ComparisonReport>(verified.json)?
+        let .Some(check) = result.receipt.take() else { assert false; return }
+        assert matches_review(check.clone(), proof)
+        check.rig = "different"
+        assert (try apply_checked(p, s.change, proof, .Some(move check))).is_err()
+        assert std.sys.Fs.read_text(path)? == source && pending(p.root, s.change)?
+        let _ = save_note(p, Request { job: .Note, body: "later feedback" })?
+        assert (try check_comparison_inputs(p, input)).is_err()
+        assert std.sys.Fs.read_text(path)? == source && s.heard == .Neither
+    }
+}
+
+test "replacing a chosen attachment after playback restores the unheard confirmation" {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, patch.Jit, host.Worker, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-review-replace")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, "piece pick\nform a:1\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master\n")?
+        for name in ["left.wav", "right.wav"] {
+            let fd = std.sys.Fs.open(tmp.join(name)?, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let pcm: Vec<f32> = if name == "left.wav" { [0.25, 0.0] } else { [0.0, 0.25] }
+            std.sys.Fs.write_all(fd, wav(Audio { pcm, start: 0, end: 1, peak: 0.25, rms: 0.0 }))?
+        }
+        let s = open(path)
+        assert review(mut s, .New { prompt: "Pick", blind: false, candidates: ["dry:A:left.wav", "wet:B:right.wav"] })
+        assert review(mut s, .Pair { a: 0, b: 1 })
+        s.review.active = true
+        observe_review(mut s.review, output.Status { playing: true, heard: true })
+        assert s.review.heard_a && review(mut s, .Vote("A"))
+        s.review.active = false
+        std.sys.write_text(tmp.join("left.wav")?, "replaced")?
+        assert !review(mut s, .Send("preferred")) && s.review.confirm && !s.review.ready
+        assert s.review.choice == "dry" && s.review.answers.is_empty() && s.review.played.is_empty()
+    }
+}

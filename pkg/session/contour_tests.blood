@@ -1,0 +1,238 @@
+namespace session
+
+priv fn contour_lane(p: roll.Pattern, mode: str, instrument: str) -> Lane needs { dsp.Math } fails { roll.Error } {
+    let plan = perform.plan("line", mode, instrument, conductor.Clock {}, p)?
+    let lane = Lane { name: "line", db: 0.0, binding: "", linked: [], part: "line", instrument: instrument.clone(),
+        output: "master", site: roll.Site {}, device: roll.Site {} }
+    let offsets: Vec<Vec<u64>> = [[0]]
+    let preset = device.bind(instrument, [], 120.0, roll.Site {})?
+    project_hits(mut lane, plan, p.notes, offsets, conductor.Clock {}, preset.values)
+    lane
+}
+
+test "desk contours combine performed glide, tuning, delayed vibrato, independent wheel and swelling" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 60 },
+            roll.Note { at: roll.PPQ, pitch: 64, detune: 0.25, dur: 4 * roll.PPQ, gate: 0.5,
+                slur: true, glide_s: 0.125, bend: 1.5, tags: ["ghost"], express: [
+                    roll.Arg { name: "pitch", list: [0.0, -0.25, 1.0, 0.25] },
+                    roll.Arg { name: "expr", list: [0.0, 0.2, 0.5, 0.95, 1.0, 0.25] },
+                    roll.Arg { name: "timbre", list: [0.0, 0.1, 0.5, 0.9, 1.0, 0.3] }
+                ] },
+            roll.Note { at: 3 * roll.PPQ, pitch: 64, has_bend: true }
+        ], modifiers: [
+            roll.Modifier { name: "displace", args: [roll.Arg { value: 0.125 }] },
+            roll.Modifier { name: "vibrato", args: [roll.Arg { name: "rate", value: 4.0 },
+                roll.Arg { name: "depth", value: 0.5, unit: "st" }, roll.Arg { name: "delay", value: 0.25 },
+                roll.Arg { name: "only", text: "ghost" }] }
+        ], controls: [
+            roll.Control { kind: "bend", at: 1200000, value: -0.5 },
+            roll.Control { kind: "bend", at: 2160000, value: 1.0 },
+            roll.Control { kind: "bend", at: 3120000, value: 0.0 }
+        ] }
+        let lane = contour_lane(p, "MonoLegato", "synth.woodwind")?
+        let hit = lane.events[1]
+        assert hit.start == 30000 && hit.end == 78000
+        assert lane.events[0].ink_start == lane.events[0].ink_end && lane.events[2].ink_start == lane.events[2].ink_end
+        let pts = lane.ink[hit.ink_start..hit.ink_end]
+        assert pts[0].phase == 0.0 && pts[0].pitch == 60.75 && pts[0].level < 0.7 && pts[0].brightness < 0.2
+        assert pts[1].phase == 0.125 && pts[1].pitch == 65.0625
+        assert pts[2].phase == 0.25 && pts[2].pitch == 65.125
+        let step = false
+        let crest = false
+        for i in 1..pts.len() {
+            let a = pts[i - 1]
+            let b = pts[i]
+            assert a.phase <= b.phase
+            if a.phase == 0.5 && b.phase == 0.5 {
+                step = a.pitch == 65.25 && b.pitch == 66.75 && b.level > 1.5 && b.brightness > 0.85
+            }
+            if b.phase == 0.5625 && (b.pitch - 67.28125).abs() < 0.001 { crest = true }
+        }
+        assert step && crest && lane.high_pitch > 67.28 && lane.low_pitch == 60.0
+        let last = pts[pts.len() - 1]
+        assert last.phase == 1.0 && last.pitch == 67.0 && last.level < 0.75
+    }
+}
+
+test "desk contours keep negative string bend bias once, pressure motion and fractional MIDI" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 67, bend: -1.5, articulation: "non_vib", express: [roll.Arg { name: "tuning", value: 0.25 },
+                roll.Arg { name: "aftertouch", list: [0.0, 0.1, 1.0, 0.9] },
+                roll.Arg { name: "expr", list: [0.0, 0.1, 1.0, 0.9] }] },
+            roll.Note { at: roll.PPQ, pitch: 69, detune: -0.375 }
+        ] }
+        let lane = contour_lane(p, "Poly", "synth.string_instrument")?
+        let first = lane.ink[lane.events[0].ink_start]
+        let last = lane.ink[lane.events[0].ink_end - 1]
+        assert first.pitch == 65.75 && last.pitch == 65.75 && lane.low_pitch == 65.75
+        assert first.level < 0.5 && last.level > 1.0 && first.brightness < 0.31 && last.brightness > 0.69
+        assert lane.events[1].key == 69 && lane.ink[lane.events[1].ink_start].pitch == 68.625
+        assert lane.high_pitch > 68.83 && lane.high_pitch < 68.85 && !lane.percussion
+    }
+}
+
+test "desk contours preserve the width of isolated wheel spikes in a dense channel stream" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [roll.Note { pitch: 60 }, roll.Note { pitch: 60, at: roll.PPQ }] }
+        for i in 0..512u64 {
+            let value = if i == 101 { 7.0f64 } else if i == 393 { -8.0f64 } else { 0.0f64 }
+            p.controls.push(roll.Control { kind: "bend", at: i * 1200, value })
+        }
+        let lane = contour_lane(p, "Poly", "synth.studio")?
+        assert lane.low_pitch == 52.0 && lane.high_pitch == 67.0
+        assert lane.events[1].ink_start == lane.events[1].ink_end && lane.ink.len() < 150
+        let found = false
+        for i in 1..lane.ink.len() {
+            let a = lane.ink[i - 1]
+            let b = lane.ink[i]
+            if a.pitch == 67.0 && b.pitch == 67.0 {
+                found = (a.phase - 0.12625).abs() < 0.00001 && (b.phase - 0.1275).abs() < 0.00001
+            }
+        }
+        assert found
+    }
+}
+
+test "desk projection keeps chord expression attached to the written member and identifies drum plans" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 72, group: 4, bend: -2.0, express: [roll.Arg { name: "volume", list: [0.0, 0.15, 1.0, 1.0] }] },
+            roll.Note { pitch: 60, group: 4 }
+        ] }
+        let lane = contour_lane(p, "Poly", "synth.studio")?
+        assert lane.events[0].note == 1 && lane.events[0].ink_start == lane.events[0].ink_end
+        let upper = lane.events[1]
+        assert upper.note == 0 && lane.ink[upper.ink_start].pitch == 70.0
+        assert lane.ink[upper.ink_start].level < 0.6 && lane.ink[upper.ink_end - 1].level > 1.5
+        let drums = roll.Pattern { notes: [roll.Note { pitch: 36 }] }
+        let kit = contour_lane(drums, "Drums", "synth.studio")?
+        let device = contour_lane(drums, "Poly", "synth.drums")?
+        assert kit.percussion && device.percussion && kit.ink.is_empty()
+    }
+}
+
+// Read the same line segments a clipped or zoomed viewport sees, in
+// seconds from the true attack rather than from the left crop boundary.
+priv fn contour_at(lane: Lane, index: u64, seconds: f64) -> ContourPoint {
+    let hit = lane.events[index]
+    let phase = (seconds * RATE.to_f64() / (hit.end - hit.start).to_f64()).to_f32()
+    let pts = lane.ink[hit.ink_start..hit.ink_end]
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        if b.phase <= phase { continue }
+        let u = (phase - a.phase) / (b.phase - a.phase)
+        return ContourPoint { phase, pitch: a.pitch + u * (b.pitch - a.pitch), level: a.level + u * (b.level - a.level),
+            brightness: a.brightness + u * (b.brightness - a.brightness) }
+    }
+    pts[pts.len() - 1]
+}
+
+test "desk long held vibrato keeps all 39 periods through late viewport crops" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [roll.Note { at: 16 * roll.PPQ, pitch: 62, dur: 16 * roll.PPQ }],
+            modifiers: [roll.Modifier { name: "vibrato", args: [roll.Arg { name: "rate", value: 5.0 },
+                roll.Arg { name: "depth", value: 0.48, unit: "st" }, roll.Arg { name: "delay", value: 0.2 }] }] }
+        let lane = contour_lane(p, "Mono", "synth.woodwind")?
+        assert lane.events[0].start == 8 * RATE && contour_at(lane, 0, 0.19).pitch == 62.0
+        for i in 0..39u64 {
+            let t = 0.2 + i.to_f64() / 5.0
+            let peak = contour_at(lane, 0, t + 0.05).pitch
+            assert (peak - (if i == 0 { 62.2f32 } else { 62.48f32 })).abs() < 0.001
+            assert (contour_at(lane, 0, t + 0.1).pitch - 62.0).abs() < 0.001
+            assert (contour_at(lane, 0, t + 0.15).pitch - 61.52).abs() < 0.001
+        }
+        assert (contour_at(lane, 0, 7.9625).pitch - 61.59).abs() < 0.01
+    }
+}
+
+test "desk projects routed string swell, contact and cents depth with integrated changing rate" {
+    provide { std.sys.Host, dsp.Math, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-contour")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("bow.mz")?, r#"piece bow
+tempo 60bpm
+meter 4/4
+form held:1
+let phrase = score { | g4:w@tasto@molto_vib | }
+  .lane("dynamic", curve([[0beats, 0.1], [2beats, 0.95], [4beats, 0.1]], "smooth"))
+  .lane("contact", curve([[0beats, 0.1], [2beats, 0.9], [4beats, 0.1]], "smooth"))
+  .lane("vibrato_depth", curve([[0beats, 0c], [1beats, 0c], [2beats, 30c], [3beats, 0c]], "linear"))
+  .lane("vibrato_rate", curve([[0beats, 2Hz], [4beats, 6Hz]], "linear"))
+part vln in held : Poly = phrase
+track violin = vln -> synth.string_instrument() -> master
+"#)?
+        let lane = s.tracks[0]
+        let attack = contour_at(lane, 0, 0.0)
+        let crest = contour_at(lane, 0, 2.0)
+        let retreat = contour_at(lane, 0, 3.5)
+        assert attack.level < 0.55 && crest.level > 1.25 && retreat.level < 0.8
+        assert attack.brightness < 0.11 && crest.brightness > 0.89 && retreat.brightness < 0.3
+        assert contour_at(lane, 0, 0.75).pitch == 67.0 && retreat.pitch == 67.0
+        // Integral of (2 + t) Hz reaches exactly six turns at 2 seconds.
+        assert (crest.pitch - 67.0).abs() < 0.001
+        assert contour_at(lane, 0, 2.0625).pitch > 67.42 && contour_at(lane, 0, 2.1875).pitch < 66.64
+    }
+}
+
+test "desk string gesture delay and note vibrato reset independently of fingering and defaults" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 67, dur: 2 * roll.PPQ, articulation: "non_vib+pont", express: [roll.Arg { name: "vibrato", value: 1.0 }] },
+            roll.Note { at: 2 * roll.PPQ, pitch: 68, dur: 2 * roll.PPQ, articulation: "molto_vib+tasto", tags: ["ghost"],
+                express: [roll.Arg { name: "vibrato", value: 0.01 }] },
+            roll.Note { at: 4 * roll.PPQ, pitch: 70, dur: 2 * roll.PPQ, express: [roll.Arg { name: "vibrato", value: 0.5 }] },
+            roll.Note { at: 6 * roll.PPQ, pitch: 71, dur: 2 * roll.PPQ }
+        ], modifiers: [roll.Modifier { name: "vibrato", args: [roll.Arg { name: "rate", value: 4.0 },
+            roll.Arg { name: "depth", value: 0.25, unit: "st" }, roll.Arg { name: "delay", value: 0.25 },
+            roll.Arg { name: "only", text: "ghost" }] }] }
+        let lane = contour_lane(p, "Poly", "synth.string_instrument")?
+        let still = contour_at(lane, 0, 0.6)
+        assert still.pitch == 67.0 && still.brightness > 0.9
+        let delayed = contour_at(lane, 1, 0.2)
+        assert delayed.pitch == 68.0 && delayed.brightness < 0.13
+        assert (contour_at(lane, 1, 0.5625).pitch - 68.4).abs() < 0.001
+        let expressed = contour_at(lane, 2, 3.25 / 5.4)
+        let fresh = contour_at(lane, 3, 3.25 / 5.4)
+        assert (expressed.pitch - 70.3).abs() < 0.001 && (fresh.pitch - 71.22).abs() < 0.001
+        assert fresh.brightness == 0.5
+    }
+}
+
+test "desk string legato carries the tuned stop only on the same string" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 60, articulation: "sul_g+non_vib", bend: 0.25 },
+            roll.Note { at: roll.PPQ, pitch: 64, articulation: "sul_g+non_vib", bend: 0.5, slur: true, glide_s: 0.125 },
+            roll.Note { at: 2 * roll.PPQ, pitch: 71, articulation: "sul_a+non_vib", slur: true, glide_s: 0.125 }
+        ] }
+        let lane = contour_lane(p, "PolyLegato", "synth.string_instrument")?
+        assert contour_at(lane, 1, 0.0).pitch == 60.25 && contour_at(lane, 1, 0.125).pitch == 64.5
+        assert contour_at(lane, 1, 0.03125).pitch < 61.0
+        assert contour_at(lane, 2, 0.0).pitch == 71.0
+    }
+}
+
+test "desk string color steps respect profile defaults and half-open ownership" {
+    provide { std.sys.Host, dsp.Math, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-bow-color")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("color.mz")?, r#"piece shade
+tempo 120bpm
+meter 4/4
+form held:1
+part vln in held : Poly { score { | g4:h f4:h | } }
+track violin = vln -> synth.string_instrument({color: 0.3, contact: 0.4, vibrato_depth: 40c, vibrato_rate: 4Hz}) -> master
+automate violin.instrument.color = curve([[1, 0.8], [2, 0.2]], "step")
+"#)?
+        let lane = s.tracks[0]
+        let first = lane.events[0]
+        assert (contour_at(lane, 0, 0.2).brightness - 0.2).abs() < 0.001
+        assert (contour_at(lane, 0, 0.5625).pitch - 67.4).abs() < 0.001
+        assert (lane.ink[first.ink_end - 1].brightness - 0.7).abs() < 0.001
+        assert (contour_at(lane, 1, 0.0).brightness - 0.1).abs() < 0.001
+    }
+}

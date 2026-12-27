@@ -1,0 +1,6 @@
+Package {
+    name: "samples"
+    caps: [.Fs]
+    test_caps: [.Env]
+    deps: [Dep { name: "roll" }, Dep { name: "waves", caps: [.Fs], allow_ffi: true }]
+}

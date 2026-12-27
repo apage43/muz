@@ -1,0 +1,100 @@
+namespace patch
+
+// Direct convolution of a chronological sample stream, without a split
+// phase ring, centre-tap shortcut, or any knowledge of the drain counter.
+priv fn reference_fir(stream: [f32], taps: [f32; 16]) -> f32 {
+    let y = 0.0f32
+    for lag in 0..33 {
+        if lag >= stream.len() { break }
+        let gain = if lag == 16 { 0.5f32 } else if lag % 2 == 1 { taps[lag / 2] } else { 0.0f32 }
+        y += gain * stream[stream.len() - 1 - lag]
+    }
+    y
+}
+
+test "instrument decimation matches direct FIR through each last phase, silent gap and reattack" {
+    provide { Jit } {
+        for factor in [2u64, 4] {
+            let p = Program { graph: Graph { instrument: true }, factor, code: [Instruction { op: .Velocity }] }
+            let s = start(p, 48000, false)?
+            let inner = Vec.new<f32>()
+            let outer = Vec.new<f32>()
+            for k in 0..240 {
+                let sum = [0.0f32; 8]
+                let phase = k / 48
+                let tick = k % 48
+                if tick == 0 { sum[2 * (phase % factor)] = 0.75 }
+                if phase == 4 && tick < 16 {
+                    for j in 0..factor { sum[2 * j] = ((k * 7 + j * 13) % 31).to_f32() / 17.0 - 0.9 }
+                }
+                let expected = 0.0f32
+                for j in 0..factor {
+                    if factor == 4 {
+                        inner.push(sum[2 * j])
+                        if j % 2 == 1 { continue }
+                        outer.push(reference_fir(inner, s.taps))
+                    } else { outer.push(sum[2 * j]) }
+                    if j == 0 { expected = reference_fir(outer, s.taps) }
+                }
+                let y = mix_frame(p, mut s, sum)
+                assert y.left.to_bits() == expected.to_f64().to_bits() && y.right == 0.0
+                if phase < 4 {
+                    let last = if factor == 2 { [8u64, 16, 8, 16] } else { [12u64, 23, 20, 24] }
+                    assert draining(s) == (tick < last[phase])
+                }
+            }
+        }
+    }
+}
+
+test "mixed wavetable and MSEG subframes equal full-rate ticks across checkpoint, release and retrigger" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch mixed() : Instrument {
+            oversample(1)
+            node wave = wavetable([[0,1,0,-1], [1,-1,1,-1]], note.freq, note.pressure)
+            node amp = env.mseg([[0ms, 0.2], [1ms, 1, "smooth"], [2ms, 0.1, "exp"]], [[2ms, 0, "smooth"]])
+            out stereo(wave * note.velocity, amp)
+        }"#
+        let full = fixture_program(src, "mixed()", ".", "test", "a")?
+        for factor in [2u64, 4] {
+            let p = fixture_program(src.replace("oversample(1)", "oversample($factor)"), "mixed()", ".", "test", "a")?
+            let reference = start(full, 8000 * factor, false)?
+            let vm = start(p, 8000, false)?
+            let native = start(p, 8000, true)?
+            defer finish(mut native)
+            for frame_no in 0..36 {
+                let x = Input { gate: frame_no < 11 || frame_no >= 23, trigger: frame_no == 0 || frame_no == 23,
+                    freq: if frame_no < 5 { 220.0 } else { 5200.0 }, velocity: 0.75, pressure: (frame_no % 5).to_f64() / 4.0 }
+                if frame_no == 4 { restore(p, mut native, checkpoint(p, vm))? }
+                if frame_no == 16 { restore(p, mut vm, checkpoint(p, native))? }
+                let a = [0.0f32; 8]
+                let b = [0.0f32; 8]
+                subframes(p, mut vm, [], x, [1.0, 1.0], mut a)
+                subframes(p, mut native, [], x, [1.0, 1.0], mut b)
+                for sub in 0..factor {
+                    let expected = process(full, mut reference, [], x)
+                    assert a[2 * sub].to_f64().to_bits() == expected.left.to_bits()
+                    assert a[2 * sub + 1].to_f64().to_bits() == expected.right.to_bits()
+                    assert b[2 * sub].to_bits() == a[2 * sub].to_bits() && b[2 * sub + 1].to_bits() == a[2 * sub + 1].to_bits()
+                    x.trigger = false
+                }
+                assert same_state(native, vm)
+            }
+        }
+    }
+}
+
+test "large wavetable frames respect the initial harmonic cap when sharing shorter morph frames" {
+    provide { Jit } {
+        let row = Vec.new<f64>()
+        for k in 0..2048 { row.push(if k % 4 < 2 { 1.0 } else { -1.0 }) }
+        let wave = op_probe(.Wavetable)
+        let p = Program { graph: Graph {}, code: [wave], tables: [Table { rows: [[0.0, 1.0, 0.0, -1.0], move row] }] }
+        let assets = prepare_assets(p)?
+        let s = OpSlot {}
+        let y = op_wave(mut s, assets.tables[0], wave, [18000.0, 1.0, 0.0], 48000.0)
+        assert y.abs() < 0.00001
+        let z = op_wave(mut s, assets.tables[0], wave, [0.0, 1.0, 0.0], 48000.0)
+        assert (z - 1.0).abs() < 0.00001
+    }
+}

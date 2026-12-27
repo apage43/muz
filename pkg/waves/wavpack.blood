@@ -1,0 +1,91 @@
+namespace waves
+
+pub shareable extern service Codec {
+    fn open(data: [u8], mut info: [u64]) -> u64 = "bmz_audio_decoder"
+    fn block(handle: u64, mut words: [i32]) -> i32 = "bmz_audio_unpack"
+    fn close(handle: u64) = "bmz_audio_close"
+    fn create(path: [u8], suffix: [u8], rate: u32, mut handle: [u64]) -> i32 = "bmz_audio_create"
+    fn write(handle: u64, mut bytes: [u8]) -> i32 = "bmz_audio_write"
+    fn seal(handle: u64, header: [u8]) -> i32 = "bmz_audio_seal"
+    fn read(handle: u64, mut bytes: [u8]) -> i32 = "bmz_audio_read"
+    fn publish(handle: u64) -> i32 = "bmz_audio_publish"
+    fn cancel(handle: u64) = "bmz_audio_cancel"
+}
+
+priv fn pair(left: f32, right: f32, mode: Decode, mut out: Clip) fails { roll.Error } {
+    if !left.is_finite() || !right.is_finite() { fail bad_audio(out.path, "non-finite WavPack sample") }
+    if mode is .Mono {
+        out.pcm.push((left.to_f64() * 0.5 + right.to_f64() * 0.5).to_f32())
+    } else {
+        out.pcm.push(left)
+        out.pcm.push(right)
+    }
+}
+
+priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { roll.Error } {
+    let info = [0u64; 4]
+    let decoder = Codec.open(data, mut info)
+    if decoder == 0 { fail bad_audio(out.path, "invalid WavPack stream") }
+    defer Codec.close(decoder)
+    out.rate = info[0]
+    out.channels = info[1]
+    out.frames = info[2]
+    if out.rate == 0 || out.channels < 1 || out.channels > 2 || info[3] > 32 {
+        fail bad_audio(out.path, "expected mono or stereo PCM WavPack")
+    }
+    if mode is .Metadata && out.frames != 0 { return }
+    // libwavpack returns right-justified signed integers or raw IEEE bits.
+    let floating = info[3] == 0
+    let scale = if floating { 1.0f32 } else { 1.0f32 / (1u64 << (info[3] - 1)).to_f32() }
+    let words = Vec.filled(8192, 0i32)
+    let frames = 0u64
+    while true {
+        let n = Codec.block(decoder, mut words)
+        if n < 0 { fail bad_audio(out.path, "WavPack checksum or decode failure") }
+        if n == 0 { break }
+        frames += n.to_u64()
+        if mode is .Metadata { continue }
+        for i in 0..n.to_u64() {
+            let start = i * out.channels
+            let l = words[start]
+            let r = words[start + out.channels - 1]
+            if floating {
+                pair(std.f32.from_bits(l.to_u32()), std.f32.from_bits(r.to_u32()), mode, mut out)?
+            } else {
+                pair(l.to_f32() * scale, r.to_f32() * scale, mode, mut out)?
+            }
+        }
+    }
+    if out.frames != 0 && frames != out.frames { fail bad_audio(out.path, "incomplete WavPack stream") }
+    out.frames = frames
+}
+
+// Earlier recordings used a private `wvpkMZF1` float container. It has a
+// header CRC and independent 4096-frame block CRCs, not WavPack bitstreams.
+priv fn framed(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
+    if data.len() < 24 || std.hash.crc32(data[8..20]) != std.bytes.load_u32_le(data, 20) {
+        fail bad_audio(out.path, "invalid MZF1 header")
+    }
+    out.channels = 2
+    out.rate = std.bytes.load_u32_le(data, 8).to_u64()
+    out.frames = std.bytes.load_u64_le(data, 12)
+    if out.rate == 0 || out.frames > (data.len() - 24) / 8 ||
+        24 + 8 * out.frames + 4 * ((out.frames + 4095) / 4096) != data.len() {
+        fail bad_audio(out.path, "invalid MZF1 length or rate")
+    }
+    if mode is .Metadata { return }
+    let at = 24u64
+    while at < data.len() {
+        let end = std.num.min(at + 4 + 8 * 4096, data.len())
+        if std.hash.crc32(data[at + 4..end]) != std.bytes.load_u32_le(data, at) {
+            fail bad_audio(out.path, "MZF1 checksum failure")
+        }
+        at += 4
+        while at < end {
+            let left = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            let right = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+            pair(left, right, mode, mut out)?
+            at += 8
+        }
+    }
+}

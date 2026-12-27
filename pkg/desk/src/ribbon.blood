@@ -1,0 +1,279 @@
+namespace desk
+
+// Both endpoints are in the *unclipped* time projection. Cropping a note
+// must not restart its attack, slide, vibrato or brightness envelope.
+@derive(Copy)
+priv struct Ribbon {
+    left: f32, right: f32, pitch: f32, y: f32, rise: f32,
+    width: f32, height: f32, weight: f32, color: u32, selected: bool
+}
+
+@derive(Copy)
+priv struct InkEdge { x: f32, y: f32, half: f32, light: f32 }
+
+priv const INK_RIM: f32 = 2.25
+
+// A steep segment is a trapezoid in (y,x), not (x,y). Its ends can
+// straddle adjacent samples, but never the note or a jump. This bound
+// also keeps picking and horizontal culling local to the pointer/viewport.
+priv const INK_REACH: f32 = 4.0
+
+@derive(Copy)
+priv struct InkBand { a: InkEdge, b: InkEdge, steep: bool }
+
+priv struct InkStrip {
+    prev: InkEdge, next: u64, stop: u64, left: f32, right: f32, limit: f32
+}
+
+priv fn ink_x(r: Ribbon, phase: f32) -> f32 {
+    if phase == 1.0 { r.right } else { r.left + phase * (r.right - r.left) }
+}
+
+priv fn ink_edge(r: Ribbon, points: [session.ContourPoint], i: u64) -> InkEdge {
+    let p = points[i]
+    InkEdge { x: ink_x(r, p.phase), y: r.y - (p.pitch - r.pitch) * r.rise,
+        half: r.weight * 0.5 * p.level, light: p.brightness }
+}
+
+priv fn ink_between(a: InkEdge, b: InkEdge, x: f32) -> InkEdge {
+    let t = (x - a.x) / (b.x - a.x)
+    InkEdge { x, y: a.y + (b.y - a.y) * t, half: a.half + (b.half - a.half) * t,
+        light: a.light + (b.light - a.light) * t }
+}
+
+// Return the outgoing segment, including at an instantaneous change. The
+// incoming and outgoing values at equal phases are never joined by a ramp.
+priv fn ink_index(r: Ribbon, points: [session.ContourPoint], x: f32) -> u64 {
+    let lo = 0u64
+    let hi = points.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ink_x(r, points[mid].phase) <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo.saturating_sub(1)
+}
+
+// Find the continuous run's far edge only once, even when hundreds of
+// samples lie within one pixel. No lookahead beyond the strip's reach.
+priv fn ink_stop(r: Ribbon, points: [session.ContourPoint], first: u64, limit: f32) -> f32 {
+    for i in first + 1..points.len() {
+        let x = ink_x(r, points[i].phase)
+        if x >= limit { break }
+        if points[i].phase == points[i - 1].phase { return x }
+    }
+    r.right
+}
+
+priv fn ink_strip(r: Ribbon, points: [session.ContourPoint], first: u64, stop: u64) -> InkStrip {
+    let prev = ink_edge(r, points, first)
+    let left = r.left
+    let i = first
+    while i > 0 {
+        let x = ink_x(r, points[i].phase)
+        if x <= prev.x - INK_REACH { break }
+        if points[i].phase == points[i - 1].phase { left = x; break }
+        i -= 1
+    }
+    let limit = ink_x(r, points[stop].phase) + INK_REACH
+    InkStrip { prev, next: first + 1, stop, left, right: ink_stop(r, points, first, limit), limit }
+}
+
+priv fn ink_radius(half: f32, extra: f32) -> f32 {
+    // Keep the two sides of narrow vibrato distinct even when selected.
+    (0.8 + half * 0.1).clamp(1.0, 1.6) + extra * 0.75
+}
+
+// A swell can already be wide enough across the slope. Turning that band
+// sideways would pinch it at every vibrato crossing, in both paint and hit.
+priv fn ink_steep(dx: f32, dy: f32, half: f32) -> bool {
+    dy > 2.0 * dx && dy * ink_radius(half, 0.0) > half * dx
+}
+
+priv fn ink_cross(e: InkEdge, slope: f32, extra: f32, tip: f32, left: f32, right: f32) -> InkEdge {
+    let radius = ink_radius(e.half, 0.0)
+    let reach = (e.half * slope).clamp(radius, INK_REACH - INK_RIM * 0.75) + extra * 0.75
+    let lo = (e.x - reach).max(left)
+    let hi = (e.x + reach).min(right)
+    // Keep the attack anchored even when one side is clipped off.
+    let y = if e.x == left || e.x == right { e.y } else { e.y + tip * (radius + extra * 0.75) }
+    InkEdge { x: y, y: (lo + hi) * 0.5, half: (hi - lo) * 0.5, light: e.light }
+}
+
+// Both paint and selection consume these very same two-triangle bands.
+// Monotone climbs share a horizontal seam. Project the tip only where
+// the stroke reverses or meets a conventional, time-oriented band.
+priv fn ink_next(mut s: InkStrip, r: Ribbon, points: [session.ContourPoint], extra: f32) -> Option<InkBand> {
+    while s.next <= s.stop {
+        let i = s.next
+        let a = s.prev
+        let b = ink_edge(r, points, i)
+        s.next += 1
+        s.prev = b
+        if points[i - 1].phase == points[i].phase {
+            s.left = b.x
+            s.right = ink_stop(r, points, i, s.limit)
+            continue
+        }
+        if b.x <= a.x || b.x <= -INK_REACH || a.x >= r.width + INK_REACH { continue }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        if ink_steep(dx, dy.abs(), a.half.min(b.half)) {
+            let sign = if dy > 0.0 { 1.0f32 } else { -1.0f32 }
+            let start = i > 1 && !ink_steep(a.x - ink_x(r, points[i - 2].phase),
+                (points[i - 2].pitch - points[i - 1].pitch) * r.rise * sign,
+                a.half.min(r.weight * 0.5 * points[i - 2].level))
+            let end = i + 1 < points.len() && !ink_steep(ink_x(r, points[i + 1].phase) - b.x,
+                (points[i].pitch - points[i + 1].pitch) * r.rise * sign,
+                b.half.min(r.weight * 0.5 * points[i + 1].level))
+            let slope = dx / dy.abs()
+            let p = ink_cross(a, slope, extra, if start { -sign } else { 0.0 }, s.left, s.right)
+            let q = ink_cross(b, slope, extra, if end { sign } else { 0.0 }, s.left, s.right)
+            if dy < 0.0 { return .Some(InkBand { a: q, b: p, steep: true }) }
+            return .Some(InkBand { a: p, b: q, steep: true })
+        }
+        a.half += extra
+        b.half += extra
+        if dy != 0.0 {
+            let slope = dy.abs() / dx
+            a.half = a.half.max(ink_radius(a.half - extra, extra) * slope)
+            b.half = b.half.max(ink_radius(b.half - extra, extra) * slope)
+        }
+        return .Some(InkBand { a, b, steep: false })
+    }
+    .None
+}
+
+priv fn ink_overlaps(band: InkBand, lo: f32, hi: f32, low: f32, high: f32) -> bool {
+    let a = band.a
+    let b = band.b
+    // On a descending cross-section the high y end can be the attack.
+    if lo > b.x || hi < a.x { return false }
+    if lo == hi {
+        if lo == b.x && !band.steep { return false }
+        let e = ink_between(a, b, lo)
+        return low >= e.y - e.half && low < e.y + e.half
+    }
+    if lo == b.x || hi == a.x { return false }
+    if a.x < lo { a = ink_between(a, b, lo) }
+    if b.x > hi { b = ink_between(a, b, hi) }
+    (a.y - a.half).min(b.y - b.half) < high && (a.y + a.half).max(b.y + b.half) > low
+}
+
+priv fn ink_intersects(r: Ribbon, points: [session.ContourPoint], left: f32, right: f32, top: f32, bottom: f32) -> bool {
+    let extra = if r.selected { INK_RIM } else { 0.0f32 }
+    if points.is_empty() {
+        let half = r.weight * 0.5 + extra
+        if left == right { return left >= r.left && left < r.right && top >= r.y - half && top < r.y + half }
+        return left < r.right && right > r.left && top < r.y + half && bottom > r.y - half
+    }
+    let first = ink_index(r, points, left - INK_REACH)
+    let stop = std.num.min(ink_index(r, points, right + INK_REACH) + 1, points.len() - 1)
+    let strip = ink_strip(r, points, first, stop)
+    while strip.next <= stop {
+        let .Some(band) = ink_next(mut strip, r, points, extra) else { break }
+        if band.steep {
+            if left >= strip.right || right < strip.left || (left < right && right == strip.left) { continue }
+            if ink_overlaps(band, top, bottom, left, right) { return true }
+        } else if ink_overlaps(band, left, right, top, bottom) { return true }
+    }
+    false
+}
+
+priv fn ink_hit(r: Ribbon, points: [session.ContourPoint], x: f32, y: f32) -> bool {
+    if x < 0.0 || x >= r.width || y < 0.0 || y >= r.height || x < r.left || x >= r.right { return false }
+    ink_intersects(r, points, x, x, y, y)
+}
+
+// Colour is interpolated by the mesh, independently of the level envelope.
+// Keep the midpoint at the lane's own colour, with room both to dim and shine.
+priv fn ink_light(base: ui.Color, light: f32) -> ui.Color {
+    if light == 0.5 { return base }
+    let gain = std.f32.min(1.0, 0.36 + 1.28 * light)
+    let white = std.f32.max(0.0, light - 0.5) * 0.88
+    ui.Color { r: base.r * (gain - white) + white, g: base.g * (gain - white) + white,
+        b: base.b * (gain - white) + white, a: base.a }
+}
+
+priv fn ink_band(mut g: ui.canvas.Ctx, band: InkBand, left: ui.Color, right: ui.Color) {
+    let a = band.a
+    let b = band.b
+    let lt = if band.steep { ui.canvas.Pt.new(a.y + a.half, a.x) } else { ui.canvas.Pt.new(a.x, a.y - a.half) }
+    let lb = if band.steep { ui.canvas.Pt.new(a.y - a.half, a.x) } else { ui.canvas.Pt.new(a.x, a.y + a.half) }
+    let rt = if band.steep { ui.canvas.Pt.new(b.y + b.half, b.x) } else { ui.canvas.Pt.new(b.x, b.y - b.half) }
+    let rb = if band.steep { ui.canvas.Pt.new(b.y - b.half, b.x) } else { ui.canvas.Pt.new(b.x, b.y + b.half) }
+    // A single top-left owner per shared diagonal and cross-section.
+    let sharp = ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    g.tri(lt, rt, rb, left, right, right, sharp)
+    g.tri(rb, lb, lt, right, left, left, sharp)
+}
+
+priv fn ink_layer(mut g: ui.canvas.Ctx, r: Ribbon, points: [session.ContourPoint], first: u64, stop: u64, extra: f32) {
+    let base = rgb(if extra == INK_RIM { LIME } else if extra > 0.0 { BASE } else { r.color })
+    // Close the outline at real attacks/releases, not viewport edges.
+    let cap = if r.selected && extra < INK_RIM { std.f32.min(1.25, (r.right - r.left) * 0.22) } else { 0.0f32 }
+    let left = (r.left + cap).max(0.0)
+    let right = (r.right - cap).min(r.width)
+    if points.is_empty() {
+        if right <= left { return }
+        let half = r.weight * 0.5 + extra
+        let a = InkEdge { x: left, y: r.y, half, light: 0.5 }
+        let b = InkEdge { x: right, y: r.y, half, light: 0.5 }
+        ink_band(mut g, InkBand { a, b, steep: false }, base, base)
+        return
+    }
+    let strip = ink_strip(r, points, first, stop)
+    while strip.next <= stop {
+        let .Some(band) = ink_next(mut strip, r, points, extra) else { break }
+        // Clip on the long axis. The canvas clips the transverse edges;
+        // clipping a steep centreline in time would erase visible flanks.
+        let lo = if band.steep { 0.0f32 } else { left }
+        let hi = if band.steep { r.height } else { right }
+        if band.b.x <= lo || band.a.x >= hi { continue }
+        if band.a.x < lo { band.a = ink_between(band.a, band.b, lo) }
+        if band.b.x > hi { band.b = ink_between(band.a, band.b, hi) }
+        if extra > 0.0 { ink_band(mut g, band, base, base) }
+        else { ink_band(mut g, band, ink_light(base, band.a.light), ink_light(base, band.b.light)) }
+    }
+}
+
+priv fn ink_paint(mut g: ui.canvas.Ctx, r: Ribbon, points: [session.ContourPoint], first: u64, stop: u64) {
+    if r.selected {
+        ink_layer(mut g, r, points, first, stop, INK_RIM)
+        ink_layer(mut g, r, points, first, stop, 1.0)
+    }
+    ink_layer(mut g, r, points, first, stop, 0.0)
+}
+
+priv fn ink_capacity(selected: bool) -> u64 {
+    ui.canvas.CTX_TRIS / (if selected { 6u64 } else { 2u64 })
+}
+
+priv fn ink_ribbon<M>(mut v: ui.View<M>, id: u64, r: Ribbon, points: [session.ContourPoint]) {
+    if r.right <= 0.0 || r.left >= r.width || r.right <= r.left { return }
+    let first = if r.left < -INK_REACH { ink_index(r, points, -INK_REACH) } else { 0u64 }
+    let end = if points.is_empty() { 1u64 } else if r.right > r.width + INK_REACH {
+        ink_index(r, points, r.width + INK_REACH) + 1
+    } else { points.len() - 1 }
+    v.stack_at("ribbon", id, ui.Box { w: .Fixed(r.width), h: .Fixed(r.height) }) { mut v =>
+        // Neighbouring tips can overlap. Finish the entire outline before
+        // the fill, even across canvas boundaries, so no rim cuts the ink.
+        let split = r.selected && end - first > ink_capacity(true)
+        let layers = if split { 3u64 } else { 1u64 }
+        for layer in 0..layers {
+            let start = first
+            while start < end {
+                let stop = std.num.min(end, start + ink_capacity(r.selected && !split))
+                v.stack_at("strip", layer * end + start, ui.Box { h: .Fill }) { mut v =>
+                    v.canvas_static("mesh", ui.Size { w: r.width, h: r.height }) { mut g =>
+                        g.set_clip(ui.Rect.new(0.0, 0.0, r.width, r.height))
+                        if split {
+                            let extra = if layer == 0 { INK_RIM } else if layer == 1 { 1.0f32 } else { 0.0f32 }
+                            ink_layer(mut g, r, points, start, stop, extra)
+                        } else { ink_paint(mut g, r, points, start, stop) }
+                    }
+                }
+                start = stop
+            }
+        }
+    }
+}

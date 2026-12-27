@@ -1,0 +1,333 @@
+namespace session
+
+priv fn project_console(mut s: Desk, p: Project) {
+    let routes = p.rig.routes
+    for r in routes {
+        let group = if r.kind == "pad" { routes[r.track].id.clone() }
+                    else if r.kind == "bus" { "Buses" } else { r.output.clone() }
+        let strip = StripView { id: r.id.clone(), kind: r.kind.clone(), track: r.track, output: r.output.clone(),
+            group, site: r.site, devices: r.devices.clone(), db: r.db, saved_db: r.db, pan: r.pan, saved_pan: r.pan }
+        for edge in p.music.routing.edges {
+            if edge.from == r.id && edge.kind == "send" { strip.sends.push(edge.to.clone()) }
+            if edge.to == r.id && edge.kind == "sidechain" { strip.sidechains.push(edge.from.clone()) }
+        }
+        s.strips.push(move strip)
+    }
+    for d in p.rig.devices {
+        let graph = if d.graph is .Some(g) { g.clone() } else {
+            patch.Graph { name: d.id.clone(), scope: d.path.clone(), site: d.site, revision: p.revision.clone(), instrument: d.instrument }
+        }
+        let device = DeviceView { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
+            graph: move graph, definition: d.definition, instrument: d.instrument, opaque: d.graph.is_none() }
+        if d.unavailable is .Some(e) { device.replay = "${e.code} · ${e.message}" }
+        else if d.hosted { device.replay = "Opaque processor · exact seek replays from the start" }
+        for i in 0..d.knobs.len() {
+            let k = d.knobs[i]
+            device.controls.push(KnobView { id: k.id.clone(), unit: k.unit.clone(), value: d.values[i], saved: d.values[i],
+                min: k.min, max: k.max, fixed: k.fixed || d.definition, stepped: k.stepped, automated: !k.lanes.is_empty() })
+        }
+        s.devices.push(move device)
+    }
+}
+
+priv fn first_automation(p: Project, index: u64, param: u64) -> Option<u64> {
+    if index >= p.rig.devices.len() || param >= p.rig.devices[index].knobs.len() { return .None }
+    let ids = p.rig.devices[index].knobs[param].lanes
+    if ids.is_empty() { .None } else { .Some(ids[0]) }
+}
+
+pub fn scheduled(s: Desk, index: u64, param: u64) -> Option<f64> needs { dsp.Math } {
+    if s.review.active || !s.history_playing.is_empty() || !s.evidence_path.is_empty() { return .None }
+    let .Some(p) = s.saved else { return .None }
+    let .Some(first) = first_automation(p, index, param) else { return .None }
+    if captured(s, s.devices[index].strip, false).is_some() { return .None }
+    let path = p.music.routing.automation[first].name
+    wire.lookup(p.music.routing, path, conductor.tick(s.clock, s.frame.to_f64() / RATE.to_f64()))
+}
+
+pub fn automation_site(s: Desk, index: u64, param: u64) -> Option<roll.Site> needs { dsp.Math } {
+    let .Some(p) = s.saved else { return .None }
+    let .Some(first) = first_automation(p, index, param) else { return .None }
+    let path = p.music.routing.automation[first].name
+    let tick = conductor.tick(s.clock, s.frame.to_f64() / RATE.to_f64())
+    let owner = wire.lookup_lane(p.music.routing, path, tick) ?? first
+    .Some(p.music.routing.automation[owner].site)
+}
+
+priv fn live_options(s: Desk) -> sound.Options {
+    let opts = sound.Options { changes: s.moves.clone(), trust: s.trust }
+    for t in s.strips {
+        if t.solo { opts.only.push(t.id.clone()) }
+        if t.mute { opts.muted.push(t.id.clone()) }
+    }
+    opts
+}
+
+priv fn listen_options(s: Desk) -> sound.Options {
+    let opts = live_options(s)
+    opts.live = true
+    opts.live_seek = s.fast_seek
+    plugin_options(s, mut opts)
+    opts.profile = true
+    opts.first = s.loop_start
+    opts.end = s.loop_end
+    for t in s.strips { if t.kind != "master" { opts.outputs.push(t.id.clone()) } }
+    opts
+}
+
+priv fn audition(s: Desk) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+    collect(p, listen_options(s), s.cuts)?
+}
+
+priv fn adjusted(s: Desk) -> bool {
+    !s.moves.is_empty() || !s.plugin_preview.path.is_empty() || s.strips.any({ t => t.mute || t.solo })
+}
+
+priv fn install_mix(mut s: Desk, move a: Audio, keep: bool, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let preview = adjusted(s)
+    submit(mut s, a, false, preview, keep, glide)?
+    for i in 0..s.devices.len() { s.devices[i].live_ns = a.profiles[i].ns }
+    s.meters = std.mem.take(mut a.meters)
+    // Retain one already materialized, exact loop; no copying renderer state
+    // or taking snapshots of hosted, frozen or performed-through instruments.
+    if !s.fast_seek && !s.touched && !preview && s.cuts.is_empty() && !s.devices.any({ d => !d.replay.is_empty() }) {
+        if a.pcm.len() > 16 * 1024 * 1024 || s.telemetry.stale || s.telemetry.cpu_ns >= 8000000 {
+            s.skipped_checkpoints += 1
+        } else { s.cached_loop = .Some(move a) }
+    }
+}
+
+// A fresh mix has no transport owner until submit succeeds. A replacement,
+// by contrast, continues playing the previous PCM while the same pump runs.
+priv fn play_saved(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error } {
+    if s.worker_failed { fail conflict("Restart playback first · draft retained") }
+    if s.silent.is_none() { fail conflict("No output configured · check BMZ_OUTPUT") }
+    cancel_remix(mut s)
+    s.pending_pause = false
+    s.comparing = false
+    s.trial = false
+    s.remix = .Some(Remix { glide: false, ready: 0 })
+    s.status = if s.fast_seek { "Preparing loop · four-second chase · Space to cancel" }
+        else { "Exact seek · replay from the start · Space to cancel" }
+}
+
+priv struct Remix {
+    glide: bool
+    ready: u64
+    pass: Option<Collection> = .None
+    seek: Option<SeekPass> = .None
+    replace: bool = false
+}
+
+priv fn cancel_remix(mut s: Desk) needs { patch.Jit, host.Worker } {
+    if s.remix.take() is .Some(job) {
+        if job.pass.take() is .Some(work) { sound.close(mut work.engine) }
+        if job.seek.take() is .Some(q) { close_seek(mut q) }
+    }
+}
+
+pub fn updating(s: Desk) -> bool { s.remix.is_some() }
+
+pub fn mix_percent(s: Desk) -> u64 {
+    if s.remix is .Some(job) && job.seek is .Some(q) {
+        return std.num.min(99u64, q.work * 100 / q.planned)
+    }
+    if s.remix is .Some(job) && job.pass is .Some(work) {
+        let e: view sound.Engine = work.engine
+        return std.num.min(99u64, e.at * 100 / (e.end + e.latency))
+    }
+    0
+}
+
+pub fn mix_ready(s: Desk) -> bool {
+    if s.remix is .Some(job) { return std.perf.now_ns() >= job.ready }
+    false
+}
+
+// A full replacement preserves the active sink's cursor and glide. A fresh
+// fast seek instead starts at the cue and feeds the rest between input polls.
+pub fn mix_pump(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let probe = SeekProbe {}
+    drive_mix(mut s, mut probe)?
+}
+
+// The paced seek qualification records only PCM accepted by the same
+// transport used by Desk. Interactive playback retains no second copy.
+priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
+    let .Some(job) = s.remix.take() else { return }
+    if job.seek.is_some() || (!s.requested && s.fast_seek) {
+        let q = match job.seek.take() {
+            .Some(pass) => move pass
+            .None => begin_seek(mut s)?
+        }
+        let done = try { pump_seek(mut s, mut q, mut probe)? } catch { e => {
+            close_seek(mut q)
+            if s.requested { stop(mut s) }
+            fail move e
+        } }
+        if !done {
+            // Spread an unusually large prebuffer over polls, rather than
+            // flooding the transport socket with hundreds of sealed files.
+            if q.sent != 0 && !q.pages.is_empty() { job.ready = std.perf.now_ns() + 1_000_000 }
+            job.seek = .Some(move q)
+            s.remix = .Some(move job)
+        } else if job.replace { s.remix = .Some(Remix { glide: job.glide, ready: 0 }) }
+        return
+    }
+    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+    if job.pass.is_none() && s.cached_loop.take() is .Some(loop_audio) {
+        if loop_audio.start == s.loop_start && loop_audio.end == s.loop_end && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty() {
+            loop_audio.meters = std.mem.take(mut s.meters)
+            install_mix(mut s, move loop_audio, false, false)?
+            s.status = "Exact seek · reused verified loop"
+            return
+        }
+    }
+    let work = match job.pass.take() {
+        .Some(w) => move w
+        .None => collect_begin(p, listen_options(s), s.cuts)?
+    }
+    let start = std.perf.now_ns()
+    for _ in 0..128 {
+        if work.engine.done { break }
+        try { collect_block(mut work, p, s.cuts)? } catch { e => { sound.close(mut work.engine); fail move e } }
+        if std.perf.now_ns() - start >= 4000000 { break }
+    }
+    if !work.engine.done {
+        job.pass = .Some(move work)
+        s.remix = .Some(move job)
+        return
+    }
+    defer sound.close(mut work.engine)
+    let a = collect_finish(mut work)?
+    let keep = s.requested
+    install_mix(mut s, move a, keep, job.glide)?
+    if !keep { s.status = "Loop ready · ${s.sections[s.section].name}" }
+}
+
+priv fn mix_changed(mut s: Desk, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    s.cached_loop = .None
+    s.touched = true
+    forget_comparison(mut s)
+    record_changed(mut s)
+    if !s.history_playing.is_empty() {
+        s.status = "Live mix changed · still hearing recording ${s.history_playing[0..10]}"
+        return
+    }
+    let resume = s.requested || updating(s)
+    // Do not abandon a partially delivered backing store while the sink
+    // still owns it. Coalesce edits into one swap at the actual playhead.
+    if s.requested && s.remix.take() is .Some(job) {
+        if job.seek.is_some() {
+            job.replace = true
+            job.glide = glide
+            s.remix = .Some(move job)
+            s.preview = adjusted(s)
+            return
+        }
+        s.remix = .Some(move job)
+    }
+    cancel_remix(mut s)
+    s.trial = false
+    s.preview = adjusted(s)
+    if resume {
+        // Coalesce high-frequency pointer moves before preparing any DSP.
+        s.remix = .Some(Remix { glide, ready: std.perf.now_ns() + 25000000 })
+    }
+}
+
+priv fn require_open(s: Desk, i: u64, fader: bool) fails { Error } {
+    if captured(s, i, fader) is .Some(owner) { fail conflict("Captured by ${s.strips[owner].id} · unfreeze to edit") }
+}
+
+priv fn set_dial(mut s: Desk, move path: str, value: f64, saved: f64)
+        needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    s.moves.retain { prior => prior.path != path }
+    if saved != value { s.moves.push(sound.Change { path: path.clone(), value }) }
+    s.moves.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    s.status = "$path  ·  ${std.text.fmt_f64_fixed(value, 3)}  ·  live mix"
+    mix_changed(mut s, true)?
+}
+
+pub fn select_track(mut s: Desk, i: u64) {
+    if i >= s.tracks.len() || i == s.selected { return }
+    s.selected = i
+    s.candidate_db = s.strips[i].db
+    s.trace = ""
+}
+
+pub fn level(mut s: Desk, i: u64, value: f64) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    require_open(s, i, true)?
+    let db = value.clamp(-96.0, 24.0)
+    let before = s.strips[i].db
+    if i == s.selected { s.candidate_db = db }
+    if before == db { return }
+    s.strips[i].db = db
+    let path = "${s.strips[i].id}.gain_db"
+    let saved = s.strips[i].saved_db
+    set_dial(mut s, move path, db, saved)?
+}
+
+pub fn balance(mut s: Desk, i: u64, value: f64) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    require_open(s, i, true)?
+    let pan = value.clamp(-1.0, 1.0)
+    let before = s.strips[i].pan
+    if before == pan { return }
+    s.strips[i].pan = pan
+    if i < s.tracks.len() { s.tracks[i].pan = pan }
+    let path = "${s.strips[i].id}.pan"
+    let saved = s.strips[i].saved_pan
+    set_dial(mut s, move path, pan, saved)?
+}
+
+pub fn knob(mut s: Desk, d: u64, k: u64, value: f64) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    require_open(s, s.devices[d].strip, false)?
+    let slot = s.devices[d].controls[k]
+    if slot.fixed || slot.automated { fail conflict("Fixed or scheduled parameter · edit its written value") }
+    let old = slot.value
+    let saved = slot.saved
+    let target = (if slot.stepped { value.round() } else { value }).clamp(slot.min, slot.max)
+    if old == target { return }
+    let path = "${s.devices[d].path}.${slot.id}"
+    s.devices[d].controls[k].value = target
+    s.devices[d].controls[k].changed = target != saved
+    set_dial(mut s, move path, target, saved)?
+}
+
+pub fn switch_strip(mut s: Desk, i: u64, solo: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    require_open(s, i, true)?
+    if solo { s.strips[i].solo = !s.strips[i].solo } else { s.strips[i].mute = !s.strips[i].mute }
+    if i < s.tracks.len() { s.tracks[i].mute = s.strips[i].mute; s.tracks[i].solo = s.strips[i].solo }
+    mix_changed(mut s, false)?
+}
+
+pub fn freeze(mut s: Desk, i: u64, redo: bool)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    freeze_change(mut s, i, redo)?
+    // A cut mutation can change stored channel indices. No running engine
+    // may dereference its old indices against that new cut set.
+    if s.requested && s.remix is .Some(job) && job.seek.is_some() {
+        stop(mut s)
+        play_saved(mut s)?
+    }
+    mix_changed(mut s, false)?
+}
+
+priv fn restore_mix(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    if !s.cuts.is_empty() && !s.moves.is_empty() {
+        for i in 0..s.strips.len() {
+            if s.strips[i].db != s.strips[i].saved_db || s.strips[i].pan != s.strips[i].saved_pan { require_open(s, i, true)? }
+        }
+        for d in s.devices { for k in d.controls { if k.changed { require_open(s, d.strip, false)? } } }
+    }
+    for t in mut s.strips { t.db = t.saved_db; t.pan = t.saved_pan }
+    for d in mut s.devices { for k in mut d.controls { k.value = k.saved; k.changed = false } }
+    for i in 0..s.tracks.len() { s.tracks[i].pan = s.strips[i].saved_pan }
+    s.moves.clear()
+    s.plugin_preview.path = ""
+    s.candidate_db = s.tracks[s.selected].db
+    s.status = "Saved levels and controls · mute and solo retained"
+    mix_changed(mut s, true)?
+}

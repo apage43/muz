@@ -1,0 +1,97 @@
+namespace session
+
+// Indices here are in wire's topological order, not the console's display
+// order. A sidechain is captured just like an audible input, but cannot by
+// itself turn an empty summing bus into a source.
+priv struct FreezeNode {
+    inputs: Vec<u64> = []
+    signals: u64 = 0
+    fed: bool = false
+}
+
+@derive(Copy)
+priv struct FreezeTap { source: u64, dest: u64, sidechain: bool, input: bool }
+
+priv struct FreezeGraph {
+    index: Map<str, u64> = Map.new()
+    nodes: Vec<FreezeNode> = []
+    taps: Vec<FreezeTap> = []
+}
+
+priv fn freeze_graph(r: wire.Routing) -> FreezeGraph {
+    let g = FreezeGraph { nodes: Vec.filled<FreezeNode>(r.order.len(), FreezeNode {}) }
+    for i in 0..r.order.len() { g.index.insert(r.order[i].clone(), i) }
+    for track in r.tracks {
+        if g.index.lookup(track.id) is .Some(i) { g.nodes[i].fed = true }
+        for pad in track.pads { if g.index.lookup(pad.id) is .Some(i) { g.nodes[i].fed = true } }
+    }
+    // Propagate actual audio first. Appending detector dependencies afterwards
+    // keeps one traversal for the full closure without confusing the two.
+    for edge in r.edges {
+        if edge.kind == "sidechain" { continue }
+        let .Some(source) = g.index.lookup(edge.from) else { continue }
+        let .Some(dest) = g.index.lookup(edge.to) else { continue }
+        g.nodes[dest].inputs.push(source)
+        if edge.pre && edge.tap != "output" {
+            g.taps.push(FreezeTap { source, dest, sidechain: false, input: edge.tap == "input" })
+        }
+    }
+    for i in 0..g.nodes.len() {
+        let fed = g.nodes[i].fed || g.nodes[i].inputs.any({ j => g.nodes[j].fed })
+        g.nodes[i].fed = fed
+        g.nodes[i].signals = g.nodes[i].inputs.len()
+    }
+    for edge in r.edges {
+        if edge.kind != "sidechain" { continue }
+        let .Some(source) = g.index.lookup(edge.from) else { continue }
+        let .Some(dest) = g.index.lookup(edge.to) else { continue }
+        g.nodes[dest].inputs.push(source)
+        g.taps.push(FreezeTap { source, dest, sidechain: true, input: false })
+    }
+    g
+}
+
+priv fn freeze_walk(g: FreezeGraph, target: u64, detectors: bool) -> Vec<bool> {
+    let scope = Vec.filled<bool>(g.nodes.len(), false)
+    scope[target] = true
+    let i = target + 1
+    while i > 0 {
+        i -= 1
+        if !scope[i] { continue }
+        let node = g.nodes[i]
+        let n = if detectors { node.inputs.len() } else { node.signals }
+        for source in node.inputs[0..n] { scope[source] = true }
+    }
+    scope
+}
+
+priv fn freeze_scope(g: FreezeGraph, target: u64) -> Vec<bool> { freeze_walk(g, target, true) }
+
+priv fn freeze_reason(g: FreezeGraph, order: [str], target: u64, scope: [bool]) -> str {
+    if order[target] == "master" { return "Master must remain live" }
+    if !g.nodes[target].fed { return "Empty bus · no audio input" }
+    for tap in g.taps {
+        if !scope[tap.source] || scope[tap.dest] { continue }
+        // The cut itself retains its post-insert and output taps, never the
+        // original bus sum before its inserts. Other output sends remain live.
+        if tap.source == target && !tap.input { continue }
+        let kind = if tap.sidechain { "Sidechain" } else if tap.input { "Pre-insert send" } else { "Pre-fader send" }
+        return "$kind from ${order[tap.source]} to ${order[tap.dest]} leaves this cut"
+    }
+    ""
+}
+
+// Prefer the most specific route: a dotted kit pad is a separate strip,
+// rather than a control of its parent kit.
+priv fn freeze_control(g: FreezeGraph, scope: [bool], target: u64, path: str) -> bool {
+    let end = path.len()
+    while end > 0 {
+        end -= 1
+        if path.byte(end) != 46 { continue }
+        if g.index.lookup(path[0..end]) is .Some(owner) {
+            if !scope[owner] { return false }
+            return owner != target || !(path[end + 1..path.len()] is "gain_db" | "pan")
+        }
+    }
+    false
+}

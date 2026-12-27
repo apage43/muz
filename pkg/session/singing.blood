@@ -1,0 +1,147 @@
+namespace session
+
+priv fn vocal_source(p: Project, i: u64) -> bool {
+    let r = p.rig.routes[i]
+    r.kind == "track" && r.source != std.u64.MAX && p.rig.devices[r.source].id == "vocal.synth"
+}
+
+priv fn realize(mut d: sound.Device, move audio: singer.Audio) {
+    d.sung = move audio.pcm
+    d.singing_key = move audio.key
+    d.realization = move audio.realization
+    d.fallback = audio.fallback
+    d.vocal_phrases = audio.phrases
+    d.vocal_hits = audio.hits
+    d.vocal_stored = audio.stored
+    d.vocal_aligned = audio.aligned
+    d.warnings.clear()
+    if !audio.disclosure.is_empty() { d.warnings.push(move audio.disclosure) }
+}
+
+priv fn cached_singing(mut p: Project) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } {
+    for i in 0..p.rig.routes.len() {
+        if !vocal_source(p, i) { continue }
+        let t = p.rig.routes[i].track
+        let source = p.rig.routes[i].source
+        let audio = try { singer.cached(p.music, p.root, p.music.tracks[t], p.rig.devices[source].call)? } catch {
+            _ => singer.Audio { realization: "preview", disclosure: "W0363 singer unavailable: uncached built-in formant preview",
+                loaded: singer.Inventory { status: "unavailable", backend: "unknown", origin: "invalid" } }
+        }
+        choir_loaded(mut p, t, audio)
+        realize(mut p.rig.devices[source], move audio)
+    }
+}
+
+priv fn prepare_singing(mut p: Project, req: Request, opts: sound.Options) -> str
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, singer.Worker } fails { Error } {
+    if !p.rig.devices.find_index({ d => d.id == "vocal.synth" }).is_some() { return "" }
+    let active = try { sound.active_routes(p.music.routing, p.rig, opts)? } catch { e => fail export_error(p, e) }
+    let notices: Vec<str> = []
+    let substitutions = 0u64
+    let policy = singer.Policy { backend: req.backend.clone(), trust: req.trust, fresh: req.fresh_vocals,
+        fallback: req.fallback && (req.job is .Render | .Stems || (req.job is .Check && req.audio)) }
+    for i in 0..p.rig.routes.len() {
+        if !active[i] || !vocal_source(p, i) { continue }
+        let r = p.rig.routes[i]
+        let audio = try { singer.synthesize(p.music, p.root, p.music.tracks[r.track], p.rig.devices[r.source].call, policy)? }
+            catch { e => fail Error { message: "E0522 ${r.id}: ${e.message}" } }
+        if audio.fallback { substitutions += 1 }
+        if req.job is .Check && audio.realization == "formant" {
+            let code = if audio.fallback { "W0364" } else { "W0363" }
+            gate.include_warnings(mut p.checks, p.music.env.sources, [
+                muse.problem(p.rig.devices[r.source].site, code, "${r.id}: ${audio.disclosure}")
+            ])
+        }
+        if audio.disclosure != "" { notices.push("${r.id}: ${audio.disclosure}") }
+        realize(mut p.rig.devices[r.source], move audio)
+    }
+    if substitutions != 0 && req.job is .Check {
+        p.checks.readings.push(gate.Reading { gate_id: "render.vocal_fallback", target: "master", site: roll.Site {},
+            value: substitutions.to_f64(), severity: "Warn", status: "Warned", diagnostic: "W0364 built-in formant substituted for $substitutions vocal track(s)" })
+    }
+    std.text.join(notices, "\n")
+}
+
+priv struct SingingPart { part: str, track: str, index: u64, source: u64, path: str = "" }
+
+// Select the instrument, not simply the first mix layer that uses a part.
+// Finish selection and reject ambiguity before consulting any worker.
+priv fn vocal_parts(p: Project, req: Request) -> Vec<SingingPart> needs { std.sys.Fs } fails { Error } {
+    let parts: Vec<SingingPart> = []
+    let by_part = Map.new<str, str>()
+    for i in 0..p.rig.routes.len() {
+        let r = p.rig.routes[i]
+        if !vocal_source(p, i) || (req.track != "" && r.id != req.track) { continue }
+        let name = p.music.tracks[r.track].part
+        if by_part.get_view(name) is .Some(previous) {
+            fail conflict("part '$name' has several vocal tracks ($previous, ${r.id}); select one with --track")
+        }
+        by_part.insert(name.clone(), r.id.clone())
+        parts.push(SingingPart { part: name.clone(), track: r.id.clone(), index: r.track, source: r.source })
+    }
+    if req.track != "" && parts.is_empty() { fail conflict("no vocal track named '${req.track}'") }
+    if req.track == "" {
+        for i in 0..p.music.parts.len() {
+            let plan = p.music.parts[i]
+            if by_part.contains(plan.part) { continue }
+            if (plan.mode is "Melody" | "Rap" | "Spoken" | "Choir") || !plan.syllables.is_empty() {
+                parts.push(SingingPart { part: plan.part.clone(), track: "", index: i, source: std.u64.MAX })
+            }
+        }
+    }
+    if !req.warm {
+        let dir = if req.output == "" { std.path.join(p.root, "vocals") } else { req.output.clone() }
+        for part in mut parts {
+            let leaf = if req.track == "" { part.part.clone() } else { part.track.clone() }
+            if leaf == "" || leaf.contains("/") || leaf.contains("\0") { fail conflict("unsafe vocal output name") }
+            part.path = std.path.join(dir, "$leaf.wav")
+            if exists(part.path)? || exists("${part.path}.partial")? { fail conflict("vocal output already exists: ${part.path}") }
+        }
+    }
+    parts
+}
+
+@derive(std.Json)
+priv struct SungTrack {
+    track: str, part: str, path: str, key: str, input_key: str, realization: str, disclosure: str
+    phrases: u64, hits: u64, stored: u64, progress: u64, aligned: u64, sample_rate: u64 = 48000, frames: u64
+}
+
+@derive(std.Json)
+priv struct VocalResult { revision: str, warm: bool, tracks: Vec<SungTrack> = [] }
+
+priv fn vocals(mut p: Project, req: Request) -> Reply
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, singer.Worker } fails { Error } {
+    let parts = vocal_parts(p, req)?
+    let report = VocalResult { revision: p.revision.clone(), warm: req.warm }
+    let policy = singer.Policy { backend: req.backend.clone(), trust: req.trust, fresh: req.fresh_vocals || req.fresh,
+        expected: req.expected.clone(), report: req.warm }
+    let verb = if req.warm { "warmed" } else { "synthesized" }
+    let text = "$verb ${parts.len()} vocal part(s)"
+    for part in parts {
+        let audio = try {
+            if part.source == std.u64.MAX { singer.synthesize(p.music, p.root, p.music.parts[part.index], muse.Value {}, policy)? }
+            else { singer.synthesize(p.music, p.root, p.music.tracks[part.index], p.rig.devices[part.source].call, policy)? }
+        } catch { e => fail Error { message: "E0522 ${part.part}: ${e.message}" } }
+        if req.warm && audio.cache_failed {
+            fail Error { message: "E0522 ${part.part}: could not warm the vocal cache; check permissions and cache budget" }
+        }
+        if !req.warm {
+            let dir = std.path.parent(part.path) ?? "."
+            if !dir.is_empty() { try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e) } }
+            try {
+                let writer = waves.begin(part.path, RATE, 32, false)?
+                defer waves.cancel(mut writer)
+                waves.append(mut writer, audio.pcm)?
+                let _ = waves.finish(mut writer)?
+            } catch { e => fail conflict(e.message) }
+        }
+        text.push("\n${part.part}: ${audio.realization} · ${audio.hits}/${audio.phrases} cached · ${audio.aligned} aligned")
+        if audio.disclosure != "" { text.push(" · ${audio.disclosure}") }
+        if !req.warm { text.push(" · ${part.path}") }
+        report.tracks.push(SungTrack { part: part.part.clone(), track: part.track.clone(), path: part.path.clone(),
+            key: move audio.key, input_key: move audio.input_key, realization: move audio.realization, disclosure: move audio.disclosure,
+            phrases: audio.phrases, hits: audio.hits, stored: audio.stored, progress: audio.progress, aligned: audio.aligned, frames: audio.pcm.len() / 2 })
+    }
+    Reply { text, json: std.json.encode(report) }
+}

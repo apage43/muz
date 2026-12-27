@@ -1,0 +1,151 @@
+namespace patch
+
+test "no envelope releases immediately; oversampled notes drain only the shared FIR" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        for factor in [1u64, 2, 4] {
+            let source = "patch hit() : Instrument { oversample($factor); out note.velocity }"
+            let p = fixture_program(source, "hit()", ".", "test", "a")?
+            let owner = start(p, 8000, false)?
+            let second = start(p, 8000, true)?
+            defer finish(mut second)
+            let sum = [0.0f32; 8]
+            subframes(p, mut owner, [], Input { trigger: true, velocity: 0.25 }, [2.0, 1.0], mut sum)
+            subframes(p, mut second, [], Input { trigger: true, velocity: 0.5 }, [1.0, -0.5], mut sum)
+            let first = mix_frame(p, mut owner, sum)
+            assert !release(p, mut second, 60.0, 0.5)
+            stop(mut owner)
+            assert !active(owner) && !active(second)
+            let peak = first.left
+            let at = 0u64
+            let n = 0u64
+            while draining(owner) {
+                n += 1
+                let next = mix_frame(p, mut owner, [0.0; 8])
+                assert n <= 2 * latency(p) && next.right == 0.0
+                if next.left > peak { peak = next.left; at = n }
+            }
+            assert n == 2 * latency(p) && at == latency(p) && peak > 0.5
+            exact(process(p, mut second, [], Input { gate: false }), QUIET)
+        }
+    }
+}
+
+test "gate tails take the longest release or remaining one-shot, not a silence threshold" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch timed() : Instrument {
+            oversample(4)
+            node gated = env.adsr(0ms, 0ms, 1, 0.5ms)
+            node shot = env.mseg([[1ms, 0]], one_shot = true)
+            out gated + shot
+        }"#
+        let p = fixture_program(src, "timed()", ".", "test", "a")?
+        for held_frames in [2u64, 12] {
+            let vm = start(p, 8000, false)?
+            let native = start(p, 8000, true)?
+            defer finish(mut native)
+            for k in 0..held_frames { let _ = process(p, mut vm, [], Input { trigger: k == 0 }) }
+            assert release(p, mut vm, 60.0, 1.0)
+            restore(p, mut native, checkpoint(p, vm))?
+            let count = if held_frames == 2 { 6u64 } else { 4u64 }
+            for k in 0..count {
+                assert active(vm) && active(native)
+                let x = Input { gate: false }
+                exact(process(p, mut vm, [], x), process(p, mut native, [], x))
+                assert same_state(vm, native)
+            }
+            assert !active(vm) && !active(native) && draining(native)
+        }
+
+        // A same-frame off must see the new note even before its first tick.
+        let s = start(p, 8000, false)?
+        attack(mut s, true)
+        assert release(p, mut s, 60.0, 1.0)
+        for k in 0..8 {
+            let _ = process(p, mut s, [], Input { gate: false })
+            assert active(s) == (k < 7)
+        }
+    }
+}
+
+test "one-shot ADSR runs through attack and decay after gate falls, without adding its release" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch ping() : Instrument {
+            node amp = env.adsr(0.5ms, 0.5ms, 0.25, 100ms, one_shot = true)
+            out amp
+        }"#
+        let p = fixture_program(src, "ping()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 8000, compiled)?
+            defer finish(mut s)
+            exact(process(p, mut s, [], Input { trigger: true }), QUIET)
+            assert release(p, mut s, 60.0, 1.0)
+            for k in 1..8 {
+                let y = process(p, mut s, [], Input { gate: false })
+                if k <= 4 { op_near(y.left.to_f32(), k.to_f32() * 0.25) }
+                else { assert y.left > 0.25 && y.left < 1.0 }
+                assert active(s) == (k < 7)
+            }
+            exact(process(p, mut s, [], Input { gate: false }), QUIET)
+        }
+    }
+}
+
+test "glide preserves ADSR age and phase while note age and velocity change; attack resets both" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch glide() : Instrument {
+            node a = env.adsr(1ms, 1ms, 0.5, 1ms)
+            node sine = osc.sine(1kHz)
+            out stereo(a * note.velocity, sine + note.age * 1Hz)
+        }"#
+        let p = fixture_program(src, "glide()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 8000, compiled)?
+            defer finish(mut s)
+            let attack = Input { trigger: true, velocity: 0.25 }
+            exact(process(p, mut s, [], attack), QUIET)
+            let _ = process(p, mut s, [], Input { age: 0.000125 })
+            let glide = process(p, mut s, [], Input { age: 0.0, velocity: 0.5 })
+            assert glide.left == 0.125 && glide.right == 1.0
+            assert release(p, mut s, 60.0, 0.5)
+            let y = process(p, mut s, [], Input { gate: false })
+            assert y.left > 0.0 && y.left < 0.25
+            let reopened = process(p, mut s, [], Input { age: 0.0 })
+            assert reopened.left == 0.5
+            exact(process(p, mut s, [], attack), QUIET)
+        }
+    }
+}
+
+test "a one-shot reader runs to its cursor boundary then starts the regular gate tail" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let dir = std.r#test.TempDir.with_prefix("patch-release")?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("hit.wav")?, zone_wave())?
+        let src = r#"patch sample() : Instrument {
+            node sample_l = zone_reader([{path: "hit.wav", root_midi: 60, one_shot: true, lovel: 64}], speed = 32)
+            node env = env.adsr(0ms, 0ms, 1, 0.1ms)
+            out stereo(sample_l, env)
+        }"#
+        let p = fixture_program(src, "sample()", dir.path(), "test", "a")?
+        let a = start(p, 44100, false)?
+        let b = start(p, 44100, true)?
+        defer finish(mut b)
+        let x = Input { trigger: true, pitch: 60.0, velocity: 0.5 }
+        let attack = process(p, mut a, [], x)
+        assert attack.left > 0.0 && release(p, mut a, 60.0, x.velocity)
+        restore(p, mut b, checkpoint(p, a))?
+        x.trigger = false
+        x.gate = false
+        for k in 1..69 {
+            assert active(a) && active(b)
+            let y = process(p, mut a, [], x)
+            exact(y, process(p, mut b, [], x))
+            assert (y.left > 0.0) == (k < 64)
+        }
+        assert !active(a) && !active(b)
+        let soft = Input { trigger: true, pitch: 60.0, velocity: 0.49 }
+        assert process(p, mut a, [], soft).left == 0.0
+        for k in 0..5 { let _ = process(p, mut a, [], Input { gate: false, pitch: 60.0, velocity: 0.49 }) }
+        assert !active(a)
+    }
+}

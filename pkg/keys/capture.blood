@@ -1,0 +1,217 @@
+namespace keys
+
+pub const LIMIT: u64 = 256
+
+priv fn span_of(attack: Event, now: u64) -> Capture {
+    let start = std.num.min(attack.tick, std.u64.MAX - 1)
+    Capture {
+        id: attack.id, target: attack.target, pitch: attack.pitch, velocity: attack.velocity,
+        start, end: std.num.max(start + 1, now)
+    }
+}
+
+priv fn record(mut s: State, attack: Event, tick: u64) {
+    if s.captured.len() >= LIMIT {
+        // Keep release order: drop_last removes the last completed gesture,
+        // not necessarily the highest id (overlapping notes release out of order).
+        let remove = s.captured.len() - LIMIT + 1
+        for i in remove..s.captured.len() { s.captured[i - remove] = s.captured[i] }
+        s.captured.truncate(LIMIT - 1)
+    }
+    s.captured.push(span_of(attack, tick))
+}
+
+pub fn held(s: State, now: u64) -> Vec<Capture> {
+    let notes = Vec.new<Capture>()
+    for v in s.voices {
+        if !v.attack.preview { notes.push(span_of(v.attack, now)) }
+    }
+    for a in s.midi { notes.push(span_of(a, now)) }
+    move notes
+}
+
+pub fn selected(s: State) -> u64 {
+    let count: u64 = 0
+    for note in s.captured { if note.selected { count = count + 1 } }
+    count
+}
+
+pub fn toggle(mut s: State, id: u64) -> bool {
+    for n in mut s.captured {
+        if n.id == id {
+            n.selected = !n.selected
+            return true
+        }
+    }
+    false
+}
+
+pub fn clear_selection(mut s: State) {
+    for n in mut s.captured { n.selected = false }
+}
+
+/// Marquee selects attacks, not tails held over the left edge. Drag either
+/// way; both ends of a zero-width drag refer to the same tick.
+pub fn select(mut s: State, start: u64, end: u64, additive: bool) -> u64 {
+    let lo = std.num.min(start, end)
+    let hi = if start == end { lo.saturating_add(1) } else { std.num.max(start, end) }
+    let count: u64 = 0
+    for n in mut s.captured {
+        n.selected = (additive && n.selected) || (n.start >= lo && n.start < hi)
+        if n.selected { count = count + 1 }
+    }
+    count
+}
+
+pub fn delete_selected(mut s: State) -> u64 {
+    let before = s.captured.len()
+    s.captured.retain { n => !n.selected }
+    before - s.captured.len()
+}
+
+pub fn trim(mut s: State) -> u64 {
+    if selected(s) == 0 { return 0 }
+    let before = s.captured.len()
+    s.captured.retain { n => n.selected }
+    before - s.captured.len()
+}
+
+pub fn drop_last(mut s: State) -> bool {
+    if s.captured.is_empty() { return false }
+    s.captured.truncate(s.captured.len() - 1)
+    true
+}
+
+pub fn clear(mut s: State) { s.captured.clear() }
+
+priv fn nearest(tick: u64, step: u64) -> u64 {
+    let rest = tick % step
+    if rest >= step - rest { return tick.saturating_add(step - rest) }
+    tick - rest
+}
+
+/// Grid zero is free placement. Round start and length independently,
+/// preserving at least one grid unit of duration.
+pub fn quantize(mut s: State, step: u64) -> u64 {
+    if step == 0 { return 0 }
+    let all = selected(s) == 0
+    let touched: u64 = 0
+    for n in mut s.captured {
+        if all || n.selected {
+            let dur = std.num.max(step, nearest(n.end - n.start, step))
+            n.start = std.num.min(std.u64.MAX - dur, nearest(n.start, step))
+            n.end = n.start + dur
+            touched = touched + 1
+        }
+    }
+    touched
+}
+
+pub fn transpose(mut s: State, semitones: i64) -> u64 {
+    if semitones == 0 { return 0 }
+    let all = selected(s) == 0
+    let delta = std.num.clamp(semitones, -127, 127)
+    let touched: u64 = 0
+    for n in mut s.captured {
+        if all || n.selected {
+            n.pitch = std.num.clamp(n.pitch.to_i64() + delta, 0, 127).to_u64()
+            touched = touched + 1
+        }
+    }
+    touched
+}
+
+pub struct Transfer {
+    notes: Vec<roll.Note> = []
+    ids: Vec<u64> = []
+    clipped: u64 = 0
+    skipped: u64 = 0
+}
+
+// Sort small indices so audition never copies the buffer or changes the
+// release order used by drop-last and undo.
+priv fn ordered(capture: Vec<Capture>) -> Vec<u64> {
+    let subset = capture.any { n => n.selected }
+    let notes = Vec.new<u64>()
+    for i in 0..capture.len() {
+        if !subset || capture[i].selected { notes.push(i) }
+    }
+    notes.sort_by { i, j =>
+        let a = capture[i]
+        let b = capture[j]
+        if a.start == b.start { a.id.cmp(b.id) } else { a.start.cmp(b.start) }
+    }
+    move notes
+}
+
+priv fn written(n: Capture, at: u64, dur: u64) -> roll.Note {
+    roll.Note { at, dur, pitch: n.pitch.to_i32(), velocity: n.velocity.to_f64() / 127.0 }
+}
+
+/// Relative, chronological notes for playback on the audition channel.
+pub fn replay(s: State) -> Vec<roll.Note> {
+    let phrase = ordered(s.captured)
+    let notes = Vec.with_capacity<roll.Note>(phrase.len())
+    for i in phrase {
+        let n = s.captured[i]
+        notes.push(written(n, n.start - s.captured[phrase[0]].start, n.end - n.start))
+    }
+    move notes
+}
+
+@derive(Copy, Eq, Show)
+pub struct Summary { count: u64 = 0, clipped: u64 = 0, skipped: u64 = 0 }
+
+priv fn available(n: Capture, origin: u64, start: u64, end: u64) -> u64 {
+    end.saturating_sub(start.saturating_add(n.start - origin))
+}
+
+/// Free-placement counts for paint, without sorting, allocating or copying
+/// captured notes. Count includes shortened notes but not skipped attacks.
+pub fn summary(capture: Vec<Capture>, start: u64, end: u64) -> Summary {
+    let origin = std.u64.MAX
+    let subset = false
+    for n in capture {
+        if n.selected && !subset {
+            subset = true
+            origin = n.start
+        } else if n.selected || !subset {
+            origin = std.num.min(origin, n.start)
+        }
+    }
+    let result = Summary {}
+    for n in capture {
+        if subset && !n.selected { continue }
+        let room = available(n, origin, start, end)
+        if room == 0 {
+            result.skipped += 1
+        } else {
+            result.count += 1
+            if n.end - n.start > room { result.clipped += 1 }
+        }
+    }
+    result
+}
+
+/// Never wrap, split a chord, or force quantization. The caller can require
+/// consent before clipping, then drain exactly the ids of inserted notes as
+/// part of Sketch's undo transaction. Skipped attacks remain in capture.
+pub fn placement(capture: Vec<Capture>, start: u64, end: u64) -> Transfer {
+    let phrase = ordered(capture)
+    let result = Transfer {}
+    for i in phrase {
+        let n = capture[i]
+        let room = available(n, capture[phrase[0]].start, start, end)
+        if room == 0 {
+            result.skipped = phrase.len() - result.notes.len()
+            break
+        }
+        let dur = n.end - n.start
+        if dur > room { result.clipped = result.clipped + 1 }
+        result.notes.push(written(n, end - room, std.num.min(dur, room)))
+        result.ids.push(n.id)
+    }
+    move result
+}
+
+pub fn plan(s: State, start: u64, end: u64) -> Transfer { placement(s.captured, start, end) }

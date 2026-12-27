@@ -1,0 +1,228 @@
+namespace keys
+
+// US key positions occupy the ASCII range. The pointer is an independent
+// owner, even when it is playing exactly the same pitch as a physical key.
+priv const POINTER: u64 = 256
+
+priv fn attack(mut s: State, pitch: u64, velocity: u64, tick: u64, preview: bool) -> Event {
+    s.serial = s.serial + 1
+    Event { on: true, id: s.serial, target: s.target, pitch, velocity: std.num.clamp(velocity, 1, 127), tick, preview }
+}
+
+priv fn finish(mut s: State, index: u64, tick: u64, mut events: Vec<Event>) {
+    let a: Event = s.voices[index].attack
+    let last = s.voices.len() - 1
+    if index != last { s.voices[index] = s.voices[last] }
+    s.voices.truncate(last)
+    events.push(Event { on: false, velocity: 0, tick, ..a })
+    if !a.preview { record(mut s, a, tick) }
+}
+
+/// Live ownership is per pitch, not per cap. The two overlapping fourths
+/// rows, the pointer and chord latch can share one voice. A sustained voice
+/// with no owners must release before a fresh attack at the same tick.
+priv fn sound(mut s: State, pitch: u64, latched: bool, tick: u64, mut events: Vec<Event>) -> u64 {
+    for i in 0..s.voices.len() {
+        if s.voices[i].attack.preview || s.voices[i].attack.pitch != pitch { continue }
+        if s.voices[i].sustained {
+            finish(mut s, i, tick, mut events)
+            break
+        }
+        if latched { s.voices[i].latched = true } else { s.voices[i].owners = s.voices[i].owners + 1 }
+        return s.voices[i].attack.id
+    }
+    let a = attack(mut s, pitch, s.velocity, tick, false)
+    s.voices.push(Voice { attack: a, owners: if latched { 0 } else { 1 }, latched })
+    events.push(a)
+    a.id
+}
+
+priv fn release_chord(mut s: State, tick: u64, mut events: Vec<Event>) {
+    let size = s.voices.len()
+    for offset in 0..size {
+        let i = size - 1 - offset
+        if !s.voices[i].latched { continue }
+        s.voices[i].latched = false
+        if s.voices[i].owners == 0 { finish(mut s, i, tick, mut events) }
+    }
+}
+
+priv fn chord(mut s: State, root: u64, inversion: u64, tick: u64, mut events: Vec<Event>) {
+    release_chord(mut s, tick, mut events)
+    let major: [u64; 3] = [0, 4, 7]
+    let fallback = s.guide.intervals.is_empty()
+    let size = if fallback { major.len() } else { s.guide.intervals.len() }
+    for i in 0..size {
+        let iv: u64 = if fallback { major[i] } else { s.guide.intervals[i] }
+        let up: u64 = if i < inversion % size { 12 } else { 0 }
+        let pitch = (root + up).saturating_add(iv)
+        if pitch <= 127 { sound(mut s, pitch, true, tick, mut events) }
+    }
+}
+
+pub fn trigger_chord(mut s: State, inversion: u64, tick: u64) -> Vec<Event> {
+    let events = Vec.new<Event>()
+    s.latch = true
+    chord(mut s, base(s) + s.guide.root % 12, inversion, tick, mut events)
+    move events
+}
+
+pub fn set_latch(mut s: State, on: bool, tick: u64) -> Vec<Event> {
+    let events = Vec.new<Event>()
+    s.latch = on
+    if !on { release_chord(mut s, tick, mut events) }
+    move events
+}
+
+pub fn pedal(mut s: State, on: bool, tick: u64) -> Vec<Event> {
+    if s.sustain == on { return [] }
+    s.sustain = on
+    let events = Vec.new<Event>()
+    if !on {
+        let size = s.voices.len()
+        for offset in 0..size {
+            let i = size - 1 - offset
+            if s.voices[i].sustained { finish(mut s, i, tick, mut events) }
+        }
+    }
+    move events
+}
+
+priv fn press(mut s: State, source: u64, index: u64, tick: u64, mut events: Vec<Event>) {
+    let .Some(pitch) = pitch_at(s, index) else { return }
+    for p in s.pressed { if p.source == source { return } }
+    let id = if s.latch {
+        chord(mut s, pitch, 0, tick, mut events)
+        0
+    } else { sound(mut s, pitch, false, tick, mut events) }
+    s.pressed.push(Press { source, index, id })
+}
+
+priv fn release(mut s: State, source: u64, tick: u64, mut events: Vec<Event>) -> bool {
+    for j in 0..s.pressed.len() {
+        if s.pressed[j].source != source { continue }
+        let id: u64 = s.pressed[j].id
+        let last = s.pressed.len() - 1
+        if j != last { s.pressed[j] = s.pressed[last] }
+        s.pressed.truncate(last)
+        // Chord triggers have no physical voice ownership after the attack.
+        if id == 0 { return true }
+        for i in 0..s.voices.len() {
+            if s.voices[i].attack.id != id { continue }
+            s.voices[i].owners = s.voices[i].owners - 1
+            if s.voices[i].owners == 0 && !s.voices[i].latched {
+                if s.sustain { s.voices[i].sustained = true } else { finish(mut s, i, tick, mut events) }
+            }
+            break
+        }
+        return true
+    }
+    false
+}
+
+/// Pointer up and leaving the key bed both pass None. A held pointer is
+/// independent of whether the physical keyboard is armed.
+pub fn pointer(mut s: State, index: Option<u64>, tick: u64) -> Vec<Event> {
+    if index is .Some(next) {
+        for p in s.pressed { if p.source == POINTER && p.index == next { return [] } }
+    }
+    let events = Vec.new<Event>()
+    release(mut s, POINTER, tick, mut events)
+    if index is .Some(next) { press(mut s, POINTER, next, tick, mut events) }
+    move events
+}
+
+/// Sketch clicks sound on a separate monophonic audition channel. They
+/// never change capture, including when a live key of the same pitch is down.
+pub fn release_preview(mut s: State, tick: u64) -> Vec<Event> {
+    let events = Vec.new<Event>()
+    for i in 0..s.voices.len() {
+        if s.voices[i].attack.preview {
+            finish(mut s, i, tick, mut events)
+            break
+        }
+    }
+    move events
+}
+
+pub fn preview(mut s: State, pitch: u64, velocity: u64, tick: u64) -> Vec<Event> {
+    let events = release_preview(mut s, tick)
+    if pitch <= 127 && velocity > 0 {
+        let a = attack(mut s, pitch, velocity, tick, true)
+        s.voices.push(Voice { attack: a })
+        events.push(a)
+    }
+    move events
+}
+
+/// Panic owns only this controller's voices. Disarm on focus loss with
+/// arm(false); panic alone preserves the chosen arm state and layout.
+pub fn panic(mut s: State, tick: u64) -> Vec<Event> {
+    let size = s.voices.len()
+    let events = Vec.with_capacity<Event>(size)
+    for offset in 0..size { finish(mut s, size - 1 - offset, tick, mut events) }
+    s.pressed.clear()
+    s.sustain = false
+    move events
+}
+
+pub fn arm(mut s: State, on: bool, tick: u64) -> Vec<Event> {
+    s.armed = on
+    if on { return [] }
+    panic(mut s, tick)
+}
+
+pub fn set_iso(mut s: State, iso: bool, tick: u64) -> Vec<Event> {
+    if s.iso == iso { return [] }
+    s.iso = iso
+    panic(mut s, tick)
+}
+
+pub fn shift(mut s: State, delta: i64) {
+    s.octave = std.num.clamp(std.num.clamp(s.octave, -1, 8) + std.num.clamp(delta, -9, 9), -1, 8)
+}
+
+pub fn velocity_step(mut s: State, louder: bool) {
+    let v = std.num.clamp(s.velocity, 1, 127)
+    s.velocity = match v {
+        36 => if louder { 64 } else { 36 },
+        64 => if louder { 96 } else { 36 },
+        96 => if louder { 120 } else { 64 },
+        120 => if louder { 120 } else { 96 },
+        _ => if louder { std.num.min(127, v + 12) } else { std.num.max(1, v.saturating_sub(12)) },
+    }
+}
+
+/// Route before shortcut handling, but after determining whether an editor,
+/// modal, comparison shortcut or command modifier owns this key-down. Space
+/// always falls through to the transport. Release by ownership before routing.
+pub fn input(mut s: State, key: Key, tick: u64) -> Outcome {
+    let source = binding(key.code)
+    let out = Outcome {}
+    if !key.down {
+        out.handled = release(mut s, source.to_u64(), tick, mut out.events)
+        return move out
+    }
+    if !s.armed || key.blocked { return move out }
+    if key.code == "Escape" {
+        out.handled = true
+        if !key.repeat { out.events = arm(mut s, false, tick) }
+    } else if key.code == "Tab" {
+        out.handled = true
+        if !key.repeat { out.events = pedal(mut s, !s.sustain, tick) }
+    } else if source == 90 || source == 88 || source == 67 || source == 86 {
+        out.handled = true
+        if !key.repeat {
+            match source {
+                90 => shift(mut s, -1), // Z
+                88 => shift(mut s, 1),  // X
+                67 => velocity_step(mut s, false), // C
+                _ => velocity_step(mut s, true),   // V
+            }
+        }
+    } else if index_for(s.iso, source) is .Some(index) {
+        out.handled = true
+        if !key.repeat { press(mut s, source.to_u64(), index, tick, mut out.events) }
+    }
+    move out
+}

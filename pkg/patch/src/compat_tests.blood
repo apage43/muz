@@ -1,0 +1,123 @@
+namespace patch
+
+test "dedicated sine, square and saw reach Nyquist while the modulated oscillator caps at 0.45" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch edges() : Instrument {
+            node saw = osc.saw(5kHz)
+            node generic = osc("saw", 5kHz)
+            node sine = osc.sine(5kHz)
+            node square = osc.square(5kHz, 0.5)
+            out stereo(saw + sine, generic + square)
+        }"#
+        let p = fixture_program(src, "edges()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 8000, compiled)?
+            defer finish(mut s)
+            exact(process(p, mut s, [], Input { trigger: true }), QUIET)
+            let y = process(p, mut s, [], Input {})
+            assert y.left == dsp.Math.sin(std.f32.PI).to_f64()
+            assert y.right == (2.0f32 * 0.45 - 1.0).to_f64()
+        }
+    }
+}
+
+test "SVF feedback and triangle recursion retain f32 phase and state through checkpoints" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch recurrence() : Instrument {
+            node a = osc.triangle(440Hz)
+            node b = filter.svf_lp(note.velocity, 2137Hz, 0.73)
+            out stereo(a, b)
+        }"#
+        let p = fixture_program(src, "recurrence()", ".", "test", "a")?
+        let vm = start(p, 44100, false)?
+        let native = start(p, 44100, true)?
+        defer finish(mut native)
+        let dt = 440.0f32 / 44100.0
+        let g = dsp.Math.tan(std.f32.PI * (2137.0f32 / 44100.0))
+        let divisor = 1.0 + g * (g + 1.0f32 / 0.73)
+        let ic1 = 0.0f32
+        let ic2 = 0.0f32
+        let tri = 0.0f32
+        for k in 0..256 {
+            let impulse = if k == 0 { 1.0f32 } else { 0.0f32 }
+            let bp = (ic1 + g * (impulse - ic2)) / divisor
+            let lp = ic2 + g * bp
+            ic1 = 2.0 * bp - ic1
+            ic2 = 2.0 * lp - ic2
+            let x = Input { velocity: impulse.to_f64(), trigger: k == 0 }
+            let y = process(p, mut vm, [], x)
+            exact(process(p, mut native, [], x), y)
+            assert y.right == lp.to_f64()
+            if k < 49 {
+                if k != 0 { tri = 4.0 * dt + (1.0 - 4.0 * dt) * tri }
+                assert y.left == tri.to_f64()
+            }
+            if k == 85 { restore(p, mut native, checkpoint(p, vm))? }
+        }
+        assert same_state(vm, native)
+        exact(process(p, mut native, [], Input { trigger: true }), Stereo { left: 0.0, right: (g * (g / divisor)).to_f64() })
+    }
+}
+
+test "noise depends on physical voice and preceding state words, not delay lines or graph node count" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch seed() : Instrument {
+            node a = env.adsr()
+            node b = filter.svf_lp(a)
+            node delayed = delay.read(1ms)
+            delay.write(delayed, b)
+            node h = noise.white()
+            out h
+        }"#
+        let p = fixture_program(src, "seed()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 48000, compiled)?
+            defer finish(mut s)
+            // After four ADSR words and two filter words, voice 3's first
+            // mixed xorshift word is -513678739 (signed before f32 scaling).
+            let first = (-513678739i32).to_f32() / 2147483648.0
+            let x = Input { trigger: true, voice: 3 }
+            assert process(p, mut s, [], x).left == first.to_f64()
+            assert process(p, mut s, [], Input { voice: 3 }).left != first.to_f64()
+            assert process(p, mut s, [], x).left == first.to_f64()
+            assert process(p, mut s, [], Input { trigger: true, voice: 4 }).left != first.to_f64()
+        }
+    }
+}
+
+test "Fx note context has MIDI zero pitch, zero velocity and a running age" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch clock() : Fx {
+            out stereo(note.freq * note.gate, note.age * audio.sample_rate + note.velocity)
+        }"#
+        let p = fixture_program(src, "clock()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 44100, compiled)?
+            defer finish(mut s)
+            for k in 0..3 {
+                let y = process(p, mut s, [], Input {})
+                assert y.left == pitch_hz(0.0).to_f64()
+                assert (y.right - k.to_f64()).abs() < 0.000001
+            }
+        }
+    }
+}
+
+test "mapped constant arithmetic narrows once, while automated parameters remain live" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let src = r#"patch rounding(amount = 0.2) : Instrument {
+            node pair = map([0.3], fn(x) => x - 0.2)
+            node live = map([0.3], fn(x) => x - amount)
+            out stereo(pair[0], live[0])
+        }"#
+        let p = fixture_program(src, "rounding()", ".", "test", "a")?
+        for compiled in [false, true] {
+            let s = start(p, 48000, compiled)?
+            defer finish(mut s)
+            let y = process(p, mut s, [], Input {})
+            assert y.left == 0.1f32.to_f64() && y.right == (0.3f32 - 0.2f32).to_f64()
+            let changed = process(p, mut s, [0.3], Input {})
+            assert changed.left == y.left && changed.right == 0.0
+        }
+    }
+}

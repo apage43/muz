@@ -1,0 +1,292 @@
+namespace patch
+
+priv fn op_probe(op: Op) -> Instruction {
+    Instruction { op, slot: 0, count: if op == .Osc { 4u64 } else { 0u64 }, args: [0, 1, 2, 3, 4, 5, 6, 7] }
+}
+
+priv fn op_near(a: f32, b: f32) { assert (a - b).abs() <= 8.0 * std.f32.EPSILON * b.abs().max(1.0) }
+
+test "operator ranges exclude invalid ownership, slot and time domains" {
+    assert schema("osc.missing") is .None
+    for (name, position, bad) in [("note.expr", 0u64, 2.5f64), ("note.expr", 0, 256.0), ("delay.read", 1, 0.0),
+                                  ("delay.read", 1, 10.1), ("delay.write", 3, 1.2), ("bow_junction", 8, 0.51),
+                                  ("filter.svf_lp", 2, 0.0), ("zone_reader", 1, 3.0), ("lfo.sync", 0, 0.0)] {
+        let .Some(s) = schema(name) else { assert false; return }
+        assert !valid_arg(s.op, s.args[position], bad)
+    }
+    let clip = op_probe(.Clip)
+    clip.constants[0] = 1.0
+    assert !valid_call(clip)
+}
+
+test "patch signal domain: context, held-at-onset keys, expressions and guarded math" {
+    provide { Jit } {
+    let p = Program { graph: Graph {} }
+    let m = memory(p, 96000)?
+    m.held_count = 3
+    m.held[0] = -1.0
+    m.held[1] = 0.01
+    m.held[2] = 0.05f32.to_f64()
+    let x = Input { velocity: 0.23, target_freq: 660.0, brightness: 0.74, expression: 0.8, tuning: -0.1, bpm: 88.0 }
+    let i = op_probe(.KeysHeld)
+    i.constants[0] = 0.05
+    assert op_eval(p, mut m, i, [], [], x) == 2.0
+    i.constants[0] = 0.0
+    assert op_eval(p, mut m, i, [], [], x) == 1.0
+    assert op_eval(p, mut m, op_probe(.Pressure), [], [], x) == 0.0
+    assert op_eval(p, mut m, op_probe(.TargetFreq), [], [], x) == 660.0
+    assert op_eval(p, mut m, op_probe(.Tempo), [], [], x) == 88.0
+    assert op_eval(p, mut m, op_probe(.Rate), [], [], x) == 96000.0
+    assert op_expr(x, 6) == 0.74 && op_expr(x, 7) == 0.0 && op_expr(x, 255) == 0.0
+    assert op_expr(Input { velocity: 0.23 }, 6) == 0.23 && op_expr(x, 5) == 0.5
+    assert op_expr(x, 2) == 0.8 && op_expr(x, 3) == -0.1
+    x.expr[7] = 0.65
+    assert op_expr(x, 7) == 0.65 && op_eval(p, mut m, op_probe(.Pressure), [], [], x) == 0.65
+    assert op_math(op_probe(.Recip), [0.0]) == 0.0
+    assert op_math(op_probe(.Pow), [-3.0, 3.0]) == -27.0
+    assert op_math(op_probe(.Pow), [-3.0, 0.5]) == 0.0
+    assert op_math(op_probe(.Clamp), [2.0, 1.0, -1.0]) == 1.0
+    op_near(op_math(op_probe(.MidiToHz), [81.0]), 880.0)
+    op_near(op_math(op_probe(.HzToMidi), [220.0]), 57.0)
+    op_near(op_math(op_probe(.LinToDb), [0.1]), -20.0)
+    op_near(op_math(op_probe(.DbToLin), [-20.0]), 0.1)
+    }
+}
+
+test "FM is additive in Hz, sync seeks immediately, noise is independent per voice and slot" {
+    provide { Jit } {
+    let a = [0.0f32; 2]
+    let b = [0.0f32; 2]
+    let c = [0.0f32; 2]
+    let osc = op_probe(.Osc)
+    let plain = 0.0f32
+    let modulated = 0.0f32
+    for n in 0..120 {
+        plain = op_osc(mut a, osc, [100.0, 0.5, 0.0, 0.0], 48000.0, 0)
+        modulated = op_osc(mut b, osc, [100.0, 0.5, 100.0, 0.0], 48000.0, 0)
+        op_near(modulated, op_osc(mut c, osc, [200.0, 0.5, 0.0, 0.0], 48000.0, 0))
+    }
+    assert plain > 0.99 && modulated < 0.03
+    op_near(op_lfo(7.4375, 1680000.0, 0.0, 0.0), 1.0)
+    op_near(op_lfo(0.0, 960000.0, 3.0, 0.75), -1.0)
+    let n0 = [0.0f32; 2]
+    let n1 = [0.0f32; 2]
+    let n2 = [0.0f32; 2]
+    let square = 0.0f32
+    let cross = 0.0f32
+    let other = 0.0f32
+    for k in 0..1024 {
+        let v = op_white(mut n0, 0, 1)
+        square += v * v
+        cross += v * op_white(mut n1, 1, 1)
+        other += v * op_white(mut n2, 0, 2)
+    }
+    assert square > 270.0 && square < 410.0 && cross.abs() < 50.0 && other.abs() < 50.0
+    }
+}
+
+test "ADSR releases from current level; MSEG skips zero time and releases from inside a curve" {
+    provide { Jit } {
+    let s = [0.0f32; 2]
+    let env = op_probe(.Adsr)
+    env.constants = [0.004, 0.1, 0.3, 0.005, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..3 { op_near(op_adsr(mut s, env, true, k, 1000.0), k.to_f32() / 4.0) }
+    op_near(op_adsr(mut s, env, false, 3, 1000.0), 0.5 * (-1.0f32).exp())
+    let seg = op_probe(.Mseg)
+    let attack = Table { rows: [[0.0, 0.25, 0.0], [0.004, 1.0, 1.0]] }
+    let release = Table { rows: [[0.002, 0.0, 0.0]] }
+    let t = OpSlot {}
+    op_near(op_mseg(mut t, seg, true, 1000.0, attack, release), 0.3671875)
+    op_near(op_mseg(mut t, seg, true, 1000.0, attack, release), 0.625)
+    op_near(op_mseg(mut t, seg, false, 1000.0, attack, release), 0.3125)
+    op_near(op_mseg(mut t, seg, false, 1000.0, attack, release), 0.0)
+    let h = OpSlot {}
+    assert op_hold(mut h, 0.5, 0.5) == 0.5 && op_hold(mut h, 1.0, 0.5) == 0.5
+    assert op_hold(mut h, 2.0, 0.5) == 2.0
+    let l = [0.0f32; 2]
+    assert op_slew(mut l, op_probe(.Slew), [0.2, 0.1, 0.3], 10.0) == 0.2
+    op_near(op_slew(mut l, op_probe(.Slew), [0.9, 0.1, 0.3], 10.0), 0.9 - 0.7 * (-1.0f32).exp())
+    }
+}
+
+test "filters split an impulse, reject DC in highpass and conserve allpass energy" {
+    provide { Jit } {
+    let lp = [0.0f32; 2]
+    let hp = [0.0f32; 2]
+    let bp = [0.0f32; 2]
+    let notch = [0.0f32; 2]
+    let pole = [0.0f32; 2]
+    let high = [0.0f32; 2]
+    let all = [0.0f32; 2]
+    let energy = 0.0f32
+    let bass = 0.0f32
+    let treble = 0.0f32
+    for k in 0..512 {
+        let x = if k == 0 { 1.0f32 } else { 0.0f32 }
+        let low = op_svf(mut lp, .SvfLp, x, 1200.0, 0.75, 48000.0)
+        let top = op_svf(mut hp, .SvfHp, x, 1200.0, 0.75, 48000.0)
+        let mid = op_svf(mut bp, .SvfBp, x, 1200.0, 0.75, 48000.0)
+        op_near(low + top, op_svf(mut notch, .Notch, x, 1200.0, 0.75, 48000.0))
+        op_near(low + top + mid / 0.75, x)
+        bass += low
+        treble += top
+        let y = op_filter(mut all, .Allpass, x, 1200.0, 48000.0)
+        if k == 0 { assert y < -0.5 && y > -1.0 }
+        energy += y * y
+        op_near(op_filter(mut pole, .OnePoleLp, x, 1200.0, 48000.0) + op_filter(mut high, .OnePoleHp, x, 1200.0, 48000.0), x)
+    }
+    op_near(energy, 1.0)
+    op_near(bass, 1.0)
+    op_near(treble, 0.0)
+    }
+}
+
+test "delay feedback uses the read tap, strings ring at the period, and resetting erases their past" {
+    provide { Jit } {
+    let read = op_probe(.DelayRead)
+    read.constants[0] = 0.002
+    let write = op_probe(.DelayWrite)
+    write.index = 3
+    let string = op_probe(.String)
+    string.slot = 1
+    let p = Program { graph: Graph {}, slots: 2, code: [read, write, string] }
+    let m = memory(p, 48000)?
+    let fresh = m.clone()
+    let res = [0.0f32; 2]
+    for k in 0..40 {
+        let x = if k == 0 { 1.0f32 } else { 0.0f32 }
+        let y = op_delay_read(mut m.slots[0], 8.0, 96.0, 0.0)
+        let _ = op_delay_write(mut m.slots[0], write, [x, 0.5, 0.0, y])
+        let z = op_string(mut m.slots[1], string, [x, 3000.0, 0.7, 0.0], 48000.0)
+        if k == 8 { op_near(y, 1.0) }
+        if k == 16 { op_near(y, 0.5); op_near(z, 1.0) }
+        if k == 32 { op_near(z, 0.7) }
+        if k % 8 != 0 { op_near(y, 0.0); op_near(z, 0.0) }
+        let ring = op_resonator(mut res, x, 3000.0, 0.1, 48000.0)
+        if k == 8 { assert ring < -0.98 }
+    }
+    assert !same_memory(m, fresh)
+    reset_memory(mut m)
+    assert same_memory(m, fresh)
+    let bow = op_probe(.Bow)
+    bow.constants = [0.8, 0.35, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let b = OpSlot {}
+    let f = op_bow(mut b, bow, [0.0, 1.0, 0.5, 0.0, 1.0], 48000.0)
+    assert f > 0.175 && f < 0.4
+    assert op_bow(mut b, bow, [0.0, 1.0, 0.0, 0.0, 1.0], 48000.0) == 0.0
+    }
+}
+
+test "sliding bow roughness high-passes the band-limited excitation" {
+    provide { Jit } {
+        let bow = op_probe(.Bow)
+        bow.constants = [0.75, 0.25, 0.125, 0.5, 0.0, 0.0, 0.0, 0.0]
+        for rate in [48000.0f32, 96000.0] {
+            // This contact has slip speed 1/8 and dry force 1/4 exactly.
+            // For a cold cascade the first white sample sees the 6 kHz
+            // low-pass step gain times the 1 kHz high-pass direct gain.
+            let s = OpSlot {}
+            let force = op_bow(mut s, bow, [0.0, 0.25, 0.5, 0.0, 1.0], rate)
+            let white = 1013904223.0f64 / 2147483648.0
+            let sample = white * (1.0 - (-std.f64.TAU * 6000.0 / rate.to_f64()).exp())
+            let rough = sample * (-std.f64.TAU * 1000.0 / rate.to_f64()).exp()
+            op_near(force, (0.25 * (1.0 + rough)).to_f32())
+        }
+    }
+}
+
+test "shape integrates across knots and wavetable octave bands remove supra-Nyquist partials" {
+    provide { Jit } {
+    let shape = op_probe(.Shape)
+    let wave = op_probe(.Wavetable)
+    wave.index = 1
+    let row = Vec.new<f64>()
+    for k in 0..63 {
+        let phase = std.f64.TAU * k.to_f64() / 63.0
+        row.push(phase.sin() + 0.8 * (phase * 11.0).cos())
+    }
+    let p = Program { graph: Graph {}, code: [shape, wave], tables: [
+        Table { rows: [[-1.0, 0.0], [0.0, 1.0], [1.0, 0.0]] }, Table { rows: [row, [0.0, 0.0, 0.0, 0.0]] },
+    ] }
+    let a = prepare_assets(p)?
+    let s = OpSlot {}
+    op_near(op_shape(mut s, p.tables[0], a.tables[0], -1.0, true), 0.0)
+    op_near(op_shape(mut s, p.tables[0], a.tables[0], 1.0, true), 0.5)
+    op_near(op_shape(mut s, p.tables[0], a.tables[0], 1.0, false), 0.0)
+    let w = OpSlot {}
+    op_near(op_wave(mut w, a.tables[1], wave, [0.0, 0.0, 0.0], 48000.0), 0.8)
+    op_near(op_wave(mut w, a.tables[1], wave, [0.0, 0.5, 0.0], 48000.0), 0.4)
+    let error = 0.0f64
+    for k in 0..63 {
+        let y = op_wave(mut w, a.tables[1], wave, [48000.0 / 8.0, 0.0, 0.0], 48000.0)
+        error += (y.to_f64() - (std.f64.TAU * k.to_f64() / 8.0).sin()).abs()
+    }
+    assert error < 0.002
+    assert op_warp(0.25, 1.0, 0.6).0 < 0.2
+    assert op_warp(0.25, 2.0, 3.0).0 == 0.75
+    assert op_warp(0.75, 3.0, 1.0).0 == 0.5
+    assert op_warp(0.25, 4.0, 1.0).0 < 0.2
+    }
+}
+
+test "pulse duty shifts DC, BLEP rounds the saw edge, and the triangle integrates both polarities" {
+    provide { Jit } {
+    let i = op_probe(.Osc)
+    let saw = [0.0f32; 2]
+    let pulse = [0.0f32; 2]
+    let triangle = [0.0f32; 2]
+    let mean = 0.0f32
+    let diff = 0.0f32
+    let hi = 0.0f32
+    let lo = 0.0f32
+    let args = [1500.0f32, 0.25, 0.0, 0.0]
+    for n in 0..256 {
+        i.constants[0] = 1.0
+        let x = op_osc(mut saw, i, args, 48000.0, 0)
+        i.constants[0] = 2.0
+        let y = op_osc(mut pulse, i, args, 48000.0, 0)
+        i.constants[0] = 3.0
+        let z = op_osc(mut triangle, i, args, 48000.0, 0)
+        if n % 32 == 0 { op_near(x, 0.0); op_near(y, 0.0) }
+        if n % 32 == 8 { op_near(x, -0.5); op_near(y, 0.0) }
+        mean += y
+        diff += (x - z).abs()
+        hi = hi.max(z)
+        lo = lo.min(z)
+    }
+    op_near(mean / 256.0, -0.5)
+    assert hi > 0.6 && lo < -0.6 && diff > 100.0
+    }
+}
+
+test "fractional delay modes share the Thiran recurrence and damping retains the return" {
+    let a = OpSlot { line: Vec.filled<f32>(12, 0.0) }
+    a.line[10] = 1.0
+    let b = a.clone()
+    let c = a.clone()
+    op_near(op_delay_read(mut a, 2.5, 8.0, 0.0), 0.5)
+    op_near(op_delay_read(mut b, 2.5, 8.0, 1.0), 1.0 / 3.0)
+    op_near(op_delay_read(mut c, 2.5, 8.0, 2.0), 1.0 / 3.0)
+    let i = op_probe(.DelayWrite)
+    i.index = 3
+    let _ = op_delay_write(mut c, i, [0.0, 0.5, 0.75, 1.0 / 3.0])
+    op_near(c.line[0], 1.0 / 24.0)
+    op_near(op_delay_read(mut c, 2.5, 8.0, 2.0), 8.0 / 9.0)
+}
+
+test "fixed controls resist automation, dynamic controls follow it, missing zone banks fail preparation" {
+    provide { Jit } {
+    let p = Program { graph: Graph {}, params: [0.25, 0.75], code: [
+        Instruction { op: .Param, fixed: true, value: 0.25 },
+        Instruction { op: .Param, index: 1, value: 0.75 },
+    ] }
+    let m = memory(p, 44100)?
+    let controls = [0.6f64, 0.3]
+    assert kernel(p, mut m, 0, [], controls, Input {}) == 0.25
+    assert kernel(p, mut m, 1, [], controls, Input {}) == 0.3
+    p.code.push(op_probe(.ZoneReader))
+    p.slots = 1
+    let .Err(e) = try memory(p, 44100) else { assert false; return }
+    assert e.code == "E0249"
+    }
+}

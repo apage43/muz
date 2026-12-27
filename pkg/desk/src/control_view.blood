@@ -1,0 +1,108 @@
+namespace desk
+
+priv fn approval_keys(mut v: ui.View<Msg>, s: Studio) {
+    let m = ui.Mods {}
+    v.key(.Char('d'), m, .Approve(.Scope(false)))
+    v.key(.Char('l'), m, .Approve(.Scope(true)))
+    v.key(.Char('v'), m, .Approve(.Revert))
+    v.key(.Backspace, m, .Approve(.Back))
+    if s.approval.review is .Some(review) {
+        if s.approval.acknowledged.len() < review.buses.len() { v.key(.Char('b'), m, .Approve(.Bus)) }
+        else { v.key(.Enter, m, .Approve(.Stage)) }
+    }
+}
+
+// Byte offsets let narrow windows page through long source lines and route
+// names without truncating the proposed text or splitting display clusters.
+priv fn approval_line(text: str, at: u64, cols: u64) -> (u64, u64) {
+    let end = read_eol(text, at)
+    let cut = at + read_cut(text[at..end], cols)
+    (cut, if cut == end && end < text.len() { end + 1 } else { cut })
+}
+
+priv fn approval_prev(text: str, row: u64, cols: u64, rows: u64) -> u64 {
+    let top = row
+    for _ in 0..rows {
+        if top == 0 { break }
+        let at = read_start(text, top - 1)
+        loop {
+            let (_, next) = approval_line(text, at, cols)
+            if next >= top { break }
+            at = next
+        }
+        top = at
+    }
+    top
+}
+
+priv fn approval_detail(mut v: ui.View<Msg>, text: str, top: u64, width: f32, height: f32, failed: bool) {
+    let cols = std.num.max(16u64, ((width - 40.0) / 9.0).to_u64())
+    let rows = std.num.max(1u64, (std.f32.max(0.0, height - 38.0) / 21.0).to_u64())
+    v.col("evidence", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        let next = top
+        for i in 0..rows {
+            if next >= text.len() { break }
+            let (end, after) = approval_line(text, next, cols)
+            let line = text[next..end]
+            let color = if failed || line.starts_with("- ") { ROSE } else if line.starts_with("+ ") { MINT }
+                else if line == "SOURCE DIFF" || line.starts_with("Binding · ") { BLUE } else { INK }
+            v.text_box("line$i", line, .Fill, .Fixed(21.0), v.style(ui.Style {
+                color: .Some(rgb(color)), font: ui.Font { face: ui.FACE_MONO, size_pt: 12.5, explicit_face: true }, skip_text_measure: true
+            }))
+            next = after
+        }
+        v.space()
+        v.row("page", ui.Box { h: .Fixed(38.0), gap: 7.0, align: .Center }) { mut v =>
+            if top > 0 {
+                v.key(.PageUp, ui.Mods {}, .Approve(.Previous { cols, rows }))
+                v.key(.Home, ui.Mods {}, .Approve(.Read(0)))
+                tl_button(mut v, "previous", "PgUp  Previous", 116.0, 28.0, false, .Approve(.Previous { cols, rows }))
+            }
+            if next < text.len() {
+                v.key(.PageDown, ui.Mods {}, .Approve(.Read(next)))
+                tl_button(mut v, "next", "PgDn  More", 102.0, 28.0, false, .Approve(.Read(next)))
+            }
+            v.space()
+            label(mut v, "note", if failed { "No current approval" } else { "Preview only · staging does not edit the score" }, 12.0, DIM, ui.FACE_MEDIUM)
+        }
+    }
+}
+
+priv fn approval_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
+    let a = s.approval
+    v.row("scope", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+        label(mut v, "heading", "Review control", 15.0, INK, ui.FACE_SEMIBOLD)
+        v.space()
+        tl_button(mut v, "local", "D  Local · this control", 174.0, 30.0, !a.linked, .Approve(.Scope(false)))
+        tl_button(mut v, "linked", "L  Linked · edit binding", 184.0, 30.0, a.linked, .Approve(.Scope(true)))
+    }
+    v.row("title", ui.Box { h: .Fixed(40.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(14.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: surface(mut v, if a.review.is_some() { ACCENT } else { ROSE }) })
+        if a.review is .Some(review) { inspect_line(mut v, "control", review.title, 14.0, LIME, ui.FACE_SEMIBOLD) }
+        else { inspect_line(mut v, "blocked", "Cannot stage this scope · choose another scope or return to Mix", 13.0, ROSE, ui.FACE_SEMIBOLD) }
+    }
+    let shared = if a.review is .Some(review) { !review.buses.is_empty() } else { false }
+    let height = body - 136.0 - (if shared { 40.0f32 } else { 0.0f32 })
+    if a.review is .Some(review) {
+        approval_detail(mut v, review.detail, a.row, width, height, false)
+        if shared {
+            let n = a.acknowledged.len()
+            v.row("shared", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+                if n < review.buses.len() {
+                    mix_label(mut v, "bus", "Shared bus ${n + 1} / ${review.buses.len()} · ${review.buses[n]}", AMBER)
+                    tl_button(mut v, "ack", "B  Acknowledge inputs", 185.0, 30.0, true, .Approve(.Bus))
+                } else { mix_label(mut v, "done", "Shared buses acknowledged: $n   ·   Reselect scope to reset", MINT) }
+            }
+        }
+    } else { approval_detail(mut v, a.error, a.row, width, height, true) }
+    v.row("actions", ui.Box { h: .Fixed(50.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+        tl_button(mut v, "cancel", "Esc  Cancel", 100.0, 30.0, false, .Approve(.Cancel))
+        tl_button(mut v, "revert", "V  Revert control", 139.0, 30.0, false, .Approve(.Revert))
+        tl_button(mut v, "back", "Backspace  Keep audition", 191.0, 30.0, false, .Approve(.Back))
+        v.space()
+        if a.review is .Some(review) && a.acknowledged.len() == review.buses.len() {
+            let label = if review.withdraw { "Enter  Withdraw" } else if a.linked { "Enter  Stage linked" } else { "Enter  Stage local" }
+            tl_button(mut v, "stage", label, 170.0, 32.0, true, .Approve(.Stage))
+        }
+    }
+}

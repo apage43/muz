@@ -1,0 +1,67 @@
+namespace patch
+
+// The same (empty) public identity can describe different programs constructed
+// here. Sharing must be based on code, and must never share an oscillator phase.
+test "JIT live module reuse preserves independent phases, embedded rates and changed literals" {
+    provide { Jit } {
+        let osc = Instruction { op: .Osc, count: 1, slot: 0 }
+        osc.constants[0] = 1.0
+        let p = Program { graph: Graph {}, slots: 1, left: 1, right: 2,
+            code: [Instruction { op: .Number, value: 23000.0 }, osc, Instruction { op: .Rate }] }
+        let owner = start(p, 48000, true)?
+        let peer = start(p, 48000, true)?
+        defer finish(mut peer)
+        let other = start(p, 96000, true)?
+        defer finish(mut other)
+        let changed = p.clone()
+        changed.code[0].value = 1217.0
+        let variant = start(changed, 48000, true)?
+        defer finish(mut variant)
+        let expected = start(p, 48000, false)?
+        let slow = start(p, 96000, false)?
+        let edit = start(changed, 48000, false)?
+        for _ in 0..17 { let _ = process(p, mut owner, [], Input {}) }
+        finish(mut owner)
+        for _ in 0..67 {
+            exact(process(p, mut peer, [], Input {}), process(p, mut expected, [], Input {}))
+            exact(process(p, mut other, [], Input {}), process(p, mut slow, [], Input {}))
+            exact(process(changed, mut variant, [], Input {}), process(changed, mut edit, [], Input {}))
+        }
+        assert same_state(peer, expected) && same_state(other, slow) && same_state(variant, edit)
+    }
+}
+
+test "JIT resumes across adjacent shared kernels and a final shared run without replaying state" {
+    provide { Jit } {
+        let count = Instruction { op: .KeysHeld }
+        count.constants[0] = 0.01
+        let long = count
+        long.constants[0] = 0.2
+        let sum = Instruction { op: .Add, count: 2 }
+        sum.args[1] = 1
+        let noise = Instruction { op: .Noise, slot: 0, index: 47 }
+        let mix = Instruction { op: .Mul, count: 2 }
+        mix.args[0] = 2
+        mix.args[1] = 3
+        let hold = Instruction { op: .Hold, count: 2, slot: 1 }
+        hold.args[0] = 4
+        hold.args[1] = 5
+        let offset = Instruction { op: .Add, count: 2 }
+        offset.args[0] = 6
+        offset.args[1] = 2
+        let p = Program { graph: Graph {}, slots: 2, left: 8, right: 9,
+            code: [count, long, sum, noise, mix, Instruction { op: .Number, value: 13000.0 },
+                   hold, long, offset, count] }
+        let vm = start(p, 48000, false)?
+        let native = start(p, 48000, true)?
+        defer finish(mut native)
+        for n in 0..129 {
+            let ages = [-0.1f64, n.to_f64() / 500.0, 0.1]
+            held(mut vm, ages)
+            held(mut native, ages)
+            let x = Input { voice: 19 }
+            exact(budgeted_tick(p, mut native, [], x), budgeted_tick(p, mut vm, [], x))
+            assert same_state(vm, native)
+        }
+    }
+}

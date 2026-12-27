@@ -1,0 +1,218 @@
+namespace syntax
+
+priv fn is_name(k: str) -> bool { k == "Ident" || k == "PitchLit" || k.starts_with("Kw") }
+
+priv fn name(mut p: Parser, binding: bool) -> str fails { roll.Error } {
+    let (kind, end) = scan(p.src, p.at)
+    if !is_name(kind) { fail here(p, "E0101", "Expected a name.") }
+    let text = p.src[p.at..end].clone()
+    if binding {
+        if reserved(text) { problem(mut p, p.at, end, "E0133", "A reserved word cannot be used as a name.") }
+        if kind == "PitchLit" {
+            if text.contains("#") {
+                let suggestion = text.lower().replace("#", "s")
+                let message = "Use `$suggestion` instead of a pitch as a name."
+                problem(mut p, p.at, end, "E0132", message)
+            } else { p.names.insert(text.clone()) }
+        }
+        if kind == "PitchLit" || reserved(text) { take(mut p, "Ident", end, .Binding) }
+        else { take(mut p, kind, end, .Binding) }
+    } else { take(mut p, kind, end, .Label) }
+    text
+}
+
+priv fn typed_name(mut p: Parser) -> str fails { roll.Error } {
+    let id = name(mut p, true)?
+    if eat(mut p, ":") { name(mut p, false)? }
+    id
+}
+
+priv fn params(mut p: Parser, pipe: bool) fails { roll.Error } {
+    let start = p.at
+    let closer = if pipe { "|" } else { ")" }
+    if !pipe && peek(p) != "(" { fail here(p, "E0101", "Expected a parameter list.") }
+    bump(mut p, .Call)
+    while p.at < p.src.len() && peek(p) != closer {
+        typed_name(mut p)?
+        if eat(mut p, "=") { expr(mut p, false, 1)? }
+        if !eat(mut p, ",") { break }
+    }
+    close(mut p, start, closer, .Plain)?
+}
+
+priv fn comparator(op: str) -> bool { op is "<" | "<=" | ">" | ">=" | "==" | "!=" }
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "@" => 1, ".." | "->" => 2, "||" => 3, "&&" => 4,
+        "<" | "<=" | ">" | ">=" | "==" | "!=" => 5,
+        "+" | "-" => 6, "*" | "/" | "%" => 7, _ => 0,
+    }
+}
+
+priv fn arguments(mut p: Parser, rule: bool) fails { roll.Error } {
+    let start = p.at
+    bump(mut p, .Call)
+    while p.at < p.src.len() && peek(p) != ")" {
+        let named = is_name(scan(p.src, p.at).0) && after(p) == "="
+        if named { name(mut p, false)?; bump(mut p, .Plain) }
+        let direction = !named && peek(p) is "down" | "up"
+        if rule && comparator(peek(p)) { bump(mut p, .Plain) }
+        expr(mut p, false, 1)?
+        if direction && peek(p) != "," && peek(p) != ")" { expr(mut p, false, 1)? }
+        if !eat(mut p, ",") { break }
+    }
+    close(mut p, start, ")", .Plain)?
+}
+
+priv fn sequence(mut p: Parser, list: bool) fails { roll.Error } {
+    let start = p.at
+    bump(mut p, .Plain)
+    let closer = if list { "]" } else { ")" }
+    if !list && peek(p) == closer { fail here(p, "E0114", "Expected an expression inside the parentheses.") }
+    while p.at < p.src.len() && peek(p) != closer {
+        if list { eat(mut p, "...") }
+        expr(mut p, false, 1)?
+        if !eat(mut p, ",") { break }
+    }
+    close(mut p, start, closer, .Plain)?
+}
+
+priv fn record_fields(mut p: Parser) fails { roll.Error } {
+    while p.at < p.src.len() && peek(p) != "}" {
+        if !eat(mut p, "...") {
+            let (k, _) = scan(p.src, p.at)
+            if k is "IntLit" | "FloatLit" { fail here(p, "E0134", "Quote numeric record keys.") }
+            if k == "StringLit" { bump(mut p, .Label) } else { name(mut p, false)? }
+            expect(mut p, ":")?
+        }
+        expr(mut p, false, 1)?
+        if !eat(mut p, ",") { break }
+    }
+}
+
+priv fn leading(p: Parser) -> roll.Error {
+    here(p, "E0141", "A line break ends the expression. Move the operator to the previous line or use parentheses.")
+}
+priv fn unexpected(p: Parser, code: str) -> roll.Error {
+    if p.last > 0 && byte(p.src, p.last - 1) == '%' {
+        return here(p, code, "A percent suffix is a percentage. Put a space before `%` for remainder (`a % b`).")
+    }
+    here(p, code, "Unexpected `${peek(p)}`; check the previous expression and statement separator.")
+}
+
+priv fn statements(mut p: Parser) fails { roll.Error } {
+    let first = true
+    while p.at < p.src.len() && peek(p) != "}" {
+        if column_declaration(p) && peek(p) != "let" { break }
+        let start = p.at
+        let sign = peek(p) is "+" | "-"
+        if !first && p.newline && !sign && precedence(peek(p)) > 0 { fail leading(p) }
+        if eat(mut p, "let") || eat(mut p, "node") {
+            typed_name(mut p)?
+            expect(mut p, "=")?
+            expr(mut p, true, 1)?
+        } else if eat(mut p, "return") {
+            if peek(p) != "}" && peek(p) != ";" { expr(mut p, true, 1)? }
+        } else {
+            if peek(p) == "out" && !(after(p) is "" | "}" | ";" | "." | "\n") && precedence(after(p)) == 0 {
+                bump(mut p, .Plain)
+            }
+            expr(mut p, true, 1)?
+        }
+        let semi = eat(mut p, ";")
+        if sign && (semi || peek(p) != "}" || (!first && byte(p.src, start) == '+')) {
+            fail diagnostic(p, start, p.last, "E0141", "A leading sign starts a new statement; end the previous line with the operator instead.")
+        }
+        if !semi && !p.newline && p.at < p.src.len() && peek(p) != "}" { fail unexpected(p, "E0142") }
+        first = false
+    }
+}
+
+priv fn brace(mut p: Parser, force_block: bool) fails { roll.Error } {
+    let start = p.at
+    if peek(p) != "{" { fail here(p, "E0101", "Expected `{`.") }
+    let index = p.tokens.len()
+    bump(mut p, .Block)
+    if !force_block && ((peek(p) is "..." | "}") || after_trivia(p) == ":") {
+        p.roles[index] = .Record
+        record_fields(mut p)?
+    } else { statements(mut p)? }
+    close(mut p, start, "}", .Plain)?
+}
+
+priv fn after_trivia(p: Parser) -> view str {
+    let (_, end) = scan(p.src, p.at)
+    let i = end
+    while i < p.src.len() {
+        if space(p.src.byte(i)) { i += 1 }
+        else if prefix(p.src, i, "/*") { i = comment_end(p.src, i).0 }
+        else if prefix(p.src, i, "//") { i = std.bytes.find_byte(p.src, i, p.src.len(), '\n') }
+        else { break }
+    }
+    let (_, j) = scan(p.src, i)
+    p.src[i..j]
+}
+
+priv fn nested_primary(mut p: Parser, statement: bool) fails { roll.Error } {
+    if p.depth >= 100 { fail here(p, "E0140", "Expression nesting exceeds 100 levels.") }
+    p.depth += 1
+    defer p.depth -= 1
+    primary(mut p, statement)?
+}
+priv fn primary(mut p: Parser, statement: bool) fails { roll.Error } {
+    let (kind, end) = scan(p.src, p.at)
+    if kind is "IntLit" | "FloatLit" | "UnitLit" | "PitchLit" | "StringLit" | "KwTrue" | "KwFalse" {
+        bump(mut p, .Value)
+    } else if kind is "Plus" | "Minus" | "Bang" {
+        bump(mut p, .Unary)
+        expr(mut p, statement, 8)?
+    } else if kind == "LParen" || kind == "LBracket" { sequence(mut p, kind == "LBracket")? }
+    else if kind == "LBrace" { brace(mut p, false)? }
+    else if kind == "KwIf" {
+        bump(mut p, .Plain)
+        expr(mut p, statement, 1)?
+        nested_primary(mut p, statement)?
+        if eat(mut p, "else") { nested_primary(mut p, statement)? }
+    } else if kind == "KwFn" {
+        bump(mut p, .Plain)
+        params(mut p, false)?
+        if eat(mut p, "=>") { expr(mut p, statement, 1)? } else { nested_primary(mut p, statement)? }
+    } else if kind is "Pipe" | "PipePipe" {
+        if kind == "Pipe" { params(mut p, true)? } else { bump(mut p, .Plain) }
+        expr(mut p, statement, 1)?
+    } else if (kind is "KwScore" | "KwDrums") && after_trivia(p) == "{" {
+        music(mut p, kind == "KwDrums")?
+    } else if is_name(kind) && !reserved(p.src[p.at..end]) { bump(mut p, .Value) }
+    else if comparator(peek(p)) { fail here(p, "E0135", "A prefix comparison is only valid in a check rule.") }
+    else { fail here(p, "E0114", "Expected an expression.") }
+}
+
+// One precedence parser for ordinary declarations, bracketed expressions and
+// routing stages. A newline ends only statement-context infix chains; a call
+// or index always belongs on the same line as its base.
+priv fn expr(mut p: Parser, statement: bool, min: u64) fails { roll.Error } {
+    if p.depth >= 100 { fail here(p, "E0140", "Expression nesting exceeds 100 levels.") }
+    p.depth += 1
+    defer p.depth -= 1
+    primary(mut p, statement)?
+    let links = 0u64
+    let limit = 8u64
+    while p.at < p.src.len() {
+        if eat(mut p, ".") { name(mut p, false)? }
+        else if !p.newline && peek(p) == "(" { arguments(mut p, false)? }
+        else if !p.newline && peek(p) == "[" {
+            let start = p.at
+            bump(mut p, .Index)
+            expr(mut p, false, 1)?
+            close(mut p, start, "]", .Plain)?
+        } else {
+            let prec = precedence(peek(p))
+            if prec < min || prec > limit || (p.newline && statement && peek(p) != "->") { break }
+            if prec <= 2 { limit = prec - 1 }
+            bump(mut p, .Binary)
+            expr(mut p, statement, prec + 1)?
+        }
+        links += 1
+        if links > 1000 { fail here(p, "E0150", "Operator chain exceeds 1000 links; split it into bindings.") }
+    }
+}

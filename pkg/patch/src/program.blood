@@ -1,0 +1,86 @@
+namespace patch
+
+@derive(Copy)
+pub struct Stereo { left: f64, right: f64 }
+
+// Code is in evaluation order. Only signal operands occupy registers; tables,
+// sampled banks and compile-time ports are immutable for the instance.
+@derive(Copy, Eq, Show)
+priv enum Op {
+    Number, Param, Output, Left, Right, Rate, Freq, TargetFreq, Velocity, Gate,
+    Age, Brightness, Pressure, Expression, Tuning, Expr, Beats, Seconds, Tempo,
+    KeysHeld, Add, Sub, Mul, Div, Neg, Sin, Cos, Tanh, Min, Max, Clamp, Clip,
+    Abs, Recip, Pow, Exp, Exp2, Log, Log2, Sqrt, DbToLin, LinToDb, MidiToHz,
+    HzToMidi, Detune, Lfo, Osc, Noise, Wavetable, Shape, Bow, Resonator, String,
+    DelayRead, DelayWrite, SvfLp, SvfHp, SvfBp, Notch, OnePoleLp, OnePoleHp,
+    Allpass, Adsr, Mseg, Slew, Hold, ZoneReader,
+}
+
+@derive(Copy)
+priv struct Instruction {
+    op: Op
+    args: [u64; 8] = [0; 8]
+    count: u64 = 0
+    constants: [f64; 8] = [0.0; 8]
+    value: f64 = 0.0
+    slot: i64 = -1
+    index: u64 = 0
+    second: u64 = 0
+    fixed: bool = false
+}
+
+priv struct Table { rows: Vec<Vec<f64>> = [] }
+
+pub struct Program {
+    priv code: Vec<Instruction> = []
+    params: Vec<f64> = []
+    digest: str = ""
+    graph: Graph
+    factor: u64 = 1
+    priv slots: u64 = 0
+    priv left: u64 = 0
+    priv right: u64 = 0
+    priv tables: Vec<Table> = []
+    priv banks: Vec<sampling.Bank> = []
+    priv assets: Assets = Assets {}
+}
+
+pub struct Graph {
+    scope: str = ""
+    revision: str = ""
+    oversample: u64 = 1
+    nodes: Vec<Node> = []
+    name: str = ""
+    instrument: bool = false
+    // Per-note slots read by the lowered signal program, before voice gains.
+    expression_reads: u64 = 0
+    site: roll.Site = roll.Site {}
+}
+
+pub struct Node {
+    name: str
+    op: str
+    inputs: Vec<u64> = []
+    ports: Vec<str> = []
+    slot: i64 = -1
+    expression: str = ""
+    start: u64 = 0
+    end: u64 = 0
+    unit: str = ""
+    default_value: f64 = 0.0
+    value: f64 = 0.0
+    overridden: bool = false
+    origin: str = ""
+    site: roll.Site = roll.Site {}
+    caller: roll.Site = roll.Site {}
+    fixed: bool = false
+    automated: bool = false
+    group: str = ""
+    // A read depends on its writer from the previous tick. It must not be
+    // followed as a same-tick edge when walking the topological order.
+    feedback: Vec<u64> = []
+    parameter: i64 = -1
+}
+
+/// Read-only authored graph, never a meter or a second editable model.
+pub fn inspect(p: Program) -> Graph { p.graph.clone() }

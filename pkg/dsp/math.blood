@@ -1,0 +1,33 @@
+namespace dsp
+
+// The audio engines share the host's scalar libm. Rounding a double call
+// to float is not equivalent: even one ULP can change the interpolation
+// pair selected by a modulated delay or an oscillator table.
+pub shareable extern service Math {
+    fn sin(x: f32) -> f32 = "sinf"
+    fn cos(x: f32) -> f32 = "cosf"
+    fn tan(x: f32) -> f32 = "tanf"
+    fn tanh(x: f32) -> f32 = "tanhf"
+    fn exp(x: f32) -> f32 = "expf"
+    fn exp2(x: f32) -> f32 = "exp2f"
+    fn expm1(x: f32) -> f32 = "expm1f"
+    fn log(x: f32) -> f32 = "logf"
+    fn log2(x: f32) -> f32 = "log2f"
+    fn log10(x: f32) -> f32 = "log10f"
+    fn pow(x: f32, y: f32) -> f32 = "powf"
+    fn fma(x: f32, y: f32, z: f32) -> f32 = "fmaf"
+    fn sin64(x: f64) -> f64 = "sin"
+    fn cos64(x: f64) -> f64 = "cos"
+    fn tan64(x: f64) -> f64 = "tan"
+    fn tanh64(x: f64) -> f64 = "tanh"
+    fn atan64(x: f64) -> f64 = "atan"
+    fn exp64(x: f64) -> f64 = "exp"
+    fn exp2_64(x: f64) -> f64 = "exp2"
+    fn expm1_64(x: f64) -> f64 = "expm1"
+    fn log64(x: f64) -> f64 = "log"
+    fn log2_64(x: f64) -> f64 = "log2"
+    fn log10_64(x: f64) -> f64 = "log10"
+    fn pow64(x: f64, y: f64) -> f64 = "pow"
+    fn hypot(x: f64, y: f64) -> f64 = "hypot"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+}

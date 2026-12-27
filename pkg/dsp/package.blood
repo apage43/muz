@@ -1,0 +1,11 @@
+Package {
+    name: "dsp",
+    entry: "dsp.kernel.main",
+    caps: [],
+    ffi: Ffi {
+        symbols: ["bmz_voice_prepare", "bmz_voice_note", "bmz_voice_block",
+            "sinf", "cosf", "tanf", "tanhf", "expf", "exp2f", "expm1f", "logf", "log2f", "log10f", "powf", "fmaf",
+            "sin", "cos", "tan", "tanh", "atan", "atan2", "exp", "exp2", "expm1",
+            "log", "log2", "log10", "pow", "hypot"]
+    },
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+prefix=$(CDPATH='' cd -- "$(dirname -- "$0")/../.tools/wgpu" && pwd)
+exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -Wno-unused-command-line-argument "$@"

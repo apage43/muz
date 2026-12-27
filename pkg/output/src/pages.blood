@@ -1,0 +1,80 @@
+namespace output
+
+// Unroll only the first partial traversal. Subsequent loops read a single
+// continuous performance from the loop head, never splice at the seek cue.
+priv fn span(offset: u64, frames: u64) -> u64 {
+    if offset == 0 { frames } else { frames + (frames - offset) }
+}
+
+priv fn source_frame(song: Song) -> u64 {
+    let elapsed = song.elapsed - song.began
+    if elapsed < song.intro { elapsed } else { song.intro + song.cursor }
+}
+
+priv struct Pages {
+    loaded: u64 = 0
+    retired: u64 = 0
+    high: u64 = 0
+    waiting: u64 = 0
+}
+
+priv fn available(song: Song, pages: Pages) -> bool {
+    pages.loaded == 0 || pages.loaded == song.intro + song.frames || source_frame(song) + PERIOD <= pages.loaded
+}
+
+priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
+    let index = pages.loaded / PAGE_FRAMES
+    if Worker.install(TRANSPORT + 1 + index) != 0 { return false }
+    if index == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
+    pages.loaded += frames
+    pages.high = std.num.max(pages.high, index + 1)
+    true
+}
+
+priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
+    let end = t.song.intro + t.song.frames
+    command[0] == WIRE && command[1] == t.installed && command[2] == pages.loaded &&
+        t.song.playing && pages.loaded != 0 && pages.loaded < end && size > 0 &&
+        size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
+}
+
+priv fn append_page(mut pages: Pages, t: Timeline, command: [u64], size: i64) -> bool needs { Worker } {
+    accepts_page(pages, t, command, size) && install_page(mut pages, size.to_u64())
+}
+
+// Do not make hundreds of munmap calls on one device callback. The unused
+// suffix of the previous allocation recedes while new pages arrive in order.
+priv fn retire_pages(mut pages: Pages, song: Song) needs { Worker } {
+    if pages.high > (pages.loaded + PAGE_FRAMES - 1) / PAGE_FRAMES {
+        Worker.retire(TRANSPORT + pages.high)
+        pages.high -= 1
+    }
+    if pages.loaded != 0 && pages.retired < std.num.min(song.intro, source_frame(song)) / PAGE_FRAMES {
+        Worker.retire(TRANSPORT + 1 + pages.retired)
+        pages.retired += 1
+    }
+}
+
+priv fn read_period(mut block: [f32], song: Song, pages: Pages) -> bool needs { Worker } {
+    if pages.loaded == 0 { return period(mut block, song.cursor, song.frames) }
+    let at = source_frame(song)
+    let end = song.intro + song.frames
+    let filled = 0u64
+    while filled < PERIOD {
+        let offset = at % PAGE_FRAMES
+        let n = std.num.min(PERIOD - filled, std.num.min(end - at, PAGE_FRAMES - offset))
+        if Worker.copy(TRANSPORT + 1 + at / PAGE_FRAMES, offset * 2, mut block[filled * 2..(filled + n) * 2]) != 0 { return false }
+        filled += n
+        at += n
+        if at == end {
+            at = song.intro
+            // A tiny loop should not need one OS call per frame.
+            while filled >= song.frames && filled < PERIOD {
+                let count = std.num.min(song.frames, PERIOD - filled)
+                std.slice.copy_within(mut block, filled * 2, (filled - song.frames) * 2, count * 2)
+                filled += count
+            }
+        }
+    }
+    true
+}

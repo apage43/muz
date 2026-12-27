@@ -1,0 +1,384 @@
+namespace fx
+
+priv fn dynamics_example(id: str, rate: u64, values: [f64]) -> Dynamics needs { dsp.Math } fails { roll.Error } {
+    dynamics_new(id, rate, values, muse.Value {}, waves.Clip {})?
+}
+
+priv fn dynamics_defaults(id: str) -> Vec<f64> fails { roll.Error } {
+    device.bind(id, [], 120.0, roll.Site {})?.values
+}
+
+test "bus balance, polarity and a scheduled exact-zero gain plateau" {
+    provide { dsp.Math } {
+        let x = Frame { left: 0.5, right: -0.25 }
+        let p = dynamics_defaults("bus.stereo")?
+        let bus = dynamics_example("bus.stereo", 48000, p)?
+        p[0] = 6.020599913279624
+        p[1] = -0.5
+        let (l, r) = dynamics_tick(mut bus, p, x)
+        assert l == 1.0 && r == -0.25
+        p[1] = 1.0
+        let (l2, r2) = dynamics_tick(mut bus, p, x)
+        assert l2 == 0.0 && r2 == -0.5
+        let g = dynamics_defaults("fx.gain")?
+        let gain = dynamics_example("fx.gain", 44100, g)?
+        g[0] = -6.020599913279624
+        g[1] = 1.0
+        g[2] = 0.5
+        let (a, b) = dynamics_tick(mut gain, g, x)
+        // -6.0205999 dB is only approximately half after the f32 dB multiply.
+        let scale = dsp.Math.pow(10.0, g[0].to_f32() * 0.05) * 0.5
+        assert a == -0.5 * scale && b == 0.25 * scale
+        g[2] = 0.0
+        let (c, d) = dynamics_tick(mut gain, g, x)
+        assert c.to_bits() == 0 && d.to_bits() == 0
+    }
+}
+
+test "SVF channels stay independent and recombine across cutoff and Q changes" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.lp")?
+        let lp = dynamics_example("fx.lp", 8000, p)?
+        let hp = dynamics_example("fx.hp", 8000, p)?
+        let bp = dynamics_example("fx.bp", 8000, p)?
+        for i in 0..1024 {
+            p[0] = if i % 7 == 0 { 20000.0 } else { 20.0 + 3.0 * i.to_f64() }
+            p[1] = if i % 3 == 0 { 30.0 } else { 0.1 }
+            let x = Frame { left: if i == 0 { 1.0 } else { 0.0 }, right: 0.0 }
+            let (lo, lr) = dynamics_tick(mut lp, p, x)
+            let (hi, hr) = dynamics_tick(mut hp, p, x)
+            let (band, br) = dynamics_tick(mut bp, p, x)
+            assert lr == 0.0 && hr == 0.0 && br == 0.0
+            assert (lo + hi + band / p[1].to_f32() - x.left).abs() < 0.000001
+            if i == 0 { assert lo > 0.98 && hi < 0.01 && band > 0.01 }
+            if i == 1 { assert band.abs() > 0.01 }
+        }
+        assert dynamics_latency(bp) == 0 && dynamics_tail(bp) > 0
+    }
+}
+
+test "a sustained quarter-rate input preserves resonant SVF state across uneven tiles" {
+    provide { dsp.Math } {
+        // At cutoff = fs/4 the prewarped tangent is exactly one in f32. The
+        // four-sample excitation keeps both integrators active. At Q=13.8 the
+        // single-precision recurrence settles just below the ideal 13.8 peak.
+        for rate in [44100u64, 48000] {
+            let p = [rate.to_f64() / 4.0, 13.8f64]
+            let lp = dynamics_example("fx.lp", rate, p)?
+            let hp = dynamics_example("fx.hp", rate, p)?
+            let bp = dynamics_example("fx.bp", rate, p)?
+            let wave = [1.0f32, 0.125, -1.0, -0.125]
+            let start = 0u64
+            for end in [1u64, 16, 127, 128, 320, 512] {
+                for i in start..end {
+                    let sample = wave[i % 4]
+                    let input = Frame { left: sample, right: -0.5 * sample }
+                    let (low, r) = dynamics_tick(mut lp, p, input)
+                    let (high, _) = dynamics_tick(mut hp, p, input)
+                    let (band, _) = dynamics_tick(mut bp, p, input)
+                    assert r == -0.5 * low
+                    if i == 511 {
+                        assert (low + 13.7999897).abs() < 0.000001
+                        assert (high - 13.7999887).abs() < 0.000001
+                        assert (band + 1.724993).abs() < 0.000001
+                    }
+                }
+                start = end
+            }
+        }
+    }
+}
+
+test "EQ bell, notch and both shelves select the intended spectrum" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.eq")?
+        p[2] = 6.020599913279624
+        for mode in 0..4 {
+            p[3] = mode.to_f64()
+            let eq = dynamics_example("fx.eq", 16000, p)?
+            let energy = 0.0f32
+            let dc = 0.0f32
+            for i in 0..512 {
+                let x = Frame { left: (std.f64.TAU * i.to_f64() / 16.0).sin().to_f32(), right: 1.0 }
+                let (l, r) = dynamics_tick(mut eq, p, x)
+                if i >= 448 { energy += l * l; dc = r }
+            }
+            // Four full periods: recover amplitude independently of shelf phase.
+            let center = (energy / 32.0).sqrt()
+            let expected = if mode == 0 { 2.0f32 } else if mode == 3 { 0.0f32 } else { 2.0f32.sqrt() }
+            assert (center - expected).abs() < 0.00001
+            assert (dc - (if mode == 1 { 2.0f32 } else { 1.0f32 })).abs() < 0.00001
+        }
+    }
+}
+
+test "EQ retuning keeps pending biquad output from the preceding impulse" {
+    provide { dsp.Math } {
+        for rate in [44100u64, 96000] {
+            for mode in 0..4 {
+                let p = [1700.0f64, 1.3, 9.0, mode.to_f64()]
+                let eq = dynamics_example("fx.eq", rate, p)?
+                let _ = dynamics_tick(mut eq, p, Frame { left: 1.0, right: -0.5 })
+                let fixed = eq.clone()
+                let zero = Frame { left: 0.0, right: 0.0 }
+                let (first, _) = dynamics_tick(mut fixed, p, zero)
+                let (second, _) = dynamics_tick(mut fixed, p, zero)
+                p = [6200.0, 0.707, 0.0, 0.0]
+                let (l, r) = dynamics_tick(mut eq, p, zero)
+                let (next, _) = dynamics_tick(mut eq, p, zero)
+                // y[n] = b0*x[n] + z1[n-1]: zero input exposes the previous
+                // pending value, while the next sample uses the new poles.
+                assert l == first && r == -0.5 * l && l.abs() > 0.001
+                assert (next - second).abs() > 0.0001
+            }
+        }
+    }
+}
+
+test "dynamic EQ keys the cut from the selected band or a wired broadband right channel" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.dynamic_eq")?
+        p[2] = -24.0
+        p[4] = 12.0
+        p[5] = 0.5
+        for mode in 0..3 {
+            p[7] = mode.to_f64()
+            let band = dynamics_example("fx.dynamic_eq", 16000, p)?
+            let broad = dynamics_example("fx.dynamic_eq", 16000, p)?
+            let quiet = dynamics_example("fx.dynamic_eq", 16000, p)?
+            let a = 0.0f32
+            let b = 0.0f32
+            for i in 0..3200 {
+                let wave = (std.f64.TAU * i.to_f64() / 16.0).sin().to_f32()
+                let signal = if mode == 0 { wave } else if mode == 1 { 1.0f32 } else if i % 2 == 0 { -1.0f32 } else { 1.0f32 }
+                let x = Frame { left: signal, right: -signal * 0.5, keyed: true }
+                let (dry, _) = dynamics_tick(mut quiet, p, x)
+                assert dry == signal
+                x.key_right = if mode == 1 { if i % 2 == 0 { 1.0f32 } else { -1.0f32 } } else { 1.0f32 }
+                p[8] = 0.0
+                let (ab, _) = dynamics_tick(mut band, p, x)
+                p[8] = 1.0
+                let (bb, rb) = dynamics_tick(mut broad, p, x)
+                assert rb == -bb * 0.5
+                if i >= 3136 { a = a.max(ab.abs()); b = b.max(bb.abs()) }
+            }
+            assert a > 0.99 && b > 0.25 && b < 0.252
+        }
+    }
+}
+
+test "dynamic bell self-keys with unity detector peak and uses a soft knee on broadband attacks" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.dynamic_eq")?
+        p[1] = 8.0
+        p[2] = -18.0
+        p[3] = 4.0
+        p[4] = -12.0
+        p[5] = 1.0
+        let eq = dynamics_example("fx.dynamic_eq", 16000, p)?
+        let peak = 0.0f32
+        for i in 0..1600 {
+            let x = Frame { left: (std.f64.TAU * i.to_f64() / 16.0).sin().to_f32(), right: 0.0 }
+            let (l, _) = dynamics_tick(mut eq, p, x)
+            if i >= 1536 { peak = peak.max(l.abs()) }
+        }
+        assert (peak - dynamics_linear(-12.0).to_f32()).abs() < 0.00001
+        p[8] = 1.0
+        let broad = dynamics_example("fx.dynamic_eq", 16000, p)?
+        // A single right-key sample takes the detector precisely to threshold.
+        let key = dynamics_linear(-18.0) / (1.0 - (-1.0f64 / 16.0).exp())
+        let (first, _) = dynamics_tick(mut broad, p, Frame { left: 1.0, right: 0.0, keyed: true, key_right: key.to_f32() })
+        let alpha = (std.f64.TAU / 16.0).sin() / 16.0
+        let a = dynamics_linear(-0.5625 / 2.0)
+        assert (first.to_f64() - (1.0 + alpha * a) / (1.0 + alpha / a)).abs() < 1e-7
+    }
+}
+
+test "a compressor distinguishes a wired silent key from self-keying and shares gain across channels" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.comp")?
+        p[0] = -24.0
+        p[2] = 0.01
+        p[3] = 0.01
+        let comp = dynamics_example("fx.comp", 48000, p)?
+        let x = Frame { left: 1.0, right: -0.5, keyed: true }
+        let (dry, _) = dynamics_tick(mut comp, p, x)
+        assert dry == 1.0
+        x.keyed = false
+        for _ in 0..32 { let _ = dynamics_tick(mut comp, p, x) }
+        let (down, other) = dynamics_tick(mut comp, p, x)
+        assert (down - 0.12589254).abs() < 0.000001 && other == -0.5 * down
+        x.keyed = true
+        x.key_right = 1.0
+        x.left = 0.25
+        p[4] = 6.0
+        p[9] = 0.5
+        let (mixed, _) = dynamics_tick(mut comp, p, x)
+        assert (mixed - 0.15639858).abs() < 0.000001
+        p[4] = 0.0
+        p[9] = 1.0
+        p[5] = 1.0
+        x.keyed = false
+        x.right = 0.0
+        x.left = dynamics_linear(-75.0).to_f32()
+        for _ in 0..32 { let _ = dynamics_tick(mut comp, p, x) }
+        let (up, _) = dynamics_tick(mut comp, p, x)
+        assert (up - dynamics_linear(-66.0).to_f32()).abs() < 1e-8
+    }
+}
+
+test "gate holds a stereo attack before expanding to its range floor" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.gate")?
+        p[2] = 0.1
+        p[3] = 2.0
+        p[4] = 5.0
+        p[5] = -20.0
+        let gate = dynamics_example("fx.gate", 8000, p)?
+        let x = Frame { left: 0.0001, right: 0.0 }
+        let (closed, _) = dynamics_tick(mut gate, p, x)
+        assert (closed - 0.00001).abs() < 1e-9
+        x.right = 0.5
+        for _ in 0..16 { let _ = dynamics_tick(mut gate, p, x) }
+        x.right = 0.0
+        for _ in 0..15 {
+            let (held, _) = dynamics_tick(mut gate, p, x)
+            assert held == x.left
+        }
+        let (falling, _) = dynamics_tick(mut gate, p, x)
+        assert falling < x.left && falling > closed
+        for _ in 0..512 { let _ = dynamics_tick(mut gate, p, x) }
+        let (floor, _) = dynamics_tick(mut gate, p, x)
+        assert (floor - closed).abs() < 1e-9
+    }
+}
+
+test "transient shaping lifts attacks, attenuates sustain and keeps a dry lane sample exact" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.transient")?
+        p[0] = 16.0
+        p[1] = -10.0
+        let shape = dynamics_example("fx.transient", 16000, p)?
+        for i in 0..1024 {
+            let x = Frame { left: if i < 512 { 0.5 } else { 0.015625 }, right: 0.0 }
+            let (l, r) = dynamics_tick(mut shape, p, x)
+            assert r == 0.0
+            if i == 96 { assert l > 1.0 }
+            if i == 1023 { assert l < 0.01 }
+        }
+        p[4] = 0.0
+        let (dry, _) = dynamics_tick(mut shape, p, Frame { left: 0.25, right: -0.5 })
+        assert dry == 0.25
+    }
+}
+
+test "lookahead drains beat zero and the last impulse without spending a tail or shifting a short range" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.limiter")?
+        for rate in [44100u64, 48000u64] {
+            p[2] = 2.0
+            let limiter = dynamics_example("fx.limiter", rate, p)?
+            let delay = dynamics_latency(limiter)
+            assert delay == (if rate == 44100 { 89u64 } else { 96u64 }) && dynamics_tail(limiter) == 0
+            for i in 0..delay + 14 {
+                let x = Frame { left: if i == 0 { 0.125 } else { 0.0 }, right: if i == 13 { -0.25 } else { 0.0 } }
+                if i == 7 { p[2] = 0.0 }
+                let (l, r) = dynamics_tick(mut limiter, p, x)
+                assert l == (if i == delay { 0.125f32 } else { 0.0f32 })
+                assert r == (if i == delay + 13 { -0.25f32 } else { 0.0f32 })
+            }
+        }
+        p[0] = -6.020599913279624
+        p[3] = 6.020599913279624
+        let instant = dynamics_example("fx.limiter", 48000, p)?
+        let (a, b) = dynamics_tick(mut instant, p, Frame { left: 0.375, right: -0.125 })
+        let ceiling = dsp.Math.pow(10.0, p[0].to_f32() * 0.05)
+        assert dynamics_latency(instant) == 0 && (a - ceiling).abs() < 1e-7 && (b + 1.0 / 6.0).abs() < 0.000001
+    }
+}
+
+test "fractional limiter lookahead rounds the stored milliseconds up before draining" {
+    provide { dsp.Math } {
+        // One third of a millisecond rounds just above sixteen frames at 48 kHz.
+        let p = [0.0f64, 60.0, 1.0 / 3.0, 0.0]
+        let limiter = dynamics_example("fx.limiter", 48000, p)?
+        assert dynamics_latency(limiter) == 17
+        for i in 0..19 {
+            let (l, r) = dynamics_tick(mut limiter, p, Frame { left: 0.0, right: if i == 0 { -0.5 } else { 0.0 } })
+            assert l == 0.0 && r == (if i == 17 { -0.5f32 } else { 0.0f32 })
+        }
+    }
+}
+
+test "lookahead anticipates a peak, preserves stereo balance and resumes a captured window bit-exactly" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.limiter")?
+        p[0] = -6.020599913279624
+        p[2] = 7.0
+        let limiter = dynamics_example("fx.limiter", 16000, p)?
+        let base = Frame { left: 0.25, right: -0.125 }
+        for i in 0..240 {
+            let x = if i == 200 { Frame { left: 2.0, right: -1.0 } } else { base }
+            let (l, _) = dynamics_tick(mut limiter, p, x)
+            if i == 180 { assert l == base.left }
+            if i == 239 { assert l > 0.1 && l < 0.2 }
+        }
+        let snapshot = limiter.clone()
+        for i in 240..600 {
+            let (l, r) = dynamics_tick(mut limiter, p, base)
+            let (a, b) = dynamics_tick(mut snapshot, p, base)
+            assert l.to_bits() == a.to_bits() && r.to_bits() == b.to_bits()
+            assert r == -0.5 * l
+            if i == 311 { assert l < 0.1 }
+            if i == 312 { assert l == dsp.Math.pow(10.0, p[0].to_f32() * 0.05) }
+            if i == 599 { assert l > 0.1 && l < 0.2 }
+        }
+    }
+}
+
+test "limiter detects the overshoot between equal adjacent high-frequency crests" {
+    provide { dsp.Math } {
+        let p = dynamics_defaults("fx.limiter")?
+        p[2] = 5.0
+        let limiter = dynamics_example("fx.limiter", 48000, p)?
+        let ceiling = dynamics_linear(p[0]).to_f32()
+        let a = 0.0f32
+        let b = 0.0f32
+        let c = 0.0f32
+        let crest = 0.0f32
+        for i in 0..1200 {
+            let sample = if i < 600 { if i % 4 < 2 { 1.8f32 } else { -1.8f32 } } else { 0.0f32 }
+            let (d, r) = dynamics_tick(mut limiter, p, Frame { left: sample, right: -sample })
+            assert d.abs() <= ceiling + 0.000001 && r == -d
+            crest = crest.max((9.0 * (b + c) - a - d).abs() / 16.0)
+            a = b; b = c; c = d
+        }
+        assert (crest - ceiling).abs() < 0.00001
+    }
+}
+
+test "limiter release follows the linked f32 envelope when its time changes" {
+    provide { dsp.Math } {
+        for rate in [44100u64, 48000] {
+            let p = [0.0f64, 35.0, 0.0, 0.0]
+            let limiter = dynamics_example("fx.limiter", rate, p)?
+            let _ = dynamics_tick(mut limiter, p, Frame { left: 0.0, right: 4.0 })
+            let quiet = Frame { left: 0.25, right: -0.125 }
+            let previous = 0.0f32
+            for i in 0..64 {
+                if i == 16 { p[1] = 1.75 }
+                let (l, r) = dynamics_tick(mut limiter, p, quiet)
+                assert r == -0.5 * l && l < quiet.left
+                // By now the intersample detector contains only the flat
+                // plateau. Its target is unity, so the output itself follows
+                // the same recurrence with an asymptote of one quarter.
+                if i >= 4 {
+                    let tau = p[1].to_f32() * 0.001 * rate.to_f32()
+                    let alpha = -dsp.Math.expm1(-1.0 / tau)
+                    assert l == previous + alpha * (0.25 - previous)
+                }
+                previous = l
+            }
+        }
+    }
+}

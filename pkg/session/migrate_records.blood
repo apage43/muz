@@ -1,0 +1,222 @@
+namespace session
+
+@derive(std.Json)
+priv struct LegacyChange {
+    id: str, status: str, path: str, review: str
+    summary: str = "", target: str = "", superseded_by: str = ""
+    base_revision: u64 = 0, base_tree_digest: str = "", base_check: str = "unverified"
+    controls: Vec<str> = [], reviewed_impact: Vec<str> = []
+}
+
+priv const LEGACY_CHANGES: str = ".bmz/legacy/changes.json"
+
+priv fn legacy_changes(root: str) -> Vec<LegacyChange> needs { std.sys.Fs } fails { Error } {
+    let index = std.path.join(root, LEGACY_CHANGES)
+    if !exists(index)? { return [] }
+    let data = text(index)?
+    try { std.json.decode<Vec<LegacyChange>>(data)? } catch { _ => fail conflict("invalid legacy change index: $index") }
+}
+
+priv fn mz_tick(t: MzTable, key: str) -> i64 fails { Error } {
+    let value = mz_required(t, key)?
+    try { std.num.parse_i64(value)? } catch { _ => fail conflict("invalid legacy tick $key") }
+}
+
+priv fn mz_feedback(mut m: Migration, path: str, kind: str, id: str, tables: [MzTable]) -> str fails { Error } {
+    let top = tables[0]
+    if kind == "notes" {
+        let span: Option<ImportedTicks> = .None
+        for t in tables {
+            if t.name == "span" { span = .Some(ImportedTicks { start: mz_tick(t, "start")?, end: mz_tick(t, "end")? }) }
+        }
+        let n = ImportedNote { ulid: id.clone(), base_revision: mz_number(top, "base_revision")?, span,
+            section: mz_field(top, "section"), part_id: mz_field(top, "part_id"), body: mz_required(top, "body")?,
+            attached_changes: top.fields.lookup("attached_changes") ?? [] }
+        for change in n.attached_changes { mz_relation(mut m, path, "change", change) }
+        return std.json.encode(n)
+    }
+    if kind == "answers" {
+        let a = ImportedAnswer { ulid: id.clone(), request_ulid: mz_required(top, "request_ulid")?,
+            chosen_candidate_id: mz_field(top, "chosen_candidate_id"), comment: mz_field(top, "comment") }
+        mz_relation(mut m, path, "request", a.request_ulid)
+        if a.chosen_candidate_id is .Some(pick) { mz_relation(mut m, path, "vote", "${a.request_ulid}:$pick") }
+        return std.json.encode(a)
+    }
+    let q = ImportedRequest { ulid: id.clone(), base_revision: mz_number(top, "base_revision")?,
+        prompt: mz_required(top, "prompt")?, blind: mz_bool(top, "blind")?, candidates: [] }
+    let seen = Set.new<str>()
+    for t in tables {
+        if t.name != "candidates" { continue }
+        let c = RequestCandidate { id: mz_required(t, "id")?, label: mz_required(t, "label")?,
+            audio_path: mz_field(t, "audio_path"), recommended: mz_bool(t, "recommended")? }
+        if !seen.insert(c.id.clone()) { fail conflict("ambiguous legacy candidate ${c.id}") }
+        if c.audio_path is .Some(audio) {
+            let expected = mz_field(t, "audio_sha256") ?? (mz_field(t, "sha256") ?? "")
+            migration_asset(mut m, path, "decision audio", audio, "", expected)
+        }
+        q.candidates.push(move c)
+    }
+    let _ = m.ids.insert("request:$id")
+    for c in q.candidates {
+        let _ = m.ids.insert("vote:$id:${c.id}")
+    }
+    std.json.encode(q)
+}
+
+priv fn mz_relation(mut m: Migration, path: str, kind: str, id: str) {
+    m.report.links.push(MigrationLink { source: path.clone(), kind: kind.clone(), reference: id.clone(), status: "pending" })
+}
+
+priv fn mz_state(mut m: Migration, path: str, tables: [MzTable]) fails { Error } {
+    m.revision = mz_number(tables[0], "revision")?
+    for kind in ["applied", "discarded"] {
+        if tables[0].fields.get_view(kind) is .Some(ids) {
+            for i in 0..ids.len() {
+                let id = ids[i].clone()
+                m.status.insert(id.clone(), kind.clone())
+                mz_relation(mut m, path, "change", id)
+            }
+        }
+    }
+    for t in tables {
+        if t.name == "superseded" {
+            for id in t.fields.keys_view() {
+                let by = mz_required(t, id)?
+                m.status.insert(id.clone(), "superseded")
+                m.successors.insert(id.clone(), by.clone())
+                mz_relation(mut m, path, "change", id)
+                mz_relation(mut m, path, "successor", by)
+            }
+        } else if t.name.starts_with("reviewed.") {
+            let id = t.name[9..t.name.len()].clone()
+            mz_relation(mut m, path, "review", id)
+            let affected = t.fields.lookup("affected") ?? []
+            if !affected.is_empty() && t.fields.contains("proposal") && t.fields.contains("source") {
+                let impact = m.reviewed.remove(id) ?? []
+                for item in move affected { impact.push(move item) }
+                m.reviewed.insert(id.clone(), move impact)
+            }
+        }
+    }
+}
+
+priv fn mz_record(mut m: Migration, file: MigrationFile, data: str) fails { Error } {
+    let path = file.path
+    let tables = mz_tables(data)?
+    if path == ".muzdesk/state.toml" { mz_state(mut m, path, tables)?; return }
+    let parts = path.split("/")
+    if parts.len() < 3 { return }
+    let kind = parts[1]
+    let name = parts[parts.len() - 1]
+    let id = name[0..name.len() - 5].clone()
+    if kind == "operations" {
+        let fingerprint = mz_required(tables[0], "sha256")?
+        verify_id(fingerprint)?
+        return
+    }
+    if !(kind is "changes" | "notes" | "requests" | "answers") { return }
+    if id.is_empty() || mz_required(tables[0], "ulid")? != id { fail conflict("legacy record ID does not match its filename") }
+    if kind != "changes" {
+        let json = mz_feedback(mut m, path, kind, id, tables)?
+        m.generated.insert(".bmz/legacy/$kind/$id.json", move json)
+        return
+    }
+    if !m.ids.insert("change:$id") { fail conflict("duplicate legacy change ID $id") }
+    let status = if parts.len() == 4 { parts[2].clone() } else { "staged" }
+    let c = LegacyChange { id, status, path: file.write.clone(), summary: mz_required(tables[0], "summary")?,
+        review: "unverified: re-stage and review in BMZ", target: mz_field(tables[0], "target_file") ?? "",
+        base_revision: mz_number(tables[0], "base_revision")?, base_tree_digest: mz_required(tables[0], "base_tree_digest")? }
+    for t in tables {
+        if t.name == "mutations.Param" || t.name.ends_with(".Linked.controls") {
+            if mz_field(t, "node_path") is .Some(node) && mz_field(t, "param_id") is .Some(param) {
+                let control = "$node.$param"
+                if !c.controls.contains(control) { c.controls.push(move control) }
+            }
+        }
+        if mz_field(t, "asset_rel_path") is .Some(asset) {
+            migration_asset(mut m, path, "change recording", asset, "", mz_field(t, "asset_sha256") ?? "")
+        }
+    }
+    m.report.changes.push(move c)
+}
+
+// mz's fence is SHA-256 of sorted (path, bytes) pairs with big-endian u64
+// lengths. Do not equate this with a BMZ revision or a reviewed effect.
+priv fn mz_hash_field(mut hash: std.crypto.Sha256, data: [u8]) {
+    let n = std.bytes.Bytes.with_capacity(8)
+    n.push_u64_be(data.len()); hash.update(n); hash.update(data)
+}
+
+priv fn mz_tree_hash(m: Migration, source: i32, target: str) -> str needs { journal.Os } fails { Error } {
+    let paths: Vec<str> = []
+    if target.is_empty() {
+        for f in m.report.files { if f.kind == "source" { paths.push(f.path.clone()) } }
+    } else {
+        let entry = std.path.normalize(target)
+        let directory = if entry.ends_with(".mz") { std.path.parent(entry) ?? "" } else { entry.clone() }
+        let root = if directory == "." { "" } else { directory.clone() }
+        let spine = std.path.join(root, "spine.mz")
+        if entry.ends_with(".mz") && !m.members.contains(spine) { paths.push(entry.clone()) }
+        else {
+            for f in m.report.files {
+                if f.kind == "source" && (std.path.parent(f.path) ?? "") == root { paths.push(f.path.clone()) }
+            }
+        }
+        let i = 0u64
+        while i < paths.len() {
+            if !m.members.contains(paths[i]) { return "" }
+            if m.imports.get_view(paths[i]) is .Some(imports) {
+                for j in 0..imports.len() {
+                    let p = imports[j]
+                    if p.is_empty() { return "" }
+                    if !paths.contains(p) { paths.push(p.clone()) }
+                }
+            }
+            i += 1
+        }
+    }
+    if paths.is_empty() { return "" }
+    paths.sort()
+    let hash = std.crypto.Sha256.new()
+    for p in paths {
+        if !p.ends_with(".mz") { return "" }
+        let data = migration_read(source, p)?
+        mz_hash_field(mut hash, p); mz_hash_field(mut hash, data)
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn mz_review(controls: [str], impact: [str]) -> str {
+    for control in controls {
+        let found = false
+        for item in impact {
+            if item.starts_with("$control (") { found = true; break }
+        }
+        if !found { return "reviewed scope mismatch at $control; unverified: re-stage in BMZ" }
+    }
+    "legacy scope retained; impact unverified: re-stage and review in BMZ"
+}
+
+priv fn mz_finish(mut m: Migration, source: i32) needs { journal.Os } fails { Error } {
+    for link in mut m.report.links {
+        if link.status != "pending" { continue }
+        let kind = if link.kind is "successor" | "review" { "change" } else { link.kind.clone() }
+        link.status = if m.ids.contains("$kind:${link.reference}") { "preserved" } else { "missing" }
+    }
+    let hashes = Map.new<str, str>()
+    for c in m.report.changes {
+        if !hashes.contains(c.target) { hashes.insert(c.target.clone(), mz_tree_hash(m, source, c.target)?) }
+    }
+    for c in mut m.report.changes {
+        if m.status.lookup(c.id) is .Some(status) { c.status = move status }
+        c.superseded_by = m.successors.lookup(c.id) ?? ""
+        let actual = hashes.lookup(c.target) ?? ""
+        if c.base_revision != m.revision { c.base_check = "stale revision" }
+        else if !actual.is_empty() { c.base_check = if actual == c.base_tree_digest { "matched" } else { "digest mismatch" } }
+        if m.reviewed.remove(c.id) is .Some(impact) {
+            c.reviewed_impact = move impact
+            c.review = mz_review(c.controls, c.reviewed_impact)
+        }
+    }
+    if !m.report.changes.is_empty() { m.generated.insert(LEGACY_CHANGES.clone(), std.json.encode(m.report.changes)) }
+}

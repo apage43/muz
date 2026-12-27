@@ -1,0 +1,165 @@
+namespace sampling
+
+// Both pitch-preserving warps run at load time, before offset/loop playback.
+priv fn sample_window(n: u64) -> Vec<f64> {
+    let w = Vec.with_capacity<f64>(n)
+    for i in 0..n { w.push(0.5 - 0.5 * (std.f64.TAU * i.to_f64() / n.to_f64()).cos()) }
+    w
+}
+
+priv fn best_overlap(pcm: [f32], previous: u64, target: u64, hop: u64, last: u64) -> u64 {
+    let radius = hop / 2
+    let first = if target < radius { 0u64 } else { std.num.min(last, target - radius) }
+    let end = std.num.min(last, target + radius)
+    let length = std.num.min(hop, 192u64)
+    let stride = if length > 64 { 2u64 } else { 1u64 }
+    let best = first
+    let high = -std.f64.MAX
+    for candidate in first..end + 1 {
+        let power = 0.0
+        let dot = 0.0
+        let i = 0u64
+        while i < length {
+            for ch in 0..2 {
+                let x = pcm[(candidate + i) * 2 + ch].to_f64()
+                power += x * x
+                dot += x * pcm[(previous + i) * 2 + ch].to_f64()
+            }
+            i += stride
+        }
+        let distance = candidate.to_f64() - target.to_f64()
+        let score = dot / power.sqrt().max(1.0e-18) - 1.0e-10 * distance * distance
+        if score > high { best = candidate; high = score }
+    }
+    best
+}
+
+// The two channels share a waveform alignment. The complementary halves of
+// the Hann window add to unity; the first half-window passes unchanged.
+priv fn sample_wsola(pcm: [f32], rate: u64, stretch: f64, frames: u64) -> Vec<f32> {
+    let n = pcm.len() / 2
+    let hop = std.num.min(n / 2, (0.012 * rate.to_f64()).round().clamp(32.0, 1024.0).to_u64())
+    if hop == 0 {
+        let repeated = Vec.with_capacity<f32>(frames * 2)
+        for _ in 0..frames { repeated.push(pcm[0]); repeated.push(pcm[1]) }
+        return repeated
+    }
+    let window = sample_window(hop * 2)
+    let result = Vec.filled<f32>(frames * 2, 0.0)
+    let at = 0u64
+    let previous = 0u64
+    while at < frames {
+        let nominal = (at.to_f64() / stretch).round().to_u64()
+        let src = if at == 0 { 0u64 } else { best_overlap(pcm, previous, nominal, hop, n - 2 * hop) }
+        let count = std.num.min(2 * hop, frames - at)
+        for i in 0..count {
+            let weight = if at == 0 && i < hop { 1.0 } else { window[i] }
+            for ch in 0..2 { result[(i + at) * 2 + ch] += (weight * pcm[(src + i) * 2 + ch].to_f64()).to_f32() }
+        }
+        previous = src + hop
+        at += hop
+    }
+    result
+}
+
+@derive(Copy)
+priv struct WarpBin { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv fn sample_fft(mut data: Vec<WarpBin>, roots: [WarpBin], inverse: bool) {
+    let n = data.len()
+    let j = 0u64
+    for i in 0..n {
+        if j > i { data.swap(i, j) }
+        let bit = n / 2
+        while (j & bit) != 0 { j ^= bit; bit /= 2 }
+        j ^= bit
+    }
+    let half = 1u64
+    while half < n {
+        let step = n / (2 * half)
+        let block = 0u64
+        while block < n {
+            for k in 0..half {
+                let a = data[block + k]
+                let b = data[block + k + half]
+                let w = roots[k * step]
+                let sine = if inverse { -w.y } else { w.y }
+                let x = b.x * w.x - b.y * sine
+                let y = b.y * w.x + b.x * sine
+                data[block + k] = WarpBin { x: a.x + x, y: a.y + y }
+                data[block + k + half] = WarpBin { x: a.x - x, y: a.y - y }
+            }
+            block += 2 * half
+        }
+        half *= 2
+    }
+}
+
+priv fn wrapped_phase(x: f64) -> f64 { (x + std.f64.PI).rem_euclid(std.f64.TAU) - std.f64.PI }
+
+priv fn sample_spectral(pcm: [f32], stretch: f64, frames: u64) -> Vec<f32> {
+    let n = pcm.len() / 2
+    let size = 128u64
+    while size < 1024 && size * 2 <= n { size *= 2 }
+    let hop = size / 4
+    let window = sample_window(size)
+    let roots = Vec.with_capacity<WarpBin>(size / 2)
+    for k in 0..size / 2 {
+        let phase = -std.f64.TAU * k.to_f64() / size.to_f64()
+        roots.push(WarpBin { x: phase.cos(), y: phase.sin() })
+    }
+    let data = Vec.filled<WarpBin>(size, WarpBin {})
+    let last = Vec.filled<f64>(size / 2 + 1, 0.0)
+    let accumulated = Vec.filled<f64>(size / 2 + 1, 0.0)
+    let result = Vec.filled<f32>(frames * 2, 0.0)
+    let norm = Vec.filled<f64>(frames, 0.0)
+    for ch in 0..2 {
+        let output = 0u64
+        let prior = 0u64
+        while output < frames + hop {
+            let source = (output.to_f64() / stretch).floor().to_u64()
+            for i in 0..size {
+                let sample = if i + source >= hop && i + source < n + hop { pcm[(i + source - hop) * 2 + ch].to_f64() } else { 0.0 }
+                data[i] = WarpBin { x: sample * window[i] }
+            }
+            sample_fft(mut data, roots, false)
+            for k in 0..size / 2 + 1 {
+                let z = data[k]
+                let phase = z.y.atan2(z.x)
+                if output == 0 { accumulated[k] = phase } else {
+                    let delta = (source - prior).to_f64()
+                    let omega = std.f64.TAU * k.to_f64() / size.to_f64()
+                    let error = wrapped_phase(phase - last[k] - omega * delta)
+                    accumulated[k] = wrapped_phase(accumulated[k] + (omega + error / delta) * hop.to_f64())
+                }
+                last[k] = phase
+                let mag = (z.x * z.x + z.y * z.y).sqrt()
+                let x = mag * accumulated[k].cos()
+                let y = mag * accumulated[k].sin()
+                data[k] = WarpBin { x, y }
+                if k > 0 && k < size / 2 { data[size - k] = WarpBin { x, y: -y } }
+            }
+            sample_fft(mut data, roots, true)
+            for i in 0..size {
+                if output + i < hop || output + i >= frames + hop { continue }
+                let dest = output + i - hop
+                result[dest * 2 + ch] += (data[i].x * window[i] / size.to_f64()).to_f32()
+                if ch == 0 { norm[dest] += window[i] * window[i] }
+            }
+            prior = source
+            output += hop
+        }
+    }
+    for i in 0..frames {
+        result[i * 2] /= norm[i].to_f32()
+        result[i * 2 + 1] /= norm[i].to_f32()
+    }
+    result
+}
+
+priv fn warp_sample(c: waves.Clip, start: u64, end: u64, stretch: f64, beats: bool) -> waves.Clip {
+    let frames = ((end - start).to_f64() * stretch).round().max(1.0).to_u64()
+    let pcm = if beats { sample_wsola(c.pcm[start * 2..end * 2], c.rate, stretch, frames) }
+        else { sample_spectral(c.pcm[start * 2..end * 2], stretch, frames) }
+    waves.Clip { rate: c.rate, channels: c.channels, frames, pcm: move pcm }
+}

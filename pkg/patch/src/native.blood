@@ -1,0 +1,451 @@
+namespace patch
+
+// Native code and the reference interpreter share one scalar math ABI.
+pub bundle Jit = { NativeCode, dsp.Math }
+
+pub shareable extern service NativeCode {
+    fn audio_begin() -> u64 = "bmz_patch_audio_begin"
+    fn audio_end(changed: u64) = "bmz_patch_audio_end"
+    fn compile(ir: [u8], mut token: [u64], mut error: [u8]) -> u64 = "bmz_patch_compile"
+    fn retain(token: [u64], mut copy: [u64]) = "bmz_patch_retain"
+    fn release(mut token: [u64]) = "bmz_patch_release"
+    fn run(token: [u64], @ptr mut regs: [f32], @ptr values: [f64], @ptr input: [f32], @ptr mut fast: [f32], voice: u64, age: f32, resume: u64) -> u64 = "bmz_patch_step"
+}
+
+// A native region is straight-line SSA. Spill a register only if a later
+// region, shared kernel, feedback write or the host can observe its value.
+// Only verified indices and IEEE bits enter the module, never source text.
+priv fn jit_float(x: f32) -> str { "bitcast (i32 ${x.to_bits()} to float)" }
+
+priv fn jit_load(mut ir: str, dest: str, base: str, n: u64) {
+    ir.push("  %${dest}p = getelementptr float, ptr %$base, i64 $n\n")
+    ir.push("  %$dest = load float, ptr %${dest}p\n")
+}
+
+priv fn jit_arg(mut ir: str, first: u64, n: u64, i: Instruction, k: u64) -> str {
+    if k >= i.count { return "0.0" }
+    let reg = i.args[k]
+    assert reg < n
+    if reg >= first { return "%v$reg" }
+    jit_load(mut ir, "a${n}_$k", "regs", reg)
+    "%a${n}_$k"
+}
+
+priv fn jit_input(op: Op) -> i64 {
+    match op {
+        .Left => 0, .Right => 1, .Freq => 2, .TargetFreq => 3,
+        .Velocity => 4, .Gate => 5, .Age => 6, .Beats => 7, .Seconds => 8, .Tempo => 9,
+        .Brightness => 16, .Pressure => 17, .Expression => 12, .Tuning => 13,
+        _ => -1,
+    }
+}
+
+priv fn jit_shared(op: Op) -> bool {
+    match op {
+        .Number | .Param | .Output | .Left | .Right | .Rate | .Freq | .TargetFreq | .Velocity
+        | .Gate | .Age | .Brightness | .Pressure | .Expression | .Tuning | .Expr | .Beats
+        | .Seconds | .Tempo | .Add | .Sub | .Mul | .Div | .Neg | .Sin | .Cos | .Tanh | .Min
+        | .Max | .Clamp | .Clip | .Abs | .Recip | .Pow | .Exp | .Exp2 | .Log | .Log2 | .Sqrt
+        | .DbToLin | .LinToDb | .MidiToHz | .HzToMidi | .Detune | .Lfo | .Osc | .Noise
+        | .Resonator | .SvfLp | .SvfHp | .SvfBp | .Notch | .OnePoleLp | .OnePoleHp
+        | .Allpass | .Adsr | .Slew => false,
+        _ => true,
+    }
+}
+
+priv fn jit_stores(p: Program) -> Vec<bool> {
+    let live = Vec.filled<bool>(p.code.len(), false)
+    live[p.left] = true
+    live[p.right] = true
+    let first = 0u64
+    for n in 0..p.code.len() {
+        let i = p.code[n]
+        if jit_shared(i.op) {
+            live[n] = true
+            first = n + 1
+        }
+        // The feedback tap is not one of a writer's signal arguments.
+        if i.op == .DelayWrite { live[i.index] = true }
+        for j in 0..i.count {
+            let reg = i.args[j]
+            if reg < first || i.op == .Output { live[reg] = true }
+        }
+    }
+    move live
+}
+
+// Fold only expressions over immutable operands, using the interpreter's
+// actual f32 sequence rather than the front end's score-precision facts.
+priv fn jit_constant(i: Instruction, rate: f32, fixed: [bool], values: [f32]) -> Option<f32> needs { Jit } {
+    if i.op == .Rate { return .Some(rate) }
+    if i.op == .Number || (i.op == .Param && i.fixed) { return .Some(i.value.to_f32()) }
+    match i.op {
+        .Add | .Sub | .Mul | .Div | .Neg | .Sin | .Cos | .Tanh | .Min | .Max | .Clamp
+        | .Clip | .Abs | .Recip | .Pow | .Exp | .Exp2 | .Log | .Log2 | .Sqrt | .DbToLin
+        | .LinToDb | .MidiToHz | .HzToMidi | .Detune => {
+            for j in 0..i.count { if !fixed[i.args[j]] { return .None } }
+            .Some(op_math(i, values))
+        },
+        _ => .None,
+    }
+}
+
+// Ordered selects, not minnum/maxnum: preserve a NaN input and the sign
+// of x on ties. A pair of equal dynamic clamp bounds both resolve to a.
+priv fn jit_bound(mut ir: str, id: str, x: str, lo: str, hi: str) {
+    ir.push("  %lt$id = fcmp olt float $x, $lo\n  %low$id = select i1 %lt$id, float $lo, float $x\n")
+    ir.push("  %gt$id = fcmp ogt float $x, $hi\n  %$id = select i1 %gt$id, float $hi, float %low$id\n")
+}
+
+priv fn jit_clean(mut ir: str, id: str, x: str) {
+    ir.push("  %abs$id = call float @llvm.fabs.f32(float $x)\n")
+    ir.push("  %ok$id = fcmp ole float %abs$id, ${jit_float(std.f32.MAX)}\n")
+    ir.push("  %$id = select i1 %ok$id, float $x, float 0.0\n")
+}
+
+priv fn jit_clamp(mut ir: str, n: u64, i: Instruction, a: str, b: str, c: str, fixed: [bool], values: [f32]) {
+    if i.op == .Clip {
+        jit_bound(mut ir, "v$n", a, jit_float(i.constants[0].to_f32()), jit_float(i.constants[1].to_f32()))
+    } else if i.op == .Clamp && fixed[i.args[1]] && fixed[i.args[2]] {
+        let lo = op_finite(values[i.args[1]])
+        let hi = op_finite(values[i.args[2]])
+        jit_bound(mut ir, "v$n", a, jit_float(if hi < lo { hi } else { lo }), jit_float(if hi > lo { hi } else { lo }))
+    } else {
+        jit_clean(mut ir, "b$n", b)
+        if i.op == .Min {
+            jit_bound(mut ir, "v$n", a, jit_float(std.f32.MIN), "%b$n")
+        } else if i.op == .Max {
+            jit_bound(mut ir, "v$n", a, "%b$n", jit_float(std.f32.MAX))
+        } else {
+            jit_clean(mut ir, "c$n", c)
+            ir.push("  %rev$n = fcmp olt float %c$n, %b$n\n  %lo$n = select i1 %rev$n, float %c$n, float %b$n\n")
+            ir.push("  %fwd$n = fcmp ogt float %c$n, %b$n\n  %hi$n = select i1 %fwd$n, float %c$n, float %b$n\n")
+            jit_bound(mut ir, "v$n", a, "%lo$n", "%hi$n")
+        }
+    }
+}
+
+// The SVF's tuning and resonance can be independently static. Keep dynamic
+// coefficients as SSA too, so filters with common controls can share them.
+priv fn jit_svf(mut ir: str, n: u64, i: Instruction, a: str, b: str, c: str,
+                rate: f32, fixed: [bool], values: [f32]) needs { Jit } {
+    let x = a.clone()
+    if i.op == .Notch { jit_clean(mut ir, "x$n", a); x = "%x$n" }
+    let g = "%g$n"
+    if fixed[i.args[1]] {
+        let cutoff = values[i.args[1]]
+        if i.op == .Notch { cutoff = op_finite(cutoff) }
+        g = jit_float(dsp.Math.tan(std.f32.PI * (cutoff / rate).clamp(0.00001, 0.48)))
+    } else {
+        let cutoff = b.clone()
+        if i.op == .Notch { jit_clean(mut ir, "cut$n", b); cutoff = "%cut$n" }
+        ir.push("  %norm$n = fdiv float $cutoff, ${jit_float(rate)}\n")
+        jit_bound(mut ir, "f$n", "%norm$n", jit_float(0.00001), jit_float(0.48))
+        ir.push("  %w$n = fmul float ${jit_float(std.f32.PI)}, %f$n\n  %g$n = call float @bmz_patch_tan(float %w$n)\n")
+    }
+    let q = "%q$n"
+    let k = "%k$n"
+    if fixed[i.args[2]] {
+        let resonance = values[i.args[2]]
+        if i.op == .Notch { resonance = op_finite(resonance) }
+        resonance = resonance.clamp(0.1, 30.0)
+        q = jit_float(resonance)
+        k = jit_float(1.0f32 / resonance)
+    } else {
+        let resonance = c.clone()
+        if i.op == .Notch { jit_clean(mut ir, "res$n", c); resonance = "%res$n" }
+        jit_bound(mut ir, "q$n", resonance, jit_float(0.1), "30.0")
+        ir.push("  %k$n = fdiv float 1.0, %q$n\n")
+    }
+    ir.push("  %ic1$n = load float, ptr %s$n\n  %s2_$n = getelementptr float, ptr %s$n, i64 1\n  %ic2$n = load float, ptr %s2_$n\n")
+    ir.push("  %dx$n = fsub float $x, %ic2$n\n  %gx$n = fmul float $g, %dx$n\n  %num$n = fadd float %ic1$n, %gx$n\n")
+    ir.push("  %gk$n = fadd float $g, $k\n  %gg$n = fmul float $g, %gk$n\n  %den$n = fadd float 1.0, %gg$n\n")
+    ir.push("  %bp$n = fdiv float %num$n, %den$n\n  %gb$n = fmul float $g, %bp$n\n  %lp$n = fadd float %ic2$n, %gb$n\n")
+    ir.push("  %db$n = fmul float 2.0, %bp$n\n  %m1_$n = fsub float %db$n, %ic1$n\n  store float %m1_$n, ptr %s$n\n")
+    ir.push("  %dl$n = fmul float 2.0, %lp$n\n  %m2_$n = fsub float %dl$n, %ic2$n\n  store float %m2_$n, ptr %s2_$n\n")
+    match i.op {
+        .SvfLp => ir.push("  %v$n = bitcast float %lp$n to float\n"),
+        .SvfBp => ir.push("  %v$n = bitcast float %bp$n to float\n"),
+        .SvfHp => ir.push("  %kb$n = fmul float $k, %bp$n\n  %hp$n = fsub float $x, %kb$n\n  %v$n = fsub float %hp$n, %lp$n\n"),
+        .Notch => ir.push("  %bq$n = fdiv float %bp$n, $q\n  %v$n = fsub float $x, %bq$n\n"),
+        _ => { assert false },
+    }
+}
+
+// Oscillator phase is always in [0,1); the largest legal increment is
+// half a cycle. Specialize away waveform and FM dispatch without replacing
+// division by a reciprocal multiply or feeding the offset back into phase.
+priv fn jit_osc(mut ir: str, n: u64, i: Instruction, a: str, b: str, c: str, d: str,
+                rate: f32, fixed: [bool], values: [f32]) {
+    let general = i.count == 4
+    let wave = i.constants[0].to_u64()
+    let upper = if general || wave == 3 { 0.45f32 } else { 0.5f32 }
+    let step = "%step$n"
+    if fixed[i.args[0]] && (!general || fixed[i.args[2]]) {
+        let freq = values[i.args[0]]
+        if general { freq += values[i.args[2]] }
+        step = jit_float((op_finite(freq) / rate).clamp(0.0, upper))
+    } else {
+        if general {
+            ir.push("  %fm$n = fadd float $a, $c\n")
+            jit_clean(mut ir, "hz$n", "%fm$n")
+        } else { jit_clean(mut ir, "hz$n", a) }
+        ir.push("  %dt$n = fdiv float %hz$n, ${jit_float(rate)}\n")
+        jit_bound(mut ir, "step$n", "%dt$n", "0.0", jit_float(upper))
+    }
+    ir.push("  %p$n = load float, ptr %s$n\n  %next$n = fadd float %p$n, $step\n")
+    ir.push("  %wrap$n = fcmp oge float %next$n, 1.0\n  %wrapped$n = fsub float %next$n, 1.0\n")
+    ir.push("  %adv$n = select i1 %wrap$n, float %wrapped$n, float %next$n\n  store float %adv$n, ptr %s$n\n")
+    let phase = "%p$n"
+    if general && (!fixed[i.args[3]] || values[i.args[3]] != 0.0) {
+        jit_clean(mut ir, "offset$n", d)
+        ir.push("  %shift$n = fadd float %p$n, %offset$n\n  %u$n = call float @phase_mod(float %shift$n)\n")
+        phase = "%u$n"
+    }
+    if wave == 0 {
+        ir.push("  %angle$n = fmul float ${jit_float(std.f32.TAU)}, $phase\n  %v$n = call float @bmz_patch_sin(float %angle$n)\n")
+    } else if wave == 1 {
+        ir.push("  %v$n = call float @jit_saw(float $phase, float $step)\n")
+    } else {
+        let fm = if general { 1u64 } else { 0u64 }
+        ir.push("  %v$n = call float @jit_square(ptr %s$n, i32 $wave, i32 $fm, float $phase, float $step, float $b)\n")
+    }
+}
+
+priv fn jit_slew_k(seconds: f32, rate: f32) -> f32 needs { Jit } {
+    let time = op_finite(seconds).clamp(0.0, 60.0)
+    if time == 0.0 { 1.0 } else { -dsp.Math.expm1(-1.0 / (time * rate)) }
+}
+
+priv fn jit_slew(mut ir: str, n: u64, a: str, rise: f32, fall: f32, rate: f32) needs { Jit } {
+    let up = jit_float(jit_slew_k(rise, rate))
+    let down = jit_float(jit_slew_k(fall, rate))
+    jit_clean(mut ir, "x$n", a)
+    ir.push("  %prev$n = load float, ptr %s$n\n  %flag$n = getelementptr float, ptr %s$n, i64 1\n")
+    ir.push("  %init$n = load float, ptr %flag$n\n  %cold$n = fcmp oeq float %init$n, 0.0\n")
+    ir.push("  %rise$n = fcmp ogt float %x$n, %prev$n\n  %track$n = select i1 %rise$n, float $up, float $down\n")
+    ir.push("  %k$n = select i1 %cold$n, float 1.0, float %track$n\n  %diff$n = fsub float %x$n, %prev$n\n")
+    ir.push("  %step$n = fmul float %diff$n, %k$n\n  %v$n = fadd float %prev$n, %step$n\n")
+    ir.push("  store float %v$n, ptr %s$n\n  store float 1.0, ptr %flag$n\n")
+}
+
+priv fn jit_lower(mut ir: str, first: u64, n: u64, i: Instruction, rate: f32, slots: u64, fixed: [bool], values: [f32]) needs { Jit } {
+    let input = jit_input(i.op)
+    if fixed[n] {
+        ir.push("  %v$n = bitcast i32 ${values[n].to_bits()} to float\n")
+    } else if input >= 0 {
+        jit_load(mut ir, "v$n", "in", input.to_u64())
+    } else if i.op == .Expr {
+        let slot = i.constants[0].to_u64()
+        if slot < 8 { jit_load(mut ir, "v$n", "in", 10 + slot) }
+        else { ir.push("  %v$n = bitcast i32 0 to float\n") }
+    } else if i.op == .Param {
+        ir.push("  %vp$n = getelementptr double, ptr %values, i64 ${i.index}\n")
+        ir.push("  %param$n = load double, ptr %vp$n\n  %v$n = fptrunc double %param$n to float\n")
+    } else if i.op == .Output {
+        let src = jit_arg(mut ir, first, n, i, 0)
+        // LLVM's identity bitcast leaves signed zero and payload bits intact.
+        ir.push("  %v$n = bitcast float $src to float\n")
+    } else if i.op == .Add || i.op == .Sub || i.op == .Mul || i.op == .Div {
+        let a = jit_arg(mut ir, first, n, i, 0)
+        let b = jit_arg(mut ir, first, n, i, 1)
+        let op = match i.op { .Add => "fadd", .Sub => "fsub", .Mul => "fmul", _ => "fdiv" }
+        ir.push("  %v$n = $op float $a, $b\n")
+    } else {
+        let a = jit_arg(mut ir, first, n, i, 0)
+        let b = jit_arg(mut ir, first, n, i, 1)
+        let c = jit_arg(mut ir, first, n, i, 2)
+        match i.op {
+            .Neg => ir.push("  %v$n = fsub float 0.0, $a\n"),
+            .Abs => ir.push("  %v$n = call float @llvm.fabs.f32(float $a)\n"),
+            .Tanh => ir.push("  %v$n = call float @bmz_patch_tanh(float $a)\n"),
+            .Recip => ir.push("  %v$n = call float @jit_recip(float $a)\n"),
+            .Pow => ir.push("  %v$n = call float @jit_pow(float $a, float $b)\n"),
+            .Sqrt => ir.push("  %v$n = call float @jit_sqrt(float $a)\n"),
+            .Min | .Max | .Clamp | .Clip => jit_clamp(mut ir, n, i, a, b, c, fixed, values),
+            .Sin | .Cos => {
+                ir.push("  %phase$n = fmul float $a, ${jit_float(1.0f32 / std.f32.TAU)}\n")
+                if i.op == .Cos {
+                    ir.push("  %shift$n = fadd float %phase$n, 0.25\n  %v$n = call float @jit_phase_sine(float %shift$n)\n")
+                } else { ir.push("  %v$n = call float @jit_phase_sine(float %phase$n)\n") }
+            },
+            .Exp2 => ir.push("  %v$n = call float @jit_exp2(float $a)\n"),
+            .Log2 => ir.push("  %v$n = call float @jit_log2(float $a)\n"),
+            .Exp | .DbToLin => {
+                let scale = if i.op == .Exp { 1.4426950408889634f32 } else { 3.321928094887362f32 / 20.0 }
+                ir.push("  %scale$n = fmul float $a, ${jit_float(scale)}\n  %v$n = call float @jit_exp2(float %scale$n)\n")
+            },
+            .Log | .LinToDb => {
+                let scale = if i.op == .Log { 0.6931471805599453f32 } else { 20.0f32 / 3.321928094887362f32 }
+                ir.push("  %log$n = call float @jit_log2(float $a)\n  %v$n = fmul float %log$n, ${jit_float(scale)}\n")
+            },
+            .MidiToHz => {
+                ir.push("  %diff$n = fsub float $a, 69.0\n  %oct$n = fmul float %diff$n, ${jit_float(1.0f32 / 12.0)}\n")
+                ir.push("  %ratio$n = call float @jit_exp2(float %oct$n)\n  %v$n = fmul float 440.0, %ratio$n\n")
+            },
+            .HzToMidi => {
+                ir.push("  %ratio$n = fmul float $a, ${jit_float(1.0f32 / 440.0)}\n  %oct$n = call float @jit_log2(float %ratio$n)\n")
+                ir.push("  %semi$n = fmul float %oct$n, 12.0\n  %v$n = fadd float %semi$n, 69.0\n")
+            },
+            .Lfo => {
+                jit_load(mut ir, "beats$n", "in", 7)
+                ir.push("  %v$n = call float @jit_lfo(float %beats$n, float $a, float ${jit_float(roll.PPQ.to_f32())}, float $b, i32 ${i.constants[0].to_u64()})\n")
+            },
+            _ => {
+                assert i.slot >= 0 && i.slot.to_u64() < slots
+                ir.push("  %s$n = getelementptr float, ptr %fast, i64 ${2 * i.slot.to_u64()}\n")
+                let hz = jit_float(rate)
+                if i.op == .Noise || (i.op == .Osc && i.constants[0] == 4.0) {
+                    ir.push("  %v$n = call float @jit_white(ptr %s$n, i64 ${i.index}, i64 %voice)\n")
+                } else if i.op == .Osc {
+                    let d = jit_arg(mut ir, first, n, i, 3)
+                    jit_osc(mut ir, n, i, a, b, c, d, rate, fixed, values)
+                } else if i.op == .Adsr {
+                    let gate = "1.0"
+                    if i.constants[4] == 0.0 {
+                        jit_load(mut ir, "gate$n", "in", 5)
+                        gate = "%gate$n"
+                    }
+                    let attack = jit_float(i.constants[0].to_f32().clamp(0.0, 30.0))
+                    let decay = jit_float(i.constants[1].to_f32().clamp(0.0001, 60.0))
+                    let sustain = jit_float(i.constants[2].to_f32().clamp(0.0, 1.0))
+                    let release = jit_float(i.constants[3].to_f32().clamp(0.0001, 30.0))
+                    ir.push("  %time$n = fdiv float %age, $hz\n")
+                    ir.push("  %v$n = call float @jit_adsr(ptr %s$n, float $gate, float %time$n, float $hz, float $attack, float $decay, float $sustain, float $release)\n")
+                } else if i.op == .Slew && fixed[i.args[1]] && fixed[i.args[2]] {
+                    jit_slew(mut ir, n, a, values[i.args[1]], values[i.args[2]], rate)
+                } else if i.op == .Slew || i.op == .Resonator {
+                    let name = if i.op == .Slew { "jit_slew" } else { "jit_resonator" }
+                    ir.push("  %v$n = call float @${name}(ptr %s$n, float $a, float $b, float $c, float $hz)\n")
+                } else if i.op == .OnePoleLp || i.op == .OnePoleHp || i.op == .Allpass {
+                    let mode: u64 = match i.op { .OnePoleLp => 0, .OnePoleHp => 1, _ => 2 }
+                    ir.push("  %v$n = call float @jit_pole(ptr %s$n, i32 $mode, float $a, float $b, float $hz)\n")
+                } else {
+                    jit_svf(mut ir, n, i, a, b, c, rate, fixed, values)
+                }
+            },
+        }
+    }
+}
+
+priv fn jit_module(p: Program, rate: u64) -> str needs { Jit } {
+    let ir = r#"declare float @llvm.fabs.f32(float)
+declare float @bmz_patch_tanh(float) nounwind memory(none)
+declare float @bmz_patch_tan(float) nounwind memory(none)
+declare float @bmz_patch_sin(float) nounwind memory(none)
+declare float @jit_recip(float) nounwind memory(none)
+declare float @jit_pow(float, float) nounwind memory(none)
+declare float @jit_exp2(float) nounwind memory(none)
+declare float @jit_log2(float) nounwind memory(none)
+declare float @jit_sqrt(float) nounwind memory(none)
+declare float @jit_phase_sine(float) nounwind memory(none)
+declare float @jit_lfo(float, float, float, float, i32) nounwind memory(none)
+declare float @phase_mod(float) nounwind memory(none)
+declare float @jit_saw(float, float) nounwind memory(none)
+declare float @jit_square(ptr, i32, i32, float, float, float) nounwind memory(argmem: readwrite)
+declare float @jit_white(ptr, i64, i64) nounwind memory(argmem: readwrite)
+declare float @jit_pole(ptr, i32, float, float, float) nounwind memory(argmem: readwrite)
+declare float @jit_resonator(ptr, float, float, float, float) nounwind memory(argmem: readwrite)
+declare float @jit_slew(ptr, float, float, float, float) nounwind memory(argmem: readwrite)
+declare float @jit_adsr(ptr, float, float, float, float, float, float, float) nounwind memory(argmem: readwrite)
+define i64 @patch_step(ptr noalias %regs, ptr readonly %values, ptr readonly %in, ptr noalias %fast, i64 %voice, float %age, i64 %resume) {
+entry:
+"#
+    let targets = ""
+    let body = "r0:\n"
+    let live = jit_stores(p)
+    let fixed = Vec.filled<bool>(p.code.len(), false)
+    let values = Vec.filled<f32>(p.code.len(), 0.0)
+    // A continuation is an instruction index, not a code pointer. Return a
+    // whole run of adjacent shared kernels in one trip (end << 32 | start).
+    let first = 0u64
+    let n = 0u64
+    while n < p.code.len() {
+        if jit_shared(p.code[n].op) {
+            let begin = n
+            while n < p.code.len() && jit_shared(p.code[n].op) { n += 1 }
+            body.push("  ret i64 ${(n << 32) | begin}\n")
+            if n == p.code.len() { break }
+            first = n
+            targets.push("    i64 $n, label %r$n\n")
+            body.push("r$n:\n")
+        } else {
+            let i = p.code[n]
+            if jit_constant(i, rate.to_f32(), fixed, values) is .Some(value) {
+                fixed[n] = true
+                values[n] = value
+            }
+            jit_lower(mut body, first, n, i, rate.to_f32(), p.slots, fixed, values)
+            if live[n] {
+                body.push("  %d$n = getelementptr float, ptr %regs, i64 $n\n  store float %v$n, ptr %d$n\n")
+            }
+            n += 1
+        }
+    }
+    if targets.is_empty() {
+        ir.push("  br label %r0\n")
+    } else {
+        ir.push("  switch i64 %resume, label %r0 [\n$targets  ]\n")
+    }
+    ir.push(body)
+    if !jit_shared(p.code[p.code.len() - 1].op) { ir.push("  ret i64 ${p.code.len()}\n") }
+    ir.push("}\n@patch_expr = private constant i64 ${p.graph.expression_reads}\n")
+    move ir
+}
+
+priv fn jit_compile(ir: str, site: roll.Site) -> Vec<u64> needs { Jit } fails { roll.Error } {
+    let token = Vec.filled<u64>(3, 0)
+    let error = [0u8; 1024]
+    let n = NativeCode.compile(ir, mut token, mut error)
+    if n != 0 {
+        let reason = std.bytes.to_str(error[0..n]) ?? "invalid native module"
+        fail muse.problem(site, "E0249", "cannot compile patch: $reason")
+    }
+    move token
+}
+
+priv fn native_step(p: Program, mut s: State, values: [f64], x: Input) needs { Jit } {
+    let input = native_input(s, x)
+    native_run(p, mut s, values, x, input)
+}
+
+priv fn native_input(s: State, x: Input) -> [f32; 18] {
+    let input: [f32; 18] = [x.left.to_f32(), x.right.to_f32(), x.freq.to_f32(), x.target_freq.to_f32(),
+        x.velocity.to_f32(), if x.gate { 1.0 } else { 0.0 }, x.age.to_f32(),
+        x.beats.to_f32(), x.seconds.to_f32(), x.bpm.to_f32(),
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let expr = s.token[2]
+    if expr != 0 {
+        if (expr & 1) != 0 { input[10] = op_expr(x, 0) }
+        if (expr & 2) != 0 { input[11] = op_expr(x, 1) }
+        if (expr & 4) != 0 { input[12] = op_expr(x, 2) }
+        if (expr & 8) != 0 { input[13] = op_expr(x, 3) }
+        if (expr & 16) != 0 { input[14] = op_expr(x, 4) }
+        if (expr & 32) != 0 { input[15] = op_expr(x, 5) }
+        if (expr & 64) != 0 { input[16] = op_expr(x, 6) }
+        if (expr & 128) != 0 { input[17] = op_expr(x, 7) }
+    }
+    input
+}
+
+priv fn native_run(p: Program, mut s: State, values: [f64], x: Input, input: [f32; 18]) needs { Jit } {
+    let age = s.history.memory.age.to_f32()
+    let resume = 0u64
+    while resume < p.code.len() {
+        let span = NativeCode.run(s.token, mut s.regs, values, input, mut s.history.memory.fast, x.voice, age, resume)
+        if span == p.code.len() { break }
+        resume = span >> 32
+        let begin = span & 0xffffffffu64
+        for n in begin..resume {
+            let i = p.code[n]
+            let y = if i.op == .Wavetable {
+                op_wave(mut s.history.memory.slots[i.slot.to_u64()], p.assets.tables[i.index], i, s.regs, s.history.memory.rate)
+            } else if i.op == .Mseg {
+                op_mseg(mut s.history.memory.slots[i.slot.to_u64()], i, x.gate, s.history.memory.rate, p.tables[i.index], p.tables[i.second])
+            } else {
+                kernel(p, mut s.history.memory, n, s.regs, values, x)
+            }
+            s.regs[n] = y
+        }
+    }
+}

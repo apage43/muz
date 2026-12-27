@@ -1,0 +1,304 @@
+namespace muse
+
+priv fn string_method(s: str, name: str, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    match name {
+        "len" => num(std.text.char_count(s).to_f64()),
+        "contains" => boolean(s.contains(args[0].value.text)),
+        "starts_with" => boolean(s.starts_with(args[0].value.text)),
+        "ends_with" => boolean(s.ends_with(args[0].value.text)),
+        "trim" => {
+            let start = s.len()
+            let end = s.len()
+            for (at, c) in s.char_indices() {
+                if !std.text.is_whitespace(c) {
+                    if start == s.len() { start = at }
+                    end = at + std.text.scalar_len(s.byte(at))
+                }
+            }
+            Value { kind: "str", text: s[start..end].clone() }
+        },
+        "to_lower" => string(std.text.ascii_lower_str(s)),
+        "to_upper" => string(std.text.ascii_upper_str(s)),
+        "split" => {
+            let sep = if args.is_empty() || args[0].value.kind == "null" { " " } else { args[0].value.text.clone() }
+            let parts = Vec.new<Value>()
+            if sep.is_empty() {
+                parts.push(string(""))
+                for c in s.chars() { parts.push(string(std.text.from_scalar(c))) }
+                parts.push(string(""))
+            } else {
+                let pieces = s.split(sep)
+                for p in move pieces { parts.push(Value { kind: "str", text: move p }) }
+            }
+            list(move parts)
+        },
+        "replace" => {
+            let a: view str = args[0].value.text
+            let b: view str = args[1].value.text
+            if a.is_empty() {
+                let result = args[1].value.text.clone()
+                for c in s.chars() { std.text.push_scalar(mut result, c); result.push(b) }
+                return Value { kind: "str", text: move result }
+            }
+            Value { kind: "str", text: s.replace(a, b) }
+        },
+        _ => fail problem(site, "E0322", "Unknown string method `$name`"),
+    }
+}
+
+// The standard fixed-point writer handles up to 18 places. Longer requests
+// round the exact integer significand times 10^digits, with no decimal
+// double-rounding or intermediate floating-point overflow.
+priv fn fixed_text(mut out: str, value: f64, digits: u64) {
+    if digits <= 18 { std.text.push_f64_ties_even(mut out, value, digits.to_u8()); return }
+    let bits = value.to_bits()
+    if bits >> 63 != 0 { out.push("-") }
+    let exp = (bits >> 52) & 2047
+    let sig = bits & 0xfffffffffffff
+    if exp != 0 { sig = sig | (1u64 << 52) }
+    let scale = std.num.min(digits, 1074)
+    let power = std.bigint.BigInt.from_u64(5).pow(scale.to_u32())
+    let full = std.bigint.BigInt.from_u64(sig).mul(power)
+    let shift = std.num.max(exp, 1) + scale
+    let rounded = if shift >= 1075 { full.shl(shift - 1075) } else {
+        let n = 1075 - shift
+        let q = full.shr(n)
+        let remainder = full.sub(q.shl(n))
+        let half = std.bigint.BigInt.one().shl(n - 1)
+        if remainder > half || (remainder == half && q.to_u64_wrapping() & 1 != 0) { q.add(std.bigint.BigInt.one()) } else { q }
+    }
+    let raw = rounded.to_str()
+    let split = if raw.len() > scale { raw.len() - scale } else { 0u64 }
+    if split == 0 { out.push("0") } else { out.push(raw[..split]) }
+    out.push(".")
+    if raw.len() < scale { for i in raw.len()..scale { out.push("0") } }
+    out.push(raw[split..])
+    for i in scale..digits { out.push("0") }
+}
+
+priv fn format_text(env: Env, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let template: view str = args[0].value.text
+    let out = ""
+    let index = 1u64
+    let i = 0u64
+    while i < template.len() {
+        let at = i
+        let c = template.byte(i)
+        i += 1
+        if c != 123 && c != 125 {
+            while i < template.len() && template.byte(i) != 123 && template.byte(i) != 125 { i += 1 }
+            out.push(template[at..i])
+            continue
+        }
+        if i < template.len() && template.byte(i) == c {
+            out.push(template[at..i]); i += 1
+            continue
+        }
+        if c == 125 { fail problem(site, "E0327", "Unmatched closing brace in format string") }
+        while i < template.len() && template.byte(i) != 125 { i += 1 }
+        if i == template.len() { fail problem(site, "E0327", "Unclosed placeholder in format string") }
+        if index >= args.len() { fail problem(site, "E0326", "Missing value for placeholder $index") }
+        let spec: view str = template[at+1..i]
+        let arg: view Value = args[index].value
+        if spec.is_empty() { out.push(display(env, arg)) }
+        else {
+            if !spec.starts_with(":.") || spec.len() == 2 || (arg.kind != "num" && arg.kind != "pitch") {
+                fail problem(site, "E0327", "Expected a numeric placeholder like `{:.2}` and a number")
+            }
+            let digits = 0u64
+            for j in 2..spec.len() {
+                let d = spec.byte(j)
+                if d < 48 || d > 57 || digits > 409 { fail problem(site, "E0327", "Invalid decimal precision") }
+                digits = 10 * digits + (d - 48).to_u64()
+            }
+            if digits > 4096 { fail problem(site, "E0347", "Decimal precision exceeds 4096 digits") }
+            fixed_text(mut out, arg.n, digits)
+            if arg.dim != "ratio" { out.push(arg.dim) }
+        }
+        index += 1
+        i += 1
+    }
+    if index < args.len() { fail problem(site, "E0325", "More arguments than format placeholders") }
+    Value { kind: "str", text: move out }
+}
+
+// Unlike CLI display, json_encode refuses non-data values. Keys are sorted so
+// encoding a record is independent of its spread/merge history.
+priv fn write_json(mut s: str, v: Value, site: roll.Site) fails {roll.Error} {
+    match v.kind {
+        "null" => s.push("null"),
+        "str" => s.push(std.json.encode(v.text)),
+        "bool" => s.push(if v.n == 0.0 { "false" } else { "true" }),
+        "num" | "pitch" => {
+            if !v.n.is_finite() { fail problem(site, "E0335", "Cannot encode non-finite number") }
+            if v.kind == "num" && v.dim.is_empty() && v.n.abs() < 9007199254740992.0 && v.n.trunc() == v.n {
+                std.text.push_i64(mut s, v.n.to_i64())
+            } else {
+                let rendered = std.json.encode(v.n)
+                s.push(rendered)
+                if !rendered.contains(".") && !rendered.contains("e") && !rendered.contains("E") { s.push(".0") }
+            }
+        },
+        "list" => {
+            s.push("[")
+            for i in 0..v.items.len() {
+                if i != 0 { s.push(",") }
+                write_json(mut s, v.items[i], site)?
+            }
+            s.push("]")
+        },
+        "record" => {
+            let keys = v.keys.clone()
+            keys.sort()
+            s.push("{")
+            for i in 0..keys.len() {
+                if i != 0 { s.push(",") }
+                s.push(std.json.encode(keys[i])); s.push(":")
+                write_json(mut s, v.items[field_slot(v, keys[i])], site)?
+            }
+            s.push("}")
+        },
+        _ => fail problem(site, "E0327", "`json_encode` cannot encode ${v.kind}"),
+    }
+}
+
+@overflow(wrap)
+priv fn random_mix(state: u64) -> u64 {
+    let z = state + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn random_text(s: str) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..s.len() { hash = (hash ^ s.byte(i).to_u64()) * 0x100000001b3u64 }
+    hash
+}
+
+priv fn seeded(args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let state = 0x9e3779b97f4a7c15u64
+    for arg in args {
+        let v: view Value = arg.value
+        let word = match v.kind {
+            "bool" => v.n.to_u64(),
+            "str" => random_text(v.text),
+            "num" | "pitch" => {
+                if !v.n.is_finite() { fail problem(site, "E0335", "Non-finite random seed") }
+                let n = if v.dim == "beats" { score_ticks(v.n).round() } else { v.n }
+                if n == 0.0 { 0u64 } else { n.to_bits() }
+            },
+            _ => fail problem(site, "E0327", "A random key must be numeric, boolean or text"),
+        }
+        state = random_mix(state ^ word)
+    }
+    num((state >> 11).to_f64() / 9007199254740992.0)
+}
+
+priv fn dimension(v: Value) -> str {
+    if v.kind == "pitch" { return "pitch" }
+    v.dim.clone()
+}
+
+priv fn measured(n: f64, dim: str) -> Value {
+    if dim == "pitch" { return Value { kind: "pitch", n } }
+    qty(n, dim)
+}
+
+priv fn comparable_unit(a: str, b: str, site: roll.Site) -> str fails {roll.Error} {
+    if a == b { return a.clone() }
+    if a == "" && (b == "pitch" || b == "ratio") { return b.clone() }
+    if b == "" && (a == "pitch" || a == "ratio") { return a.clone() }
+    if (a == "pitch" && b == "ratio") || (a == "ratio" && b == "pitch") { return "" }
+    fail problem(site, "E0342", "Incompatible dimensions `$a` and `$b`")
+}
+
+priv fn require_unit(name: str, v: Value, unit: str, site: roll.Site) fails {roll.Error} {
+    if v.kind == "null" { return }
+    if v.kind != "num" { fail problem(site, "E0327", "`$name` expects a number, got ${v.kind}") }
+    if v.dim != "" && v.dim != unit {
+        fail problem(site, "E0346", "`$name` expects $unit or a plain number, got ${v.kind} ${v.dim}")
+    }
+}
+
+priv fn math_call(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    let first: view Value = args[0].value
+    let x = first.n
+    let y = arg_n(args, 1, 0.0)
+    let unit = dimension(first)
+    if name == "mod" { return binary(mut env, "%", first, args[1].value, site)? }
+    if name == "min" || name == "max" {
+        for i in 1..args.len() {
+            unit = comparable_unit(unit, dimension(args[i].value), site)?
+            x = if name == "min" { x.min(args[i].value.n) } else { x.max(args[i].value.n) }
+        }
+        return measured(x, unit)
+    }
+    if name == "clamp" || name == "clamp_vel" {
+        let hi = arg_n(args, 2, 1.0)
+        if y > hi || !y.is_finite() || !hi.is_finite() { fail problem(site, "E0336", "Reversed or invalid clamp bounds") }
+        if name == "clamp_vel" {
+            for arg in args { require_unit(name, arg.value, "ratio", site)? }
+            return qty(x.clamp(y.clamp(0.0, 1.0), hi.clamp(0.0, 1.0)), first.dim)
+        }
+        let lo_dim = if args.len() > 1 { dimension(args[1].value) } else { "" }
+        let hi_dim = if args.len() > 2 { dimension(args[2].value) } else { "" }
+        let bounds = comparable_unit(lo_dim, hi_dim, site)?
+        return measured(x.clamp(y, hi), comparable_unit(unit, bounds, site)?)
+    }
+    match name {
+        "abs" => return measured(x.abs(), unit),
+        "floor" => return measured(x.floor(), unit),
+        "ceil" => return measured(x.ceil(), unit),
+        "round" => return measured(x.round(), unit),
+        "num" | "float" => return num(x),
+        "int" => return num(x.trunc()),
+        "ticks" => require_unit(name, first, "beats", site)?,
+        "midi_to_hz" | "pitch_to_midi" => {
+            if first.kind == "str" { x = conductor.pitch(first.text, site)?.to_f64() }
+            else if first.kind != "pitch" { require_unit(name, first, "", site)? }
+            if name == "pitch_to_midi" { return measured(x, "pitch") }
+        },
+        "midi_to_pitch" => {
+            if first.kind != "pitch" { require_unit(name, first, "", site)? }
+            let midi = x.round().to_i32().to_i64()
+            let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+            let pc = (midi % 12 + 12) % 12
+            return string("${names[pc.to_u64()]}${(midi - pc) / 12 - 1}")
+        },
+        "hz_to_midi" => require_unit(name, first, "Hz", site)?,
+        "db_to_lin" | "gain_of" => require_unit(name, first, "dB", site)?,
+        "detune" => require_unit(name, first, "st", site)?,
+        _ => {
+            for a in args {
+                if a.value.kind == "num" && a.value.dim != "" && a.value.dim != "ratio" {
+                    fail problem(site, "E0346", "`$name` expects a plain number or ratio, got ${a.value.dim}")
+                }
+            }
+        },
+    }
+    let result = match name {
+        "ticks" => score_ticks(x).round(),
+        "sin" => dsp.Math.sin64(x), "cos" => dsp.Math.cos64(x), "tan" => dsp.Math.tan64(x),
+        "atan" => dsp.Math.atan64(x), "atan2" => dsp.Math.atan2(x, y), "tanh" => dsp.Math.tanh64(x),
+        "exp" => dsp.Math.exp64(x), "exp2" => dsp.Math.exp2_64(x), "pow" => dsp.Math.pow64(x, y),
+        "ln" | "log" => dsp.Math.log64(x), "log2" => dsp.Math.log2_64(x), "sqrt" => x.sqrt(),
+        "midi_to_hz" => 440.0 * dsp.Math.pow64(2.0, (x - 69.0) / 12.0),
+        "hz_to_midi" => 69.0 + 12.0 * dsp.Math.log2_64(x / 440.0),
+        "db_to_lin" | "gain_of" => dsp.Math.pow64(10.0, x / 20.0),
+        "lin_to_db" | "db_of" => {
+            if x < 0.0 { fail problem(site, "E0335", "Gain cannot be negative") }
+            20.0 * dsp.Math.log10_64(x.max(1e-12))
+        },
+        "detune" => dsp.Math.pow64(2.0, (if first.dim == "st" { x } else { x * 0.01 }) / 12.0),
+        _ => fail problem(site, "E0321", "Unknown function `$name`"),
+    }
+    if !result.is_finite() { fail problem(site, "E0335", "`$name` has no finite real result for $x") }
+    match name {
+        "midi_to_hz" => qty(result, "Hz"),
+        "hz_to_midi" => measured(result, "pitch"),
+        "lin_to_db" | "db_of" => qty(result, "dB"),
+        _ => num(result),
+    }
+}

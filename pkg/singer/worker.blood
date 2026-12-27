@@ -1,0 +1,196 @@
+namespace singer
+
+pub shareable extern service Worker {
+    fn start(spec: [u8], payload: [u8], timeout: u64, epoch: u64, mut handle: [u64]) -> i32 = "bmz_singer_start"
+    fn line(handle: u64, mut data: [u8]) -> i32 = "bmz_singer_line"
+    fn close(handle: u64) = "bmz_singer_close"
+    fn epoch() -> u64 = "bmz_singer_epoch"
+    fn cancel() = "bmz_singer_cancel"
+    fn update(n: u64) = "bmz_singer_update"
+    fn progress() -> u64 = "bmz_singer_progress"
+    fn report(percent: u64) = "bmz_singer_report"
+}
+
+pub fn cancel() needs { Worker } { Worker.cancel() }
+pub fn progress() -> u64 needs { Worker } { Worker.progress() }
+
+priv fn process_error(code: i32) -> Error {
+    match code {
+        -2 => Error { message: "singing cancelled", cancelled: true },
+        -3 => problem("vocal worker timed out"),
+        -4 => problem("vocal worker response exceeds 1 MiB"),
+        -5 => problem("vocal worker exited unsuccessfully"),
+        _ => problem("cannot run vocal worker"),
+    }
+}
+
+priv fn expression(n: Segment) -> str {
+    let vibrato = if n.vibrato_depth_cents > 0.0 {
+        "{\"rate_hz\":${n.vibrato_rate_hz},\"depth_cents\":${n.vibrato_depth_cents},\"delay_ms\":${(1000.0 * n.vibrato_delay_s).round()}}"
+    } else { "false" }
+    let out = "{\"vibrato\":$vibrato"
+    if n.scoop_cents != 0.0 { out.push(",\"scoop_cents\":${n.scoop_cents}") }
+    if n.fall_cents != 0.0 { out.push(",\"fall_cents\":${n.fall_cents}") }
+    if n.glide_from_midi.is_some() && n.glide_s > 0.0 { out.push(",\"glide_ms\":${tidy(n.glide_s * 1000.0)}") }
+    out.push("}")
+    out
+}
+
+priv fn single(p: Profile, phrase: Phrase, name: str) -> str {
+    let s = "{\"protocol\":3,\"report_progress\":true,\"return_alignment\":true,\"sample_rate\":48000,\"backend\":${std.json.encode(name)},"
+    s.push("\"request_digest\":\"${phrase.digest}\",\"voice_id\":${std.json.encode(p.voice_id)},\"total_frames\":${phrase.frames},")
+    s.push("\"notes\":${std.json.encode(phrase.notes)},\"prompt_wav\":${std.json.encode(p.prompt_wav)},\"prompt_text\":${std.json.encode(p.prompt_text)},")
+    s.push("\"control_mode\":${std.json.encode(p.control_mode)},\"cfg\":${std.json.encode(p.cfg)},\"steps\":${std.json.encode(p.steps)},")
+    s.push("\"seed\":${std.json.encode(p.seed)},\"phrase_gap_s\":${std.json.encode(p.phrase_gap_s)},\"depends\":${std.json.encode(p.depends)},\"phrases\":[")
+    s
+}
+
+priv fn batch_item(mut s: str, p: Profile, phrase: Phrase, index: u64, path: str) {
+    let take: Option<u64> = .None
+    for n in phrase.notes { if n.take.is_some() { take = n.take; break } }
+    let opts = if p.options is .Null { "{}" } else { std.json.encode(p.options) }
+    s.push("{\"id\":\"${phrase.digest}\",\"output_path\":${std.json.encode(path)},\"track\":${std.json.encode(p.voice_id)},\"phrase_index\":$index,")
+    s.push("\"prompt\":${std.json.encode(p.prompt_wav)},\"prompt_text\":${std.json.encode(p.prompt_text)},\"prompt_meta\":${std.json.encode(p.prompt_meta)},")
+    s.push("\"control\":${std.json.encode(p.control_mode)},\"cfg\":${std.json.encode(p.cfg)},\"steps\":${std.json.encode(p.steps)},")
+    s.push("\"seed\":${std.json.encode(p.seed)},\"take\":${std.json.encode(take)},\"pad_lead_s\":0.3,\"pad_tail_s\":0.35,")
+    s.push("\"duration_s\":${tidy(phrase.frames.to_f64() / 48000.0)},\"options\":$opts,\"notes\":[")
+    for i in 0..phrase.notes.len() {
+        let n = phrase.notes[i]
+        if i > 0 { s.push(",") }
+        let phones: Option<str> = if phrase.selections[i] == "override" { .Some(std.text.join(n.phones, "-")) } else { .None }
+        let text = if n.lyric.trim() != "" { n.lyric.trim() } else if n.slur { "~" } else { phones.clone() ?? "ah" }
+        let pitch = n.pitch_midi.round().clamp(0.0, 127.0).to_u64()
+        s.push("{\"start_s\":${n.onset_s},\"end_s\":${n.release_s},\"pitch\":$pitch,\"velocity\":${n.velocity},\"lyric\":${std.json.encode(text)},")
+        s.push("\"slur\":${n.slur},\"phonemes\":${std.json.encode(phones)},\"expr\":${expression(n)}}")
+    }
+    s.push("]}")
+}
+
+@derive(std.Json)
+priv struct Response {
+    protocol: u64, ok: bool, rendered: Option<Vec<str>>, audio_path: Option<str>, alignments: Option<Map<str, Alignment>>
+}
+
+priv struct Progress { done: Set<str> = Set.new(), total: u64, emit: bool }
+
+priv fn record(mut progress: Progress, id: str) needs { Worker } {
+    if !progress.done.insert(id.clone()) { return }
+    Worker.update(progress.done.len())
+    if progress.emit { Worker.report(100 * progress.done.len() / progress.total) }
+}
+
+priv fn call(b: Backend, root: str, dir: str, payload: str, pending: Map<str, u64>, epoch: u64, mut progress: Progress)
+        -> Response needs { Worker } fails { Error } {
+    if payload.len() > 33554432 { fail problem("vocal request exceeds 32 MiB") }
+    let spec = std.bytes.Bytes.new()
+    for s in ["BMZ_PIECE_ROOT=$root", "MZ_PIECE_ROOT=$root", "BMZ_VOCAL_CACHE_DIR=$dir", "MZ_VOCAL_CACHE_DIR=$dir"] {
+        spec.push_str(s); spec.push_byte(0)
+    }
+    for prefix in ["BMZ_VOCAL_CONFIG=", "MZ_VOCAL_CONFIG="] {
+        if !b.config.is_empty() { spec.push_str(prefix); spec.push_str(b.config) }
+        spec.push_byte(0)
+    }
+    for arg in b.command { spec.push_str(arg); spec.push_byte(0) }
+    let handle = [0u64]
+    let status = Worker.start(spec, payload, b.timeout_ms, epoch, mut handle)
+    if status < 0 { fail process_error(status) }
+    defer Worker.close(handle[0])
+    let result: Option<Response> = .None
+    let line = Vec.zeroed_u8(1048576)
+    loop {
+        let n = Worker.line(handle[0], mut line)
+        if n < 0 { fail process_error(n) }
+        if n == 0 { break }
+        let text = std.bytes.to_str(line[0..n.to_u64()]) ?? ""
+        if !text.trim().starts_with("{") { continue }
+        let obj = try { std.json.decode<std.json.Value>(text)? } catch { _ => fail problem("invalid vocal worker JSON") }
+        if result.is_some() || (unsigned(obj, "protocol")? ?? 0u64) != 3 { fail problem("expected one final vocal protocol v3 response") }
+        if obj.get_view("ok").is_some() {
+            result = .Some(try { std.json.decode<Response>(text)? } catch { _ => fail problem("malformed final vocal response") })
+        } else {
+            let id = string(obj, "phrase_done")
+            if !pending.contains(id) { fail problem("unknown vocal worker progress id") }
+            record(mut progress, id)
+        }
+    }
+    let .Some(reply) = move result else { fail problem("vocal worker stopped without a final response") }
+    if !reply.ok { fail problem("configured vocal worker reported synthesis failure") }
+    reply
+}
+
+priv fn load_output(path: str, phrase: Phrase) -> Take needs { std.sys.Fs, waves.Codec } fails { Error } {
+    let bad = problem("vocal worker did not produce a valid timed WAVE file")
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => fail bad }
+    let max_frames = phrase.frames + 480000
+    if st.kind != .File || st.nlink != 1 || st.len < 44 || st.len > max_frames * 64 + 1048576 { fail bad }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = try { std.sys.Fs.read_exact_at(fd, 0, 12)? } catch { _ => fail bad }
+    if !std.bytes.eq(header[0..4], "RIFF") || !std.bytes.eq(header[8..12], "WAVE") { fail bad }
+    let clip = try { waves.read(path)? } catch { _ => fail bad }
+    if clip.rate < 8000 || clip.rate > 384000 || clip.frames == 0 || clip.frames * 48000 > max_frames * clip.rate { fail bad }
+    if clip.rate == 48000 { return Take { pcm: move clip.pcm } }
+    let frames = (clip.frames * 48000 + clip.rate / 2) / clip.rate
+    if frames == 0 { fail bad }
+    let pcm = Vec.with_capacity<f32>(frames * 2)
+    for i in 0..frames {
+        let pos = i * clip.rate
+        let j = std.num.min(pos / 48000, clip.frames - 1)
+        let k = std.num.min(j + 1, clip.frames - 1)
+        let f = (pos % 48000).to_f32() / 48000.0
+        for channel in 0..2 {
+            let a = clip.pcm[2 * j + channel]
+            let b = clip.pcm[2 * k + channel]
+            pcm.push(a * (1.0 - f) + b * f)
+        }
+    }
+    Take { pcm }
+}
+
+priv fn batch(root: str, b: Backend, song: Song, mut pending: Map<str, Vec<u64>>, epoch: u64, mut progress: Progress,
+              c: Cache, mut audio: Audio) needs { Worker, std.sys.Fs, waves.Codec } fails { Error } {
+    let (pid, seed) = std.sys.Fs.temp_seed("bmz-singing")
+    let dir = "/tmp/bmz-singing-$pid-$seed"
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { _ => fail problem("cannot reserve private vocal staging directory") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let first = pending.keys_view()[0].clone()
+    let initial = song.phrases[pending.values_view()[0][0]]
+    let payload = single(song.groups[initial.group].profile, initial, b.name)
+    let sent = Map.new<str, u64>()
+    for j in 0..std.num.min(64u64, pending.len()) {
+        let id = pending.keys_view()[j]
+        let i = pending.values_view()[j][0]
+        let phrase = song.phrases[i]
+        if !sent.is_empty() { payload.push(",") }
+        batch_item(mut payload, song.groups[phrase.group].profile, phrase, i, "$dir/$id.wav")
+        sent.insert(id.clone(), i)
+    }
+    payload.push("]}\n")
+    let reply = call(b, root, dir, payload, sent, epoch, mut progress)?
+    let single_mode = reply.rendered.is_none()
+    let ids = move reply.rendered ?? [first.clone()]
+    if ids.is_empty() { fail problem("vocal worker returned no phrases") }
+    let valid = Set.new<str>()
+    for id in ids {
+        if !sent.contains(id) || !valid.insert(id.clone()) { fail problem("vocal worker returned an unknown or repeated phrase") }
+    }
+    let alignments = move reply.alignments ?? Map.new<str, Alignment>()
+    for id in alignments.keys_view() {
+        let .Some(a) = alignments.get_view(id) else { fail problem("missing vocal alignment") }
+        if !valid.contains(id) || !valid_alignment(a, song.phrases[sent.lookup(id) ?? 0u64]) { fail problem("invalid phrase alignment") }
+    }
+    for id in ids {
+        if epoch != Worker.epoch() { fail process_error(-2) }
+        let phrase = song.phrases[sent.lookup(id) ?? 0u64]
+        let path = "$dir/$id.wav"
+        if single_mode && reply.audio_path is .Some(file) && file != "" { path = file.clone() }
+        let take = load_output(path, phrase)?
+        take.alignment = alignments.remove(id)
+        record(mut progress, id)
+        if store(c, id, take) { audio.stored += 1 }
+        else { audio.cache_failed = true }
+        if pending.remove(id) is .Some(placements) {
+            for index in placements { mix(mut audio, song.phrases[index], take) }
+        }
+    }
+}

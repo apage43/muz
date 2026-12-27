@@ -1,0 +1,231 @@
+namespace sound
+
+// Workers live in a flat, engine-owned table. Even a failed nested insert or
+// partially wired strip leaves its process reachable by close().
+priv struct Hosted {
+    session: host.Session = host.session()
+    initial_tail: u64 = 0
+    expression: bool = false
+    wheel: bool = false
+    events: Vec<host.Event> = []
+    pcm: Vec<f32> = []
+    side: Vec<f32> = []
+    params: Vec<NativeControl> = []
+    serial: i64 = 0
+    switches: Vec<Switch> = []
+    notes: Vec<NoteState> = []
+    moving: Vec<u64> = []
+    phase: u64 = 0
+    bend: f64 = 0.0
+}
+
+priv struct NativeControl { id: u64, last: f64, min: f64, max: f64, stepped: bool, moving: bool }
+
+priv fn plugin_error(d: Device, reason: str) -> roll.Error {
+    issue(d.site, "E0374", "Plugin `${d.path}`: $reason")
+}
+
+/// The caller obtains the operator's permission before an editor or audio
+/// session is opened. A class name in an alias is not a preset identity:
+/// compare the wrapped ID to the actual selected class before restoring it.
+pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: bool, preview: [u8], expected_class: str)
+        needs { host.Worker } fails { roll.Error } {
+    let spec = d.plugin
+    if d.unavailable is .Some(e) { fail e.clone() }
+    if spec.path.is_empty() { fail plugin_error(d, "resolve plugin dependencies before starting audio") }
+    if !host.open_verified(mut session, d.module, spec.format, spec.plugin_id, rate, offline) { fail plugin_error(d, session.error) }
+    errdefer host.close(mut session)
+    let expected = if !preview.is_empty() { expected_class } else { d.state_class }
+    if !expected.is_empty() {
+        let info = try { plugs.describe(session.info)? } catch { plugs.Error { message } => fail plugin_error(d, message) }
+        if !plugs.same_id(expected, info.id, spec.format) { fail plugin_error(d, "preset or capture belongs to another plugin class") }
+    }
+    // Captured state already includes knobs moved by the editor. Written lanes
+    // remain live, but startup defaults must not erase the captured values.
+    if !preview.is_empty() {
+        if !host.load(mut session, preview) { fail plugin_error(d, session.error) }
+        return
+    }
+    if (!d.state.is_empty() || !spec.default_state_path.is_empty()) && !host.load(mut session, d.state.view_of()) {
+        fail plugin_error(d, session.error)
+    }
+    for param in spec.params {
+        if !host.set(mut session, param.key, param.value) { fail plugin_error(d, "`${param.key}`: ${session.error}") }
+    }
+}
+
+priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Profile)
+        needs { host.Worker } fails { roll.Error } {
+    let offline = !opts.live && (d.offline ?? true)
+    if opts.live && opts.plugin_path == d.path {
+        open_plugin(mut h.session, d, opts.rate, offline, opts.plugin_state, opts.plugin_class)?
+    } else { open_plugin(mut h.session, d, opts.rate, offline, [], "")? }
+    let info = try { plugs.describe(h.session.info)? } catch {
+        plugs.Error { message } => fail plugin_error(d, message)
+    }
+    if info.outputs == 0 || (d.instrument && !info.note_input) || (!d.instrument && info.inputs == 0) {
+        fail plugin_error(d, "${info.name} has no compatible input/output ports for this route")
+    }
+    if side && info.sidechains == 0 { fail plugin_error(d, "${info.name} has no sidechain input") }
+    if h.session.latency > 60 * opts.rate { fail plugin_error(d, "reported latency exceeds one minute") }
+    h.expression = info.note_expression
+    h.wheel = info.wheel ?? info.midi
+    h.initial_tail = h.session.tail
+    profile.backend = info.format.clone()
+    profile.latency = h.session.latency
+    profile.tail = h.session.tail
+    let samples = 2 * std.num.min(4096u64, opts.block)
+    h.pcm = Vec.with_capacity<f32>(samples)
+    if side { h.side = Vec.with_capacity<f32>(samples) }
+    h.events = Vec.with_capacity<host.Event>(std.num.max(64u64, samples))
+    if d.instrument {
+        h.notes = Vec.filled<NoteState>(16, NoteState {})
+        h.moving = Vec.with_capacity<u64>(16)
+        h.switches = Vec.with_capacity<Switch>(128)
+    }
+    for i in 0..d.knobs.len() {
+        let knob = d.knobs[i]
+        let .Some(slot) = plugs.index(info, knob.id) else { fail plugin_error(d, "unknown or ambiguous parameter `${knob.id}`") }
+        let c = info.params[slot]
+        let moving = bank.moves.find_index({ row => row.slot == i }).is_some()
+        if moving && (!c.automatable || !c.writable) { fail plugin_error(d, "`${knob.id}` is not automatable") }
+        if moving && h.params.find_index({ other => other.id == c.id && other.moving }).is_some() {
+            fail plugin_error(d, "multiple automation addresses select `${c.name}`")
+        }
+        for row in mut bank.moves {
+            if row.slot != i { continue }
+            row.path.initial = c.value
+            for point in row.path.points {
+                if point.value < c.min || point.value > c.max {
+                    fail plugin_error(d, "automation for `${knob.id}` is outside ${c.min}..${c.max}")
+                }
+            }
+        }
+        bank.values[i] = c.value
+        h.params.push(NativeControl { id: c.id, last: c.value, min: c.min, max: c.max, stepped: c.is_stepped, moving })
+    }
+}
+
+priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Profile)
+        -> u64 needs { host.Worker } fails { roll.Error } {
+    if !d.authorized && !opts.trust { fail plugin_error(d, "external audio requires explicit --trust-external") }
+    let slot = all.len()
+    all.push(Hosted {})
+    bind_plugin(mut all[slot], d, opts, side, mut bank, mut profile)?
+    slot
+}
+
+priv fn queue_param(mut h: Hosted, slot: u64, value: f64, offset: u64) {
+    let c = h.params[slot]
+    let v = if c.stepped { value.round() } else { value }
+    v = v.clamp(c.min, c.max)
+    if v == c.last { return }
+    h.events.push(host.Event { kind: 3, offset, id: c.id, value: v })
+    h.params[slot].last = v
+}
+
+priv fn host_automation(mut h: Hosted, mut bank: Bank, t: Time, offset: u64) {
+    for change in mut bank.moves {
+        let v = dial(mut change.path, t)
+        queue_param(mut h, change.slot, v, offset)
+    }
+}
+
+// A plugin transport describes one time signature and tempo. Split at the
+// shared rounded bar/tempo edge, and update a continuous ramp every 64 frames.
+priv fn quantum(clock: conductor.Clock, t: Time, rate: u64, remaining: u64) -> (host.Transport, u64) needs { dsp.Math } {
+    let tick = if t.tick < clock.end { conductor.frame_tick(clock, t.frame, rate) } else { t.tick }
+    let bar = conductor.bar(clock, "", tick)
+    let count = std.num.min(4096u64, remaining)
+    let edge = conductor.frame(clock, bar.end, rate)
+    if edge > t.frame { count = std.num.min(count, edge - t.frame) }
+    let low = 0u64
+    let high = clock.tempo.len()
+    while low < high {
+        let mid = (high + low) / 2
+        if clock.tempo[mid].end <= tick { low = mid + 1 } else { high = mid }
+    }
+    if low < clock.tempo.len() {
+        let segment = clock.tempo[low]
+        let end = conductor.frame(clock, segment.end, rate)
+        if end > t.frame { count = std.num.min(count, end - t.frame) }
+        if segment.bpm != segment.last { count = std.num.min(count, 64u64) }
+    }
+    let transport = host.Transport { frame: t.frame, beat: tick.to_f64() / roll.PPQ.to_f64(), bpm: conductor.bpm(clock, tick),
+        bar_start: bar.start.to_f64() / roll.PPQ.to_f64(), numerator: bar.num, denominator: bar.den }
+    (transport, count)
+}
+
+priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: Planes, base: u64, mut profile: Profile)
+        needs { host.Worker } fails { roll.Error } {
+    if h.events.len() > 65536 { fail plugin_error(d, "too many simultaneous events at frame ${transport.frame}") }
+    if !host.process(mut h.session, transport, h.events, mut h.pcm, h.side) { fail plugin_error(d, h.session.error) }
+    profile.lost = h.session.lost
+    profile.restarts = h.session.restarts
+    profile.tail = h.session.tail
+    if h.session.latency != profile.latency {
+        fail plugin_error(d, "latency changed during playback (${profile.latency} to ${h.session.latency} frames); restart to realign routes")
+    }
+    for i in 0..h.pcm.len() / 2 {
+        block.left[base + i] = h.pcm[2 * i]
+        block.right[base + i] = h.pcm[2 * i + 1]
+    }
+    h.events.clear()
+    h.pcm.clear()
+    h.side.clear()
+}
+
+priv fn plugin_insert(mut h: Hosted, mut proc: Processor, d: Device, clock: conductor.Clock, sources: [Bus],
+                      mut block: Planes, times: [Time], rate: u64, n: u64, lead: u64, mut profile: Profile)
+        needs { dsp.Math, host.Worker } fails { roll.Error } {
+    let base = 0u64
+    while base < n {
+        let t = clock_at(clock, times, base, proc.offset, rate)
+        let end = if base < lead { lead } else { n }
+        let (transport, count) = quantum(clock, t, rate, end - base)
+        let j = 0u64
+        while j < count {
+            let i = base + j
+            let x = Pair { l: block.left[i], r: block.right[i] }
+            h.pcm.push(x.l); h.pcm.push(x.r)
+            if proc.key != std.u64.MAX {
+                let src = sources[proc.key].output
+                let key = aligned(mut proc.key_delay, Pair { l: src.left[i], r: src.right[i] })
+                h.side.push(key.l * proc.key_gain); h.side.push(key.r * proc.key_gain)
+            }
+            if i >= lead && !proc.params.moves.is_empty() {
+                host_automation(mut h, mut proc.params, clock_at(clock, times, i, proc.offset, rate), j)
+            }
+            for mod in proc.mods { queue_param(mut h, mod.slot, mod.values[i].to_f64(), j) }
+            j += 1
+            if h.events.len() >= 32768 { break }
+        }
+        submit(mut h, d, transport, mut block, base, mut profile)?
+        base += j
+    }
+}
+
+priv fn plugin_play(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan, clock: conductor.Clock,
+                    buses: [Bus], mut block: Planes, times: [Time], n: u64, mut profile: Profile) needs { dsp.Math, host.Worker } fails { roll.Error } {
+    let base = std.num.min(n, s.prime)
+    for i in 0..base { block.left[i] = 0.0; block.right[i] = 0.0 }
+    s.prime -= base
+    while base < n {
+        let (transport, count) = quantum(clock, clock_at(clock, times, base, s.offset, s.rate), s.rate, n - base)
+        let j = 0u64
+        while j < count {
+            let t = clock_at(clock, times, base + j, s.offset, s.rate)
+            if s.detector != std.u64.MAX {
+                let signal = buses[s.detector].output
+                h.side.push(signal.left[base + j] * s.detector_gain)
+                h.side.push(signal.right[base + j] * s.detector_gain)
+            }
+            h.pcm.push(0.0); h.pcm.push(0.0)
+            play_events(mut h, mut s, d, plan, t, j)
+            j += 1
+            if h.events.len() >= 32768 { break }
+        }
+        submit(mut h, d, transport, mut block, base, mut profile)?
+        base += j
+    }
+}

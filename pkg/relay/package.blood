@@ -1,0 +1,9 @@
+Package {
+    name: "relay"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["bmz_relay_*"]
+        linux: Link { c_sources: ["native/linux.c"] }
+    }
+}

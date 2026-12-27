@@ -1,0 +1,119 @@
+namespace book
+
+priv fn header(source: roll.Source) -> bool {
+    for d in source.decls {
+        if d.kind == "piece" || d.kind == "form" || d.kind == "meter" || d.kind == "tempo" || d.kind == "key" { return true }
+    }
+    false
+}
+
+priv fn default_bpm(text: str) -> bool {
+    if !text.ends_with("bpm") { return false }
+    let bytes: [u8] = text
+    if text.contains("_") { return default_bpm(text.replace("_", "")) }
+    (std.num.parse_f64_bytes(bytes[0..text.len() - 3]) ?? 0.0) == 120.0
+}
+
+priv fn default_tempo(text: str) -> bool {
+    if default_bpm(text) { return true }
+    if !text.starts_with("ramp(") || !text.ends_with(")") { return false }
+    let at = text.find("->") ?? NONE
+    at != NONE && at >= 5 && at + 2 < text.len() &&
+        default_bpm(text[5..at]) && default_bpm(text[at + 2..text.len() - 1])
+}
+
+// A foreign curve is never evaluated in the local form. A flat ramp and
+// repeated declarations of the default, however, are not conflicting clocks.
+priv fn ignored_field(source: roll.Source, d: roll.Decl) -> str {
+    let tokens = words(source.text, d)
+    let compact = ""
+    for i in 1..tokens.len() { compact.push(tokens[i]) }
+    let fields = compact.split_views(",")
+    for field in fields {
+        let colon = field.find(":") ?? NONE
+        let start = if colon == NONE { 0u64 } else { colon + 1 }
+        let spec = field[start..field.len()]
+        if d.kind == "meter" {
+            if spec != "4/4" { return "meter $spec (using 4/4)" }
+        } else if !default_tempo(spec) {
+            if spec.ends_with("bpm") { return "tempo ${spec[0..spec.len() - 3]} BPM (using 120 BPM)" }
+            return "tempo $spec (using 120 BPM)"
+        }
+    }
+    ""
+}
+
+priv fn ignored_clock(source: roll.Source, tempo: bool, meter: bool, site: roll.Site, path: str) -> Option<roll.Error> {
+    let conflicts: Vec<str> = []
+    for d in source.decls {
+        if (d.kind == "tempo" && !tempo) || (d.kind == "meter" && !meter) {
+            let why = ignored_field(source, d)
+            if why != "" { conflicts.push(move why) }
+        }
+    }
+    if conflicts.is_empty() { return .None }
+    let summary = std.text.join(conflicts, "; ")
+    .Some(roll.Error { code: "W0322", site, message: "Ignored clock from $path: $summary. Declare the intended clock here explicitly." })
+}
+
+priv fn warn_clocks(mut snap: Snapshot, tempo: bool, meter: bool) {
+    let entry = snap.files[snap.entry]
+    // Prefer the explicit import's site to a part's indirect dependency.
+    let sites = Map.new<u64, roll.Site>()
+    for edge in entry.imports {
+        if is_library(snap.files[edge.file]) { continue }
+        sites.insert(edge.file, edge.site)
+        let neighbor = snap.files[edge.file].spine
+        if neighbor != NONE && !sites.contains(neighbor) { sites.insert(neighbor, edge.site) }
+    }
+    for file in sites.keys_view() {
+        let provider = snap.files[file]
+        if provider.clock { continue }
+        let site = sites.get(file) ?? roll.Site {}
+        let path = std.path.relative(snap.root, provider.path)
+        if ignored_clock(provider, tempo, meter, site, path) is .Some(warning) { snap.warnings.push(move warning) }
+    }
+}
+
+priv fn clocks(mut snap: Snapshot, spine: u64, directory: bool) fails { roll.Error } {
+    let local = header(snap.files[snap.entry])
+    if directory || spine != NONE {
+        for source in snap.files {
+            if source.role == "directory_member" || source.role == "spine" ||
+                (source.role == "import" && std.path.is_under_in(.Posix, source.path, snap.root)) {
+                if header(source) { local = true; break }
+            }
+        }
+    }
+    let shared = Set.new<u64>()
+    for source in snap.files { if source.spine != NONE { shared.insert(source.spine) } }
+    let seen = Map.new<str, roll.Site>()
+    for file in 0..snap.files.len() {
+        let source = snap.files[file]
+        let foreign = (file != snap.entry && file != spine && !directory && spine == NONE) ||
+            (source.role == "import" && !std.path.is_under_in(.Posix, source.path, snap.root))
+        if source.role == "external_spine" && !snap.imported_by[file].is_empty() && !local {
+            snap.files[file].role = "import"
+            snap.files[file].active = true
+            snap.files[file].clock = true
+        }
+        if local && foreign {
+            snap.files[file].clock = false
+            if shared.contains(file) {
+                snap.files[file].role = "external_spine"
+                snap.files[file].active = false
+            }
+        }
+        if !snap.files[file].clock || !snap.files[file].active { continue }
+        for d in snap.files[file].decls {
+            if d.kind != "pickup" && d.kind != "tail" && d.kind != "meter" && d.kind != "tempo" && d.kind != "key" && d.kind != "form" { continue }
+            if seen.lookup(d.kind) is .Some(previous) {
+                fail roll.Error { code: "E0384", site: location(file, d), related: [previous], message: "Duplicate `${d.kind}` clock declaration in ${snap.files[file].path}; first declared in ${snap.files[previous.file].path}" }
+            }
+            seen.insert(d.kind.clone(), location(file, d))
+        }
+    }
+    if !directory && (!seen.contains("tempo") || !seen.contains("meter")) {
+        warn_clocks(mut snap, seen.contains("tempo"), seen.contains("meter"))
+    }
+}

@@ -1,0 +1,174 @@
+namespace session
+
+priv fn automation_json(mut w: std.json.Writer, m: score.Score, nodes: Map<str, u64>, topology: bool) needs { dsp.Math } {
+    let c = m.env.clock
+    w.key("automations")
+    w.begin_array()
+    let order = Vec.filled<u64>(m.routing.automation.len(), 0)
+    for i in 0..order.len() { order[m.routing.automation[i].declaration] = i }
+    for j in order {
+        let lane = m.routing.automation[j]
+        let first = lane.points[0]
+        let last = lane.points[lane.points.len() - 1]
+        let smooth = lane.shape is "smooth" | "smooth_step"
+        let pos = std.text.rfind(lane.name, ".") ?? 0
+        let key = lane.name[pos + 1..]
+        let node = nodes.lookup(lane.name[..pos])
+        w.begin_object()
+        w.field("target_node", node)
+        w.field_str("node_path", lane.name)
+        w.field_str("parameter", key)
+        if node is .Some(i) { w.field("param", sound.automation_slot(m.routing.ports[i], key)) }
+        else { w.field_null("param") }
+        if topology { tick_span_json(mut w, first.at, last.at) }
+        else { interval_json(mut w, c, first.at, last.at) }
+        w.field_f64("from_value", first.value)
+        w.field_f64("to_value", last.value)
+        w.field_bool("smooth", smooth)
+        w.field_str("shape", lane.shape)
+        w.field_str("unit", lane.unit)
+        w.field("site", lane.site)
+        w.key("waypoints")
+        w.begin_array()
+        for pt in lane.points {
+            if topology {
+                w.begin_array()
+                w.u64(pt.at)
+                w.f64(pt.value)
+                w.bool(!pt.hold && !(lane.shape is "step" | "smooth_step"))
+                w.end_array()
+                continue
+            }
+            w.begin_object()
+            w.field_u64("tick", pt.at)
+            w.field_f64("time_s", conductor.seconds(c, pt.at))
+            w.field_f64("value", pt.value)
+            w.field_bool("smooth", !pt.hold && !(lane.shape is "step" | "smooth_step"))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn track_summary(mut w: std.json.Writer, p: Project) fails { Error } {
+    let linked = Map.new<str, Vec<str>>()
+    w.key("tracks")
+    w.begin_array()
+    for t in p.music.routing.tracks {
+        w.begin_object()
+        w.field_str("node", t.id)
+        w.field_str("part", t.part)
+        w.field_f64("gain_db", t.db)
+        w.field_str("binding", t.binding)
+        w.field_str("output", t.output)
+        w.field_str("instrument", t.instrument.text)
+        if t.binding.is_empty() {
+            w.key("linked")
+            w.begin_array()
+            w.str(t.id)
+            w.end_array()
+        } else {
+            let d = t.definition
+            let key = "${d.file}:${d.start}:${d.end}"
+            if linked.get_view(key) is .Some(group) { w.field("linked", group) }
+            else {
+                let group = impacts(p, t.id, true)?
+                w.field("linked", group)
+                linked.insert(move key, move group)
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// Port order is the resolved catalog's order, not a second numbering of
+// devices inferred from spelling. This also disambiguates duplicate inserts.
+priv fn topology_json(mut w: std.json.Writer, p: Project) -> Map<str, u64> needs { dsp.Math } fails { Error } {
+    let m = p.music
+    let r = m.routing
+    let nodes = Map.new<str, u64>()
+    let inserts = Map.new<str, Vec<u64>>()
+    track_summary(mut w, p)?
+    w.key("topology")
+    w.begin_object()
+    w.field_str("piece_name", m.piece)
+    spine_json(mut w, m.env.clock)
+    w.key("devices")
+    w.begin_array()
+    for i in 0..r.ports.len() {
+        let port = r.ports[i]
+        nodes.insert(port.address.clone(), i)
+        if port.kind == "fx" && !port.nested { inserts.push_entry(port.owner.clone(), i) }
+        w.begin_object()
+        w.field_u64("node_id", i)
+        w.field_str("path", port.path)
+        w.field_str("address", port.address)
+        w.field_str("owner", port.owner)
+        w.field_str("kind", port.kind)
+        w.field_str("id", port.id)
+        w.key("spec")
+        w.begin_object()
+        w.field_str("type_id", port.schema)
+        w.field_bool("synced", port.synced)
+        if !port.patch.is_empty() { w.field("patch_slots", port.patch) }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("tracks")
+    w.begin_array()
+    for t in r.tracks {
+        w.begin_object()
+        w.field_str("track_id", t.id)
+        if t.part.is_empty() { w.field_null("part_id") } else { w.field_str("part_id", t.part) }
+        w.field("instrument_node", nodes.lookup(wire.instrument_path(t)))
+        w.field("instrument", t.instrument)
+        w.field("instrument_origin", t.origin)
+        w.field("device_site", t.device_site)
+        w.field("source_site", t.source_site)
+        w.field("args", t.args)
+        w.field_str("role", t.role)
+        w.field("pads", t.pads)
+        channel_json(mut w, inserts, t.id, t.effects, t.output, t.output_site, t.level, t.definition, t.site, t.assumed, t.pan, t.sends)
+        w.field_f64("send_gain_db", t.db)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("buses")
+    w.begin_array()
+    for b in r.buses {
+        w.begin_object()
+        w.field_str("bus_id", b.id)
+        w.field("node_id", nodes.lookup(b.id))
+        channel_json(mut w, inserts, b.id, b.effects, b.output, b.output_site, b.level, b.definition, b.site, b.assumed, b.pan, b.sends)
+        w.field_f64("gain_db", b.db)
+        w.field_str("binding", b.binding)
+        w.end_object()
+    }
+    w.end_array()
+    w.field("edges", r.edges)
+    w.field("order", r.order)
+    w.field("mutes", r.mutes)
+    automation_json(mut w, m, nodes, true)
+    w.field("gates", p.checks.rules)
+    w.end_object()
+    nodes
+}
+
+priv fn channel_json(mut w: std.json.Writer, inserts: Map<str, Vec<u64>>, id: str, effects: Vec<wire.Stage>, output: str,
+                     output_site: roll.Site, level: roll.Site, definition: roll.Site, site: roll.Site, assumed: bool, pan: f64, sends: Vec<wire.Send>) {
+    w.key("insert_nodes")
+    if inserts.get_view(id) is .Some(group) { w.value(group) } else { w.begin_array(); w.end_array() }
+    w.field("effects", effects)
+    w.field("site", site)
+    w.field("level", level)
+    w.field("definition", definition)
+    w.field("output_site", output_site)
+    if output.is_empty() { w.field_null("output_bus") } else { w.field_str("output_bus", output) }
+    w.field_bool("assumed", assumed)
+    w.field_f64("pan", pan)
+    w.field("extra_sends", sends)
+}

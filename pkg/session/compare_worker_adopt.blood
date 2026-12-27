@@ -1,0 +1,143 @@
+namespace session
+
+// Library callers and supervised workers share the renderer, but only Desk
+// playback can accrue output credit. Loading or verifying never grants it.
+priv fn play_comparison(mut s: Desk, move pair: Pair, generation: u64)
+        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    let next_trial = !s.comparing || !s.trial
+    if next_trial { submit(mut s, pair.staged, true, false, true, false)? }
+    else { submit(mut s, pair.saved, false, false, true, false)? }
+    s.meters.clear()
+    s.comparison = .Some(move pair)
+    s.comparing = true
+    s.submitted_mix = if next_trial { "${s.sequence} · Staged B" } else { "${s.sequence} · Saved A" }
+    s.review_generation = generation
+    s.status = if next_trial { "B · staged · RMS matched" } else { "A · saved · RMS matched" }
+}
+
+priv fn accept_listen(mut s: Desk, move audio: ListeningPair, generation: u64)
+        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    let .Some(receipt) = audio.receipt.take() else { fail conflict("Missing untrimmed comparison receipt") }
+    play_comparison(mut s, Pair { saved: move audio.left, staged: move audio.right, receipt }, generation)?
+}
+
+priv fn listen(mut s: Desk)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if comparison_pending(s) { cancel_comparison(mut s); return }
+    if s.worker_failed { fail conflict("Restart playback first · draft retained") }
+    let input = comparison_input(s, "listen")?
+    if s.comparison.take() is .Some(pair) {
+        if s.review_generation == input.generation && pair.receipt.base == input.revision &&
+                pair.receipt.change == input.change && pair.receipt.section == input.name {
+            let .Some(saved) = s.saved else { fail conflict("Open a score first") }
+            check_comparison_inputs(saved, input)?
+            play_comparison(mut s, move pair, input.generation)?
+            return
+        }
+    }
+    forget_comparison(mut s)
+    if s.supervised { start_comparison(mut s, move input)?; return }
+    let p = fresh(s)?
+    let pair = render_comparison(p, input)?
+    check_comparison_inputs(p, input)?
+    accept_listen(mut s, move pair, input.generation)?
+}
+
+priv fn verify_comparison(mut s: Desk) needs { journal.Os, relay.Os } fails { Error } {
+    if comparison_pending(s) { fail conflict("Finish or cancel the comparison before applying") }
+    if s.worker_failed || s.heard != .Both { fail conflict("Compare both saved and staged audio before applying") }
+    let input = comparison_input(s, "verify")?
+    if !same_comparison(s, input) { fail conflict("Pending edits changed · compare again") }
+    start_comparison(mut s, move input)?
+}
+
+priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: ComparisonInput, move check: Receipt)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let .Some(pair) = s.comparison else { fail conflict("Compare the staged passage before applying") }
+    if pair.receipt.section != input.name || pair.receipt.change != input.change || pair.receipt.base != input.revision {
+        fail conflict("The heard passage no longer matches the selection")
+    }
+    let p = fresh(s)?
+    if p.generation != input.generation || client.edit == 0 { fail conflict("Approval expired · compare again") }
+    let error = relay.acquire(mut client, false)
+    if !error.is_empty() { fail conflict(error) }
+    let _ = apply_checked(p, input.change, pair.receipt, .Some(move check))?
+    stop(mut s)
+    forget_comparison(mut s)
+    s.staged = false; s.change = ""; s.diff = ""; s.scope = ""; s.summary = ""
+    let opened = open(s.project)
+    if !opened.playable { s.status = "Applied · could not reopen: ${opened.status}"; return }
+    activate(mut s, move opened, true, "Applied · reopened saved source")?
+}
+
+priv fn accept_review(mut s: Desk, move pair: ListeningPair) needs { std.sys.Random } fails { Error } {
+    install_review(mut s.review, move pair)?
+    s.status = if s.review.staged { "Saved vs pending · matched · local trial only" }
+        else { "Pair ready · RMS matched · ${s.review.alignment}" }
+}
+
+@derive(Copy, Eq)
+pub enum ComparisonEvent { Idle, Changed, Applied, Created }
+
+priv fn finish_comparison(mut s: Desk, mut client: relay.Client, mut job: ComparisonJob) -> ComparisonEvent
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let .Some(report) = job.result.take() else { fail conflict("No comparison result") }
+    let .Some(p) = s.saved else { fail conflict("Score closed · comparison discarded") }
+    if job.input.mode == "invite" {
+        select_created_request(mut s, report.created)?
+        return .Created
+    }
+    if !same_comparison(s, job.input) { fail conflict("Selection changed · compare again") }
+    check_comparison_inputs(p, job.input)?
+    if job.input.mode == "verify" {
+        let .Some(proof) = report.receipt.take() else { fail conflict("Missing verification receipt") }
+        approve_comparison(mut s, mut client, job.input, move proof)?
+        return .Applied
+    }
+    let pair = unpack_comparison(mut job, move report)?
+    if job.input.mode == "listen" {
+        if client.transport == 0 { fail conflict("Comparison stopped · transport released") }
+        let error = relay.acquire(mut client, true)
+        if !error.is_empty() { fail conflict(error) }
+        accept_listen(mut s, move pair, job.input.generation)?
+    } else { accept_review(mut s, move pair)? }
+    .Changed
+}
+
+priv fn comparison_current(s: Desk, job: ComparisonJob) -> bool {
+    if job.invalid || !s.supervised || job.input.path != s.project || job.input.revision != s.revision || job.input.trust != s.trust { return false }
+    let .Some(p) = s.saved else { return false }
+    if p.generation != job.input.installed { return false }
+    if job.input.mode == "invite" { return true }
+    if (job.input.mode is "listen" | "verify") && s.sequence != job.sequence { return false }
+    // The complete row and draft are compared at delivery, not serialized
+    // once per UI tick during a long offline render.
+    job.input.change == s.change && job.input.staged == s.staged && job.input.section == s.section
+}
+
+pub fn poll_comparison(mut s: Desk, mut client: relay.Client) -> ComparisonEvent
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    let .Some(job) = s.comparing_job.take() else { return .Idle }
+    if !comparison_current(s, job) || !relay.alive(client) {
+        relay.cancel(mut job.task)
+        if !job.invalid { s.status = "Comparison expired · reload before continuing" }
+        return .Changed
+    }
+    let progress = job.task.progress
+    try {
+        if !transfer_comparison(mut job)? {
+            let changed = progress != job.task.progress || job.result.is_some()
+            s.comparing_job = .Some(move job)
+            return if changed { .Changed } else { .Idle }
+        }
+        relay.drop_audio(mut job.task)
+        finish_comparison(mut s, mut client, mut job)?
+    } catch { e => {
+        relay.cancel(mut job.task)
+        if job.input.mode is "listen" | "verify" { forget_comparison(mut s) }
+        s.status = if job.input.row is .Some(row) && row.blind { blind_pair_error() }
+            else if job.input.mode == "invite" { "Request interrupted · refresh before resending: ${e.message}" }
+            else { e.message.clone() }
+        .Changed
+    } }
+}

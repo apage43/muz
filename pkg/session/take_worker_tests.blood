@@ -1,0 +1,77 @@
+namespace session
+
+test "bounce handoff preserves exact live controls and pinned cut, rejects a replaced slot or changed score" {
+    provide { std.sys.Host, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-record-cut")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = r#"piece cut
+form a:1
+tail 0s
+part line in a : Poly { score { | c4:q r:h. | } }
+track lead = line -> synth.studio() -> master @ -7dB
+track quiet = line -> synth.studio() -> master
+"#
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        freeze_change(mut s, 0, false)?
+        s.strips[0].solo = true
+        s.strips[1].mute = true
+        s.moves.push(sound.Change { path: "lead.gain_db", at: 370, value: -21.125, previous: .Some(-7.0) })
+        record_changed(mut s)
+        s.recorder.request.span = TakeSpan { first: 317, end: 2413 }
+        let .Some(p) = s.saved else { assert false; return }
+        let opts = live_options(s)
+        opts.first = 317; opts.end = 2413; opts.profile = true
+        let reference = collect(p, opts.clone(), s.cuts)?
+        let job = std.json.decode<TakeJob>(std.json.encode(take_job(s, move opts)))?
+        let cuts = take_cuts(p, job.cuts)?
+        let remote = take_options(mut job, p)?
+        assert take_mix(p, remote, cuts, job.capture) == job.mix
+        let engine = take_engine(p, move remote, cuts)?
+        defer sound.close(mut engine)
+        let w = TakeWork {}
+        while !engine.done { take_step(p, cuts, mut w, mut engine)? }
+        let result = take_result(w, mut engine, job.mix)?
+        assert reference.peak > 0.0 && w.samples == reference.pcm
+        let packed = std.bytes.Bytes.new()
+        take_pack(mut packed, reference.pcm)
+        assert result.pcm == digest(packed)
+        take_validate(s, result, w.samples.len())?
+        assert (try take_validate(s, result, w.samples.len() - 2)).is_err()
+        take_current(s)?
+        let dir = freeze_folder(p.root, false)?
+        defer std.sys.Fs.close_quiet(move dir)
+        let _ = freeze_store(dir, freeze_slot(p, "lead"), digest("different key"), [0.25, 0.5])?
+        let replaced: Option<Vec<sound.Cut>> = try take_cuts(p, job.cuts)
+        assert replaced.is_none()
+        std.sys.write_text(path, "$source\n// edited externally\n")?
+        assert (try take_current(s)).is_err()
+    }
+}
+
+test "a completed bounce cannot be installed after its live mix changes" {
+    provide { std.sys.Host, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-record-install")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let s = untitled(path, "form a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer record_close(mut s)
+        s.loop_start = 17; s.loop_end = 1403
+        record_command(mut s, .Loop)?
+        while s.recorder.busy && s.recorder.progress < 0.9 { record_pump(mut s)? }
+        assert s.recorder.busy && s.recorder.history.is_empty()
+        switch_strip(mut s, 0, false)?
+        assert (try record_pump(mut s)).is_err()
+        assert !s.recorder.busy && s.recorder.retry && s.recorder.history.is_empty()
+        record_command(mut s, .Retry)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.history[0].peak == 0.0 && !s.recorder.history[0].stored && !std.sys.Fs.exists(path)?
+        let id = s.recorder.history[0].id.clone()
+        record_command(mut s, .Play(id.clone()))?
+        record_stop(mut s)
+        switch_strip(mut s, 0, false)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.active == id && s.recorder.history[0].hit && s.recorder.stale
+    }
+}

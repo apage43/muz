@@ -1,0 +1,302 @@
+namespace notate
+
+priv const MAX_NOTES: u64 = 1000000
+priv const MAX_BARS: u64 = 100000
+
+priv fn expansion(site: roll.Site) -> roll.Error {
+    issue(site, "E0347", "notation expands past the safe number of bars, events or ticks")
+}
+
+priv fn grid_bar(clock: conductor.Clock, part: str, at: u64) -> conductor.Bar {
+    if part.is_empty() || at >= clock.end {
+        return conductor.Bar { num: clock.num, den: clock.den, end: conductor.meter_length(clock.num, clock.den) }
+    }
+    conductor.bar(clock, part, at)
+}
+
+priv struct Waiting { item: Item, slur: bool }
+priv struct Playing {
+    pat: roll.Pattern = roll.Pattern {}
+    rhythm: Rhythm = Rhythm {}
+    level: f64 = 0.8
+    slur: bool = false
+    grace: Vec<Waiting> = []
+    group: u64 = 0
+    scope: u64 = 0
+    hairpin: roll.Site = roll.Site {}
+    first: u64 = 0
+    from: u64 = 0
+    initial: f64 = 0.8
+    level_seen: bool = false
+    wraps: bool = false
+    events: u64 = 0
+}
+
+priv fn set_pitch(mut n: roll.Note, pitch: Pitch) {
+    n.pitch_site = pitch.site
+    n.pitch = pitch.midi
+    n.muted = pitch.muted
+    n.is_degree = pitch.degree
+    n.degree = pitch.n
+    n.degree_octave = pitch.octave
+    n.accidental = pitch.accidental
+    n.key_pitch = pitch.midi
+}
+
+priv fn group_notes(s: Sheet, values: Vec<Splice>, mut state: Playing, item: Item, base: Marks, slur: bool, at: u64, dur: u64) fails { roll.Error } {
+    let first = state.pat.notes.len()
+    let split = false
+    let onset = base.onset
+    state.group += 1
+    for t in item.tones {
+        let m = base.clone()
+        for a in t.annotations { mark(s, mut m, a, values, false)? }
+        if t.target.is_some() { split = true }
+        if t.onset || m.onset { onset = true }
+        let written = if item.tones.len() == 1 { item.site } else { t.site }
+        let n = roll.Note { at, dur, group: state.group, written, grace: item.grace, tie: t.tie,
+            velocity: m.velocity, gate: (0.92f32 * m.gate_scale).clamp(0.05, 1.0).to_f64(), slur: slur || m.slur, glide_s: m.glide,
+            articulation: std.text.join(m.articulation, "+"), cc: move m.cc, bend: m.bend, has_bend: m.has_bend, ks: m.ks }
+        set_pitch(mut n, t.pitch)
+        if n.grace { n.tags.push("grace") }
+        if n.muted { n.tags.push("mute"); n.velocity = (n.velocity.to_f32() * 0.3f32).to_f64(); n.gate = 0.15 }
+        state.pat.notes.push(move n)
+    }
+    if !split { return }
+    // Every sibling needs the same cut, including an unchanged holding tone.
+    // Attach controls only to the first attack, never twice to its continuation.
+    if dur < 2 { fail issue(item.site, "E0347", "a glide needs at least two ticks") }
+    let lead = if onset { 1u64 } else { dur / 2 }
+    state.group += 1
+    for j in 0..item.tones.len() {
+        let n = state.pat.notes[first + j].clone()
+        state.pat.notes[first + j].dur = lead
+        state.pat.notes[first + j].gate = 1.0
+        state.pat.notes[first + j].tie = true
+        n.group = state.group
+        n.at = at + lead
+        n.dur = dur - lead
+        n.slur = true
+        if n.glide_s <= 0.0 { n.glide_s = 0.035 }
+        n.cc.clear()
+        n.bend = 0.0
+        n.has_bend = false
+        n.ks = -1
+        if item.tones[j].target is .Some(target) { set_pitch(mut n, target) }
+        state.pat.notes.push(move n)
+    }
+}
+
+priv fn orphan(state: Playing) fails { roll.Error } {
+    if !state.grace.is_empty() { fail issue(state.grace[0].item.site, "E0145", "a grace note needs a following note or chord in this segment") }
+}
+
+priv fn finish_hairpin(mut state: Playing, level: f64) {
+    if state.hairpin.end == 0 { return }
+    let len = std.num.max(1u64, state.pat.span - state.from).to_f64()
+    // The two written levels and each accented note are single-precision;
+    // only the time interpolation between them runs at double precision.
+    let start = state.initial.to_f32().to_f64()
+    let end = level.to_f32().to_f64()
+    for j in state.first..state.pat.notes.len() {
+        let u = ((state.pat.notes[j].at - state.from).to_f64() / len).clamp(0.0, 1.0)
+        let line = start + (end - start) * u
+        let v = if start > 0.0 { state.pat.notes[j].velocity.to_f32().to_f64() * line / start } else { line }
+        state.pat.notes[j].velocity = v.clamp(0.0, 1.0).to_f32().to_f64()
+    }
+    state.hairpin = roll.Site {}
+}
+
+priv fn sounding(s: Sheet, item: Item, values: Vec<Splice>, mut state: Playing) fails { roll.Error } {
+    let base = Marks { velocity: state.level }
+    for a in item.annotations { mark(s, mut base, a, values, false)? }
+    let slur = state.slur
+    if item.open { state.slur = true }
+    if item.close { state.slur = false }
+    if item.grace {
+        if base.hairpin.end != 0 { fail issue(base.hairpin, "E0147", "a hairpin cannot start on a grace note") }
+        state.grace.push(Waiting { item: item.clone(), slur: slur || item.open })
+        return
+    }
+    let dur = advance(mut state.rhythm, item.duration)
+    let at = state.pat.span
+    if base.set { state.level_seen = true; finish_hairpin(mut state, base.velocity) }
+    let offset: u64 = 0
+    if !state.grace.is_empty() {
+        let each = std.num.min(roll.PPQ / 8, dur / (2 * state.grace.len()))
+        if each == 0 { fail issue(item.site, "E0347", "grace notes need a longer following duration") }
+        let pending = std.mem.take(mut state.grace)
+        for g in pending {
+            let marks = Marks { velocity: state.level }
+            for a in g.item.annotations { mark(s, mut marks, a, values, false)? }
+            group_notes(s, values, mut state, g.item, marks, g.slur, at + offset, each)?
+            offset += each
+        }
+    }
+    state.level = base.velocity
+    group_notes(s, values, mut state, item, base, slur, at + offset, dur - offset)?
+    if base.hairpin.end != 0 {
+        state.hairpin = base.hairpin
+        state.wraps = false
+        state.from = at
+        state.initial = base.velocity
+        state.first = state.pat.notes.len()
+    }
+    state.pat.span += dur
+}
+
+priv fn add_pattern(mut state: Playing, p: roll.Pattern, site: roll.Site) fails { roll.Error } {
+    let at = state.pat.span
+    if p.span > std.u64.MAX - at || p.notes.len() > MAX_NOTES - state.pat.notes.len() { fail expansion(site) }
+    state.group += 1
+    let scopes = Map.new<u64, u64>()
+    for m in p.modifiers {
+        if !scopes.contains(m.scope) { state.scope += 1; scopes.insert(m.scope, state.scope) }
+        let shifted = m.clone()
+        shifted.scope = scopes.get(m.scope) ?? state.scope
+        shifted.start = at + std.num.min(m.start, p.span)
+        shifted.end = at + std.num.min(m.end, p.span)
+        state.pat.modifiers.push(move shifted)
+    }
+    for source in p.notes {
+        let n = source.clone()
+        n.group = std.u64.wrapping_add(state.group, source.group)
+        if n.call.end == n.call.start || n.call == n.written { n.call = site }
+        if n.at > std.u64.MAX - at { fail expansion(site) }
+        n.at += at
+        n.scopes.clear()
+        if scopes.lookup(0) is .Some(scope) { n.scopes.push(scope) }
+        for old in source.scopes {
+            if scopes.lookup(old) is .Some(scope) { n.scopes.push(scope) }
+        }
+        state.pat.notes.push(move n)
+    }
+    for control in p.controls {
+        let c = control.clone()
+        if c.at > std.u64.MAX - at { fail expansion(site) }
+        c.at += at
+        state.pat.controls.push(move c)
+    }
+    for lane in p.lanes {
+        let l = lane.clone()
+        for point in mut l.points {
+            if point.at > std.u64.MAX - at { fail expansion(site) }
+            point.at += at
+        }
+        state.pat.lanes.push(move l)
+    }
+    for w in p.warnings { state.pat.warnings.push(w.clone()) }
+    state.pat.span += p.span
+    state.rhythm.position = 0
+}
+
+priv fn splice(mut state: Playing, site: roll.Site, values: Vec<Splice>) fails { roll.Error } {
+    let .Some(v) = supplied(values, site) else { fail issue(site, "E0375", "missing score splice value") }
+    if v.kind == "pattern" { add_pattern(mut state, v.pattern, site)?; return }
+    if v.kind != "pitch" && v.kind != "list" && v.kind != "number" { fail issue(site, "E0375", "a score splice needs a pattern, pitch or list of pitches") }
+    let dur = advance(mut state.rhythm, .None)
+    state.group += 1
+    let count = if v.kind != "list" && v.pitches.is_empty() { 1u64 } else { v.pitches.len() }
+    for j in 0..count {
+        let p = if v.pitches.is_empty() { v.value } else { v.pitches[j] }
+        if !p.is_finite() || p < 0.0 || p > 127.0 { fail issue(site, "E0143", "spliced pitch must be in MIDI range 0..127") }
+        let source = if j < v.origins.len() { v.origins[j] } else { site }
+        state.pat.notes.push(roll.Note { at: state.pat.span, dur, velocity: state.level, gate: 0.92,
+            pitch: p.round().to_i32(), detune: p - p.round(), group: state.group, slur: state.slur,
+            written: site, call: site, pitch_site: source })
+    }
+    state.pat.span += dur
+}
+
+priv fn another_meter(clock: conductor.Clock, ticks: u64) -> bool {
+    if conductor.meter_length(clock.num, clock.den) != ticks { return true }
+    for bar in clock.bars { if conductor.meter_length(bar.num, bar.den) != ticks { return true } }
+    for scope in clock.locals {
+        for bar in scope.bars { if conductor.meter_length(bar.num, bar.den) != ticks { return true } }
+    }
+    false
+}
+
+priv fn play_bar(s: Sheet, bar: Measure, clock: conductor.Clock, part: str, start: u64, values: Vec<Splice>, mut state: Playing, mut warnings: Vec<roll.Error>) fails { roll.Error } {
+    let begin = state.pat.span
+    if begin > std.u64.MAX - start || state.pat.bars.len() >= MAX_BARS { fail expansion(bar.site) }
+    let meter = grid_bar(clock, part, start + begin)
+    let expected = meter.end - meter.start
+    state.rhythm.position = 0
+    let count: u64 = 0
+    let spliced = false
+    for item in bar.items {
+        state.events += 1
+        if state.events > MAX_NOTES { fail expansion(item.site) }
+        if state.pat.span > std.u64.MAX - 500000000000u64 || state.pat.notes.len() >= MAX_NOTES { fail expansion(item.site) }
+        if !item.grace { count += 1 }
+        if item.rest {
+            orphan(state)?
+            state.pat.span += advance(mut state.rhythm, item.duration)
+            state.slur = false
+        } else if item.splice {
+            orphan(state)?
+            spliced = true
+            splice(mut state, item.site, values)?
+        } else { sounding(s, item, values, mut state)? }
+    }
+    let length = state.pat.span - begin
+    state.pat.bars.push(begin)
+    state.pat.music.push(length)
+    if part.is_empty() && length != expected && conductor.known_meter(clock, length) { return }
+    let rem = length % expected
+    let whole = length >= expected - std.num.min(expected, 64u64) && std.num.min(rem, expected - rem) <= 64
+    let fits = if spliced { length == 0 || whole || another_meter(clock, expected) }
+        else { std.num.max(length, expected) - std.num.min(length, expected) <= 64 || (count == 1 && whole) }
+    if !fits {
+        let effect = if length < expected { "padded with silence" } else { "later bars start late" }
+        let beats = number_text(length.to_f64() / roll.PPQ.to_f64())
+        let holds = number_text(expected.to_f64() / roll.PPQ.to_f64())
+        warn(mut warnings, bar.site, "W0301", "score bar ${state.pat.bars.len()} lasts $beats quarter-note beats but a ${meter.num}/${meter.den} bar holds $holds; $effect")
+    }
+    if length < expected { state.pat.span = begin + expected }
+}
+
+/// Read notation into relative score ticks. Degrees stay deferred until the
+/// placement is known, so a shared phrase can follow different harmonies.
+pub fn block(text: str, site: roll.Site, clock: conductor.Clock, part: str, start: u64, splices: Vec<Splice>, mut warnings: Vec<roll.Error>) -> roll.Pattern fails { roll.Error } {
+    let next = 1u64
+    grouped_block(text, site, clock, part, start, splices, mut warnings, mut next)?
+}
+
+/// Allocate distinct written groups in the same domain as note() and
+/// chord(). Reusing a value later reuses its groups, not its placement IDs.
+pub fn grouped_block(text: str, site: roll.Site, clock: conductor.Clock, part: str, start: u64, splices: Vec<Splice>, mut warnings: Vec<roll.Error>, mut next_group: u64) -> roll.Pattern fails { roll.Error } {
+    let s = sheet(text, site)?
+    if word(s, 0) == "drums" { return drums(s, clock, part, start, splices, mut warnings, mut next_group)? }
+    let i: u64 = 0
+    expect(s, mut i, "score")?
+    expect(s, mut i, "{")?
+    let state = Playing { group: next_group - 1 }
+    while i < s.sites.len() && word(s, i) != "}" {
+        let bars = measures(s, mut i, clock)?
+        let repeat = repeat_count(s, mut i)?
+        if bars.is_empty() { continue }
+        if repeat > MAX_BARS / bars.len() { fail expansion(site) }
+        for bar in bars {
+            for pass in bar.passes {
+                if pass > repeat { fail issue(bar.site, "E0146", "ending $pass is never played; segment repeats $repeat times") }
+            }
+        }
+        state.level_seen = false
+        for pass in 1..=repeat {
+            let play = true
+            for bar in bars {
+                if !bar.passes.is_empty() { play = bar.passes.contains(pass) }
+                if play { play_bar(s, bar, clock, part, start, splices, mut state, mut warnings)? }
+            }
+            orphan(state)?
+        }
+        if repeat > 1 && state.level_seen && state.hairpin.start >= bars[0].site.start { state.wraps = true }
+    }
+    expect(s, mut i, "}")?
+    if i != s.sites.len() { fail issue(spot(s, i), "E0110", "unexpected text after score block") }
+    if state.hairpin.end != 0 && !state.wraps { fail issue(state.hairpin, "E0147", "mark a later note with a dynamic to end the hairpin") }
+    next_group = state.group + 1
+    move state.pat
+}

@@ -1,0 +1,108 @@
+namespace desk
+
+priv fn inspect_failed(live: session.Desk) -> bool {
+    !live.evidence_path.is_empty() && !live.evidence_text.is_empty()
+}
+
+priv fn inspect_sibling(devices: [session.DeviceView], at: u64, forward: bool) -> u64 {
+    let site = devices[at].graph.site
+    if site.start == site.end { return at }
+    for step in 1..devices.len() {
+        let i = (at + (if forward { step } else { devices.len() - step })) % devices.len()
+        let other = devices[i].graph.site
+        if other.file == site.file && other.start == site.start && other.end == site.end { return i }
+    }
+    at
+}
+
+priv fn inspect_next_patch(devices: [session.DeviceView], at: u64, forward: bool) -> u64 {
+    for step in 1..devices.len() {
+        let i = (at + (if forward { step } else { devices.len() - step })) % devices.len()
+        if !inspect_opaque(devices[i]) { return i }
+    }
+    at
+}
+
+priv fn inspect_parameter(d: session.DeviceView, i: u64) -> Option<u64> {
+    if inspect_opaque(d) {
+        if i < d.controls.len() { return .Some(i) }
+        return .None
+    }
+    let slot = d.graph.nodes[i].parameter
+    if slot >= 0 { return .Some(slot.to_u64()) }
+    .None
+}
+
+priv fn inspect_definition(d: session.DeviceView) -> roll.Site {
+    if d.graph.site.end > d.graph.site.start { d.graph.site } else { d.origin }
+}
+
+priv fn inspect_source_key(mut v: ui.View<Msg>, s: Studio, key: ui.KeyIn, site: roll.Site) {
+    if read_valid(s.live.files, site) { v.key(key, ui.Mods {}, .Expression(site)) }
+}
+
+priv fn inspector_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
+    if s.device >= s.live.devices.len() { return }
+    let m = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let alt = ui.Mods { opt: true }
+    let x = s.inspector
+    let d = s.live.devices[s.device]
+    let next = inspect_next_patch(s.live.devices, s.device, true)
+    if next != s.device {
+        v.key(.Tab, m, .Device(next))
+        v.key(.Tab, shift, .Device(inspect_next_patch(s.live.devices, s.device, false)))
+    }
+    if inspect_failed(s.live) { v.key(.Char('e'), m, .Read(.Evidence)) }
+    if !d.definition { inspect_source_key(mut v, s, .Char('c'), d.site) }
+    inspect_source_key(mut v, s, .Char('d'), inspect_definition(d))
+    let other = inspect_sibling(s.live.devices, s.device, true)
+    if other != s.device {
+        v.key(.Char(','), m, .Device(inspect_sibling(s.live.devices, s.device, false)))
+        v.key(.Char('.'), m, .Device(other))
+    }
+    v.key(.Char('f'), ui.Mods { cmd: true }, .Inspect(.Search))
+    v.key(.Char('/'), m, .Inspect(.Search))
+    v.key(.Char('i'), m, .Inspect(.Details))
+    v.key(.Char('-'), m, .Inspect(.Zoom(-1)))
+    v.key(.Char('='), m, .Inspect(.Zoom(1)))
+    v.key(.Char('+'), shift, .Inspect(.Zoom(1)))
+    v.key(.Char('f'), m, .Inspect(.Zoom(0)))
+    if x.rows.is_empty() { return }
+    let area = desk_body(s, v.height()) - INSPECT_BARS
+    let page = inspect_list_rows(if x.list && !x.details { area - inspect_summary_height(area) } else { area }, x.zoom)
+    v.key(.Up, m, .Inspect(.Step(-1)))
+    v.key(.Down, m, .Inspect(.Step(1)))
+    v.key(.PageUp, m, .Inspect(.Step(-page.to_i64())))
+    v.key(.PageDown, m, .Inspect(.Step(page.to_i64())))
+    v.key(.Home, m, .Inspect(.Step(-x.rows.len().to_i64())))
+    v.key(.End, m, .Inspect(.Step(x.rows.len().to_i64())))
+    if inspect_parameter(d, s.node) is .Some(slot) {
+        if session.automation_site(s.live, s.device, slot) is .Some(site) {
+            inspect_source_key(mut v, s, .Char('a'), site)
+        }
+    }
+    if inspect_opaque(d) { return }
+    v.key(.Char('g'), m, .Inspect(.List))
+    v.key(.Char('u'), m, .Inspect(.Isolate(.Upstream)))
+    v.key(.Char('j'), m, .Inspect(.Isolate(.Downstream)))
+    if x.isolate == .All { v.key(.Char('b'), m, .Inspect(.Fold)) }
+    let n = d.graph.nodes[s.node]
+    inspect_source_key(mut v, s, .Enter, n.site)
+    inspect_source_key(mut v, s, .Char('h'), n.caller)
+    if !x.incoming.is_empty() {
+        v.key(.Left, m, .Inspect(.Select(x.incoming[x.input].peer)))
+        v.key(.Up, alt, .Inspect(.Port { incoming: true, delta: -1 }))
+        v.key(.Down, alt, .Inspect(.Port { incoming: true, delta: 1 }))
+    }
+    if !x.outgoing.is_empty() {
+        v.key(.Right, m, .Inspect(.Select(x.outgoing[x.consumer].peer)))
+        v.key(.Up, shift, .Inspect(.Port { incoming: false, delta: -1 }))
+        v.key(.Down, shift, .Inspect(.Port { incoming: false, delta: 1 }))
+    }
+    for out in x.index.outputs {
+        if !inspect_in_path(x, out) { continue }
+        if d.graph.nodes[out].name == "out_l" { v.key(.Char('l'), m, .Inspect(.Select(out))) }
+        if d.graph.nodes[out].name == "out_r" { v.key(.Char('r'), alt, .Inspect(.Select(out))) }
+    }
+}

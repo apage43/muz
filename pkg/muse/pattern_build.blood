@@ -1,0 +1,175 @@
+namespace muse
+
+// Only the binding table is owned here. In particular, an argument that is
+// the result of notes(p) is not copied just to bind its `span` sibling.
+pub struct PatternArgs {
+    args: [Arg]
+    priv slots: Vec<BoundArg>
+    empty: Value = Value {}
+    site: roll.Site
+}
+
+pub fn PatternArgs.get(a: PatternArgs, i: u64) -> view Value {
+    for j in 0..a.slots.len() {
+        if a.slots[j].index == i { return a.args[j].value }
+    }
+    a.empty
+}
+
+pub fn PatternArgs.tick(a: PatternArgs, i: u64, key: str, fallback: u64) -> u64 fails { roll.Error } {
+    let v = a.get(i)
+    if v.kind == "null" { return fallback }
+    pat_tick(v, key, a.site)?
+}
+
+pub fn PatternArgs.flag(a: PatternArgs, i: u64, fallback: bool) -> bool {
+    let v = a.get(i)
+    if v.kind == "null" { fallback } else { v.n != 0.0 }
+}
+
+pub fn PatternArgs.span_arg(a: PatternArgs, i: u64) -> Option<u64> fails { roll.Error } {
+    if a.get(i).kind == "null" { return .None }
+    .Some(pat_tick(a.get(i), "span", a.site)?)
+}
+
+priv fn pat_basic(mut env: Env, name: str, a: PatternArgs) -> roll.Pattern fails { roll.Error } {
+    let dur = a.tick(if name == "rest" { 0 } else { 1 }, "dur", roll.PPQ)?
+    let out = roll.Pattern { span: dur }
+    if name == "rest" { return out }
+    if dur == 0 { fail problem(a.site, "E0347", "`$name` duration must be at least 1 tick") }
+    let proto = roll.Note { dur, velocity: 0.8, gate: 0.92, group: pat_fresh(mut env), written: a.site, call: a.site }
+    if a.get(2).kind != "null" { proto.velocity = pat_ratio(a.get(2), "velocity", 0.0, 1.0, a.flag(10, false), a.site)? }
+    if a.get(3).kind != "null" { proto.gate = pat_ratio(a.get(3), "gate", 0.01, 2.0, false, a.site)? }
+    let pitches = a.get(0)
+    if name == "note" {
+        pat_note_field(mut proto, "pitch", pitches, a.site)?
+        for i in 0..a.args.len() {
+            let key = a.slots[i].name
+            if a.slots[i].index >= 5 && key != "clamp" { pat_note_field(mut proto, key, a.args[i].value, a.site)? }
+        }
+        pat_note_field(mut proto, "tag", a.get(4), a.site)?
+        out.notes.push(move proto)
+    } else {
+        for x in pitches.items {
+            let n = proto.clone()
+            pat_pitch(mut n, pat_midi(x, a.site)?, a.site)?
+            n.pitch_site = x.site
+            out.notes.push(move n)
+        }
+    }
+    out
+}
+
+priv fn pat_lane(a: PatternArgs) -> roll.Lane fails { roll.Error } {
+    let name = a.get(0).text
+    let curve = a.get(1)
+    if name.is_empty() { fail problem(a.site, "E0327", "lane name must be a parameter name") }
+    let first = true
+    for ch in name.chars() {
+        if !(ch == 95 || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (!first && ch >= 48 && ch <= 57)) {
+            fail problem(a.site, "E0327", "lane `$name` must name a parameter")
+        }
+        first = false
+    }
+    if curve.items.is_empty() { fail problem(a.site, "E0339", "lane curve has no points") }
+    let lane = roll.Lane { name: name.clone(), shape: curve.text.clone(), unit: curve.dim.clone(), site: a.site }
+    let previous = 0.0
+    for point in curve.items {
+        let x = point.items[0]
+        let at = pat_tick(x, "curve position", a.site)?
+        if x.n < previous { fail problem(a.site, "E0354", "lane points must be in time order") }
+        previous = x.n
+        lane.points.push(roll.Point { at, value: point.items[1].n })
+    }
+    lane
+}
+
+priv fn pat_controls(env: Env, name: str, a: PatternArgs) -> roll.Pattern fails { roll.Error } {
+    let p = roll.Pattern {}
+    let site = a.site
+    if name == "lane" { p.lanes.push(pat_lane(a)?); return p }
+    if name == "cc_pattern" {
+        p.span = a.tick(1, "span", 0)?
+        for item in a.get(0).items {
+            if item.kind == "pattern" {
+                let layer = env.patterns[item.id]
+                p.controls.append_cloned(layer.controls)
+                p.lanes.append_cloned(layer.lanes)
+            } else if item.kind == "record" {
+                let c = roll.Control { at: 0, number: 64, kind: "cc", site }
+                if has_field(item, "at") { c.at = pat_tick(field(item, "at"), "at", site)? }
+                if has_field(item, "cc") { c.number = pat_whole(field(item, "cc"), "cc", 127.0, site)?.to_i32() }
+                if has_field(item, "value") { c.value = pat_quantity(field(item, "value"), "ratio", "value", site)? }
+                p.controls.push(move c)
+            } else { fail problem(site, "E0327", "`cc_pattern` expects control records or patterns") }
+        }
+    } else {
+        let at = a.tick(if name == "cc_event" { 2 } else { 1 }, "at", 0)?
+        if name == "cc_event" {
+            let number = pat_whole(a.get(0), "cc", 127.0, site)?.to_i32()
+            let value = pat_quantity(a.get(1), "ratio", "value", site)?
+            p.controls.push(roll.Control { at, kind: "cc", number, value, site })
+        } else if name == "bend_event" {
+            let value = pat_quantity(a.get(0), "st", "semitones", site)?
+            p.controls.push(roll.Control { at, kind: "bend", value, site })
+        } else {
+            let number = pat_midi(a.get(0), site)?.round().clamp(0.0, 127.0).to_i32()
+            p.controls.push(roll.Control { at, kind: "ks", number, site })
+        }
+    }
+    p
+}
+
+priv fn pat_drum_steps(v: Value, site: roll.Site) -> Vec<u8> fails { roll.Error } {
+    let steps = Vec.new<u8>()
+    if v.kind == "str" {
+        for i in 0..v.text.len() {
+            let ch = v.text.byte(i)
+            if ch > 32 && ch != 124 && v.text.is_char_boundary(i) { steps.push(ch) }
+        }
+    } else if v.kind == "list" {
+        for s in v.items {
+            if s.kind != "str" { fail problem(site, "E0327", "a drum step must be a string") }
+            if !s.text.is_empty() { steps.push(s.text.byte(0)) }
+        }
+    } else { fail problem(site, "E0327", "a drum lane must be a string or a step list") }
+    steps
+}
+
+priv fn pat_drums(mut env: Env, a: PatternArgs) -> roll.Pattern fails { roll.Error } {
+    let bar = conductor.bar(env.clock, env.part, env.start)
+    let span = a.tick(1, "span", conductor.meter_length(bar.num, bar.den))?
+    let p = roll.Pattern { span }
+    let lanes = a.get(0)
+    let voices = a.get(2)
+    let order = Vec.new<u64>()
+    for i in 0..lanes.keys.len() { order.push(i) }
+    order.sort_by { i, j => lanes.keys[i].cmp(lanes.keys[j]) }
+    for j in order {
+        let key = lanes.keys[j]
+        let override_pitch = has_field(voices, key)
+        let base = notate.drum_pitch(key)
+        let midi = if override_pitch { pat_midi(field(voices, key), a.site)? } else if base < 0 { 60.0 } else { base.to_f64() }
+        let steps = pat_drum_steps(lanes.items[j], a.site)?
+        if steps.len() > span { fail problem(a.site, "E0347", "drum grid needs at least one tick per step") }
+        for i in 0..steps.len() {
+            let ch = steps[i]
+            let velocity = match ch {
+                120 => 0.80,
+                88 => 0.96,
+                111 | 79 => 0.78,
+                103 | 71 => 0.35,
+                _ => continue,
+            }
+            let at = pat_boundary(i, span, steps.len(), a.site)?
+            let end = pat_boundary(i + 1, span, steps.len(), a.site)?
+            let n = roll.Note { at, dur: end - at, velocity, gate: 0.9, tags: [key.clone()], group: pat_fresh(mut env), written: a.site, call: a.site }
+            let open = (ch == 111 || ch == 79) && !override_pitch && key.contains("hat")
+            pat_pitch(mut n, if open { 46.0 } else { midi }, a.site)?
+            if ch == 103 || ch == 71 { n.tags.push("ghost") }
+            p.notes.push(move n)
+        }
+    }
+    pat_sort(mut p)
+    p
+}

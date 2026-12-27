@@ -1,0 +1,310 @@
+namespace desk
+
+priv fn sk_black(midi: u64) -> bool {
+    match midi % 12 { 1 | 3 | 6 | 8 | 10 => true, _ => false }
+}
+
+priv fn sk_keybed<M>(mut v: ui.View<M>, pad: sketch.Sketch, size: ui.Size, focus: u64, pitch: u64) {
+    let view = pad.view
+    let h = sk_row(view, size.h)
+    let rows = view.high - view.low + 1
+    v.stack("piano", ui.Box { w: .Fixed(SK_KEYS), h: .Fixed(size.h), style: surface(mut v, BASE) }) { mut v =>
+        v.canvas_static("ivories", ui.Size { w: SK_KEYS, h: size.h }) { mut g =>
+            for i in 0..rows {
+                let midi = view.high - i
+                let y = (i.to_f32() + 0.5) * h
+                let black = sk_black(midi)
+                let color = if pitch == midi { ACTIVE } else if black { BASE } else if midi % 12 == 0 { 0x334356 } else { RAISED }
+                let weight = (h - 0.8).max(0.8)
+                line(mut g, 0.0, y, SK_KEYS - 1.0, y, weight, color)
+                if black || pitch == midi {
+                    let inset = if pitch == midi { 5.0f32 } else { 14.0f32 }
+                    line(mut g, SK_KEYS - inset, y, SK_KEYS - 1.0, y, weight, if pitch == midi { ACCENT } else { EDGE })
+                }
+            }
+        }
+        v.col("labels", ui.Box { h: .Fill }) { mut v =>
+            let last = 0.0f32
+            for i in 0..rows {
+                let midi = view.high - i
+                if h < 15.0 && midi % 12 != 0 && pitch != midi { continue }
+                let y = ((i.to_f32() + 0.5) * h - 7.0).clamp(0.0, size.h - 14.0)
+                if y < last { continue }
+                let color = if pitch == midi || midi % 12 == 0 { INK } else { DIM }
+                let degree = sketch.tint(pad, focus, midi)
+                let name = keys.note_name(midi)
+                let text = if degree > 0 { "$name $degree" } else { name }
+                v.row_ix(i, ui.Box { h: .Fixed(y + 14.0 - last), align: .End, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    label(mut v, "pitch", text, 11.0, color, ui.FACE_MONO)
+                }
+                last = y + 14.0
+            }
+        }
+    }
+}
+
+// Big windows omit intermediate labels and subdivisions, but never move a
+// bar line off its written tick. A panned view starts with the bar in progress.
+priv fn sk_ruler<M>(mut v: ui.View<M>, pad: sketch.Sketch, width: f32) {
+    let view = pad.view
+    let bars = pad.scope.bars
+    v.row("bars", ui.Box { h: .Fixed(SK_RULER), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        let last = 0.0f32
+        for i in 0..bars.len().saturating_sub(1) {
+            if bars[i] >= view.end { break }
+            if bars[i + 1] <= view.start { continue }
+            let x = sk_x(view, width, bars[i])
+            if x < last || x + 58.0 > width { continue }
+            v.row_ix(i, ui.Box { w: .Fixed(x + 58.0 - last), align: .Center, justify: .End }) { mut v =>
+                v.row("index", ui.Box { w: .Fixed(58.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    label(mut v, "bar", two(pad.scope.global_first + i), 11.5, if bars[i] < view.start { DIM } else { INK }, ui.FACE_MONO)
+                }
+            }
+            last = x + 58.0
+        }
+        if bars.len() < 2 { caption(mut v, "tick", "  Tick ${view.start}") }
+    }
+}
+
+priv fn sk_ground(mut g: ui.canvas.Ctx, view: sketch.View, size: ui.Size, pitch: u64) {
+    let h = sk_row(view, size.h)
+    for i in 0..view.high - view.low + 1 {
+        let midi = view.high - i
+        let y = (i.to_f32() + 0.5) * h
+        let color = if pitch == midi { ACTIVE } else if sk_black(midi) { BASE } else { PANEL }
+        line(mut g, 0.0, y, size.w, y, h, color)
+        if midi % 12 == 0 { line(mut g, 0.0, y + h * 0.5, size.w, y + h * 0.5, 1.0, EDGE) }
+    }
+}
+
+priv fn sk_guides<M>(mut v: ui.View<M>, pad: sketch.Sketch, size: ui.Size) {
+    if pad.guide == "off" { return }
+    let view = pad.view
+    let h = sk_row(view, size.h)
+    let rows = view.high - view.low + 1
+    let batch = ui.canvas.CTX_STROKES / rows
+    let first = 0u64
+    while first < pad.guides.len() && pad.guides[first].end <= view.start { first += 1 }
+    while first < pad.guides.len() && pad.guides[first].start < view.end {
+        let stop = std.num.min(pad.guides.len(), first + batch)
+        v.canvas_static("guide-$first", size) { mut g =>
+            for i in first..stop {
+                let chord = pad.guides[i]
+                if chord.start >= view.end { break }
+                let a = sk_x(view, size.w, chord.start)
+                let b = sk_x(view, size.w, chord.end)
+                for j in 0..rows {
+                    let midi = view.high - j
+                    let degree = sketch.tint_in(chord, pad.guide, midi)
+                    if degree == 0 { continue }
+                    let y = (j.to_f32() + 0.5) * h
+                    let ink = if pad.guide == "chord" {
+                        if degree == 1 { 0x30455e } else { 0x223044 }
+                    } else if degree == 1 { 0x264544 } else { 0x1c3034 }
+                    line(mut g, a, y, b, y, std.f32.max(0.8, h - 1.0), ink)
+                }
+            }
+        }
+        first = stop
+    }
+}
+
+priv fn sk_grid(mut g: ui.canvas.Ctx, pad: sketch.Sketch, size: ui.Size, beats: bool) {
+    let view = pad.view
+    let span = view.end - view.start
+    if !beats && (pad.grid == 0 || pad.grid % roll.PPQ == 0) { return }
+    let step = if beats { roll.PPQ } else { pad.grid }
+    // Thin subdivisions without weakening quarter beats on coarse or
+    // triplet grids. Both projections share the written snapping origin.
+    let minimum = if beats { 16.0f32 } else { 8.0f32 }
+    while span / step > 240 || step.to_f32() / span.to_f32() * size.w < minimum { step *= 2 }
+    let tick = pad.scope.start + (view.start - pad.scope.start) / step * step
+    while tick < view.end {
+        if tick >= view.start && (beats || (tick - pad.scope.start) % roll.PPQ != 0) {
+            let x = sk_x(view, size.w, tick)
+            line(mut g, x, 0.0, x, size.h, 1.0, if beats { EDGE } else { HAIRLINE })
+        }
+        tick += step
+    }
+}
+
+priv fn sk_bars(mut g: ui.canvas.Ctx, pad: sketch.Sketch, size: ui.Size) {
+    let prior = -20.0f32
+    let spacing = std.f32.max(5.0, size.w / 240.0)
+    for tick in pad.scope.bars {
+        if tick < pad.view.start { continue }
+        if tick >= pad.view.end { break }
+        let x = sk_x(pad.view, size.w, tick)
+        if x - prior < spacing { continue }
+        line(mut g, x, 0.0, x, size.h, 1.25, 0x4a596d)
+        prior = x
+    }
+}
+
+priv fn sk_visible(view: sketch.View, n: sketch.Note) -> bool {
+    n.start < view.end && n.end > view.start && n.midi >= view.low && n.midi <= view.high
+}
+
+priv fn sk_mark(mut g: ui.canvas.Ctx, view: sketch.View, size: ui.Size, n: sketch.Note, incoming: bool, ghost: bool) {
+    let r = sk_ribbon(view, size, n, n.midi.to_f32(), incoming, ghost)
+    let x = r.left.max(0.0)
+    let w = (r.right - r.left).max(1.0)
+    let end = (r.right - (w * 0.08).min(1.6)).max(x + 1.0).min(size.w)
+    let locked = incoming || n.held
+    let color = if r.selected { LIME } else { r.color }
+    if locked {
+        g.line(ui.canvas.Pt.new(x, r.y), ui.canvas.Pt.new(end, r.y),
+            ui.canvas.StrokeStyle { width: r.weight, ink: rgb(color), dash_period: 7.0, dash_duty: 0.65 })
+        return
+    }
+    g.set_alpha(if r.selected || ghost { 1.0 } else { 0.55 + 0.45 * n.velocity.to_f32() })
+    line(mut g, x, r.y, end, r.y, r.weight, color)
+    g.set_alpha(1.0)
+    if r.weight >= 5.0 && end - x >= 6.0 {
+        let half = r.weight * 0.5
+        if r.left >= 0.0 { line(mut g, x + 1.0, r.y - half, x + 1.0, r.y + half, 2.0, if r.selected { INK } else { ACCENT }) }
+        if r.right <= size.w && end - x > 25.0 {
+            line(mut g, end - 3.0, r.y - half * 0.48, end - 3.0, r.y + half * 0.48, 1.25, ACTIVE)
+        }
+    }
+}
+
+priv fn sk_notes<M>(mut v: ui.View<M>, view: sketch.View, size: ui.Size, notes: [sketch.Note], name: str,
+        incoming: bool, ghost: bool, pencil: Pencil, ink: [session.ContourPoint]) {
+    if notes.is_empty() { return }
+    v.stack(name, ui.Box.fixed(size.w, size.h)) { mut v =>
+        let first = 0u64
+        while first < notes.len() {
+            let n = notes[first]
+            if n.start >= view.end || n.end <= view.start { first += 1; continue }
+            // A bend may enter from a pitch outside the visible key range.
+            if sk_contour(pencil, n) is .Some(link) {
+                let r = sk_ribbon(view, size, n, link.pitch, incoming, ghost)
+                ink_ribbon(mut v, first, r, sk_points(pencil, ink, link))
+                first += 1
+                continue
+            }
+            if !sk_visible(view, n) { first += 1; continue }
+            // Batch consecutive flat notes without changing overlap order
+            // relative to ribbons or allocating a filtered note list.
+            let limit = std.num.min(notes.len(), first + ui.canvas.CTX_STROKES / 3)
+            let stop = limit
+            if pencil.ink.len() != 0 {
+                for i in first + 1..limit {
+                    if sk_contour(pencil, notes[i]).is_some() { stop = i; break }
+                }
+            }
+            v.stack_at("flat", first, ui.Box.fixed(size.w, size.h)) { mut v =>
+                v.canvas_static("marks", size) { mut g =>
+                    g.set_clip(ui.Rect.new(0.0, 0.0, size.w, size.h))
+                    for i in first..stop {
+                        if sk_visible(view, notes[i]) { sk_mark(mut g, view, size, notes[i], incoming, ghost) }
+                    }
+                }
+            }
+            first = stop
+        }
+    }
+}
+
+priv fn sk_velocity<M>(mut v: ui.View<M>, pad: sketch.Sketch, width: f32, height: f32) {
+    let size = ui.Size { w: width - SK_KEYS, h: height }
+    let view = pad.view
+    v.row("dynamics", ui.Box { h: .Fixed(height), style: surface(mut v, PLANE) }) { mut v =>
+        v.row("unit", ui.Box { w: .Fixed(SK_KEYS), h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            caption(mut v, "velocity", "Vel")
+        }
+        v.stack("levels", ui.Box.fixed(size.w, height)) { mut v =>
+            v.canvas_static("bars", size) { mut g => sk_bars(mut g, pad, size) }
+            let first = 0u64
+            while first < pad.notes.len() {
+                let note = pad.notes[first]
+                if note.start < view.start || note.start >= view.end { first += 1; continue }
+                let stop = std.num.min(pad.notes.len(), first + ui.canvas.CTX_STROKES / 2)
+                v.stack_ix(first, ui.Box.fixed(size.w, height)) { mut v =>
+                    v.canvas_static("attacks", size) { mut g =>
+                        g.set_clip(ui.Rect.new(0.0, 0.0, size.w, height))
+                        for i in first..stop {
+                            let n = pad.notes[i]
+                            if n.start < view.start || n.start >= view.end { continue }
+                            let x = sk_x(view, size.w, n.start) + 1.0
+                            let y = height - 4.0 - (height - 9.0) * n.velocity.to_f32()
+                            let color = if n.selected { LIME } else if n.held { 0xa499c6 } else { BLUE }
+                            line(mut g, x, height - 3.0, x, y, 1.5, color)
+                            line(mut g, x - 1.0, y, x + 2.5, y, 2.5, color)
+                        }
+                    }
+                }
+                first = stop
+            }
+        }
+    }
+}
+
+priv fn sk_marquee(mut g: ui.canvas.Ctx, size: ui.Size, stroke: SketchStroke) {
+    let area = sk_area(stroke)
+    let h = sk_row(stroke.view, size.h)
+    let a = sk_x(stroke.view, size.w, area.start)
+    let b = sk_x(stroke.view, size.w, area.end)
+    let top = (stroke.view.high - area.high).to_f32() * h
+    let bottom = (stroke.view.high - area.low + 1).to_f32() * h
+    g.set_alpha(0.16)
+    line(mut g, a, (top + bottom) / 2.0, b, (top + bottom) / 2.0, bottom - top, BLUE)
+    g.set_alpha(1.0)
+    line(mut g, a, top, b, top, 1.5, BLUE)
+    line(mut g, a, bottom, b, bottom, 1.5, BLUE)
+    line(mut g, a, top, a, bottom, 1.5, BLUE)
+    line(mut g, b, top, b, bottom, 1.5, BLUE)
+}
+
+priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, width: f32, height: f32,
+        playhead: u64, ink: [session.ContourPoint]) {
+    let size = ui.Size { w: width - SK_KEYS, h: height - SK_RULER }
+    let view = pad.view
+    let focus = std.num.clamp(playhead, view.start, view.end - 1)
+    let pitch = 128u64
+    if pencil.hover is .Some(pt) {
+        if pt.y >= 0.0 { pitch = sk_midi(view, pt) }
+        if pt.x >= 0.0 { focus = sk_tick(view, pt) }
+    }
+    v.row("sketch-roll", ui.Box.fixed(width, height)) { mut v =>
+        v.col("keybed", ui.Box.fixed(SK_KEYS, height)) { mut v =>
+            v.row("legend", ui.Box { h: .Fixed(SK_RULER), pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+                caption(mut v, "unit", "Bar")
+            }
+            sk_keybed(mut v, pad, size, focus, pitch)
+        }
+        v.col("roll", ui.Box.fixed(size.w, height)) { mut v =>
+            sk_ruler(mut v, pad, size.w)
+            v.stack("layers", ui.Box.fixed(size.w, size.h)) { mut v =>
+                v.canvas_static("rows", size) { mut g => sk_ground(mut g, view, size, pitch) }
+                sk_guides(mut v, pad, size)
+                v.canvas_static("subdivisions", size) { mut g => sk_grid(mut g, pad, size, false) }
+                v.canvas_static("beats", size) { mut g => sk_grid(mut g, pad, size, true) }
+                v.canvas_static("downbeats", size) { mut g => sk_bars(mut g, pad, size) }
+                if pad.boundary != "clip" { sk_notes(mut v, view, size, pad.incoming, "incoming", true, false, pencil, ink) }
+                sk_notes(mut v, view, size, pad.notes, "score", false, false, pencil, ink)
+                if pencil.stroke is .Some(stroke) {
+                    if stroke.tool is .Box {
+                        v.canvas_static("marquee", size) { mut g => sk_marquee(mut g, size, stroke) }
+                    } else {
+                        let preview = sk_ghost(pad, stroke)
+                        sk_notes(mut v, view, size, preview, "draft", false, true, pencil, ink)
+                    }
+                }
+                v.canvas_static("cursor", size) { mut g =>
+                    if playhead >= view.start && playhead < view.end {
+                        let x = sk_x(view, size.w, playhead)
+                        line(mut g, x, 0.0, x, size.h, 1.6, PLAYHEAD)
+                    }
+                    if !pad.incoming.is_empty() && view.start == pad.scope.start {
+                        line(mut g, 1.5, 0.0, 1.5, size.h, 3.0, if pad.boundary == "clip" { ROSE } else { 0xa499c6 })
+                    }
+                    if pad.outgoing > 0 && view.end == pad.scope.end {
+                        line(mut g, size.w - 1.5, 0.0, size.w - 1.5, size.h, 3.0, ROSE)
+                    }
+                }
+            }
+        }
+    }
+}

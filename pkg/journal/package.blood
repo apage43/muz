@@ -1,0 +1,9 @@
+Package {
+    name: "journal"
+    caps: [.Fs]
+    test_caps: [.Random, .Env]
+    ffi: Ffi {
+        symbols: ["bmz_journal_*"]
+        linux: Link { c_sources: ["native/os.c"] }
+    }
+}

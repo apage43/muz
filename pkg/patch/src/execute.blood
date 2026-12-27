@@ -1,0 +1,239 @@
+namespace patch
+
+@derive(Copy)
+pub struct Input {
+    left: f64 = 0.0
+    right: f64 = 0.0
+    freq: f64 = 440.0
+    target_freq: f64 = 440.0
+    // Bent and unbent MIDI respectively. Sample readers select on the first;
+    // one-shot release matching uses the second, before channel pitch bend.
+    pitch: f64 = std.f64.NAN
+    key_pitch: f64 = std.f64.NAN
+    velocity: f64 = 1.0
+    gate: bool = true
+    age: f64 = 0.0
+    pressure: f64 = -1.0
+    brightness: f64 = std.f64.NAN
+    expression: f64 = 1.0
+    tuning: f64 = 0.0
+    expr: [f64; 8] = [std.f64.NAN; 8]
+    beats: f64 = 0.0
+    seconds: f64 = 0.0
+    bpm: f64 = 120.0
+    trigger: bool = false
+    voice: u64 = 0
+}
+
+priv struct History {
+    memory: Memory
+    filters: Resampler = Resampler {}
+    frames: u64 = 0
+    gate: bool = false
+    tail: u64 = 0
+    drain: u64 = 0
+}
+
+pub struct State {
+    priv history: History
+    priv rate: u64
+    priv digest: str
+    priv params: u64
+    priv regs: Vec<f32>
+    priv lifetime: Lifetime
+    priv fx_freq: f64
+    priv reads_age: bool
+    priv reads_transport: bool
+    priv token: Vec<u64>
+    priv taps: [f32; 16]
+}
+
+/// Prepare off the audio thread. Call finish on each successful start or fork.
+/// Share the immutable Program; use fork, not a structural clone, for a voice.
+pub fn start(p: Program, rate: u64, compiled: bool) -> State needs { Jit } fails { roll.Error } {
+    if rate < 8000 || rate > 384000 || !(p.factor == 1 || p.factor == 2 || p.factor == 4) {
+        fail muse.problem(p.graph.site, "E0249", "invalid patch sample rate or oversampling factor")
+    }
+    // The dense parameter bank is public, whereas the instruction stream is
+    // sealed by lowering. Check its extent before emitting unchecked loads.
+    if p.left >= p.code.len() || p.right >= p.code.len() {
+        fail muse.problem(p.graph.site, "E0249", "missing patch output register")
+    }
+    let reads_age = false
+    let reads_transport = false
+    for n in 0..p.code.len() {
+        if p.code[n].op == .Age { reads_age = true }
+        if p.code[n].op is .Beats | .Seconds | .Lfo { reads_transport = true }
+        if p.code[n].op == .Param && p.code[n].index >= p.params.len() {
+            fail op_error(p, n, "incomplete patch parameter bank")
+        }
+    }
+    let effective = rate * p.factor
+    let history = History { memory: memory(p, effective)? }
+    let s = State {
+        history: move history, rate, digest: p.digest.clone(), params: p.params.len(),
+        regs: Vec.filled<f32>(p.code.len(), 0.0), token: [], lifetime: lifetime(p, rate),
+        reads_age, reads_transport, fx_freq: if p.graph.instrument { 0.0 } else { pitch_hz(0.0).to_f64() },
+        taps: if p.factor == 1 { [0.0f32; 16] } else { halfband() },
+    }
+    if compiled { s.token = jit_compile(jit_module(p, effective), p.graph.site)? }
+    move s
+}
+
+pub fn compiled(s: State) -> bool { !s.token.is_empty() }
+pub fn frame(s: State) -> u64 { s.history.frames }
+
+pub fn fork(s: State) -> State needs { Jit } {
+    let other = s.clone()
+    if compiled(s) { NativeCode.retain(s.token, mut other.token) }
+    move other
+}
+
+pub fn finish(mut s: State) needs { Jit } {
+    if compiled(s) {
+        NativeCode.release(mut s.token)
+        s.token.clear()
+    }
+    s.regs.clear()
+}
+
+pub fn silence(mut s: State) {
+    reset_memory(mut s.history.memory)
+    s.history.memory.held_count = 0
+    s.history.filters = Resampler {}
+    s.history.frames = 0
+    s.history.gate = false
+    s.history.tail = 0
+    s.history.drain = 0
+}
+
+/// Prior keys at the impending attack. Negative ages are still held.
+pub fn held(mut s: State, ages: [f64]) {
+    let n = std.num.min(64u64, ages.len())
+    for k in 0..n { s.history.memory.held[k] = ages[k] }
+    s.history.memory.held_count = n
+}
+
+priv fn step(p: Program, mut s: State, values: [f64], x: Input) -> Frame32 needs { Jit } {
+    if compiled(s) {
+        native_step(p, mut s, values, x)
+    } else {
+        for n in 0..p.code.len() {
+            let y = kernel(p, mut s.history.memory, n, s.regs, values, x)
+            s.regs[n] = y
+        }
+    }
+    finish_step(p, mut s)
+}
+
+priv fn finish_step(p: Program, mut s: State) -> Frame32 {
+    s.history.memory.age += 1
+    Frame32 { left: op_finite(s.regs[p.left]), right: op_finite(s.regs[p.right]) }
+}
+
+pub fn pitch_hz(pitch: f32) -> f32 needs { Jit } {
+    440.0 * dsp.Math.exp2((pitch - 69.0) / 12.0)
+}
+
+pub fn tracks_keys(p: Program) -> bool {
+    for i in p.code { if i.op == .KeysHeld { return true } }
+    false
+}
+
+/// Choke the logical voice without cutting off other voices in the shared FIR.
+pub fn stop(mut s: State) {
+    s.history.gate = false
+    s.history.tail = 0
+}
+
+/// Apply a note event immediately, even when another event follows it
+/// before the next sample. A live glide retains phase and envelope age.
+pub fn attack(mut s: State, retrigger: bool) {
+    if retrigger || !active(s) { reset_memory(mut s.history.memory) }
+    s.history.gate = true
+    s.history.tail = 0
+}
+
+priv fn begin_voice(p: Program, mut s: State, x: Input) {
+    if x.trigger || (x.gate && !s.history.gate) { attack(mut s, x.trigger) }
+    if !x.gate && s.history.gate {
+        let key = if x.key_pitch.is_finite() { x.key_pitch }
+                  else if p.banks.is_empty() { 0.0 } else { reader_pitch(x) }
+        let _ = release(p, mut s, key, x.velocity)
+    }
+}
+
+/// Accumulate voice slots in ascending order, before any decimation. The
+/// subframe pairs in sum are L0,R0,L1,R1,... at the effective sample rate.
+pub fn subframes(p: Program, mut s: State, values: [f64], x: Input, gains: [f32; 2], mut sum: [f32; 8]) needs { Jit } {
+    assert p.graph.instrument && s.regs.len() == p.code.len() && s.params == p.params.len()
+    assert values.is_empty() || values.len() >= s.params
+    s.history.frames += 1
+    begin_voice(p, mut s, x)
+    if !active(s) { return }
+    if values.is_empty() { accumulate(p, mut s, p.params, x, gains, mut sum) }
+    else { accumulate(p, mut s, values, x, gains, mut sum) }
+    if !s.history.gate { advance_tail(p, mut s) }
+}
+
+priv fn accumulate(p: Program, mut s: State, params: [f64], x: Input, gains: [f32; 2], mut sum: [f32; 8]) needs { Jit } {
+    // Instrument graphs have no audio input. Without a transport/age
+    // read even oversampled voices share one immutable note context.
+    if !s.reads_age && (!s.reads_transport || p.factor == 1) {
+        if compiled(s) && p.factor > 1 {
+            let input = native_input(s, x)
+            for sub in 0..p.factor {
+                native_run(p, mut s, params, x, input)
+                let y = finish_step(p, mut s)
+                sum[2 * sub] += y.left * gains[0]
+                sum[2 * sub + 1] += y.right * gains[1]
+            }
+            return
+        }
+        for sub in 0..p.factor {
+            let y = step(p, mut s, params, x)
+            sum[2 * sub] += y.left * gains[0]
+            sum[2 * sub + 1] += y.right * gains[1]
+        }
+        return
+    }
+    for sub in 0..p.factor {
+        let y = substep(p, mut s, params, x, ZERO_FRAME, sub)
+        sum[2 * sub] += y.left * gains[0]
+        sum[2 * sub + 1] += y.right * gains[1]
+    }
+}
+
+priv fn run_frame(p: Program, mut s: State, values: [f64], input: Input) -> Stereo needs { Jit } {
+    if p.graph.instrument {
+        let sum = [0.0f32; 8]
+        subframes(p, mut s, values, input, [1.0, 1.0], mut sum)
+        return mix_frame(p, mut s, sum)
+    }
+    s.history.frames += 1
+    let x = input
+    x.gate = true
+    // Insert effects have a single, continuously running zero-initialized
+    // note, not an instrument attack on A4 at full velocity.
+    x.freq = s.fx_freq
+    x.target_freq = s.fx_freq
+    x.pitch = 0.0
+    x.velocity = 0.0
+    if s.reads_age && p.factor == 1 { x.age = (s.history.memory.age.to_f32() / s.rate.to_f32()).to_f64() }
+    if p.factor == 1 { widen(step(p, mut s, values, x)) } else { resample(p, mut s, values, x) }
+}
+
+/// The parameter slice is dense in Program.params order, or empty for defaults.
+pub fn process(p: Program, mut s: State, values: [f64], input: Input) -> Stereo needs { Jit } {
+    assert s.regs.len() == p.code.len() && s.params == p.params.len()
+    if values.is_empty() { return run_frame(p, mut s, p.params, input) }
+    assert values.len() >= s.params
+    run_frame(p, mut s, values, input)
+}
+
+/// Neither the caller's tile size nor boundaries in the parameter schedule
+/// affect the resampler phases. Each call can contain any number of frames.
+pub fn block(p: Program, mut s: State, values: [f64], inputs: [Input], mut outputs: [Stereo]) needs { Jit } {
+    assert inputs.len() == outputs.len()
+    for n in 0..inputs.len() { outputs[n] = process(p, mut s, values, inputs[n]) }
+}

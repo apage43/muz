@@ -1,0 +1,88 @@
+namespace desk
+
+test "capture trim undo and redo preserve a held note released after the edit" {
+    let a = keys.Capture { id: 1, start: 100, end: 400, pitch: 64 }
+    let b = keys.Capture { id: 3, start: 200, end: 500, pitch: 67, selected: true }
+    let c = keys.Capture { id: 2, start: 150, end: 800, pitch: 65 }
+    let s = keys.State { captured: [a, b] }
+    let k = Keyboard {}
+    assert keys_edit(mut k, mut s, .Trim)
+    s.captured.push(c)
+    assert keys_reverse(mut k.undo, mut k.redo, mut s.captured)
+    assert s.captured == [a, b, c]
+    assert keys_reverse(mut k.redo, mut k.undo, mut s.captured)
+    assert s.captured == [b, c]
+    assert keys_edit(mut k, mut s, .Transpose(-1))
+    assert s.captured[0].pitch == 66 && s.captured[1] == c
+    assert keys_reverse(mut k.undo, mut k.redo, mut s.captured)
+    assert s.captured == [b, c]
+}
+
+test "rolling capture never evicts new attacks to make room for undo" {
+    let s = keys.State {}
+    let k = Keyboard {}
+    for i in 0..keys.LIMIT { s.captured.push(keys.Capture { id: i + 1, start: i, end: i + 1, pitch: 60 }) }
+    assert keys_edit(mut k, mut s, .Drop)
+    let newest = keys.Capture { id: keys.LIMIT + 1, start: 800, end: 900, pitch: 61 }
+    s.captured.push(newest)
+    assert !keys_reverse(mut k.undo, mut k.redo, mut s.captured)
+    assert s.captured[keys.LIMIT - 1] == newest
+}
+
+test "capture drag uses its original viewport and selects attacks in either direction" {
+    let s = keys.State { captured: [
+        keys.Capture { id: 1, start: 0, end: 2 * roll.PPQ, pitch: 64 },
+        keys.Capture { id: 2, start: roll.PPQ, end: 2 * roll.PPQ, pitch: 62 },
+        keys.Capture { id: 3, start: 2 * roll.PPQ, end: 3 * roll.PPQ, pitch: 60 }
+    ] }
+    let k = Keyboard {}
+    let range = keys_range(k, s.captured, [])
+    k.drag = .Some(KeysDrag { range, x: 200.0, to: 100.0, id: 0, add: false })
+    s.captured.push(keys.Capture { id: 4, start: 9 * roll.PPQ, end: 10 * roll.PPQ, pitch: 69 })
+    keys_finish_drag(mut k, mut s, 100.0, 400.0)
+    assert keys.selected(s) == 1 && s.captured[1].selected
+    let .Some(mark) = keys_mark(range, 400.0, 120.0, s.captured[1]) else { assert false; return }
+    assert keys_pick(s.captured, range, 400.0, 120.0, mark.x, mark.y) == 2
+    assert keys_pick(s.captured, range, 400.0, 120.0, mark.end, mark.y) == 0
+}
+
+test "recent capture window includes clipped tails and the newest held voice" {
+    let notes: Vec<keys.Capture> = [
+        keys.Capture { id: 1, start: 0, end: roll.PPQ, pitch: 64 },
+        keys.Capture { id: 2, start: 2 * roll.PPQ, end: 8 * roll.PPQ, pitch: 62 }
+    ]
+    let live: Vec<keys.Capture> = [keys.Capture { id: 3, start: 9 * roll.PPQ, end: 10 * roll.PPQ, pitch: 60 }]
+    let r = keys_range(Keyboard { span: 4 * roll.PPQ }, notes, live)
+    assert keys_mark(r, 400.0, 120.0, notes[0]) is .None
+    let .Some(tail) = keys_mark(r, 400.0, 120.0, notes[1]) else { assert false; return }
+    let .Some(held) = keys_mark(r, 400.0, 120.0, live[0]) else { assert false; return }
+    assert tail.x == 0.0 && tail.end == 200.0
+    assert held.x == 300.0 && held.end == 400.0
+}
+
+priv fn keys_pointer_event(kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(), x, y, rect: ui.Rect.new(0.0, 0.0, 880.0, 120.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+test "pointer glissando releases the attack before changing keys and on capture cancellation" {
+    let s = keys.State {}
+    let k = Keyboard {}
+    let caps = keys.layout(s, 880.0, 120.0)
+    let hover = keys_pointer_event(.Move, 30.0, 90.0)
+    assert keys_bed_input(k, caps, hover) is .None
+    let down = keys_pointer_event(.Down { button: .Left, clicks: 1 }, 30.0, 90.0)
+    let .Some(press) = keys_bed_input(k, caps, down) else { assert false; return }
+    let on = keys_gesture(mut k, mut s, press, 100)
+    assert on.len() == 1 && on[0].on && on[0].pitch == 60
+    assert keys_bed_input(k, caps, hover) is .None
+    let .Some(slide) = keys_bed_input(k, caps, keys_pointer_event(.Move, 80.0, 20.0)) else { assert false; return }
+    let change = keys_gesture(mut k, mut s, slide, 200)
+    assert change.len() == 2 && !change[0].on && change[0].id == on[0].id
+    assert change[1].on && change[1].pitch == 61
+    keys.shift(mut s, 1)
+    let .Some(cancel) = keys_bed_input(k, caps, keys_pointer_event(.Cancel, 0.0, 0.0)) else { assert false; return }
+    let off = keys_gesture(mut k, mut s, cancel, 300)
+    assert off.len() == 1 && !off[0].on && off[0].id == change[1].id
+    assert !k.mouse && s.voices.is_empty() && s.captured.len() == 2
+    assert s.captured[1].pitch == 61 && s.captured[1].end == 300
+}

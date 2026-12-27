@@ -1,0 +1,171 @@
+namespace patch
+
+priv fn bind_ports(m: Module, x: Span, name: str, spec: Schema) -> Vec<Span> fails { roll.Error } {
+    let bound = Vec.filled<Span>(spec.args.len(), Span {})
+    let pos = 0u64
+    for arg in arguments(m, x) {
+        let id = 0u64
+        let value = arg
+        if named(m, arg) {
+            let key = word(m, arg.a)
+            while id < spec.args.len() && spec.args[id].name != key && spec.args[id].alias != key { id += 1 }
+            if id == spec.args.len() { fail issue(m, arg, "E0232", "unknown `$name` argument `$key`") }
+            value.a += 2
+        } else {
+            while pos < spec.args.len() && spec.args[pos].name == "" { pos += 1 }
+            if pos >= spec.args.len() {
+                if !spec.variadic { fail issue(m, arg, "E0234", "too many arguments to `$name`") }
+                bound.push(arg)
+                continue
+            }
+            id = pos
+            pos += 1
+        }
+        if bound[id].b != 0 { fail issue(m, arg, "E0233", "duplicate `$name` argument `${spec.args[id].name}`") }
+        bound[id] = value
+    }
+    for j in 0..spec.args.len() {
+        if spec.args[j].required && bound[j].b == 0 { fail issue(m, x, "E0235", "`$name` needs `${spec.args[j].name}`") }
+    }
+    if spec.op == .Shape && bound[2].b != 0 && bound[3].b != 0 { fail issue(m, x, "E0233", "choose either adaa or quality") }
+    move bound
+}
+
+priv fn port_unit(unit: str, dim: str) -> bool {
+    match unit {
+        "" => plain(dim), "any" => true, "ticks" => dim == "beats", "cents" => dim == "st" || dim == "",
+        "dB" => dim == "dB" || plain(dim), "midi" => dim == "pitch" || plain(dim),
+        "recip" => dim == "s" || dim == "Hz" || plain(dim), _ => unit == dim,
+    }
+}
+priv fn check_port(m: Module, x: Span, spec: Schema, p: Port, value: f64) fails { roll.Error } {
+    if !valid_arg(spec.op, p, value) { fail issue(m, x, "E0246", "`${p.name}` is out of range for ${spec.op}") }
+}
+
+priv fn fixed_port(c: Lower, m: Module, mut env: muse.Env, x: Span, port: Port, mut deps: Vec<u64>) -> f64 needs { dsp.Math } fails { roll.Error } {
+    if x.b == 0 { return port.value }
+    if port.kind != .Fixed && x.b == x.a + 1 && binding(c, word(m, x.a)).is_none() {
+        if choice(port.kind, word(m, x.a).to_owned().lower()) is .Some(k) { return k }
+    }
+    let v = evaluate_fixed(c, m, mut env, x, false, mut deps)?
+    if port.kind == .Fixed {
+        if !(v.kind is "num" | "pitch" | "bool") || !port_unit(port.unit, dimension(v)) {
+            fail issue(m, x, "E0201", "wrong dimension for constant `${port.name}`; expected ${port.unit}")
+        }
+        if port.unit == "cents" && v.dim == "st" { return v.n * 100.0 }
+        return v.n
+    }
+    if port.kind == .Bool && v.kind == "bool" { return v.n }
+    if port.kind != .Bool && v.kind == "num" && v.dim == "" { return v.n }
+    if v.kind == "str" {
+        if choice(port.kind, v.text.lower()) is .Some(k) { return k }
+    }
+    fail issue(m, x, "E0237", "invalid choice for `${port.name}`")
+}
+
+priv fn wired_signal(mut c: Lower, m: Module, mut env: muse.Env, x: Span, arg: Span, place: Placement, spec: Schema, port: Port) -> u64 needs { dsp.Math } fails { roll.Error } {
+    if arg.b == 0 {
+        if port.note_freq { return context_input(mut c, m, env, x, .Freq, "note.freq")? }
+        return number(mut c, m, env, x, port.value, port.unit)?
+    }
+    let id = signal(mut c, m, mut env, arg, nested(place))?
+    if !port_unit(port.unit, c.facts[id].dim) {
+        fail issue(m, arg, "E0201", "wrong dimension for `${port.name}`: expected `${port.unit}`, got `${c.facts[id].dim}`")
+    }
+    if port.unit == "ticks" {
+        let scale = number(mut c, m, env, arg, roll.PPQ.to_f64(), "")?
+        id = combine(mut c, m, env, arg, .Mul, id, scale)?
+    }
+    if c.facts[id].known && !c.facts[id].parametric { check_port(m, arg, spec, port, c.facts[id].n)? }
+    id
+}
+
+priv fn call_fact(c: Lower, m: Module, x: Span, i: Instruction, spec: Schema) -> Fact fails { roll.Error } {
+    if spec.state || i.op is .Expr | .KeysHeld | .Lfo { return Fact {} }
+    let first = if i.count == 0 { "" } else { c.facts[i.args[0]].dim.clone() }
+    if i.op is .Clamp | .Min | .Max {
+        for k in 1..i.count {
+            if !comparable(first, c.facts[i.args[k]].dim) { fail issue(m, x, "E0201", "${i.op} needs comparable dimensions") }
+        }
+    }
+    let dim = match i.op {
+        .Min | .Max | .Clamp | .Abs => first.clone(),
+        .Recip => match first { "Hz" => "s", "s" => "Hz", _ => first.clone() },
+        .LinToDb => "dB", .MidiToHz => "Hz", _ => "",
+    }
+    math_fact(c, i, dim, location(m, x))?
+}
+
+priv fn delay_target(c: Lower, m: Module, x: Span) -> u64 fails { roll.Error } {
+    if x.b == x.a + 1 {
+        if binding(c, word(m, x.a)) is .Some(b) {
+            if c.bindings[b].delay {
+                let reg = c.bindings[b].reg
+                if !c.p.graph.nodes[reg].feedback.is_empty() { fail issue(m, x, "E0240", "delay is written more than once") }
+                return reg
+            }
+        }
+    }
+    fail issue(m, x, "E0238", "delay.write must target a node bound to delay.read")
+}
+
+priv fn operator(mut c: Lower, m: Module, mut env: muse.Env, x: Span, place: Placement, name: str, spec: Schema) -> u64 needs { dsp.Math } fails { roll.Error } {
+    if spec.state && place == .Pure { fail issue(m, x, "E0210", "stateful `$name` belongs in node or out") }
+    if spec.op == .DelayRead && place != .NodeTop { fail issue(m, x, "E0210", "delay.read must be an entire node binding") }
+    if spec.op == .DelayWrite && place != .Write { fail issue(m, x, "E0210", "delay.write must be a statement") }
+    if !c.helpers.is_empty() && (spec.op is .Expr | .Lfo | .KeysHeld || binding(c, name).is_some()) {
+        fail issue(m, x, "E0230", "a signal helper may only call pure math or another local helper")
+    }
+    let bound = bind_ports(m, x, name, spec)?
+    let i = Instruction { op: spec.op }
+    let node = Node { op: name.clone(), name: "" }
+    let fixed = Vec.new<u64>()
+    let labels = Vec.new<str>()
+    let constants = 0u64
+    for n in 0..spec.args.len() {
+        let port = spec.args[n]
+        let arg = bound[n]
+        if port.kind == .Signal {
+            // Dedicated sine/saw and square have their own phase-step bound
+            // and duty-edge arithmetic. Don't lower them to a general FM osc.
+            if i.op == .Osc && name != "osc" && i.constants[0] != 3.0 && port.name == "" { continue }
+            let id = wired_signal(mut c, m, mut env, x, arg, place, spec, port)?
+            i.args[i.count] = id
+            i.count += 1
+            node.inputs.push(id)
+            node.ports.push(if port.name != "" { port.name.clone() } else { match n { 2 => "duty", 3 => "fm", _ => "phase" } })
+            continue
+        }
+        let deps = Vec.new<u64>()
+        if port.kind == .Delay {
+            i.index = delay_target(c, m, arg)?
+            i.slot = c.p.code[i.index].slot
+        } else if port.kind is .Table | .Zones {
+            let id = if arg.b != 0 { resource(mut c, m, mut env, arg, i.op, mut deps)? } else {
+                c.p.tables.push(Table {})
+                c.table_deps.push([])
+                c.p.tables.len() - 1
+            }
+            if i.op == .Mseg && n == 1 { i.second = id } else { i.index = id }
+        } else {
+            let v = fixed_port(c, m, mut env, arg, port, mut deps)?
+            if arg.b != 0 { check_port(m, arg, spec, port, v)? }
+            i.constants[constants] = v
+            constants += 1
+        }
+        fix_inputs(mut c, deps)
+        for id in deps { fixed.push(id); labels.push("fixed:${port.name}") }
+    }
+    for id in fixed { node.inputs.push(id) }
+    for label in move labels { node.ports.push(move label) }
+    if !valid_call(i) { fail issue(m, x, "E0246", "invalid bounds for `$name`") }
+    if spec.state && i.op != .DelayWrite { i.slot = c.p.slots.to_i64(); c.p.slots += 1 }
+    let f = call_fact(c, m, x, i, spec)?
+    let id = emit(mut c, m, env, x, i, move f, move node)?
+    if i.op == .DelayWrite { c.p.graph.nodes[i.index].feedback.push(id) }
+    for n in spec.args.len()..bound.len() {
+        let other = signal(mut c, m, mut env, bound[n], nested(place))?
+        id = combine(mut c, m, env, x, i.op, id, other)?
+    }
+    id
+}

@@ -1,0 +1,122 @@
+namespace journal
+
+// The private redo format is length-prefixed (including arbitrary binary file
+// contents). The last 32 bytes authenticate framing against accidental damage.
+priv const LIMIT: u64 = 67108864
+priv const MAGIC: str = "BMZredo1"
+priv const GUARDED: str = "BMZredo2"
+priv const MAX_EDITS: u64 = 4096
+
+priv struct Transaction {
+    operation: str
+    base: u64
+    edits: Vec<Edit>
+    guards: Guards
+    user: Option<Receipt>
+}
+
+priv fn valid_path(path: str) -> bool {
+    if path.len() == 0 || path.len() >= 4096 || path == ".bmz" || path == STORE || path.starts_with("$STORE/") { return false }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." || part.len() > 255 { return false }
+    }
+    !path.contains("\0") && !path.contains("\\")
+}
+
+priv fn validate(operation: str, base: u64, edits: [Edit], user: Option<Receipt>) -> u64 fails { Error } {
+    if !valid_id(operation) { fail problem(STORE, "invalid operation ID") }
+    if base == std.u64.MAX || (edits.is_empty() && user is .None) || edits.len() > MAX_EDITS {
+        fail problem(STORE, "invalid base or edit count")
+    }
+    let paths = Set<str>.new()
+    let total = 64 + operation.len()
+    for edit in edits {
+        if !valid_path(edit.path) || !paths.insert(edit.path.clone()) { fail problem(edit.path, "unsafe or duplicate project path") }
+        total = total + 17 + edit.path.len() + edit.after.len()
+        if edit.before is .Some(bytes) { total = total + 8 + bytes.len() }
+        if total > LIMIT { fail problem(STORE, "journal exceeds 64 MiB") }
+    }
+    total
+}
+
+priv fn put(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+}
+
+priv fn encode(operation: str, base: u64, edits: [Edit], guards: Guards, user: Option<Receipt>) -> Vec<u8> fails { Error } {
+    let size = validate(operation, base, edits, user)?
+    let extended = !guards.inputs.is_empty() || guards.members is .Some(_) || user is .Some(_)
+    let dependencies = if extended { std.json.encode(guards) } else { "" }
+    if extended {
+        size += 16 + dependencies.len()
+        if user is .Some(command) { size += command.text.len() }
+        if size > LIMIT { fail problem(STORE, "journal exceeds 64 MiB") }
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str(if extended { GUARDED } else { MAGIC })
+    put(mut out, operation)
+    out.push_u64_le(base)
+    out.push_u64_le(edits.len())
+    for edit in edits {
+        put(mut out, edit.path)
+        if edit.before is .Some(bytes) {
+            out.push_byte(1)
+            put(mut out, bytes)
+        } else { out.push_byte(0) }
+        put(mut out, edit.after)
+    }
+    if extended {
+        put(mut out, dependencies)
+        if user is .Some(command) { put(mut out, command.text) } else { put(mut out, "") }
+    }
+    let digest = std.hash.blake3(out)
+    out.push_bytes(digest)
+    out.into_vec()
+}
+
+priv fn field(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let n = r.u64_le()?
+    r.take(n)
+}
+
+priv fn decode(record: [u8]) -> Option<Transaction> {
+    if record.len() < 64 { return .None }
+    let end = record.len() - 32
+    if std.bytes.cmp(std.hash.blake3(record[..end]), record[end..]) != .Equal { return .None }
+    let r = std.bytes.Reader.new(record[..end])
+    let magic = r.take(MAGIC.len())?
+    let extended = std.bytes.cmp(magic, GUARDED) == .Equal
+    if !extended && std.bytes.cmp(magic, MAGIC) != .Equal { return .None }
+    let operation = std.bytes.to_str(field(mut r)?) ?? ""
+    let base = r.u64_le()?
+    let count = r.u64_le()?
+    if count > MAX_EDITS { return .None }
+    let edits = Vec<Edit>.with_capacity(count)
+    for _ in 0..count {
+        let path = std.bytes.to_str(field(mut r)?) ?? ""
+        let before: Option<Vec<u8>> = match r.u8()? {
+            0 => .None,
+            1 => .Some(std.slice.to_vec(field(mut r)?)),
+            _ => return .None,
+        }
+        let after = std.slice.to_vec(field(mut r)?)
+        edits.push(Edit { path, before, after })
+    }
+    let guards = Guards {}
+    let user: Option<Receipt> = .None
+    if extended {
+        let dependencies = std.bytes.to_str(field(mut r)?) ?? ""
+        guards = try { std.json.decode<Guards>(dependencies)? } catch { std.json.Bad { .. } => return .None }
+        let raw = field(mut r)?
+        if !raw.is_empty() {
+            let text = std.bytes.to_str(raw) ?? ""
+            let command = try { std.json.decode<Command>(text)? } catch { std.json.Bad { .. } => return .None }
+            if command.version != 1 || !valid_id(command.id) || !valid_digest(command.payload) ||
+                command.operation != operation || base == std.u64.MAX || command.revision != base + 1 { return .None }
+            user = .Some(Receipt { path: command_path(command.id), text })
+        }
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(Transaction { operation, base, edits, guards, user })
+}

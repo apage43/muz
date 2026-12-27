@@ -1,0 +1,98 @@
+namespace patch
+
+priv fn op_tap(s: OpSlot, back: u64) -> f32 {
+    let count = s.line.len()
+    s.line[(s.cursor + count - back) % count]
+}
+
+priv fn op_delay_read(mut s: OpSlot, requested: f32, limit: f32, interp: f64) -> f32 {
+    let delay = requested.clamp(1.0, limit.max(1.0))
+    let whole = delay.to_u64()
+    let frac = delay - whole.to_f32()
+    let y = 0.0f32
+    if interp != 0.0 && delay >= 1.5 {
+        // First-order Thiran section. Center its fractional delay about 1
+        // rather than 0 to keep the pole away from the unit circle.
+        let k = (delay - 0.5).floor().to_u64()
+        let d = delay - k.to_f32()
+        y = op_tap(s, k + 1) + (1.0 - d) / (1.0 + d) * (op_tap(s, k) - s.v[0])
+    } else {
+        let a = op_tap(s, whole)
+        y = a + frac * (op_tap(s, whole + 1) - a)
+    }
+    s.v[0] = y
+    y
+}
+
+priv fn op_delay_write(mut s: OpSlot, i: Instruction, r: [f32]) -> f32 {
+    let x = op_finite(r[i.args[0]])
+    let feedback = op_finite(r[i.args[1]]).clamp(-0.99999, 0.99999)
+    let retain = op_finite(r[i.args[2]]).clamp(0.0, 0.9999)
+    s.v[1] += (1.0 - retain) * (r[i.index] - s.v[1])
+    s.line[s.cursor] = op_finite(x + feedback * s.v[1])
+    s.cursor = (s.cursor + 1) % s.line.len()
+    r[i.args[0]]
+}
+
+priv fn op_string(mut s: OpSlot, i: Instruction, r: [f32], rate: f32) -> f32 {
+    let delay = (rate / r[i.args[1]].max(1.0)).clamp(2.0, (s.line.len() - 1).to_f32())
+    let whole = delay.to_u64()
+    let frac = delay - whole.to_f32()
+    let x = op_tap(s, whole)
+    let y = if frac < 0.00001 { x } else { (1.0 - frac) / (1.0 + frac) * (x - s.v[1]) + s.v[0] }
+    s.v[0] = x
+    s.v[1] = y
+    let feedback = r[i.args[2]].clamp(-0.99999, 0.99999)
+    let retain = r[i.args[3]].clamp(0.0, 0.999)
+    s.v[2] += (1.0 - retain) * (y - s.v[2])
+    s.line[s.cursor] = r[i.args[0]] + feedback * s.v[2]
+    s.cursor = (s.cursor + 1) % s.line.len()
+    y
+}
+
+@overflow(wrap)
+priv fn op_bow_noise(mut s: OpSlot, rate: f32) -> f32 needs { Jit } {
+    s.rng = s.rng * 1664525 + 1013904223
+    let x = s.rng.to_i32().to_f32() / 2147483648.0
+    s.v[2] += (x - s.v[2]) * -dsp.Math.expm1(-std.f32.TAU * 6000.0 / rate)
+    s.v[3] += (s.v[2] - s.v[3]) * -dsp.Math.expm1(-std.f32.TAU * 1000.0 / rate)
+    s.v[2] - s.v[3]
+}
+
+// Solve the slip velocity against a velocity-weakening friction curve. A
+// stuck contact sticks until the force limit is crossed; sliding can catch
+// on a reversal. Select the larger root without subtractive cancellation.
+priv fn op_bow(mut s: OpSlot, i: Instruction, r: [f32], rate: f32) -> f32 needs { Jit } {
+    let relative = op_finite(r[i.args[0]] + r[i.args[3]] - r[i.args[1]]).to_f64()
+    let force = op_finite(r[i.args[2]]).to_f64()
+    if force <= 1.0e-7 {
+        s.v[0] = 0.0
+        s.v[1] = relative.to_f32()
+        return 0.0
+    }
+    let impedance = 2.0 * op_finite(r[i.args[4]]).to_f64().clamp(0.0001, 10000.0)
+    let dynamic = i.constants[1].to_f32().to_f64().clamp(0.0001, 10.0)
+    let static_mu = i.constants[0].to_f32().to_f64().clamp(dynamic + 0.0001, 20.0)
+    let v0 = i.constants[2].to_f32().to_f64().clamp(0.0001, 100.0)
+    let depth = i.constants[3].to_f32().clamp(0.0, 0.5)
+    let rough = op_bow_noise(mut s, rate)
+    let required = -impedance * relative
+    let limit = static_mu * force
+    let a = relative.abs() - force * dynamic / impedance
+    let b = force * (static_mu - dynamic) / impedance
+    let p = v0 - a
+    let q = v0 * (b - a)
+    let disc = p * p - 4.0 * q
+    if (required.abs() <= limit && (s.v[0] != 0.0 || s.v[1].to_f64() * relative < 0.0)) || disc < 0.0 || (q >= 0.0 && p >= 0.0) {
+        s.v[0] = 1.0
+        s.v[1] = 0.0
+        return required.clamp(-limit, limit).to_f32()
+    }
+    let root = if p > 0.0 { -2.0 * q / (p + disc.sqrt()) } else { 0.5 * (-p + disc.sqrt()) }
+    let mu = dynamic + (static_mu - dynamic) * v0 / (v0 + root.max(0.0))
+    let magnitude = (force * mu * (1.0 + (depth * 2.0 * rough).clamp(-0.9, 0.9).to_f64())).min(required.abs())
+    let result = if relative > 0.0 { -magnitude } else { magnitude }
+    s.v[0] = 0.0
+    s.v[1] = (relative + result / impedance).to_f32()
+    result.to_f32()
+}

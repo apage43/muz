@@ -1,0 +1,248 @@
+namespace relay
+
+pub struct Task {
+    code: u8 = 0, reply: str = "", error: str = "", elapsed_ms: u64 = 0, progress: u64 = 0
+    priv owner: Client = Client {}, priv label: str = "", priv since: u64 = 0
+    priv pid: i32 = 0, priv handle: i32 = -1, priv output: i32 = -1, priv events: i32 = -1
+    priv audio: i32 = -1, priv state: i32 = -1, priv samples: u64 = 0
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new(), priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn idle() -> Task { Task {} }
+
+pub fn worker() -> bool needs { Os } { Os.worker("$VERSION:$BUILD") != 0 }
+
+pub fn read_snapshot() -> str needs { Os } {
+    let bytes = std.bytes.Bytes.new()
+    let block = [0u8; 16384]
+    loop {
+        let n = Os.drain(0, mut block)
+        if n == 0 { break }
+        if n < 0 || bytes.len() + n.to_u64() > 67108864 { return "" }
+        bytes.push_bytes(block[0..n.to_u64()])
+    }
+    std.bytes.to_str(bytes) ?? ""
+}
+
+// A five-minute stereo bounce at 48 kHz, or two for an A/B review.
+priv const TAKE_SAMPLES: u64 = 28800000
+priv const MAX_STATE: u64 = 268435456
+
+priv fn sample_limit(label: str) -> u64 {
+    if label == "compare" { 2 * TAKE_SAMPLES } else { TAKE_SAMPLES }
+}
+
+pub fn stage_state(mut task: Task, bytes: [u8]) -> bool needs { Os } {
+    if task.handle >= 0 || task.state >= 0 || bytes.len() == 0 || bytes.len() > MAX_STATE { return false }
+    task.state = Os.sealed(bytes)
+    task.state >= 0
+}
+
+pub fn read_state(mut bytes: [u8]) -> bool needs { Os } {
+    bytes.len() > 0 && bytes.len() <= MAX_STATE && Os.read_state(mut bytes) == 0
+}
+
+pub fn write_audio(samples: [f32]) -> bool needs { Os } {
+    Os.append_audio(samples) == 0
+}
+
+pub fn audio_count(t: Task) -> u64 needs { Os } { t.samples }
+
+pub fn read_audio(t: Task, mut samples: [f32], offset: u64) -> bool needs { Os } {
+    t.samples > 0 && offset <= t.samples && samples.len() <= t.samples - offset &&
+        Os.copy_audio(t.audio, offset, mut samples) == 0
+}
+
+priv fn release_buffers(mut t: Task) needs { Os } {
+    Os.close(t.audio); Os.close(t.state)
+    t.audio = -1; t.state = -1; t.samples = 0
+}
+
+priv fn acknowledge(mut t: Task, result: i32, abandoned: bool) needs { Os } {
+    if !t.owner.online { return }
+    if !alive(t.owner) {
+        if t.error.is_empty() { t.error = DISCONNECTED }
+        return
+    }
+    let kind = if abandoned { "abandon" } else { "finish" }
+    let reply = request(t.owner.fd, Packet { kind, client: t.owner.id, worker: result })
+    if !t.error.is_empty() { return }
+    if !reply.error.is_empty() { t.error = move reply.error }
+    else if reply.kind != "finish" || reply.client != t.owner.id || reply.epoch != t.owner.edit ||
+            reply.protocol != VERSION || reply.build != BUILD { t.error = DISCONNECTED }
+}
+
+priv fn finish(mut t: Task, error: str) needs { Os } {
+    if !error.is_empty() { Os.kill(t.handle) }
+    let result = Os.reap(t.pid)
+    t.error = error.clone()
+    if t.output >= 0 && t.error.is_empty() {
+        t.reply = try { std.bytes.to_str(t.body)? } catch {
+            _ => { t.error = "worker.protocol: invalid reply encoding"; "" }
+        }
+    }
+    t.body = std.bytes.Bytes.new()
+    if t.audio >= 0 && result == 0 && t.error.is_empty() {
+        let limit = sample_limit(t.label)
+        let count = Os.seal_audio(t.audio, limit)
+        // A comparison can also return a metadata-only approval proof.
+        if count > limit || (count == 0 && t.label != "compare") || t.reply.is_empty() {
+            t.error = "worker.protocol: invalid or incomplete audio result"
+        } else { t.samples = count }
+    }
+    let status = if result == 0 && !t.error.is_empty() { 4i32 } else { result }
+    acknowledge(mut t, status, !error.is_empty())
+    // A normal CLI exit has already delivered its (possibly durable) result
+    // on inherited stdio. Never append a second JSON reply when shutdown
+    // races the acknowledgement of that result.
+    if t.output < 0 && result >= 0 { t.error = "" }
+    if t.error == DISCONNECTED { t.error = "worker.cancelled: supervisor disconnected" }
+    if result < 0 && t.error.is_empty() { t.error = "error[E0545] worker.crashed: ${t.label} terminated by signal ${-result}" }
+    if result == 125 && t.error.is_empty() { t.error = "worker.protocol: unauthenticated child" }
+    if !t.error.is_empty() || result != 0 || t.samples == 0 { release_buffers(mut t) }
+    if !t.error.is_empty() { t.reply = "" }
+    t.code = if t.error.is_empty() { result.to_u8() } else { 4 }
+    Os.close(t.output); Os.close(t.events); Os.close(t.handle)
+    t.output = -1; t.events = -1; t.handle = -1; t.pid = 0
+    close(mut t.owner)
+}
+
+pub fn cancel(mut task: Task) needs { Os } {
+    if task.handle >= 0 { finish(mut task, "worker.cancelled: cancelled by operator") }
+    else { release_buffers(mut task) }
+}
+
+pub fn drop_audio(mut t: Task) needs { Os } { cancel(mut t) }
+
+priv fn launch(mut t: Task, args: [u8], payload: str, state: i32) -> str needs { Os } {
+    let handles = [-1i32; 5]
+    if Os.spawn(args, payload, mut handles) < 0 {
+        close(mut t.owner)
+        return "worker.spawn: cannot launch the matching bmz executable"
+    }
+    t.pid = handles[0]; t.handle = handles[1]; t.output = handles[3]; t.events = handles[4]; t.since = Os.now()
+    let pipe = handles[2]
+    defer Os.close(pipe)
+    if t.owner.online {
+        let reply = request(t.owner.fd, Packet { kind: "begin", label: t.label.clone(), client: t.owner.id,
+            epoch: t.owner.edit, worker: t.pid })
+        if reply.kind != "begin" || reply.client != t.owner.id || reply.epoch != t.owner.edit ||
+                reply.protocol != VERSION || reply.build != BUILD || !reply.error.is_empty() {
+            let reason = if reply.error.is_empty() { STALE } else { move reply.error }
+            finish(mut t, reason)
+            return move reason
+        }
+    }
+    if t.label is "bounce" | "compare" {
+        t.audio = Os.scratch(sample_limit(t.label))
+        if t.audio < 0 {
+            finish(mut t, "worker.spawn: cannot create private audio buffer")
+            return t.error.clone()
+        }
+    }
+    if Os.admit(pipe, "$VERSION:$BUILD", t.audio, state) != 0 {
+        finish(mut t, "worker.protocol: launch handshake failed")
+        return t.error.clone()
+    }
+    ""
+}
+
+priv fn snapshot(mut task: Task, path: str, mode: str, payload: str, label: str) -> str needs { Os } {
+    if task.handle >= 0 { return "daemon.busy: job already running" }
+    let state = task.state
+    task.state = -1
+    defer Os.close(state)
+    release_buffers(mut task)
+    if state >= 0 && label != "bounce" {
+        return "worker.protocol: invalid job or unexpected host state"
+    }
+    if payload.is_empty() || payload.len() > 67108864 { return "worker.protocol: snapshot must be 1..67108864 bytes" }
+    task = Task { label: label.clone() }
+    let error = connect(mut task.owner, path, mode, "desk job")
+    if !error.is_empty() { return move error }
+    launch(mut task, [], payload, state)
+}
+
+pub fn start(mut task: Task, path: str, mode: str, payload: str) -> str needs { Os } {
+    snapshot(mut task, path, mode, payload, "snapshot")
+}
+
+pub fn start_audio(mut task: Task, path: str, mode: str, payload: str, label: str) -> str needs { Os } {
+    if !(label is "bounce" | "compare") {
+        if task.handle < 0 { release_buffers(mut task) }
+        return "worker.protocol: expected bounce or compare"
+    }
+    snapshot(mut task, path, mode, payload, label)
+}
+
+priv fn progress_bytes(mut t: Task, data: [u8]) {
+    for b in data {
+        if b == 10 {
+            if t.line.len() <= 128 {
+                let text = std.bytes.to_str(t.line) ?? ""
+                let value = if text.starts_with("BMZ_PROGRESS ") { std.num.parse_u64(text[13..]) ?? 101 }
+                    else if text.starts_with("BMZ_SINGER_PROGRESS ") { std.num.parse_u64(text[20..]) ?? 101 }
+                    else { 101u64 }
+                if value <= 100 { t.progress = value }
+            }
+            t.line = std.bytes.Bytes.new()
+        } else if t.line.len() <= 128 { t.line.push_byte(b) }
+    }
+}
+
+// Consume at most 64 KiB per stream per UI tick. No unbounded transcript or
+// partial line can build up; reserve stdout exclusively for the final result.
+priv fn drain(mut t: Task, progress: bool) -> bool needs { Os } {
+    let fd = if progress { t.events } else { t.output }
+    if fd < 0 { return true }
+    let buf = [0u8; 8192]
+    for _ in 0..8 {
+        let n = Os.drain(fd, mut buf)
+        if n == -2 { return true }
+        if n < 0 { t.error = "worker.protocol: reply read failed"; return true }
+        if n == 0 { return true }
+        if !progress {
+            if t.body.len() + n.to_u64() > 16777216 { t.error = "worker.protocol: oversized reply"; return true }
+            t.body.push_bytes(buf[0..n.to_u64()])
+            continue
+        }
+        progress_bytes(mut t, buf[0..n.to_u64()])
+    }
+    false
+}
+
+priv fn check(mut t: Task, wait: bool) -> bool needs { Os } {
+    if t.handle < 0 { return true }
+    let flags = [0u8; 2]
+    let ms = if wait { 250i32 } else { 0i32 }
+    let rc = Os.poll([t.handle, t.owner.fd], mut flags, ms)
+    t.elapsed_ms = Os.now() - t.since
+    if rc < 0 || flags[1] != 0 { finish(mut t, "worker.cancelled: supervisor disconnected"); return true }
+    if t.elapsed_ms > limit(t.label) { finish(mut t, "worker.timeout: job exceeded its deadline"); return true }
+    let done = drain(mut t, false)
+    let events = drain(mut t, true)
+    if !t.error.is_empty() {
+        let error = std.mem.take(mut t.error)
+        finish(mut t, error)
+        return true
+    }
+    if flags[0] == 0 || !done || !events { return false }
+    finish(mut t, "")
+    true
+}
+
+pub fn poll(mut task: Task) -> bool needs { Os } { check(mut task, false) }
+
+// The controller keeps cwd, environment, byte-exact arguments and I/O. A
+// blocked child is registered with the supervisor by pidfd before admission;
+// the control plane receives neither command lines nor project PCM.
+pub fn command(move owner: Client, label: str, args: [std.bytes.Bytes], mut error: str) -> u8 needs { Os } {
+    let argv = std.bytes.Bytes.new()
+    for word in args { argv.push_bytes(word); argv.push_byte(0) }
+    let task = Task { owner: move owner, label: label.clone() }
+    error = launch(mut task, argv, "", -1)
+    if !error.is_empty() { return 4 }
+    while !check(mut task, true) {}
+    error = move task.error
+    task.code
+}

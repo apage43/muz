@@ -1,0 +1,23 @@
+Package {
+    name: "desk"
+    entry: "desk.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Scheduler, .Random]
+    deps: [
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "host", allow_ffi: true }
+        Dep { name: "relay", allow_ffi: true }
+        Dep { name: "singer", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "catalog", caps: [.Env, .Fs, .Process] }
+        Dep { name: "conductor", allow_ffi: true }
+        Dep { name: "keys" }
+        Dep { name: "sketch" }
+        Dep { name: "roll" }
+        Dep { name: "syntax" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "session", caps: [.Env, .Fs, .Process, .Stdio, .Clock], allow_ffi: true }
+        Dep { name: "patch", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "waves", caps: [.Fs], allow_ffi: true }
+        Dep { name: "journal", caps: [.Fs], allow_ffi: true }
+        Dep { name: "output", allow_ffi: true }
+    ]
+}

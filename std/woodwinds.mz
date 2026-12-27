@@ -1,0 +1,114 @@
+// Solo woodwinds: one persistent instrument per MonoLegato track, in concert pitch.
+// Write slurs for finger changes on one breath. Separate attacks reopen the tongue.
+
+// Player defaults, not bore tuning. Breath space is measured in score beats.
+let specs = {
+  flute: { name: "flute", low: 60, high: 96, vib_hz: 5.2Hz, vib_depth: 10c, breath_trim: 0.25beats },
+  oboe: { name: "oboe", low: 58, high: 91, vib_hz: 5.6Hz, vib_depth: 13c, breath_trim: 0.16beats },
+  clarinet: { name: "clarinet", low: 50, high: 88, vib_hz: 4.7Hz, vib_depth: 2c, breath_trim: 0.18beats },
+  bass_clarinet: { name: "bass_clarinet", low: 38, high: 76, vib_hz: 4.4Hz, vib_depth: 3c, breath_trim: 0.24beats },
+  bassoon: { name: "bassoon", low: 34, high: 72, vib_hz: 4.5Hz, vib_depth: 8c, breath_trim: 0.22beats }
+}
+
+// Additional controls are available on the device, e.g. oboe().with(vibrato_depth = 0c).
+fn _wind(spec, controls) = synth.woodwind(merge({
+  profile: spec.name,
+  vibrato_rate: spec.vib_hz,
+  vibrato_depth: spec.vib_depth
+}, controls))
+
+fn concert_flute(breath_level: Ratio = 14%, vib_rate: Freq = 5.2Hz) = _wind(specs.flute, {
+  air: breath_level,
+  vibrato_rate: vib_rate
+})
+
+fn expressive_oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) = _wind(specs.oboe, {
+  formant: formant,
+  cutoff: cutoff
+})
+
+// Map each single reed's usual bite to a neutral embouchure, not a gain boost.
+fn warm_clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) = _wind(specs.clarinet, {
+  cutoff: cutoff,
+  embouchure: 50% + (reed_bite - 22%) * 0.6
+})
+
+fn bass_clarinet(cutoff: Freq = 1.35kHz, reed_bite: Ratio = 26%) = _wind(specs.bass_clarinet, {
+  cutoff: cutoff,
+  embouchure: 50% + (reed_bite - 26%) * 0.6
+})
+
+fn bassoon_reed(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) = _wind(specs.bassoon, {
+  cutoff: cutoff,
+  warmth: warmth
+})
+
+fn flute(breath_level: Ratio = 14%, vib_rate: Freq = 5.2Hz) = concert_flute(breath_level, vib_rate)
+fn oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) = expressive_oboe(formant, cutoff)
+fn clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) = warm_clarinet(cutoff, reed_bite)
+fn bassoon(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) = bassoon_reed(cutoff, warmth)
+
+// Pressure replaces the velocity-derived breath level; brightness firms the
+// embouchure as the player leans in. Other expression lanes remain independent.
+fn _breath(points) = {
+  pressure: points,
+  brightness: map(points, fn(p) => [p[0], 0.20 + 0.58 * p[1]])
+}
+
+// Reach silence while the key is still held, leaving time for the bore to decay.
+fn niente(pattern, start_level = 0.72, end_level = 0.0) {
+  let start = clamp(start_level, 0.0, 1.0)
+  let end = clamp(end_level, 0.0, 1.0)
+  pattern.express(_breath([
+    [0.0, start], [0.42, start * 0.68 + end * 0.32], [0.88, end], [1.0, end]
+  ]))
+}
+
+// One messa di voce per note. Start and end may be zero (no minimum pressure).
+fn breath_swell(pattern, peak = 0.95, peak_at = 0.58, start = 0.25, end = 0.28) {
+  let top = clamp(peak, 0.0, 1.0)
+  pattern.express(_breath([
+    [0.0, clamp(start, 0.0, top)],
+    [clamp(peak_at, 0.15, 0.85), top],
+    [1.0, clamp(end, 0.0, top)]
+  ]))
+}
+
+fn tongued(pattern, gate_ratio = 0.62) = pattern.map_notes(fn(n) => {
+  slur: false, tie: false, glide_s: 0s, gate: clamp(gate_ratio, 0.01, 1.0)
+})
+
+// Shape a single melody without rebuilding the pattern: keep its scoped modifiers,
+// control lanes and written note lengths. Count existing rests toward the breath,
+// and never take more than a third of a note to make room for an inhalation.
+fn wind_player(pattern, spec = specs.clarinet, breath_trim = null) {
+  let pause = if breath_trim == null { spec.breath_trim } else { max(0beats, breath_trim) }
+  let ordered = sort_by(filter(notes(pattern), fn(n) => n.dur > 0beats), fn(n) => n.at)
+  let positions = index_by(range(len(ordered)), fn(i) => ordered[i].at)
+  let total = span(pattern)
+  pattern.map_notes(fn(n) => {
+    if n.dur == 0beats {
+      {}
+    } else {
+      let next = get(ordered, positions[str(n.at)] + 1, null)
+      let boundary = if next == null { total } else { next.at }
+      let gap = boundary - (n.at + n.dur)
+      let join = if next == null { false } else { next.slur && gap <= 0beats }
+      let release = !n.tie && (next == null || gap > 0beats)
+      let length = if n.tie || join {
+        1.0
+      } else {
+        if release { min(n.gate, max(2.0 / 3.0, 1.0 + (gap - pause) / n.dur)) } else { n.gate }
+      }
+      let contour = if (join || release) && !n.tie && n.dur >= 0.5beats && !has(n.express, "pressure") {
+        let target = if join { next.velocity } else { n.velocity * 0.55 }
+        _breath([[0.0, n.velocity], [0.60, n.velocity], [1.0, target]])
+      } else { {} }
+      {
+        pitch: clamp(n.pitch, spec.low, spec.high),
+        gate: length,
+        express: merge(contour, n.express)
+      }
+    }
+  })
+}

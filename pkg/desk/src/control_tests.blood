@@ -1,0 +1,93 @@
+namespace desk
+
+test "cancelling a cross-strip drag restores the prior audition, focus and selection without staging" {
+    provide { std.sys.Host, journal.Os, waves.Codec, patch.Jit, host.Worker, output.Linux, relay.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-gesture")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let src = r#"piece gestures
+form a:1
+part pulse = note(C4)
+track lead = pulse -> synth.studio() -> master @ -6dB
+track answer = pulse -> synth.studio() -> master @ -8dB pan = 25%
+"#
+        std.sys.write_text(path, src)?
+        let s = studio(session.open(path), false)
+        assert s.live.playable
+        s.page = .Mix
+        session.balance(mut s.live, 1, 0.5)?
+        approval_before(mut s, .Level(0))
+        session.level(mut s.live, 0, -7.0)?
+        approval_touch(mut s, .Level(0))
+        let old_device = s.device
+        let drag = MixDrag { target: .Pan(1), start: 0.5, x: 0.0, y: 0.0, low: -1.0, high: 1.0, range: 0.01 }
+        approval_begin(mut s, drag)
+        select_strip(mut s, 1)
+        session.balance(mut s.live, 1, -0.5)?
+        approval_touch(mut s, drag.target)
+        approval_abort(mut s)
+        assert s.live.selected == 0 && s.strip == 0 && s.device == old_device && s.live.candidate_db == -7.0
+        assert s.live.strips[1].pan == 0.5 && s.live.tracks[1].pan == 0.5
+        assert approval_point(s) == .Level(0) && s.approval.drag.is_none()
+        approval_enter(mut s)
+        assert s.page == .Control && s.approval.review.is_some()
+        approval_action(mut s, .Cancel)
+        assert s.page == .Mix && s.live.strips[0].db == -6.0 && s.live.strips[1].pan == 0.5
+        select_strip(mut s, 1)
+        approval_before(mut s, .Pan(1))
+        session.balance(mut s.live, 1, 0.7)?
+        approval_touch(mut s, .Pan(1))
+        approval_enter(mut s)
+        approval_action(mut s, .Revert)
+        assert s.live.strips[1].pan == 0.25 && !s.live.staged && session.review_drafts(s.live, true)?.is_empty()
+        assert std.sys.Fs.read_text(path)? == src
+    }
+}
+
+test "review paging reaches both ends of a long UTF-8 change without dropping a grapheme" {
+    let text = "one\n+ 長い名前abcdefg\tXYZabcdefg\nthree"
+    let (_, middle) = approval_line(text, 4, 8)
+    let (_, next) = approval_line(text, middle, 8)
+    assert text[4..middle] == "+ 長い名" && text[middle..next] == "前abcdef"
+    assert approval_prev(text, next, 8, 2) == 4 && approval_prev(text, middle, 8, 2) == 0
+}
+
+test "the narrow approval panel never carries a bus acknowledgement across scopes" {
+    provide { std.sys.Host, journal.Os, waves.Codec, patch.Jit, host.Worker, output.Linux, relay.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-bus-approval")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, r#"piece shared
+form a:1
+part line = note(C4)
+track lead = line -> synth.studio() -> room
+track flute = line -> synth.studio() -> room
+bus room = [] -> master @ -4dB
+"#)?
+        let s = studio(session.open(path), false)
+        let .Some(bus) = s.live.strips.find_index({ t => t.id == "room" }) else { assert false; return }
+        select_strip(mut s, bus)
+        s.page = .Mix
+        session.level(mut s.live, bus, -5.0)?
+        approval_enter(mut s)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let body = ui.key("desk").child("body")
+        let stage = body.child("actions").child("stage")
+        assert scene.rect_of(stage).is_none()
+        let .Some(ack) = scene.rect_of(body.child("shared").child("ack")) else { assert false; return }
+        let x = ack.x + ack.w / 2.0
+        let y = ack.y + ack.h / 2.0
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        dispatch(mut s)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        let .Some(button) = scene.rect_of(stage) else { assert false; return }
+        assert button.x + button.w <= 800.0 && button.y + button.h <= 560.0 && geometry_ok(scene)
+        key_in(mut scene, mut s, .Char('l'))
+        assert s.approval.linked && s.approval.acknowledged.is_empty() && scene.rect_of(stage).is_none()
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Mix && !s.live.staged && session.review_drafts(s.live, true)?.is_empty()
+    }
+}

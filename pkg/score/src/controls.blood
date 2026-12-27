@@ -1,0 +1,152 @@
+namespace score
+
+/// Native slots in routing order. A call is the constructor; `route` is the
+/// declaration using it, which can be in a different module. Never deduce a
+/// control's value by parsing its argument: a default, alias, patch or derived
+/// expression has already been interpreted by the compiler.
+pub struct Knob {
+    node: str
+    owner: str
+    schema: str
+    param: str
+    index: u64
+    value: f64
+    unit: str = ""
+    key: str = ""
+    route: roll.Site
+    call: roll.Site = roll.Site {}
+    site: roll.Site = roll.Site {}
+    argument: roll.Site = roll.Site {}
+    patch: bool = false
+    fader: bool = false
+}
+
+priv fn bank(s: Score, mut controls: Vec<Knob>, owner: str, node: str, route: roll.Site,
+             call: roll.Site, d: muse.Value, args: [wire.Argument]) fails { roll.Error } {
+    if muse.patch_site(s.env, d).is_some() {
+        let slot = 0u64
+        for i in 0..d.keys.len() {
+            let v = d.items[i]
+            if v.kind != "num" { continue }
+            let key = d.keys[i]
+            let a = roll.Site {}
+            for arg in args { if arg.name == key { a = arg.site; break } }
+            controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "patch.${d.text}",
+                param: key.clone(), key: key.clone(), index: slot, value: v.n, unit: v.dim.clone(),
+                route, call, site: v.site, argument: a, patch: true })
+            slot += 1
+        }
+        return
+    }
+    let .Some(id) = device.index(d.text) else { return }
+    let spec = device.CATALOGUE[id]
+    let instance = device.bind(d.text, muse.device_args(d), conductor.bpm(s.env.clock, 0), call)?
+    let start = controls.len()
+    for p in spec.params {
+        controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: spec.id.clone(), param: p.id.clone(),
+            index: p.index, value: instance.values[p.index], unit: if p.synced && instance.beats { "beats" } else { p.unit.clone() }, route, call })
+    }
+    for i in 0..d.keys.len() {
+        let .Some(p) = device.param(d.text, d.keys[i]) else { continue }
+        let k = start + p.index
+        controls[k].key = d.keys[i].clone()
+        controls[k].site = d.items[i].site
+        for a in args {
+            if a.name == d.keys[i] || a.name == p.id { controls[k].argument = a.site; break }
+        }
+    }
+}
+
+priv fn inserts(s: Score, mut controls: Vec<Knob>, owner: str, route: roll.Site, effects: [wire.Stage]) fails { roll.Error } {
+    for fx in effects {
+        bank(s, mut controls, owner, fx.path, route, fx.site, fx.device, fx.args)?
+        for branch in fx.branches { inserts(s, mut controls, owner, route, branch.effects)? }
+    }
+}
+
+priv fn strip(mut controls: Vec<Knob>, owner: str, route: roll.Site, level: roll.Site, db: f64, pan: f64, sends: [wire.Send]) {
+    controls.push(Knob { node: owner.clone(), owner: owner.clone(), schema: "bus.stereo", param: "gain_db", index: 0,
+        value: db, unit: "dB", route, site: level, fader: true })
+    controls.push(Knob { node: owner.clone(), owner: owner.clone(), schema: "bus.stereo", param: "pan", index: 1,
+        value: pan, route, site: level, fader: true })
+    for send in sends {
+        let node = "$owner.send.${send.bus}"
+        controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "fx.gain", param: "gain_db",
+            index: 0, value: send.db, unit: "dB", route, site: send.site })
+        controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "fx.gain", param: "invert",
+            index: 1, value: 0.0, route, site: send.site })
+        controls.push(Knob { node: move node, owner: owner.clone(), schema: "fx.gain", param: "gain_linear",
+            index: 2, value: 1.0, route, site: send.site })
+    }
+}
+
+pub fn controls(s: Score) -> Vec<Knob> fails { roll.Error } {
+    let result = Vec.new<Knob>()
+    for t in s.routing.tracks {
+        let site = if t.instrument.site.end > 0 { t.instrument.site } else { t.device_site }
+        bank(s, mut result, t.id, "${t.id}.instrument", t.site, site, t.instrument, t.args)?
+        inserts(s, mut result, t.id, t.site, t.effects)?
+        strip(mut result, t.id, t.site, t.level, t.db, t.pan, t.sends)
+        for pad in t.pads {
+            bank(s, mut result, pad.id, "${pad.id}.instrument", t.site, pad.site, pad.source, [])?
+            inserts(s, mut result, pad.id, t.site, pad.effects)?
+            strip(mut result, pad.id, roll.Site {}, roll.Site {}, pad.db, pad.pan, pad.sends)
+        }
+    }
+    for b in s.routing.buses {
+        inserts(s, mut result, b.id, b.site, b.effects)?
+        strip(mut result, b.id, b.site, b.level, b.db, b.pan, b.sends)
+    }
+    result
+}
+
+pub fn knob(rows: [Knob], node: str, param: str, index: u64) -> u64 fails { roll.Error } {
+    for i in 0..rows.len() {
+        let k = rows[i]
+        if k.node != node { continue }
+        if k.param != param {
+            if k.patch { continue }
+            let .Some(p) = device.param(k.schema, param) else { continue }
+            if p.index != k.index { continue }
+        }
+        if index != 65535 && k.index != index {
+            fail issue(k.route, "E0341", "${k.node}.${k.param} is slot ${k.index}, not $index")
+        }
+        return i
+    }
+    fail issue(roll.Site {}, "E0341", "unknown control `$node.$param`; use a resolved device or channel path")
+}
+
+/// Follow the complete summing graph (including sends and nested groups),
+/// not just the direct route count. Multiple taps from one track are one owner.
+pub fn bus_scope(s: Score, owner: str) -> (Vec<str>, Vec<str>) {
+    let bus = false
+    for b in s.routing.buses { if b.id == owner { bus = true; break } }
+    if !bus { return ([], []) }
+    let routes = Vec.new<str>()
+    let feeds = Set.new<str>()
+    let _ = feeds.insert(owner.clone())
+    let i = s.routing.order.len()
+    while i > 0 {
+        i -= 1
+        let id = s.routing.order[i]
+        if !feeds.contains(id) { continue }
+        for edge in s.routing.edges {
+            if edge.to != id { continue }
+            routes.push("${edge.from}:${edge.kind}:${edge.tap}:${edge.to}:${edge.stage}")
+            if edge.kind != "sidechain" { let _ = feeds.insert(edge.from.clone()) }
+        }
+    }
+    let result = Vec.new<str>()
+    for t in s.routing.tracks {
+        let found = feeds.contains(t.id)
+        for pad in t.pads { if feeds.contains(pad.id) { found = true } }
+        if found {
+            result.push(t.id.clone())
+            routes.push("${t.id}:${t.part}:${t.instrument.text}")
+        }
+    }
+    result.sort()
+    routes.sort()
+    (move result, move routes)
+}

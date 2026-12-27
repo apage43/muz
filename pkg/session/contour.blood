@@ -1,0 +1,367 @@
+namespace session
+
+/// Pitch is absolute MIDI; phase is relative to the performed hit. Equal
+/// phases retain both sides of a discontinuity, never a diagonal lead-in.
+@derive(Copy)
+pub struct ContourPoint {
+    phase: f32, pitch: f32, level: f32 = 1.0, brightness: f32 = 0.5
+}
+
+@derive(Copy)
+priv struct InkKnot { at: u64, before: f32, value: f32 }
+
+@derive(Copy)
+priv struct InkPeak { low: u64, high: u64 }
+
+priv struct InkCurve { knots: Vec<InkKnot> = [], tree: Vec<InkPeak> = [], cycles: Vec<f64> = [] }
+
+priv fn ink_lower(knots: [InkKnot], at: u64) -> u64 {
+    let lo = 0u64
+    let hi = knots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if knots[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn ink_interpolate(a: InkKnot, b: InkKnot, at: u64) -> f32 {
+    a.value + (b.before - a.value) * ((at - a.at).to_f32() / (b.at - a.at).to_f32())
+}
+
+// A ramp begins at the current value (including any preceding step at the
+// very same frame). A later command can interrupt it before its target.
+priv fn ink_control(mut knots: Vec<InkKnot>, at: u64, value: f32, duration: u64, initial: f32) {
+    let n = knots.len()
+    if n > 0 && knots[n - 1].at > at {
+        if knots[n - 2].at == at {
+            n -= 1
+            knots.truncate(n)
+        } else {
+            let from = ink_interpolate(knots[n - 2], knots[n - 1], at)
+            knots[n - 1] = InkKnot { at, before: from, value: from }
+        }
+    }
+    let prior = if n == 0 { initial } else { knots[n - 1].value }
+    let now = if duration == 0 { value } else { prior }
+    if n > 0 && knots[n - 1].at == at { knots[n - 1].value = now }
+    else { knots.push(InkKnot { at, before: prior, value: now }) }
+    if duration != 0 { knots.push(InkKnot { at: at + duration, before: value, value }) }
+}
+
+priv fn ink_merge(knots: [InkKnot], a: InkPeak, b: InkPeak) -> InkPeak {
+    InkPeak {
+        low: if knots[a.low].value <= knots[b.low].value { a.low } else { b.low },
+        high: if knots[a.high].value >= knots[b.high].value { a.high } else { b.high }
+    }
+}
+
+// Channel controls are shared by potentially many overlapping notes. Index
+// dense streams once so a long held chord never rescans the whole wheel.
+priv fn ink_index(mut curve: InkCurve) {
+    let n = curve.knots.len()
+    if n <= 65 { return }
+    let tree = Vec.filled<InkPeak>(2 * n, InkPeak { low: 0, high: 0 })
+    for i in 0..n { tree[n + i] = InkPeak { low: i, high: i } }
+    let i = n
+    while i > 1 {
+        i -= 1
+        tree[i] = ink_merge(curve.knots, tree[2 * i], tree[2 * i + 1])
+    }
+    curve.tree = move tree
+}
+
+priv fn ink_peaks(curve: InkCurve, first: u64, end: u64) -> InkPeak {
+    let peak = InkPeak { low: first, high: first }
+    if curve.tree.is_empty() {
+        // Note-local expression is visited exactly once, so needs no tree.
+        for i in first..end { peak = ink_merge(curve.knots, peak, InkPeak { low: i, high: i }) }
+        return peak
+    }
+    let a = first + curve.knots.len()
+    let b = end + curve.knots.len()
+    while a < b {
+        if a % 2 == 1 { peak = ink_merge(curve.knots, peak, curve.tree[a]); a += 1 }
+        if b % 2 == 1 { b -= 1; peak = ink_merge(curve.knots, peak, curve.tree[b]) }
+        a /= 2; b /= 2
+    }
+    peak
+}
+
+priv fn ink_times(mut times: Vec<u64>, curve: InkCurve, start: u64, end: u64) {
+    let knots = curve.knots
+    let lo = ink_lower(knots, start + 1)
+    let hi = ink_lower(knots, end)
+    if hi - lo <= 65 {
+        for i in lo..hi { times.push(knots[i].at) }
+        return
+    }
+    // Keep both peaks and the return immediately after each peak. Even a
+    // one-frame excursion survives decimation, with its actual width.
+    times.push(knots[lo].at)
+    times.push(knots[hi - 1].at)
+    for bin in 0..16u64 {
+        let peak = ink_peaks(curve, lo + bin * (hi - lo) / 16, lo + (bin + 1) * (hi - lo) / 16)
+        for i in [peak.low, peak.high] {
+            times.push(knots[i].at)
+            if i + 1 < hi { times.push(knots[i + 1].at) }
+        }
+    }
+}
+
+priv fn ink_local(axis: u64) -> bool { axis < 6 || (axis >= INK_VIB && axis < INK_MOD) }
+
+priv fn ink_axis(c: perform.Control, strings: bool) -> u64 {
+    if strings && c.kind == "string" { return ink_string_axis(c.lane) }
+    if c.kind == "expression" {
+        return match c.lane {
+            "tuning" => 0, "volume" => 1, "expression" => 2, "level" => 3,
+            "pressure" => 4, "brightness" => 5, "vibrato" if strings => INK_VIB, _ => std.u64.MAX,
+        }
+    }
+    if c.kind == "bend" && c.tone == 0 { return 6 }
+    if c.kind == "cc" { return match c.number { 7 => 7, 11 => 8, 74 => 9, 1 if strings => INK_MOD, _ => std.u64.MAX } }
+    std.u64.MAX
+}
+
+@derive(Copy)
+priv struct InkSlide {
+    id: u64 = 0, at: u64 = 0, from: f64 = 0.0, to: f64 = 0.0, seconds: f64 = 0.0,
+    finger: u64 = std.u64.MAX, tuning: f64 = 0.0, age: u64 = 0, phase: f64 = 0.0, rate: f64 = 0.0
+}
+
+priv fn ink_position(s: InkSlide, frame: u64) -> f64 needs { dsp.Math } {
+    if s.seconds == 0.0 { return s.to }
+    let fraction = (frame - s.at).to_f64() / (s.seconds * RATE.to_f64())
+    if fraction >= 1.0 { return s.to }
+    if s.finger == std.u64.MAX { return s.from + (s.to - s.from) * fraction }
+    // The string hand eases in sounding length, not in semitones.
+    let ease = 0.5 - 0.5 * dsp.Math.cos64(std.f64.PI * fraction)
+    s.from - 12.0 * dsp.Math.log2_64(1.0 + (dsp.Math.pow64(2.0, (s.from - s.to) / 12.0) - 1.0) * ease)
+}
+
+@derive(Copy)
+priv struct InkVibrato { rate: f64 = 0.0, depth: f64 = 0.0, delay: f64 = 0.0 }
+
+priv fn ink_vibrato(t: perform.Tone) -> InkVibrato {
+    if t.vibrato_rate <= 0.0 || t.vibrato_depth <= 0.0 || t.release - t.onset <= t.vibrato_delay + 0.02 { return InkVibrato {} }
+    InkVibrato { rate: t.vibrato_rate, depth: t.vibrato_depth / 100.0, delay: t.vibrato_delay }
+}
+
+priv fn ink_cycles(mut times: Vec<u64>, v: InkVibrato, start: u64, end: u64) {
+    let span = (end - start).to_f64() / RATE.to_f64() - v.delay
+    if span <= 0.0 { return }
+    // Never join the end of one isolated period to the start of a distant
+    // one. Keep the whole phase grid, reducing detail before sacrificing
+    // extrema. Even pathological durations/rates have a fixed point budget.
+    let cycles = span * v.rate
+    let density = if cycles <= 1024.0 { 8.0f64 } else if cycles <= 2048.0 { 4.0f64 } else { 2.0f64 }
+    let count = (cycles * density).ceil().min(8192.0).to_u64()
+    if v.delay > 0.0 { times.push(start + audio_frame(v.delay)) }
+    for i in 0..count {
+        let turn = if cycles > 4096.0 {
+            // Each pair represents a bucket with a real positive and
+            // negative peak; never alias a long run to a flat centreline.
+            ((i / 2).to_f64() * (cycles - 1.0) / 4095.0).round() + 0.25 + (i % 2).to_f64() * 0.5
+        } else if density == 2.0 { 0.25 + i.to_f64() / density } else { (i + 1).to_f64() / density }
+        if turn >= cycles { break }
+        times.push(start + audio_frame(v.delay + turn / v.rate))
+    }
+}
+
+priv fn ink_point(phase: f32, pitch: f64, axes: [f32], bow: InkBow, wave: f64) -> ContourPoint {
+    let tuned = pitch + axes[0].to_f64() + axes[6].to_f64()
+    if bow.active { return ink_string_point(phase, tuned, axes, bow, wave) }
+    let volume = 1.0f32
+    let swell = false
+    for i in 1..5u64 {
+        if axes[i] >= 0.0 { volume *= axes[i]; swell = true }
+    }
+    let level = if swell { 0.35f32 + 1.30f32 * volume } else { 1.0f32 }
+    let brightness = if axes[5] >= 0.0 { axes[5] } else if axes[4] >= 0.0 { axes[4] } else { axes[9] }
+    ContourPoint { phase, pitch: tuned.to_f32(),
+        level: level * (0.35 + 0.65 * axes[7] * axes[8]), brightness }
+}
+
+priv fn ink_at(knots: [InkKnot], at: u64, initial: f32) -> (f32, f32) {
+    let k = ink_lower(knots, at)
+    if k < knots.len() && knots[k].at == at { return (knots[k].before, knots[k].value) }
+    let value = if k == 0 { initial } else if k == knots.len() { knots[k - 1].value } else { ink_interpolate(knots[k - 1], knots[k], at) }
+    (value, value)
+}
+
+priv fn ink_sample(mut ink: Vec<ContourPoint>, curves: [InkCurve], at: u64, end: u64,
+                   slide: InkSlide, bend: f64, v: InkVibrato, bow: InkBow, initial: [f32; 23]) needs { dsp.Math } {
+    let elapsed = (at - slide.at).to_f64() / RATE.to_f64() - v.delay
+    let pitch = ink_position(slide, at) + bend
+    let wave = 0.0f64
+    if bow.active && bow.scale > 0.0 {
+        // The finger clock runs even when a depth envelope is still zero.
+        let age = (at - bow.age).to_f64() / RATE.to_f64()
+        let u = ((age - 0.065) / 0.26).clamp(0.0, 1.0)
+        let turns = ink_turns(curves[bow.clock], at, initial[INK_BANK + 4].to_f64()) - bow.origin
+        wave = u * u * (3.0 - 2.0 * u) * dsp.Math.sin64(std.f64.TAU * turns)
+    } else if !bow.active && v.rate > 0.0 && elapsed > 0.0 {
+        pitch += v.depth * (elapsed / 0.12).min(1.0) * dsp.Math.sin64(std.f64.TAU * v.rate * elapsed)
+    }
+    let before = initial
+    let after = before
+    let jump = false
+    for axis in 0..curves.len() {
+        let knots = curves[axis].knots
+        if knots.is_empty() { continue }
+        let (prior, value) = ink_at(knots, at, initial[axis])
+        before[axis] = prior
+        // A channel reset at release belongs to the next attack. A note's
+        // own final expression point is inclusive.
+        after[axis] = if at == end && !ink_local(axis) { prior } else { value }
+        if after[axis] != prior { jump = true }
+    }
+    let phase = (at - slide.at).to_f32() / (end - slide.at).to_f32()
+    if jump && at > slide.at { ink.push(ink_point(phase, pitch, before, bow, wave)) }
+    ink.push(ink_point(phase, pitch, after, bow, wave))
+}
+
+priv fn lane_contours(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], clock: conductor.Clock, values: [f64]) needs { dsp.Math } {
+    lane.percussion = lane.percussion || plan.mode == "Drums" || (plan.instrument is "synth.kit" | "synth.drums")
+    if plan.tones.is_empty() { return }
+    lane.low_pitch = plan.tones[0].pitch.to_f32()
+    lane.high_pitch = lane.low_pitch
+    let local = Map.new<u64, Vec<u64>>()
+    let strings = !plan.strings.is_empty()
+    let curves = Vec.filled<InkCurve>(if strings { 23 } else { 10 }, InkCurve {})
+    let initial = [-1.0f32; 23]
+    initial[0] = 0.0; initial[6] = 0.0; initial[7] = 1.0; initial[8] = 1.0; initial[9] = 0.5
+    if strings {
+        initial[INK_BANK] = values[6].to_f32()
+        initial[INK_BANK + 1] = values[7].to_f32()
+        initial[9] = values[8].to_f32()
+        initial[INK_BANK + 3] = values[10].to_f32()
+        initial[INK_BANK + 4] = values[11].to_f32()
+        initial[INK_GLIDE] = values[17].to_f32()
+        if !lane.automation.is_empty() { ink_bank(mut curves, lane, clock, initial) }
+        ink_integrals(mut curves[INK_BANK + 4])
+    }
+    let channel = false
+    for i in 0..plan.controls.len() {
+        let c = plan.controls[i]
+        let axis = ink_axis(c, strings)
+        if axis == std.u64.MAX { continue }
+        if ink_local(axis) { local.push_entry(c.tone, i); continue }
+        channel = true
+        let value = if axis == 6 { c.value } else if c.value > 1.0 { c.value.min(127.0) / 127.0 } else { c.value.max(0.0) }
+        ink_control(mut curves[axis].knots, audio_frame(c.at), value.to_f32(), 0, initial[axis])
+    }
+    for axis in 6..10u64 { ink_index(mut curves[axis]) }
+    if strings { ink_index(mut curves[INK_MOD]) }
+    let voices = [InkSlide {}; 16]
+    let times = Vec.new<u64>()
+    for i in 0..plan.tones.len() {
+        let t = plan.tones[i]
+        let hit = lane.events[i]
+        let start = hit.start
+        let end = std.num.max(start + 1, hit.end)
+        let pitch = t.pitch.to_f32()
+        lane.low_pitch = lane.low_pitch.min(pitch)
+        lane.high_pitch = lane.high_pitch.max(pitch)
+        let prior = voices[t.voice]
+        let slide = InkSlide { id: t.id, at: start, from: t.pitch, to: t.pitch }
+        // Generated wheel rows are the transport encoding of @bend and
+        // vibrato, not an extra score wheel. Strings already fold @bend into
+        // their tuning expression. Generated ornaments share a written index
+        // but do not inherit controllers from the principal note.
+        let bend = 0.0f64
+        if t.index < notes.len() && t.extra.is_empty() {
+            if notes[t.index].steps > 0 { lane.percussion = true }
+            if plan.instrument != "synth.string_instrument" { bend = notes[t.index].bend }
+        }
+        let vibrato = if strings { InkVibrato {} } else { ink_vibrato(t) }
+        let shaped = false
+        if local.get_view(t.id) is .Some(indices) {
+            shaped = true
+            for k in 0..indices.len() {
+                let c = plan.controls[indices[k]]
+                let .Some((value, duration)) = perform.sampled(c, RATE) else { continue }
+                let axis = ink_axis(c, strings)
+                let from = if axis is 1 | 2 | 3 { 1.0f32 } else { 0.0f32 }
+                ink_control(mut curves[axis].knots, audio_frame(c.at), ink_target(axis, value), duration, from)
+            }
+        }
+        let linked = t.legato && t.tie_from == prior.id
+        let bow = InkBow {}
+        if strings {
+            let f = plan.strings[i]
+            bow = ink_bow(f, t.velocity)
+            slide.finger = f.string_idx
+            slide.age = start
+            let (_, tuning) = ink_at(curves[0].knots, start, 0.0)
+            if !curves[0].knots.is_empty() { slide.tuning = curves[0].knots[curves[0].knots.len() - 1].value.to_f64() }
+            let bank_rate = initial[INK_BANK + 4].to_f64()
+            let bank = INK_BANK + 4
+            bow.clock = bank
+            if !curves[INK_RATE].knots.is_empty() {
+                ink_integrals(mut curves[INK_RATE])
+                bow.clock = INK_RATE
+                slide.rate = curves[INK_RATE].knots[0].value.to_f64()
+            }
+            if linked && prior.finger == slide.finger && f.bow_dir != "retake" {
+                slide.age = prior.age
+                slide.phase = prior.phase + (if prior.rate > 0.0 { prior.rate * (start - prior.at).to_f64() / RATE.to_f64() }
+                    else { ink_turns(curves[bank], start, bank_rate) - ink_turns(curves[bank], prior.at, bank_rate) })
+                if f.hand_position > 0.0 {
+                    let (_, ms) = ink_at(curves[INK_GLIDE].knots, start, initial[INK_GLIDE])
+                    slide.from = ink_position(prior, start) + prior.tuning - tuning.to_f64()
+                    slide.seconds = if t.glide_s > 0.0 { t.glide_s } else if ms > 0.0 { ms.to_f64() * 0.001 } else { 0.003 }
+                }
+            }
+            bow.age = slide.age
+            bow.origin = ink_turns(curves[bow.clock], start, bank_rate) - slide.phase
+            // An open string or natural harmonic has no default finger
+            // motion. Keep explicit vibrato intent visible on the score.
+            let open = f.hand_position == 0.0 && f.vibrato.is_empty() && curves[INK_VIB].knots.is_empty() && curves[INK_DEPTH].knots.is_empty()
+            let natural = f.harmonic > 1.0 && f.artificial == 0
+            if f.stroke == "clt" || natural || open || !ink_has_depth(curves, initial, start, end) { bow.scale = 0.0 }
+            if bow.scale > 0.0 {
+                let rate = if slide.rate > 0.0 { slide.rate } else if curves[bank].knots.is_empty() { bank_rate } else { 9.0 }
+                vibrato.rate = rate
+            }
+        } else if linked && t.glide_s > 0.0 {
+            slide.from = ink_position(prior, start)
+            slide.seconds = t.glide_s
+        }
+        voices[t.voice] = slide
+        if !strings && !channel && !shaped && vibrato.rate == 0.0 && slide.from == slide.to && bend == 0.0 && pitch == hit.key.to_f32() { continue }
+        times.clear()
+        times.push(start)
+        times.push(end)
+        if slide.seconds > 0.0 && slide.from != slide.to {
+            let steps = if strings { 12u64 } else { 1u64 }
+            for step in 1..=steps {
+                let dt = slide.seconds * step.to_f64() / steps.to_f64()
+                if dt >= (end - start).to_f64() / RATE.to_f64() { break }
+                times.push(start + audio_frame(dt))
+            }
+        }
+        if vibrato.rate > 0.0 { ink_cycles(mut times, vibrato, start, end) }
+        for curve in curves { if !curve.knots.is_empty() { ink_times(mut times, curve, start, end) } }
+        times.sort()
+        let first = lane.ink.len()
+        let last = std.u64.MAX
+        for frame in times {
+            if frame != last { ink_sample(mut lane.ink, curves, frame, end, slide, bend, vibrato, bow, initial); last = frame }
+        }
+        if shaped {
+            for axis in 0..curves.len() { if ink_local(axis) { curves[axis].knots.clear() } }
+            if strings { curves[INK_RATE].cycles.clear() }
+        }
+        let plain = true
+        for k in first..lane.ink.len() {
+            let p = lane.ink[k]
+            if p.pitch != hit.key.to_f32() || p.level != 1.0 || p.brightness != 0.5 { plain = false }
+            lane.low_pitch = lane.low_pitch.min(p.pitch)
+            lane.high_pitch = lane.high_pitch.max(p.pitch)
+        }
+        if plain { lane.ink.truncate(first) }
+        else { lane.events[i].ink_start = first; lane.events[i].ink_end = lane.ink.len() }
+    }
+}

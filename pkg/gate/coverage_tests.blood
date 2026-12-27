@@ -1,0 +1,97 @@
+namespace gate
+
+priv fn coverage_device(id: str) -> muse.Value { muse.Value { kind: "device", text: id.clone() } }
+
+test "coverage reports only performed expression lanes and unsupported keyswitches per layer" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let pattern = roll.Pattern { notes: [
+            roll.Note { ks: 24, express: [roll.Arg { name: "aftertouch", value: 0.3 }, roll.Arg { name: "pan", value: 0.2 },
+                roll.Arg { name: "pitch", list: [0.0, 1.0, 1.0, 0.0] }, roll.Arg { name: "volume", value: 0.8 }, roll.Arg { name: "level", value: 0.8 }] },
+            roll.Note { at: roll.PPQ, ks: 24, bend: 0.4, express: [roll.Arg { name: "pressure", value: 0.4 }] },
+        ], controls: [roll.Control { kind: "ks", number: 5, at: 0 }, roll.Control { kind: "ks", number: 8, at: roll.PPQ }] }
+        let route = wire.Routing {}
+        let plans = Vec.new<perform.Plan>()
+        for id in ["synth.studio", "synth.waveguide", "synth.drums", "synth.string_instrument", "synth.woodwind", "clap", "unlisted"] {
+            let t = track(id, coverage_device(id))
+            t.device_site = roll.Site { start: plans.len(), end: plans.len() + 1 }
+            route.tracks.push(move t)
+            plans.push(perform.plan("voice", "Poly", id, conductor.Clock {}, pattern)?)
+        }
+        let warnings = Vec.new<roll.Error>()
+        let _ = surveys(mut warnings, "", route, plans, [])
+        assert warnings.len() == 8
+        assert warnings[0].code == "W0351" && warnings[0].message.contains("`pan`, `tuning`, `level`, `pressure` expression lanes")
+        assert warnings[1].code == "W0352" && warnings[1].message.contains("keyswitches 5, 8, 24 sent by part `voice`")
+        assert warnings[2].site.start == 1 && warnings[2].message.contains("`pan`, `tuning`, `pressure` expression lanes")
+        assert warnings[4].site.start == 2 && warnings[4].message.contains("`volume`, `pan`, `tuning`, `level`, `pressure` expression lanes")
+        assert warnings[6].site.start == 3 && warnings[6].message.contains("keyswitch 8 sent") && warnings[6].message.ends_with("28, 29), so it changes nothing")
+        assert warnings[7].site.start == 4 && warnings[7].message.contains("keyswitches 5, 8, 24 sent")
+    }
+}
+
+test "coverage ignores automation, pitch wheel and expression lost at a frame-quantized takeover" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let p = perform_notes([roll.Note { bend: 0.5, express: [roll.Arg { name: "volume", value: 0.7 }] }])?
+        p.controls.push(perform.Control { kind: "lane", lane: "pressure", at: 0.0, value: 0.2, site: roll.Site {} })
+        p.controls.push(perform.Control { kind: "expression", lane: "tuning", at: 0.1, takeover: 0.100001, value: 0.7, site: roll.Site {} })
+        let warnings = Vec.new<roll.Error>()
+        let route = wire.Routing { tracks: [track("layer", coverage_device("synth.studio"))] }
+        let _ = surveys(mut warnings, "", route, [move p], [])
+        assert warnings.is_empty()
+    }
+}
+
+test "coverage reads inherited SFZ routes, not trigger gates, and counts only switched mapped attacks" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-controllers")?
+        defer dir.close_quiet()
+        let path = dir.join("switch.sfz")?
+        let source = "<global> sw_lokey=24 sw_hikey=29 cutoff_cc74=100 locc129=1\n<group> sw_last=25\n<region> key=60 sample=*silence\n<region> on_hicc129=80 sw_last=30 sample=*silence\n"
+        std.sys.write_text(path, source)?
+        let d = coverage_device("sampler.sfz")
+        muse.put(mut d, "path", muse.string(path))
+        let route = wire.Routing { tracks: [track("keys", move d)] }
+        let plan = perform_notes([
+            roll.Note { ks: 30, express: [roll.Arg { name: "brightness", value: 0.8 }, roll.Arg { name: "pressure", value: 0.3 }] },
+            roll.Note { at: roll.PPQ, pitch: 62 }, roll.Note { at: 2 * roll.PPQ, ks: 25 },
+        ])?
+        let warnings = Vec.new<roll.Error>()
+        let _ = surveys(mut warnings, "", route, [plan.clone()], [])
+        assert warnings.len() == 3
+        assert warnings[0].code == "W0351" && warnings[0].message.contains("per-note `pressure` expression lane")
+        assert warnings[1].code == "W0352" && warnings[1].message.contains("keyswitch 30 sent")
+        assert warnings[1].message.ends_with("(its keyswitches are 25), so no keyswitched region answers the 1 note struck after it")
+        assert warnings[2].code == "W0353" && warnings[2].message.ends_with("(MIDI 62)")
+        warnings.clear()
+        std.sys.write_text(path, "<region> sample=*silence cutoff_cc74=1 amplitude_oncc129=2 sw_last=25\n<region> sw_last=30 sample=*silence\n")?
+        let _ = surveys(mut warnings, "", route, [move plan], [])
+        assert warnings.is_empty()
+    }
+}
+
+test "coverage distinguishes a fallback guitar, directory, program and unreadable profile" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-programs")?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("pluck_C4.wav")?, short_wave())?
+        let path = dir.join("guitar.sfz")?
+        std.sys.write_text(path, "<region> sample=pluck_C4.wav key=60 sw_last=24 cutoff_cc74=30\n")?
+        let plan = perform_notes([roll.Note { ks: 24, express: [roll.Arg { name: "tuning", value: 0.4 }, roll.Arg { name: "timbre", value: 0.2 }] }])?
+        let guitar = coverage_device("sampler.clean_strat")
+        let bank = coverage_device("sampler.dir")
+        let missing = coverage_device("sampler.sfz")
+        muse.put(mut guitar, "path", muse.string(path))
+        muse.put(mut bank, "path", muse.string(dir.path()))
+        muse.put(mut missing, "path", muse.string(dir.join("missing.sfz")?))
+        let route = wire.Routing { tracks: [track("fallback", coverage_device("sampler.clean_strat")),
+            track("program", move guitar), track("folder", move bank), track("absent", move missing)] }
+        let warnings = Vec.new<roll.Error>()
+        let _ = surveys(mut warnings, dir.path(), route, [plan.clone(), plan.clone(), plan.clone(), move plan], [])
+        assert warnings.len() == 5
+        assert warnings[0].message.contains("`fallback.instrument`") && warnings[0].message.contains("`tuning`, `brightness`")
+        assert warnings[1].code == "W0352" && warnings[1].message.contains("`fallback.instrument`")
+        assert warnings[2].message.contains("`folder.instrument`") && warnings[2].message.contains("per-note `brightness` expression lane")
+        assert warnings[3].code == "W0352" && warnings[3].message.contains("`folder.instrument`")
+        assert warnings[4].code == "W0350" && warnings[4].message.contains("`absent.instrument`")
+    }
+}

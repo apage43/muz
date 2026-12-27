@@ -1,0 +1,178 @@
+namespace gate
+
+priv fn acoustic_rule(id: str, target: str) -> Rule {
+    Rule { name: id.clone(), target: target.clone(), site: roll.Site {}, acoustic: true,
+        bound: Bound { op: "<", low: 1.0, high: 1.0 }, band: Bound { low: 150.0, high: 300.0 } }
+}
+
+test "BS.1770 stereo calibration, complete windows and relative loudness gates" {
+    // A -20 dBFS peak 1 kHz sine in each channel. Evaluating the published
+    // 48 kHz biquads at exp(-i*pi/24) gives -19.99330 LUFS in steady state.
+    let loud = weighting(48000, true)
+    for i in 0..19199 {
+        let x = 0.1 * (std.f64.TAU * i.to_f64() / 48.0).sin()
+        loud_sample(mut loud, x, x)
+    }
+    assert !loud_result(mut loud).0.is_finite()
+    for i in 19199..48000 {
+        let x = 0.1 * (std.f64.TAU * i.to_f64() / 48.0).sin()
+        loud_sample(mut loud, x, x)
+    }
+    let (lufs, range) = loud_result(mut loud)
+    assert (lufs + 19.99330).abs() < 0.002 && range == 0.0
+    // Ten seconds per plateau. The last is 40 LU down and is removed by
+    // both relative gates; the two surviving plateaus differ by 10 LU.
+    let steps = weighting(8000, true)
+    for amp in [0.1f64, 0.03162277660168379, 0.001] {
+        for i in 0..80000 {
+            let x = amp * (std.f64.TAU * (i % 8).to_f64() / 8.0).sin()
+            loud_sample(mut steps, x, x)
+        }
+    }
+    let (level, spread) = loud_result(mut steps)
+    assert (spread - 10.0).abs() < 0.01 && level > -23.0 && level < -22.0
+}
+
+test "paired spectrum preserves antiphase energy, sub filtering depends on cutoff and block boundaries do not reset windows" {
+    let report = Report { rules: [acoustic_rule("sub_mono_corr", "master"), acoustic_rule("sub_mono_corr", "master"), acoustic_rule("ltas", "master")] }
+    report.rules[0].band.low = 100.0
+    report.rules[1].band.low = 4096.0
+    report.rules[2].band = Bound { low: 1022.0, high: 1026.0 }
+    let a = acoustics(report, wire.Routing {}, 8192, 100, "a#1")
+    let b = acoustics(report, wire.Routing {}, 8192, 100, "a#1")
+    let pcm: Vec<f32> = []
+    for i in 0..12817 {
+        let phase = std.f64.TAU * i.to_f64() / 8192.0
+        let bass = (32.0 * phase).sin()
+        let top = 2.0 * (1024.0 * phase).sin()
+        pcm.push((bass + top).to_f32())
+        pcm.push((bass - top).to_f32())
+    }
+    block(mut a, 0, pcm)
+    let start = 0u64
+    while start < pcm.len() {
+        let end = std.num.min(pcm.len(), start + 94)
+        block(mut b, 0, pcm[start..end])
+        start = end
+    }
+    let other = report.clone()
+    finish(mut a, mut report, [])
+    finish(mut b, mut other, [])
+    assert json(report) == json(other)
+    assert report.readings[0].value > 0.998
+    assert (report.readings[1].value + 0.6).abs() < 0.001
+    assert (report.readings[2].value + 0.96910013).abs() < 0.0001
+    assert report.readings.len() == 12 && report.readings[3].status == "Measured"
+    assert report.readings[0].section == .Some("a#1")
+}
+
+test "true peak includes padded quarter phases on tiny windows and does not confuse silence with invalid audio" {
+    let base = Report { rules: [acoustic_rule("true_peak", "master")] }
+    let short = base.clone()
+    let a = acoustics(short, wire.Routing {}, 48000, 0, "")
+    feed(mut a, 0, 1.0, 0.0)
+    feed(mut a, 0, 1.0, 0.0)
+    finish(mut a, mut short, [])
+    assert short.failed && (short.readings[0].value - 2.0637238585).abs() < 1.0e-7
+    for pcm in [Vec.new<f32>(), [1.0f32], [std.f32.NAN, 0.0f32]] {
+        let invalid = base.clone()
+        let b = acoustics(invalid, wire.Routing {}, 48000, 0, "")
+        block(mut b, 0, pcm)
+        finish(mut b, mut invalid, [])
+        assert invalid.failed && invalid.readings[0].reason == "InvalidAudio"
+        if pcm.len() == 2 { assert invalid.readings[0].gate_id == "render.non_finite" }
+    }
+    let quiet = base.clone()
+    for id in ["lufs", "lra", "crest", "ms_ratio", "ltas", "sub_mono_corr"] { quiet.rules.push(acoustic_rule(id, "master")) }
+    let b = acoustics(quiet, wire.Routing {}, 48000, 0, "")
+    for _ in 0..19200 { feed(mut b, 0, 0.0, 0.0) }
+    finish(mut b, mut quiet, [])
+    assert quiet.readings[0].value == -240.0 && quiet.readings[0].status == "Passed"
+    for i in 1..7 { assert quiet.readings[i].reason == "NotFinite" && quiet.readings[i].status == "Failed" }
+    let text = json(quiet)
+    assert text.contains("\"value\":\"-inf\"") && text.contains("\"value\":\"NaN\"")
+    assert human(quiet).contains("| telemetry.lufs | -inf LUFS |")
+}
+
+test "scope resolves aliases once and ignores references outside the selected occurrence" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let route = wire.Routing { tracks: [track("solo", muse.Value {}), track("unused", muse.Value {})] }
+        route.tracks[1].part = "other"
+        let env = environment("check voice: stem_null(< -90dB, scope = \"a\")\ncheck solo: stem_null(< -90dB, scope = section), crest(>= 0dB, scope = any)\ncheck unused: stem_null(< -90dB, scope = full)")?
+        let checks = inspect(mut env, "", route, [perform_notes([])?], [])?
+        let full = acoustics(checks, route, 48000, 0, "")
+        assert full.references == ["unused"]
+        let a = acoustics(checks, route, 48000, 40, "a#1")
+        assert a.signals == ["master", "solo"] && a.references == ["voice", "solo"]
+        assert a.inputs[1].filters.is_empty() && a.inputs[1].spectrum.samples.is_empty() && a.inputs[1].peak.is_empty() && a.inputs[1].loud.is_empty()
+        reference(mut a, "voice", waves.Clip { frames: 1, rate: 48000, channels: 2, pcm: [1.0, -0.5] })?
+        reference(mut a, "solo", waves.Clip { frames: 1, rate: 48000, channels: 2, pcm: [0.0, -0.5] })?
+        feed(mut a, 0, 1.0, -0.5)
+        feed(mut a, 1, 1.0, -0.5)
+        finish(mut a, mut checks, env.sources)
+        assert checks.readings[0].status == "Passed" && checks.readings[0].value == -240.0
+        assert checks.readings[1].status == "Failed" && (checks.readings[1].value + 3.01029996).abs() < 1.0e-7
+        assert checks.readings[2].status == "Passed" && checks.readings[0].line == 1
+        // Independently hashed u64 LE length + f32 LE sample for each channel.
+        assert json(checks).contains("df60e5369910255028d41e4d7cfe728f1b08fa00140edc8ac1d475784e74c286")
+        route.tracks[1].part = "voice"
+        let layered = Report { rules: [acoustic_rule("stem_null", "voice")] }
+        let b = acoustics(layered, route, 48000, 0, "")
+        assert b.references.is_empty() && b.signals == ["master"]
+        finish(mut b, mut layered, [])
+        assert layered.failed && layered.readings[0].reason == "PartNotOnOneTrack"
+    }
+}
+
+test "missing reference is unverified, unequal counts fail in either direction" {
+    for frames in 0..3 {
+        let report = Report { rules: [acoustic_rule("stem_null", "master")] }
+        let a = acoustics(report, wire.Routing {}, 48000, 0, "")
+        if frames > 0 {
+            reference(mut a, "master", waves.Clip { frames, rate: 48000, pcm: Vec.filled<f32>(frames * 2, 0.0) })?
+        }
+        for _ in 0..3 - frames { feed(mut a, 0, 0.0, 0.0) }
+        finish(mut a, mut report, [])
+        if frames == 0 {
+            assert report.unverified && !report.failed && report.readings[0].status == "Unverified"
+            assert human(report).contains("--reference master=WAV")
+        } else {
+            assert report.failed && report.readings[0].reason == "ReferenceLengthMismatch"
+            assert report.readings[0].rendered_frames == 3 - frames && report.readings[0].reference_frames == frames
+        }
+    }
+}
+
+test "real mono WAV, rate mismatch and strict versus inclusive residual thresholds" {
+    provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test, waves.Codec } {
+        let data = short_wave()
+        data[44] = 192
+        std.sys.Fs.write("/take.wav", data)?
+        let env = environment("check master: stem_null(< -240dB), stem_null(<= -240dB), stem_null(-240dB .. -220dB), stem_null(> -240dB), stem_null(>= -240dB)")?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        let wrong = acoustics(report, wire.Routing {}, 48000, 0, "")
+        let clip = waves.read("/take.wav")?
+        assert (try reference(mut wrong, "master", move clip)).is_err()
+        let a = acoustics(report, wire.Routing {}, 8000, 0, "")
+        reference(mut a, "master", waves.read("/take.wav")?)?
+        feed(mut a, 0, 0.5, 0.5)
+        for _ in 1..2000 { feed(mut a, 0, 0.0, 0.0) }
+        finish(mut a, mut report, env.sources)
+        assert report.readings[0].value == -240.0 && report.readings[0].status == "Failed"
+        assert report.readings[1].status == "Passed" && report.readings[2].status == "Passed"
+        assert report.readings[3].status == "Failed" && report.readings[4].status == "Passed"
+        assert human(report).contains("-240.00 dB .. -220.00 dB")
+    }
+}
+
+test "unreadable input warnings differ from evaluated warnings; invalid reference data never passes" {
+    let report = Report { rules: [acoustic_rule("stem_null", "master")] }
+    include_warnings(mut report, [], [muse.problem(roll.Site {}, "W0350", "missing sample"), muse.problem(roll.Site {}, "W0353", "uncovered key")])
+    assert report.readings[0].status == "Unverified" && report.readings[1].status == "Warned"
+    let a = acoustics(report, wire.Routing {}, 48000, 0, "")
+    reference(mut a, "master", waves.Clip { frames: 1, rate: 48000, pcm: [std.f32.NAN, 0.0] })?
+    feed(mut a, 0, 0.0, 0.0)
+    finish(mut a, mut report, [])
+    assert report.failed && report.readings[2].reason == "NotFinite"
+    assert json(report).contains("\"value\":\"inf\"")
+}

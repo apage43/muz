@@ -1,0 +1,605 @@
+namespace perform
+
+priv fn note(at: u64, pitch: i32) -> roll.Note {
+    roll.Note { at, pitch, dur: roll.PPQ, gate: 0.92, velocity: 0.8, written: roll.Site { start: at + 3 } }
+}
+
+priv fn effect(name: str, n: f64) -> roll.Modifier {
+    roll.Modifier { name: name.clone(), args: [roll.Arg { value: n }], site: roll.Site { start: 13, end: 21 } }
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.0000001 }
+
+priv fn triad() -> roll.Pattern {
+    let p = roll.Pattern { notes: [note(0, 55), note(0, 62), note(0, 69)] }
+    for n in mut p.notes { n.group = 7; n.dur = 1920000 }
+    p
+}
+
+test "gate scales the current length; strum keeps each written note-off" {
+    provide { dsp.Math } {
+        let p = triad()
+        p.modifiers = [effect("gate", 0.5), effect("strum", 0.02)]
+        let a = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert close(a.tones[2].onset, 0.04) && close(a.tones[2].release, 0.5)
+        p.modifiers = [effect("strum", 0.02), effect("gate", 0.5)]
+        let b = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert close(b.tones[2].release, 0.04 + 0.88 * 0.5 / 0.92)
+        p.modifiers = [effect("releases", 12.0), effect("gate", 0.5)]
+        let c = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert close(c.tones[3].onset, 0.92) && close(c.tones[3].release, 0.92 + 0.04 / 0.92)
+        assert c.tones[3].derived_from == c.tones[0].id && c.tones[3].id != c.tones[0].id
+        assert c.tones[3].written == c.tones[0].written && c.tones[3].modifiers.len() == 2
+    }
+}
+
+test "milliseconds and percent timing stay exact through performance arithmetic" {
+    provide { dsp.Math } {
+        let op = lower("shape", "fn shape(n) = { onset: n.onset + 9ms, release: n.release * 70% }", roll.Site {})?
+        let p = roll.Pattern { notes: [note(0, 60)], modifiers: [move op] }
+        let a = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert a.tones[0].onset == 9.0 * 0.001
+        assert a.tones[0].release == 0.46 * (70.0 * 0.01)
+    }
+}
+
+test "bounded note functions guard neighbors and read a snapshot" {
+    provide { dsp.Math } {
+        let source = "fn shape(n, i, notes) { let amount = if n.in_bar == 0beats { 0.75 } else { 0.5 }\n { velocity: if i > 0 { notes[i - 1].velocity } else { amount }, release: if i + 1 < len(notes) { notes[i + 1].onset } else { n.release } } }"
+        let op = lower("shape", source, roll.Site { start: 63 })?
+        let p = roll.Pattern { notes: [note(0, 60), note(960000, 62), note(1920000, 64)], modifiers: [move op] }
+        p.notes[1].velocity = 0.45
+        let a = plan("line", "Mono", "", conductor.Clock {}, p)?
+        assert close(a.tones[0].velocity, 0.75) && close(a.tones[1].velocity, 0.8) && close(a.tones[2].velocity, 0.45)
+        assert close(a.tones[0].release, 0.5) && close(a.tones[2].release, 1.46)
+        p.modifiers = [captured("late", "fn(n) => { onset: n.onset + delta, release: n.release + 1 / 100Hz }", roll.Site {}, [roll.Arg { name: "delta", value: 0.005, unit: "s" }])?]
+        let b = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert close(b.tones[0].onset, 0.005) && close(b.tones[1].release, 0.97)
+        p.modifiers = [lower("hold", "fn hold(n, i, notes) = if i + 1 < len(notes) { { release: notes[i + 1].onset } } else { n }", roll.Site {})?]
+        let c = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert close(c.tones[1].release, 1.0) && close(c.tones[2].release, 1.46)
+    }
+}
+
+priv fn lower_error(src: str) -> str {
+    try { let _ = lower("f", src, roll.Site {})?; "" } catch { roll.Error { code, .. } => code.clone() }
+}
+
+priv fn error_code(p: roll.Pattern, target: str) -> str needs { dsp.Math } {
+    try { let _ = plan("line", "Poly", target, conductor.Clock {}, p)?; "" } catch { roll.Error { code, .. } => code.clone() }
+}
+
+test "program rejects nonlocal effects, unsafe reads and invalid dimensions" {
+    provide { dsp.Math } {
+        assert lower_error("fn f(n,i,notes) = { velocity: notes[i + 9].velocity }") == "E0553"
+        assert lower_error("fn f(n,i,notes) = { velocity: notes[floor(n.velocity)].velocity }") == "E0553"
+        assert lower_error("fn f(n) = { onset: n.onset + 1 }") == "E0342"
+        assert lower_error("fn f(n) = { at: n.at + 1beats }") == "E0554"
+        assert lower_error("fn f(n) { warn(5) { velocity: 1.0 } }") == "E0552"
+        let m = lower("f", "fn f(n,i,notes) { let prev = notes[i - 1]\n { pitch: prev.pitch } }", roll.Site {})?
+        let p = roll.Pattern { notes: [note(0, 60)], modifiers: [move m] }
+        assert error_code(p, "") == "E0555"
+        p.modifiers = [lower("f", "fn f(n) = { velocity: 1beats / n.in_bar }", roll.Site {})?]
+        assert error_code(p, "") == "E0555"
+        p.notes.push(note(960000, 64))
+        p.modifiers = [effect("roll", 64.0), effect("roll", 64.0), effect("roll", 64.0)]
+        assert error_code(p, "") == "E0550"
+    }
+}
+
+test "scopes and structural noise ignore unrelated notes and byte ranges" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(960000, 69)], modifiers: [effect("humanize", 0.02), effect("flam", 0.03)] }
+        p.notes[1].scopes = [1, 2]
+        p.modifiers[0].scope = 1
+        p.modifiers[1].scope = 2
+        let a = plan("p", "Drums", "", conductor.Clock {}, p)?
+        assert a.tones.len() == 3 && close(a.tones[0].velocity, 0.8)
+        assert close(a.tones[2].onset - a.tones[1].onset, 0.03)
+        assert a.tones[2].onset != 0.5
+        p.notes[1].written.start = 97
+        p.notes.push(note(480000, 63))
+        let b = plan("p", "Drums", "", conductor.Clock {}, p)?
+        assert a.tones[2].id == b.tones[3].id && a.tones[2].onset == b.tones[3].onset
+        p.modifiers = [effect("displace", -0.05)]
+        let c = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert c.warnings[0].code == "W0358" && c.warnings[0].site.start == 13
+        p.modifiers = [effect("displace", -0.051)]
+        assert error_code(p, "") == "E0518"
+        p.modifiers = [effect("displace", 86401.0)]
+        assert error_code(p, "") == "E0519"
+    }
+}
+
+test "voice cap prefers ringing slots; explicit ties cross voicings independently" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(960000, 61), note(3840000, 62), note(4800000, 63)] }
+        p.notes[1].dur = 7000000
+        p.notes[2].dur = 5000000
+        let a = configured("p", "Poly", "", conductor.Clock {}, p, Player { max_voices: 2 })?
+        assert a.stolen.len() == 2 && !a.stolen[0].held && a.stolen[1].held
+        assert a.stolen[0].voice == 0 && a.stolen[1].voice == 1
+        assert a.warnings[0].code == "W0359" && a.warnings[0].site == p.notes[1].written
+        let q = roll.Pattern { notes: [note(0, 55), note(0, 62), note(960000, 62), note(960000, 55)] }
+        for i in 0..2 { q.notes[i].group = 1; q.notes[i].tie = true; q.notes[i + 2].group = 2 }
+        let b = plan("p", "PolyLegato", "", conductor.Clock {}, q)?
+        assert b.tones[2].tie_from == b.tones[0].id && b.tones[3].tie_from == b.tones[1].id
+        assert b.tones[0].voice != b.tones[1].voice && b.tones[0].voice == b.tones[2].voice
+        assert b.tones[0].sustained && b.tones[3].legato
+    }
+}
+
+test "a fresh breath truncates old pressure exactly at the handoff" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 67), note(480000, 69), note(1440000, 71)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].express = [roll.Arg { name: "pressure", list: [0.0, 0.9, 1.0, 0.1] }]
+        p.notes[2].slur = true
+        let a = plan("p", "Poly", "synth.woodwind", conductor.Clock {}, p)?
+        assert a.stolen.len() == 1 && a.stolen[0].held
+        assert a.winds[1].tongue && !a.winds[2].tongue && a.winds[1].breath == a.winds[2].breath
+        assert a.controls.len() == 2 && close(a.controls[1].duration, 0.25) && close(a.controls[1].value, 0.5)
+        let b = plan("p", "Poly", "synth.studio", conductor.Clock {}, p)?
+        assert b.stolen.is_empty() && b.controls.len() == 35
+        assert b.controls[17].duration == 0.0 && close(b.controls[17].at, 0.25) && close(b.controls[17].value, 0.5)
+        assert close(b.controls[34].at, 0.5) && close(b.controls[34].value, 0.1)
+    }
+}
+
+test "joined expression curves retain same-phase steps and interpolate to voice takeover" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(240000, 67), note(720000, 69)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].express = [roll.Arg { name: "tuning", list: [0.25, 0.2, 1.0, 0.8, 0.0, -0.4, 0.25, 0.2, 0.25, 0.6, 0.75, 1.0] }]
+        let a = plan("p", "Poly", "synth.woodwind", conductor.Clock {}, p)?
+        assert a.controls.len() == 5
+        for c in a.controls {
+            assert c.lane == "tuning" && c.tone == a.tones[0].id && c.voice == a.tones[0].voice
+        }
+        assert a.controls[0].at == 0.125 && a.controls[0].duration == 0.0 && close(a.controls[0].value, 0.2)
+        assert a.controls[1].at == 0.125 && a.controls[1].duration == 0.0 && close(a.controls[1].value, -0.4)
+        assert a.controls[2].at == 0.125 && a.controls[2].duration == 0.125 && close(a.controls[2].value, 0.2)
+        assert a.controls[3].at == 0.25 && a.controls[3].duration == 0.0 && close(a.controls[3].value, 0.6)
+        assert a.controls[4].at == 0.25 && a.controls[4].duration == 0.125 && close(a.controls[4].value, 0.8)
+        let stepped = plan("p", "Poly", "synth.studio", conductor.Clock {}, p)?
+        assert close(stepped.controls[0].value, 0.2) && close(stepped.controls[17].value, 0.4)
+    }
+}
+
+test "expression curves still reject invalid entries beyond a voice takeover" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 67), note(480000, 69)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].express = [roll.Arg { name: "tuning", list: [0.0, 0.0, 0.75, 0.1, 1.0, std.f64.INFINITY] }]
+        assert error_code(p, "synth.woodwind") == "E0347"
+        p.notes[0].express[0].list[4] = 1.1
+        p.notes[0].express[0].list[5] = 0.0
+        assert error_code(p, "synth.woodwind") == "E0347"
+        p.notes = [note(0, 64)]
+        p.notes[0].express = [roll.Arg { name: "tuning", value: std.f64.MAX }]
+        p.notes[0].bend = std.f64.MAX
+        assert error_code(p, "synth.string_instrument") == "E0347"
+    }
+}
+
+test "a solo rolled chord frees its oldest stop, without changing other layers" {
+    provide { dsp.Math } {
+        let p = triad()
+        assert error_code(p, "synth.string_instrument") == "E0558"
+        let ensemble = configured("p", "Poly", "synth.string_instrument", conductor.Clock {}, p, Player { players: 3 })?
+        assert ensemble.strings[0].player != ensemble.strings[1].player
+        p.modifiers = [effect("strum", 0.022)]
+        let bowed = plan("p", "PolyLegato", "synth.string_instrument", conductor.Clock {}, p)?
+        assert bowed.tones[0].release == bowed.tones[2].onset
+        assert bowed.strings[0].string_idx == 0 && bowed.strings[1].string_idx == 1 && bowed.strings[2].string_idx == 2
+        assert bowed.strings[0].bow_span_id == bowed.strings[2].bow_span_id
+        assert bowed.tones[0].voice != bowed.tones[1].voice && bowed.tones[1].voice != bowed.tones[2].voice
+        let generic = plan("p", "PolyLegato", "", conductor.Clock {}, p)?
+        assert close(generic.tones[0].release, 0.92) && generic.strings.is_empty()
+        p.notes[0].articulation = "up+down"
+        assert error_code(p, "synth.string_instrument") == "E0558"
+    }
+}
+
+test "the contrabass extension is fixed by its target, not inferred from the lowest note" {
+    provide { dsp.Math } {
+        let bass = Player { family: "contrabass" }
+        let instrument = "synth.string_instrument"
+        let p = roll.Pattern { notes: [note(0, 28)] }
+        let four = configured("p", "Poly", instrument, conductor.Clock {}, p, bass)?
+        assert !four.player.low_extension && four.strings[0].string_idx == 0
+        p.notes[0].articulation = "sul_e"
+        bass.low_extension = true
+        let extended = configured("p", "Poly", instrument, conductor.Clock {}, p, bass)?
+        assert extended.strings[0].string_idx == 1 && extended.strings[0].hand_position == 0.0
+        p.notes[0].articulation = "sul_c"
+        let stopped = configured("p", "Poly", instrument, conductor.Clock {}, p, bass)?
+        assert stopped.player.low_extension && stopped.strings[0].string_idx == 0
+        bass.low_extension = false
+        match try configured("p", "Poly", instrument, conductor.Clock {}, p, bass) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.code == "E0558" }
+        }
+        bass.low_extension = true
+        p.notes = [note(0, 26), note(roll.PPQ, 24)]
+        let low = configured("p", "Poly", instrument, conductor.Clock {}, p, bass)?
+        assert low.player.low_extension && low.strings[0].string_idx == 0 && low.strings[1].string_idx == 0
+        assert error_code(p, instrument) == "E0558"
+        p.notes[0].pitch = 23
+        match try configured("p", "Poly", instrument, conductor.Clock {}, p, bass) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.code == "E0558" }
+        }
+    }
+}
+
+test "physical constraints are per family; slurred reversals and measured bow gestures" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 67), note(960000, 69), note(1920000, 67)] }
+        p.notes[0].articulation = "sul_g+up"
+        p.notes[1].slur = true
+        p.notes[1].articulation = "up"
+        p.notes[2].slur = true
+        p.notes[2].articulation = "down+tremolo(16)+sordino(3)"
+        let violin = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        let viola = configured("p", "Poly", "synth.string_instrument", conductor.Clock {}, p, Player { family: "viola" })?
+        assert violin.strings[0].string_idx == 0 && viola.strings[0].string_idx == 1
+        assert violin.strings[0].bow_span_id == violin.strings[1].bow_span_id && violin.strings[1].bow_span_id != violin.strings[2].bow_span_id
+        assert violin.controls[0].lane == "mute_grams" && violin.controls[0].value == 3.0
+        assert violin.controls[1].lane == "bow_turn" && close(violin.controls[1].at, 1.125)
+    }
+}
+
+test "graces and extensions share a sung span without moving the written text" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 66), note(120000, 67), note(1080000, 69), note(2040000, 70)] }
+        p.notes[0].grace = true
+        p.notes[0].dur = 120000
+        p.notes[1].lyric = "sing1"
+        p.notes[2].lyric = "~"
+        p.notes[3].lyric = "on"
+        for mode in ["Melody", "Rap", "Spoken", "Choir"] {
+            let a = plan("p", mode, "vocal.synth", conductor.Clock {}, p)?
+            assert a.syllables[0].start == 0 && a.syllables[0].text_at == 120000 && a.syllables[0].end == a.syllables[1].start
+            assert a.syllables[0].tones.len() == 3 && a.syllables[0].text == "sing1" && a.tones[2].lyric.is_empty()
+        }
+    }
+}
+
+test "note lyrics join a split word and stop at the next independent attack" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(480000, 62), note(1440000, 64), note(2400000, 65)] }
+        p.notes[0].lyric = "sun"
+        p.notes[1].lyric = "-ny"
+        p.notes[2].lyric = "+"
+        let a = plan("p", "Melody", "vocal.synth", conductor.Clock {}, p)?
+        assert a.syllables.len() == 2 && a.syllables[0].end == 480000
+        assert a.syllables[0].text == "sun-" && a.tones[0].lyric == "sun-"
+        assert a.tones[1].lyric == "ny" && a.tones[2].lyric == ""
+        assert a.syllables[1].end == 2400000 && a.syllables[1].tones.len() == 2
+    }
+}
+
+test "odd bars reset swing unless the anchor spans them" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(2400000, 62)], modifiers: [effect("swing", 0.6)] }
+        let c = conductor.Clock { num: 5, den: 8 }
+        let bar = plan("p", "Poly", "", c, p)?
+        p.modifiers[0].args.push(roll.Arg { name: "anchor", text: "section" })
+        let section = plan("p", "Poly", "", c, p)?
+        assert close(bar.tones[0].onset, 1.25) && close(section.tones[0].onset, 1.3)
+        p.modifiers[0].args.push(roll.Arg { name: "phase", value: 0.5, unit: "beats" })
+        let shifted = plan("p", "Poly", "", c, p)?
+        assert close(shifted.tones[0].onset, 1.25)
+        p.modifiers = [roll.Modifier { name: "groove", args: [
+            roll.Arg { name: "offsets", unit: "s", list: [0.0, 0.0, 0.0, 0.0, 0.0, 0.01] },
+            roll.Arg { name: "vel", unit: "ratio", list: [0.5, 1.0] },
+            roll.Arg { name: "grid", unit: "beats", value: 0.5 },
+        ] }]
+        let groove = plan("p", "Poly", "", c, p)?
+        assert close(groove.tones[0].onset, 1.26) && close(groove.tones[0].velocity, 0.4)
+    }
+}
+
+test "pedal grouping, filtered velocity and delayed native vibrato" {
+    provide { dsp.Math } {
+        let p = triad()
+        p.notes[1].tags = ["ghost"]
+        p.modifiers = [effect("accent_bar_start", 0.2), effect("smooth_velocity", 1.0), effect("strum", 0.009), roll.Modifier { name: "pedal" }]
+        p.modifiers[0].args.push(roll.Arg { name: "except", text: "ghosts" })
+        let a = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert close(a.tones[0].velocity, 1.0) && close(a.tones[1].velocity, 1.0) && close(a.tones[2].velocity, 0.9)
+        assert a.controls.len() == 4 && a.controls[2].number == 64 && close(a.controls[2].at, 0.018)
+        assert close(a.controls[3].at, 0.92) && a.controls[3].value == 0.0
+        let v = roll.Modifier { name: "vibrato", args: [roll.Arg { name: "depth", value: 0.2, unit: "st" }, roll.Arg { name: "only", text: "ghost" }] }
+        p.modifiers = [effect("strum", 0.02), move v]
+        let bow = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert bow.controls.len() == 3 && bow.controls[2].lane == "vibrato_depth"
+        assert close(bow.controls[2].at, 0.2) && close(bow.controls[2].duration, 0.15) && close(bow.controls[2].value, 20.0)
+        let synth = plan("p", "Poly", "synth.studio", conductor.Clock {}, p)?
+        assert synth.controls[1].kind == "bend" && synth.controls[1].voice == synth.tones[1].voice && synth.controls[1].value > 0.0
+        assert synth.controls[synth.controls.len() - 1].value == 0.0
+    }
+}
+
+test "unrelated intervening attacks do not consume ties and a rest breaks a slur" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(240000, 71), note(960000, 60), note(2400000, 60)] }
+        p.notes[0].tie = true
+        p.notes[2].tie = true
+        p.notes[3].slur = true
+        let a = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert a.tones[2].legato && a.tones[2].voice == a.tones[0].voice && a.tones[1].voice != a.tones[0].voice
+        assert close(a.tones[2].release, 1.25) && !a.tones[3].legato
+        p.notes[3].tie = true
+        let b = plan("p", "Poly", "", conductor.Clock { end: 3840000, tail: 1.0 }, p)?
+        assert close(b.tones[3].release, 3.0)
+    }
+}
+
+test "neighbor lookups respect function filters and magnitude reads use beats" {
+    provide { dsp.Math } {
+        let m = lower("ramp", "fn ramp(n,i,notes) = { velocity: clamp(float(n.in_bar) / 4 + int(n.dur) / 8, 0.0, 1.0), pitch: if i > 0 && notes[i - 1].pitch == C4 { n.pitch + 12st } else { n.pitch } }", roll.Site {})?
+        m.args.push(roll.Arg { name: "except", text: "ghost" })
+        let p = roll.Pattern { notes: [note(0, 60), note(960000, 62), note(1920000, 64)], modifiers: [move m] }
+        p.notes[1].tags = ["ghost"]
+        let a = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert close(a.tones[0].velocity, 0.125) && close(a.tones[1].velocity, 0.8) && close(a.tones[2].velocity, 0.625)
+        assert a.tones[2].pitch == 76.0
+    }
+}
+
+test "target controllers preserve relative expression, key and bend origins" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(960000, 64)], controls: [roll.Control { at: 0, kind: "cc", number: 1, value: 0.7 }],
+            lanes: [roll.Lane { name: "air", points: [roll.Point { at: 240000, value: 0.3 }, roll.Point { at: 1920000, value: 0.7 }] }] }
+        p.notes[0].ks = 41
+        p.notes[0].bend = 0.2
+        p.notes[0].express = [roll.Arg { name: "tuning", value: 0.1 }]
+        let a = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert a.controls[0].kind == "cc" && a.controls[0].number == 1
+        assert a.controls[2].lane == "air" && close(a.controls[2].at, 0.125) && close(a.controls[2].duration, 0.875)
+        assert a.controls[3].kind == "ks" && a.controls[3].number == 41 && close(a.controls[3].at, 0.5)
+        assert a.controls[4].lane == "tuning" && close(a.controls[4].value, 0.3) && a.controls[4].site == p.notes[0].written
+    }
+}
+
+test "an overlapping measured stop joins the current direction and continues only the suffix" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 62), note(480000, 69)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].articulation = "sul_d+tremolo(16)+down"
+        p.notes[1].gate = 1.0
+        p.notes[1].dur = 1440000
+        p.notes[1].articulation = "sul_a+tremolo(16)+down"
+        let a = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert a.strings[1].bow_dir == "down" && a.strings[1].bow_span_id == a.strings[0].bow_span_id
+        assert a.controls.len() == 7
+        for i in 0..7 {
+            assert close(a.controls[i].at, (i + 1).to_f64() * 0.125)
+            let owner: u64 = if i < 3 { 0 } else { 1 }
+            let direction: f64 = if i % 2 == 0 { 1.0 } else { -1.0 }
+            assert a.controls[i].tone == a.tones[owner].id
+            assert a.controls[i].value == direction
+        }
+        p.notes[1].articulation = "sul_a+tremolo(16)+up"
+        assert error_code(p, "synth.string_instrument") == "E0558"
+    }
+}
+
+test "a slur honors a reversal and reports a forced change after the bow budget" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 67), note(3840000, 69)] }
+        for n in mut p.notes { n.gate = 1.0; n.velocity = 1.0; n.articulation = "down" }
+        p.notes[0].dur = 3840000
+        p.notes[1].dur = 4800000
+        p.notes[1].slur = true
+        let fit = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert fit.strings[0].bow_span_id == fit.strings[1].bow_span_id
+        p.notes[1].dur += 1920
+        let forced = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert forced.warnings[0].code == "W0355" && forced.strings[0].bow_span_id != forced.strings[1].bow_span_id
+        p.notes[1].articulation = "up"
+        let marked = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        assert marked.warnings.is_empty() && marked.strings[1].bow_dir == "up"
+    }
+}
+
+test "rolled neighbors obey filter, dynamics and articulation boundaries" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(960000, 62), note(1920000, 64)],
+            modifiers: [effect("dynamics", 0.5), roll.Modifier { name: "rubato", args: [roll.Arg { value: 0.01 }, roll.Arg { value: 4.0 }] },
+                effect("roll", 2.0), effect("slur", 0.018)] }
+        p.notes[0].muted = true
+        p.modifiers[2].args.push(roll.Arg { name: "except", text: "mutes" })
+        let a = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert a.tones.len() == 5 && close(a.tones[0].velocity, 0.4)
+        assert close(a.tones[1].onset, 0.51) && close(a.tones[1].velocity, 0.3)
+        assert close(a.tones[2].onset, 0.74) && close(a.tones[2].velocity, 0.6)
+        assert a.tones[2].extra == "roll" && a.tones[2].legato && close(a.tones[2].glide_s, 0.018)
+        assert close(a.tones[4].velocity, 0.8)
+    }
+}
+
+test "finite tails free slots; mode alone never joins overlapping attacks" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(1200000, 64), note(2160000, 67)] }
+        let finite = configured("p", "Poly", "", conductor.Clock {}, p, Player { max_voices: 2, release_tail: 0.5 })?
+        assert finite.tones[0].voice == 0 && finite.tones[1].voice == 1 && finite.tones[2].voice == 0
+        assert finite.stolen.is_empty()
+        p.notes[0].dur *= 3
+        for mode in ["Mono", "MonoLegato", "Poly", "PolyLegato", "Drums", "Melody"] {
+            let keyed = plan("p", mode, "", conductor.Clock {}, p)?
+            assert keyed.stolen.is_empty() && !keyed.tones[1].legato && !keyed.tones[0].sustained
+            assert keyed.tones[0].voice == 0 && keyed.tones[1].voice == 1 && keyed.tones[2].voice == 2
+        }
+        p.notes[1].slur = true
+        let connected = plan("p", "MonoLegato", "", conductor.Clock {}, p)?
+        assert connected.tones[1].legato && connected.tones[0].sustained && connected.stolen.is_empty()
+        assert connected.tones[1].voice == 0 && connected.tones[2].voice == 1
+    }
+}
+
+test "unisons preserve the stronger longer voice unless a gesture needs independence" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(0, 60)] }
+        p.notes[0].velocity = 0.9
+        p.notes[1].dur *= 2
+        let a = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert a.tones.len() == 1 && a.tones[0].index == 1 && close(a.tones[0].velocity, 0.9)
+        assert a.written_ids.len() == 2 && a.written_ids[0] != a.written_ids[1]
+        p.notes[0].ks = 4
+        let b = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert b.tones.len() == 2 && b.warnings[0].code == "W0371"
+        p.notes[0].tags = ["independent"]
+        let c = plan("p", "Poly", "", conductor.Clock {}, p)?
+        assert c.warnings.is_empty() && c.tones[1].voice != c.tones[0].voice
+    }
+}
+
+test "seventeen unjoined drum attacks exhaust sixteen tails before recycling the oldest release" {
+    provide { dsp.Math } {
+        let p = roll.Pattern {}
+        for i in 0..17 { p.notes.push(note(roll.PPQ * i, 36)) }
+        p.notes[0].dur = 17 * roll.PPQ
+        let a = plan("kit", "Drums", "synth.studio", conductor.Clock {}, p)?
+        for i in 0..16 { assert a.tones[i].voice == i }
+        assert a.stolen.len() == 1 && !a.stolen[0].held && a.stolen[0].tone == a.tones[1].id
+        assert a.tones[16].voice == 1 && !a.tones[16].legato
+    }
+}
+
+test "independent attacks keep score order and a stolen tie cannot glide" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 72), note(0, 50), note(roll.PPQ, 72)] }
+        p.notes[0].group = 1
+        p.notes[0].tie = true
+        p.notes[1].group = 2
+        let wind = plan("reed", "MonoLegato", "synth.woodwind", conductor.Clock {}, p)?
+        assert wind.tones[0].pitch == 72.0 && wind.tones[1].pitch == 50.0
+        assert wind.stolen.len() == 1 && wind.stolen[0].held && wind.tones[2].tie_from == wind.tones[0].id
+        assert !wind.tones[0].sustained && !wind.tones[2].legato && wind.winds[2].tongue
+        let poly = plan("reed", "MonoLegato", "synth.studio", conductor.Clock {}, p)?
+        assert poly.tones[2].legato && poly.tones[0].sustained && poly.tones[2].voice == 0
+    }
+}
+
+test "sibling edges are written before pitch sort; unmarked glides do not connect" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 72), note(0, 55), note(roll.PPQ, 56), note(roll.PPQ, 75), note(roll.PPQ * 2, 76)] }
+        p.notes[2].slur = true
+        p.notes[3].slur = true
+        p.notes[4].glide_s = 0.15
+        let a = plan("line", "MonoLegato", "", conductor.Clock {}, p)?
+        assert a.tones[2].tie_from == a.tones[1].id && a.tones[2].voice == 1
+        assert a.tones[3].tie_from == a.tones[0].id && a.tones[3].voice == 0
+        assert a.tones[4].tie_from == 0 && !a.tones[4].legato && a.tones[4].voice == 2
+    }
+}
+
+test "clamped flams interleave with principals without inheriting their controllers or tags" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 38), note(0, 42)], modifiers: [effect("flam", 0.02)] }
+        p.notes[0].tags = ["ghost"]
+        p.notes[0].cc = [roll.Control { kind: "cc", at: 0, number: 1, value: 64.0 }]
+        let a = plan("kit", "Drums", "", conductor.Clock {}, p)?
+        assert a.tones[0].derived_from == a.tones[1].id && a.tones[2].derived_from == a.tones[3].id
+        assert a.tones[0].group != a.tones[2].group && a.tones[0].group != a.tones[1].group
+        assert a.controls.len() == 1 && a.controls[0].value == 64.0 && a.controls[0].voice == 1
+        p.modifiers.push(effect("gate", 0.5))
+        p.modifiers[1].args.push(roll.Arg { name: "only", text: "ghost" })
+        let b = plan("kit", "Drums", "", conductor.Clock {}, p)?
+        assert b.tones[0].id == a.tones[1].id && close(b.tones[0].release, 0.25)
+        assert b.tones[1].id == a.tones[0].id && close(b.tones[1].release, 0.01)
+    }
+}
+
+test "roll release is relative to the original onset, and aliases follow the device protocol" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60)], modifiers: [effect("roll", 2.0)] }
+        let a = plan("kit", "Mono", "", conductor.Clock {}, p)?
+        assert close(a.tones[1].onset, 0.23) && close(a.tones[1].release, 0.414)
+        p.modifiers = []
+        p.notes[0].express = [roll.Arg { name: "pitch", list: [0.0, 0.0, 1.0, 1.0] }, roll.Arg { name: "expr", list: [0.0, 0.2, 1.0, 0.8] }]
+        let sampler = plan("key", "Poly", "sampler.zones", conductor.Clock {}, p)?
+        assert sampler.controls.len() == 34 && sampler.controls[1].lane == "expression" && close(sampler.controls[1].duration, 0.46)
+        assert sampler.controls[33].lane == "tuning" && close(sampler.controls[33].at, 0.46) && sampler.controls[33].duration == 0.0
+        let hosted = plan("key", "Poly", "plugin", conductor.Clock {}, p)?
+        assert hosted.controls.len() == 4 && hosted.controls[3].lane == "tuning" && close(hosted.controls[3].duration, 0.46)
+    }
+}
+
+test "short controls interpolate after rounding; steps at a rounded takeover are not delivered" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 62), note(49, 64)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].dur = 210
+        p.notes[0].express = [roll.Arg { name: "aftertouch", list: [0.0, 0.0, 1.0, 1.0] }]
+        let a = plan("p", "Mono", "synth.woodwind", conductor.Clock {}, p)?
+        assert a.controls[0].lane == "pressure"
+        let .Some((value, frames)) = sampled(a.controls[1], 48000) else { assert false; return }
+        assert frames == 1 && close(value, 0.2)
+        assert sampled(a.controls[0], 8000).is_none() && sampled(a.controls[1], 8000).is_none()
+    }
+}
+
+test "unknown expression keys are metadata, not plugin automation or MIDI" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 62)] }
+        p.notes[0].express = [roll.Arg { name: "Register colour", list: [0.0, 0.0, 1.0, 1.0] }]
+        for instrument in ["plugin", "clap", "vst3", "synth.studio"] {
+            let a = plan("p", "Mono", instrument, conductor.Clock {}, p)?
+            assert a.controls.is_empty()
+        }
+        p.notes[0].express.push(roll.Arg { name: "timbre", value: 0.75 })
+        let hosted = plan("p", "Mono", "plugin", conductor.Clock {}, p)?
+        assert hosted.controls.len() == 1
+        let c = hosted.controls[0]
+        assert c.kind == "expression" && c.lane == "brightness" && c.value == 0.75 && c.tone == hosted.tones[0].id
+    }
+}
+
+test "a section permits unison stops beyond its seat count and shares one voicing bow" {
+    provide { dsp.Math } {
+        let p = roll.Pattern {}
+        for _ in 0..6 {
+            let n = note(0, 55)
+            n.articulation = "sul_g"
+            p.notes.push(move n)
+        }
+        let a = configured("p", "Poly", "synth.string_instrument", conductor.Clock {}, p, Player { players: 2 })?
+        for i in 0..6 {
+            assert a.strings[i].string_idx == 0 && a.strings[i].bow_span_id == a.strings[0].bow_span_id
+            assert a.tones[i].voice == i
+        }
+        assert error_code(p, "synth.string_instrument") == "E0558"
+    }
+}
+
+test "the technique payload preserves the touch interval and chosen string, including variant data" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 79)] }
+        p.notes[0].articulation = "sul_g+harm(5st)+ricochet(4)+up+pont+non_vib+sordino(3)"
+        let a = plan("p", "Poly", "synth.string_instrument", conductor.Clock {}, p)?
+        let w = std.json.Writer.new()
+        technique_json(mut w, a.strings[0])
+        assert w.finish() == r#"{"stroke":{"Ricochet":4},"bow_dir":"Up","contact_zone":"SulPonticello","string_constraint":{"Required":0},"harmonic":{"Artificial":5},"vibrato_mode":"Senza","mute":"On","bow_span_id":1}"#
+    }
+}
+
+test "an explicit zero bend resets the global wheel and keeps an independent unison" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 60), note(0, 60)] }
+        p.notes[0].has_bend = true
+        p.notes[1].dur *= 2
+        let a = plan("p", "Mono", "synth.studio", conductor.Clock {}, p)?
+        assert a.tones.len() == 2
+        assert a.controls.len() == 2
+        assert a.controls[0].kind == "bend" && a.controls[0].value == 0.0 && a.controls[0].at == 0.0
+        assert a.controls[1].kind == "bend" && a.controls[1].at == a.tones[0].release
+        assert a.controls[1].tone == a.written_ids[0]
+        p.notes[0].has_bend = false
+        let b = plan("p", "Mono", "synth.studio", conductor.Clock {}, p)?
+        assert b.tones.len() == 1 && b.controls.is_empty()
+    }
+}

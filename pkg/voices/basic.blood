@@ -1,0 +1,56 @@
+namespace voices
+
+/// Asset-free clean_strat and live vocal.synth use Studio voicings. Recorded
+/// programs and sung phrases are separate sources, never oscillator overlays.
+@derive(Copy)
+pub struct BasicVoice {
+    priv rate: f32
+    priv drums: bool
+    priv synth: dsp.StudioVoice = dsp.studio_voice()
+    priv hit: BasicHit = BasicHit {}
+}
+
+pub fn basic_new(id: str, rate: u64, values: [f64]) -> BasicVoice {
+    assert id is "synth.studio" | "synth.drums" | "sampler.clean_strat" | "vocal.synth"
+    let drums = id == "synth.drums"
+    assert values.len() == (if drums { 1 } else { 12 })
+    BasicVoice { rate: rate.to_f32(), drums }
+}
+
+/// A closed hi-hat chokes every open hat on this instrument, including
+/// hits still ringing after gate-off. Glides are not drum attacks.
+pub fn basic_trigger(mut slots: [BasicVoice], i: u64, tone: perform.Tone, frame: u64, values: [f64], glide_frames: u64) needs { dsp.Math } {
+    if slots[i].drums && !tone.legato && tone.pitch.round() == 42.0 {
+        for v in mut slots {
+            if v.hit.drum is .OpenHat { v.hit.active = false }
+        }
+    }
+    basic_attack(mut slots[i], tone, frame, values, glide_frames)
+}
+
+priv fn basic_attack(mut v: BasicVoice, tone: perform.Tone, frame: u64, values: [f64], glide_frames: u64) needs { dsp.Math } {
+    if v.drums {
+        if !tone.legato { v.hit = basic_hit(tone, frame) }
+    } else {
+        dsp.studio_start(mut v.synth, values, v.rate, tone.pitch, tone.velocity.to_f32(), tone.legato, glide_frames)
+    }
+}
+
+/// Studio consumes only instantaneous volume events, as replacement velocity.
+/// Drum hits latch velocity at note-on and ring independently of note gates.
+pub fn basic_volume(mut v: BasicVoice, value: f64) {
+    if !v.drums { dsp.studio_velocity(mut v.synth, value.to_f32()) }
+}
+
+pub fn basic_off(mut v: BasicVoice) {
+    if !v.drums { dsp.release(mut v.synth) }
+}
+
+pub fn basic_active(v: BasicVoice) -> bool {
+    if v.drums { v.hit.active } else { v.synth.active }
+}
+
+/// Mono contribution before the instrument gain, which follows the slot sum.
+pub fn basic_sample(mut v: BasicVoice, values: [f64]) -> f32 needs { dsp.Math } {
+    if v.drums { basic_drum(mut v.hit, v.rate) } else { dsp.studio_tick(mut v.synth, values) }
+}

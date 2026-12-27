@@ -1,0 +1,157 @@
+namespace desk
+
+@derive(Copy)
+priv enum ChoirAction {
+    Voice { index: u64 }
+    Phrase { index: u64 }
+    Word { index: u64 }
+    Loop
+    Follow
+    Sing { fresh: bool }
+    Cancel
+}
+
+priv struct Choir {
+    voice: u64 = 0
+    phrase: u64 = 0
+    word: u64 = 0
+    follow: bool = true
+    job: Option<ChoirJob> = .None
+}
+
+priv struct ChoirJob {
+    task: relay.Task = relay.idle()
+    generation: u64
+    project: str
+    revision: str
+    voice: u64
+    name: str
+    input: str
+    ticket: u64 = 0
+    take: str = ""
+}
+
+priv fn choir_active(s: Studio) -> bool { s.choir.job.is_some() }
+
+priv fn choir_awaiting(s: Studio, ticket: u64) -> bool {
+    ticket != 0 && s.choir.job is .Some(job) && job.ticket == ticket
+}
+
+// Never substitute a different voice or the other occurrence of the same
+// lyric. Timings here and in the transport are absolute 48 kHz frames.
+priv fn choir_locate(mut s: Studio) {
+    if s.choir.voice >= s.live.voices.len() { return }
+    let parts = s.live.voices[s.choir.voice].phrases
+    if parts.is_empty() { return }
+    let frame = s.live.frame
+    let i = std.num.min(s.choir.phrase, parts.len() - 1)
+    if frame < parts[i].start || frame >= parts[i].end {
+        let hi = parts.len()
+        i = 0
+        while i < hi {
+            let mid = (i + hi) / 2
+            if parts[mid].start <= frame { i = mid + 1 } else { hi = mid }
+        }
+        if i == parts.len() || (i > 0 && parts[i - 1].end > frame) { i -= 1 }
+    }
+    let words = parts[i].words
+    s.choir.phrase = i
+    let j = 0u64
+    let hi = words.len()
+    while j < hi {
+        let mid = (j + hi) / 2
+        if words[mid].start <= frame { j = mid + 1 } else { hi = mid }
+    }
+    if j == words.len() || (j > 0 && words[j - 1].end > frame) { j -= 1 }
+    s.choir.word = j
+}
+
+priv fn choir_select(mut s: Studio, index: u64) needs { dsp.Math } {
+    if index >= s.live.voices.len() { return }
+    s.choir.voice = index
+    s.choir.phrase = 0
+    s.choir.word = 0
+    let track = s.live.voices[index].track
+    select_strip(mut s, track)
+    choir_locate(mut s)
+}
+
+priv fn choir_enter(mut s: Studio) needs { dsp.Math } {
+    let index = s.live.voices.find_index({ item => item.track == s.live.selected }) ?? 0
+    choir_select(mut s, index)
+}
+
+priv fn choir_action(mut s: Studio, move action: ChoirAction)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    match action {
+        .Cancel => {
+            if choir_active(s) {
+                choir_close(mut s)
+                s.live.status = "Voice job cancelled · live take unchanged"
+            }
+            return
+        }
+        .Voice(index) => { choir_select(mut s, index); return }
+        .Follow => {
+            s.choir.follow = !s.choir.follow
+            if s.choir.follow { choir_locate(mut s) }
+            return
+        }
+        .Sing(fresh) => { choir_launch(mut s, fresh); return }
+        _ => {}
+    }
+    if s.choir.voice >= s.live.voices.len() { return }
+    if (s.live.requested || session.updating(s.live)) && s.live.history_playing.is_empty() && !claim_transport(mut s) { return }
+    let parts = s.live.voices[s.choir.voice].phrases
+    if action is .Phrase(i) {
+        if i >= parts.len() { return }
+        s.choir.phrase = i
+        s.choir.word = 0
+        let at = parts[i].start
+        timeline_seek(mut s, at)
+        return
+    }
+    if s.choir.phrase >= parts.len() { return }
+    let part = parts[s.choir.phrase]
+    if action is .Loop {
+        let a = part.start
+        let b = std.num.min(part.end, s.live.sections[s.live.sections.len() - 1].end)
+        if a < b { timeline_loop(mut s, a, b) }
+        else { s.live.status = "Phrase lies outside the playable form" }
+    } else if action is .Word(i) && i < part.words.len() {
+        s.choir.word = i
+        let at = part.words[i].start
+        let event = part.words[i].event
+        timeline_seek(mut s, at)
+        s.event = event
+    }
+}
+
+priv fn choir_keys(mut v: ui.View<Msg>, s: Studio) {
+    let m = ui.Mods {}
+    if choir_active(s) { v.key(.Char('x'), m, .Choir(.Cancel)) }
+    let c = s.choir
+    let n = s.live.voices.len()
+    if c.voice >= n { return }
+    v.key(.Char('['), m, .Choir(.Voice(offset(c.voice, -1, n))))
+    v.key(.Char(']'), m, .Choir(.Voice(offset(c.voice, 1, n))))
+    let voice = s.live.voices[c.voice]
+    if !choir_active(s) && choir_allowed(s, c.voice) {
+        v.key(.Char('s'), m, .Choir(.Sing(false)))
+        v.key(.Char('r'), m, .Choir(.Sing(true)))
+    }
+    let count = voice.phrases.len()
+    if c.phrase >= count { return }
+    v.key(.Up, m, .Choir(.Phrase(offset(c.phrase, -1, count))))
+    v.key(.Down, m, .Choir(.Phrase(offset(c.phrase, 1, count))))
+    v.key(.Home, m, .Choir(.Phrase(0)))
+    v.key(.End, m, .Choir(.Phrase(count - 1)))
+    v.key(.Char('f'), m, .Choir(.Follow))
+    v.key(.Char('l'), m, .Choir(.Loop))
+    let words = voice.phrases[c.phrase].words.len()
+    if words == 0 { return }
+    v.key(.Left, m, .Choir(.Word(offset(c.word, -1, words))))
+    v.key(.Right, m, .Choir(.Word(offset(c.word, 1, words))))
+    v.key(.Enter, m, .Choir(.Word(c.word)))
+    v.key(.Char('t'), m, .View(.Source))
+}

@@ -1,0 +1,23 @@
+// The released Linux host uses inline assembly for .deplibs and includes
+// wgpu's SDK headers. Blood 0.0.23 forbids both in external packages. Build
+// the verified ui.* namespace locally, with the ABI library locked separately.
+Package {
+    name: "ui"
+    caps: []
+    deps: [Dep { name: "abi", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+        linux: Link {
+            c_sources: [
+                "sdk/linux/wayland_stubs.c", "sdk/linux/shell_linux.c", "sdk/linux/wgpu_linux.c",
+                "sdk/linux/text_linux.c", "sdk/linux/a11y_linux.c", "sdk/linux/protocols_linux.c"
+            ]
+            include_dirs: ["sdk", "sdk/linux", "sdk/linux/third_party", "sdk/mac"]
+            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+            libs: [
+                "m", "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
+                "optional=wgpu_native", "optional=harfbuzz", "optional=fontconfig", "optional=freetype", "optional=dbus-1"
+            ]
+        }
+    }
+}

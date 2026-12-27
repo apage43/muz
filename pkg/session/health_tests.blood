@@ -1,0 +1,57 @@
+namespace session
+
+test "source watch follows imports, isolated membership and repairs, never archive churn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-watch")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/helpers")?
+        std.sys.Fs.make_dir_all("$root/archive")?
+        std.sys.write_text("$root/helpers/notes.mz", "let density = 2\n")?
+        std.sys.write_text("$root/spine.mz", "piece demo\nform main:1\n")?
+        let path = "$root/part.mz"
+        std.sys.write_text(path, "use \"helpers/notes\" as helper\ncheck helper.density > 0\n")?
+        let w = rescan(path, empty_watch(), false)
+        assert w.problem.is_empty()
+        let first = w.key.clone()
+        std.sys.write_text("$root/archive/prior.mz", "fn unfinished(\n")?
+        w = rescan(path, move w, true)
+        assert w.key == first
+        std.sys.write_text("$root/helpers/notes.mz", "let density = 125\n")?
+        w = rescan(path, move w, false)
+        assert w.key != first && w.problem.is_empty()
+        let second = w.key.clone()
+        std.sys.write_text("$root/routes.mz", "bus echo = [] -> master\n")?
+        w = rescan(path, move w, false)
+        assert w.key != second && w.problem.is_empty()
+        let third = w.key.clone()
+        std.sys.write_text(path, "fn unfinished(\n")?
+        w = rescan(path, move w, false)
+        assert !w.problem.is_empty() && w.key != third
+        let broken = w.key.clone()
+        w = rescan(path, move w, false)
+        assert w.key == broken
+        std.sys.write_text(path, "use \"helpers/notes\" as helper\ncheck helper.density > 0\n")?
+        w = rescan(path, move w, false)
+        assert w.key == third && w.problem.is_empty()
+    }
+}
+
+test "failed gates retain real linked measurements and malformed replies cannot pass" {
+    let files = [roll.Source { path: "/dir/score.mz", text: "check false\n", decls: [] }]
+    let site = roll.Site { start: 6, end: 11 }
+    let report = gate.Report { readings: [
+        gate.Reading { gate_id: "lufs", target: "master", file: files[0].path.clone(), site, value: std.f64.NEG_INFINITY, status: "Failed", severity: "Fail" },
+        gate.Reading { gate_id: "stem_null", target: "voice", file: "/other/score.mz", site, status: "Unverified", severity: "Warn", reason: "NoReference" }
+    ] }
+    let data = std.json.encode(Reply { text: "", json: gate.json(report), exit: 1 })
+    let r = health_report(files, data, 1)
+    assert r.failed && r.error.is_empty() && r.warnings == 1
+    assert r.rows[0].site == site && r.rows[0].message.contains("-inf")
+    assert r.rows[1].site.end == 0 && r.rows[1].message.contains("--reference voice=WAV")
+    assert health_report(files, data, 0).failed
+    assert health_report(files, "{", 0).failed
+    let error = r#"{"error":{"code":3,"message":"bad check","diagnostic":{"file":"/dir/score.mz","site":{"file":5,"start":6,"end":11}}}}"#
+    let bad = health_report(files, error, 3)
+    assert bad.failed && bad.error == "bad check" && bad.rows[0].site == site
+}

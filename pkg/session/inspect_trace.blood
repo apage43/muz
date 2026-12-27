@@ -1,0 +1,161 @@
+namespace session
+
+priv fn trace_site(mut w: std.json.Writer, m: score.Score, name: str, site: roll.Site) {
+    w.key(name)
+    source_json(mut w, m, site)
+}
+
+priv fn trace_inserts(mut w: std.json.Writer, m: score.Score, inserts: [wire.Stage]) {
+    w.key("inserts")
+    w.begin_array()
+    for fx in inserts {
+        w.begin_object()
+        w.field_str("path", fx.path)
+        w.field_str("device", fx.device.text)
+        trace_site(mut w, m, "call", fx.site)
+        trace_site(mut w, m, "definition", fx.origin)
+        w.field("arguments", fx.args)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn trace_route(mut w: std.json.Writer, m: score.Score, t: wire.Track, at: u64) -> bool {
+    let buses = Map.new<str, u64>()
+    for i in 0..m.routing.buses.len() { buses.insert(m.routing.buses[i].id.clone(), i) }
+    let patch = false
+    w.key("route")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("instrument", t.instrument.text)
+    trace_site(mut w, m, "track", t.site)
+    trace_site(mut w, m, "part", t.source_site)
+    trace_site(mut w, m, "device", t.device_site)
+    trace_site(mut w, m, "definition", t.origin)
+    trace_site(mut w, m, "level", t.level)
+    trace_site(mut w, m, "binding", t.definition)
+    trace_site(mut w, m, "output", t.output_site)
+    w.field("arguments", t.args)
+    w.field("sends", t.sends)
+    w.field_f64("gain_db", t.db)
+    w.field_f64("effective_gain_db", wire.lookup(m.routing, "${t.id}.gain_db", at) ?? t.db)
+    w.field_f64("mute_gain", wire.mute_gain(m.routing, t.id, at))
+    trace_inserts(mut w, m, t.effects)
+    w.end_object()
+    let next = t.output.clone()
+    while !next.is_empty() {
+        let .Some(i) = buses.lookup(next) else { break }
+        let bus = m.routing.buses[i]
+        if bus.id == m.bus && !m.patch_name.is_empty() { patch = true }
+        w.begin_object()
+        w.field_str("id", bus.id)
+        w.field_bool("assumed", bus.assumed)
+        trace_site(mut w, m, "bus", bus.site)
+        trace_site(mut w, m, "level", bus.level)
+        trace_site(mut w, m, "binding", bus.definition)
+        trace_site(mut w, m, "output", bus.output_site)
+        w.field("sends", bus.sends)
+        w.field_f64("gain_db", bus.db)
+        w.field_f64("effective_gain_db", wire.lookup(m.routing, "${bus.id}.gain_db", at) ?? bus.db)
+        w.field_f64("mute_gain", wire.mute_gain(m.routing, bus.id, at))
+        trace_inserts(mut w, m, bus.effects)
+        w.end_object()
+        next = bus.output.clone()
+    }
+    w.end_array()
+    patch
+}
+
+priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.Tone) -> Reply needs { dsp.Math } fails { Error } {
+    let m = p.music
+    let c = m.env.clock
+    let t = m.routing.tracks[lane]
+    let plan = m.tracks[lane]
+    let pat = score_pattern(m, plan.part)?
+    let n = pat.notes[tone.index]
+    let site = n.written
+    let file = m.env.sources[site.file]
+    let path = if site.file == m.entry { p.file.clone() } else { file.path.clone() }
+    let line = line_at(file.text, site.start)
+    let token = file.text[site.start..site.end]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("node", t.id)
+    w.field_str("part", t.part)
+    w.field_str("section", c.sections[which].id)
+    w.field_u64("event", event)
+    w.field("key", n.pitch)
+    // G1 start/end identify the written interval, not a gated, arpeggiated
+    // or displaced release. The target realization is carried separately.
+    w.field_u64("start", conductor.frame(c, n.at, RATE))
+    w.field_u64("end", conductor.frame(c, n.at + n.dur, RATE))
+    w.field_str("source", path)
+    w.field_u64("line", line)
+    w.field_u64("byte_start", site.start)
+    w.field_u64("byte_end", site.end)
+    w.field_str("written", token)
+    w.field_str("binding", t.binding)
+    w.field_f64("gain_db", t.db)
+    w.field_str("bus", t.output)
+    w.field_str("revision", p.revision)
+    w.field_str("plan", perform.realization_name(plan))
+    w.field_u64("score_tone_id", plan.written_ids[tone.index])
+    w.field_u64("tone_id", tone.id)
+    w.field_u64("voice", tone.voice)
+    w.field_f64("onset_s", tone.onset)
+    w.field_f64("release_s", tone.release)
+    w.key("performed")
+    tone_json(mut w, m, plan, tone, n, gate.phones(plan))
+    w.key("origins")
+    w.begin_object()
+    trace_site(mut w, m, "written", site)
+    trace_site(mut w, m, "pitch", n.pitch_site)
+    trace_site(mut w, m, "placement", if n.placement.end == 0 { t.source_site } else { n.placement })
+    trace_site(mut w, m, "section", c.sections[which].site)
+    trace_site(mut w, m, "meter", conductor.bar(c, t.part, n.at).site)
+    if conductor.chord_at(c, t.part, n.at) is .Some(chord) { trace_site(mut w, m, "harmony", chord.site) }
+    w.key("calls")
+    calls_json(mut w, m, n)
+    w.key("modifiers")
+    w.begin_array()
+    for mod_site in tone.modifiers { source_json(mut w, m, mod_site) }
+    w.end_array()
+    w.end_object()
+    w.key("controls")
+    w.begin_array()
+    for control in plan.controls { if control.tone == tone.id { w.value(control) } }
+    w.end_array()
+    for finger in plan.strings { if finger.tone == tone.id { w.field("fingering", finger); break } }
+    for wind in plan.winds { if wind.tone == tone.id { w.field("wind", wind); break } }
+    w.key("files")
+    w.begin_array()
+    for f in m.env.sources { w.str(f.path) }
+    w.end_array()
+    let patched = trace_route(mut w, m, t, n.at)
+    let label = "$path:$line  $token  ·  ${t.part} -> ${t.id} -> ${t.output}"
+    if patched {
+        w.field_str("patch_path", m.patch_path)
+        w.field_str("patch_name", m.patch_name)
+        label.push(" / ${m.patch_name}")
+    } else {
+        w.field_str("patch_path", "")
+        w.field_str("patch_name", "")
+    }
+    w.end_object()
+    label.push("\n${c.sections[which].id} · ${perform.realization_name(plan)} · voice ${tone.voice} · ${tone.onset}s..${tone.release}s · MIDI ${tone.pitch}")
+    Reply { text: move label, json: w.finish() }
+}
+
+priv fn trace(p: Project, node: str, occurrence: str, event: u64) -> Reply needs { dsp.Math } fails { Error } {
+    let lane = track(p.music, node)?
+    let which = section(p.music, occurrence)?
+    let sec = p.music.env.clock.sections[which]
+    let index = 0u64
+    for tone in p.music.tracks[lane].tones {
+        if tone.at < sec.start || tone.at >= sec.end { continue }
+        if index == event { return trace_note(p, lane, which, event, tone)? }
+        index += 1
+    }
+    fail Error { message: "no event $event for $node in $occurrence", code: 3 }
+}

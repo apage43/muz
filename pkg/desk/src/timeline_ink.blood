@@ -1,0 +1,167 @@
+namespace desk
+
+@derive(Copy)
+priv struct LaneInk {
+    w: f32, h: f32, center: f32, rise: f32, weight: f32, color: u32, quiet: bool
+}
+
+priv fn tl_ink(w: f32, h: f32, low: f32, high: f32, color: u32, quiet: bool) -> LaneInk {
+    // A single absolute, octave-preserving transform for the entire lane.
+    // A narrow melody still has room to bend; a single pitch sits mid-lane.
+    let weight = std.f32.clamp(h * 0.085, 3.2, 6.0)
+    let inset = weight * 0.825 + INK_RIM + std.f32.clamp(h * 0.05, 1.0, 10.0)
+    let rise = std.f32.max(1.0, h - 2.0 * inset) / std.f32.max(8.0, high - low)
+    LaneInk { w, h, center: (low + high) * 0.5, rise, weight, color, quiet }
+}
+
+priv fn tl_project(c: Camera, w: f32, frame: u64) -> f32 {
+    let delta = if frame >= c.left { (frame - c.left).to_f32() } else { -(c.left - frame).to_f32() }
+    delta / c.span.to_f32() * w
+}
+
+priv fn tl_shade(color: u32, velocity: f32, quiet: bool) -> u32 {
+    let gain = (0.48 + velocity * 0.52) * (if quiet { 0.57f32 } else { 1.0f32 })
+    let r = ((color >> 16).to_f32() * gain).to_u32()
+    let g = (((color >> 8) & 255).to_f32() * gain).to_u32()
+    let b = ((color & 255).to_f32() * gain).to_u32()
+    (r << 16) | (g << 8) | b
+}
+
+priv fn tl_ribbon(m: LaneInk, c: Camera, e: session.Hit, selected: bool) -> Ribbon {
+    let pitch = e.key.to_f32()
+    let left = tl_project(c, m.w, e.start)
+    let right = tl_project(c, m.w, e.end)
+    let velocity = std.f32.clamp(e.velocity.to_f32(), 0.0, 1.0)
+    Ribbon { left, right: std.f32.max(left + 1.1, right), pitch, y: m.h * 0.5 - (pitch - m.center) * m.rise,
+        rise: m.rise, width: m.w, height: m.h, weight: m.weight,
+        color: tl_shade(m.color, velocity, m.quiet), selected }
+}
+
+@derive(Copy)
+priv struct DrumGlyph {
+    x: f32, y: f32, end: f32, rx: f32, ry: f32, stem: f32, color: u32, accent: bool, selected: bool
+}
+
+priv fn tl_drum_y(h: f32, band: u64) -> f32 { h * (0.22 + 0.28 * band.to_f32()) }
+
+priv fn tl_drum(m: LaneInk, c: Camera, e: session.Hit, selected: bool) -> DrumGlyph {
+    // General MIDI: keep toms with snare/clap, separate from the metal row.
+    let band = if e.key <= 36 { 2u64 } else if (e.key is 42 | 44 | 46 | 49) || e.key >= 51 { 0u64 } else { 1u64 }
+    let color: u32 = match band { 0 => 0x63d7da, 1 => 0xc3b0f8, _ => 0x73aafc }
+    let velocity = std.f32.clamp(e.velocity.to_f32(), 0.0, 1.0)
+    let x = tl_project(c, m.w, e.start)
+    let end = tl_project(c, m.w, e.end)
+    let rx = std.f32.min(1.9 + velocity * 2.2, std.f32.max(1.25, (end - x) * 0.44))
+    let ry = std.f32.min(2.1 + velocity * 3.0, m.h * 0.1)
+    let extra = if selected { 2.0f32 } else { 0.0f32 }
+    DrumGlyph { x, y: tl_drum_y(m.h, band), end, rx: rx + extra, ry: ry + extra,
+        stem: std.f32.min(m.h * 0.13, 3.1 + velocity * 5.0) + extra,
+        color: tl_shade(color, velocity, m.quiet), accent: !m.quiet && velocity >= 0.85, selected }
+}
+
+priv fn tl_drum_hit(d: DrumGlyph, x: f32, y: f32) -> bool {
+    let dx = (x - d.x).abs()
+    let dy = (y - d.y).abs()
+    dx / d.rx + dy / d.ry <= 1.0 || (dx <= 0.65 && dy <= d.stem) ||
+        (d.end - d.x > d.rx * 2.0 && x >= d.x && x < d.end && dy <= 0.65)
+}
+
+priv fn tl_diamond(mut g: ui.canvas.Ctx, d: DrumGlyph, rx: f32, ry: f32, color: u32) {
+    let t = ui.canvas.Pt.new(d.x, d.y - ry)
+    let b = ui.canvas.Pt.new(d.x, d.y + ry)
+    let ink = rgb(color)
+    g.tri_solid(t, ui.canvas.Pt.new(d.x + rx, d.y), b, ink, ui.engine.TRI_SHARP_CA)
+    g.tri_solid(b, ui.canvas.Pt.new(d.x - rx, d.y), t, ink, ui.engine.TRI_SHARP_CA)
+}
+
+priv fn tl_strike(mut g: ui.canvas.Ctx, d: DrumGlyph, w: f32) {
+    if d.end - d.x > d.rx * 2.0 {
+        g.set_alpha(if d.selected { 0.88 } else { 0.36 })
+        line(mut g, std.f32.max(0.0, d.x), d.y, std.f32.min(w, d.end), d.y, 1.3, if d.selected { LIME } else { d.color })
+        g.set_alpha(1.0)
+    }
+    if d.x + d.rx <= 0.0 { return }
+    line(mut g, d.x, d.y - d.stem, d.x, d.y + d.stem, 1.3, if d.selected { LIME } else { d.color })
+    if d.selected {
+        tl_diamond(mut g, d, d.rx, d.ry, LIME)
+        tl_diamond(mut g, d, d.rx - 1.55, d.ry - 1.55, BASE)
+        tl_diamond(mut g, d, d.rx - 2.5, d.ry - 2.5, d.color)
+    } else {
+        tl_diamond(mut g, d, d.rx, d.ry, d.color)
+        if d.accent { tl_diamond(mut g, d, d.rx * 0.42, d.ry * 0.42, INK) }
+    }
+}
+
+priv fn tl_ink_hit(lane: session.Lane, m: LaneInk, c: Camera, j: u64, selected: bool, x: f32, y: f32) -> bool {
+    let e = lane.events[j]
+    if e.end <= c.left || x < 0.0 || y < 0.0 || x >= m.w || y >= m.h { return false }
+    if lane.percussion { return tl_drum_hit(tl_drum(m, c, e, selected), x, y) }
+    ink_hit(tl_ribbon(m, c, e, selected), lane.ink.view_of()[e.ink_start..e.ink_end], x, y)
+}
+
+priv fn tl_pick_ink(lane: session.Lane, m: LaneInk, c: Camera, track: u64, window: TimelineRange, x: f32, y: f32) -> Option<u64> {
+    // Reverse paint order, including the selected outline above the chord.
+    if c.track == track && c.event >= window.start && c.event < window.end &&
+            tl_ink_hit(lane, m, c, c.event, true, x, y) { return .Some(c.event) }
+    let j = window.end
+    while j > window.start {
+        j -= 1
+        if tl_ink_hit(lane, m, c, j, false, x, y) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn tl_segments(e: session.Hit) -> u64 {
+    if e.ink_end == e.ink_start { 1 } else { e.ink_end - e.ink_start - 1 }
+}
+
+// Pack ordinary notes, chords and short contours into the same mesh. A
+// long contour gets as many clipped strips as it needs, never a cutoff.
+priv fn tl_paint_ink<M>(mut v: ui.View<M>, lane: session.Lane, m: LaneInk, c: Camera, track: u64, window: TimelineRange) {
+    let start = window.start
+    let selected = if c.track == track { c.event } else { lane.events.len() }
+    while start < window.end {
+        let stop = start
+        let tris = 0u64
+        while stop < window.end {
+            let e = lane.events[stop]
+            if stop != selected && e.end > c.left {
+                let count = if lane.percussion { 4u64 } else { tl_segments(e) * 2 }
+                if tris + count > ui.canvas.CTX_TRIS { break }
+                tris += count
+            }
+            stop += 1
+        }
+        if stop == start {
+            let e = lane.events[start]
+            ink_ribbon(mut v, start, tl_ribbon(m, c, e, false), lane.ink.view_of()[e.ink_start..e.ink_end])
+            start += 1
+            continue
+        }
+        if tris > 0 {
+            v.stack_at("batch", start, ui.Box { h: .Fill }) { mut v =>
+                v.canvas_static("ink", ui.Size { w: m.w, h: m.h }) { mut g =>
+                    g.set_clip(ui.Rect.new(0.0, 0.0, m.w, m.h))
+                    for j in start..stop {
+                        let e = lane.events[j]
+                        if j == selected || e.end <= c.left { continue }
+                        if lane.percussion { tl_strike(mut g, tl_drum(m, c, e, false), m.w) }
+                        else {
+                            ink_paint(mut g, tl_ribbon(m, c, e, false), lane.ink.view_of()[e.ink_start..e.ink_end], 0, tl_segments(e))
+                        }
+                    }
+                }
+            }
+        }
+        start = stop
+    }
+    if selected < window.start || selected >= window.end { return }
+    let e = lane.events[selected]
+    if e.end <= c.left { return }
+    if lane.percussion {
+        v.canvas_static("selected", ui.Size { w: m.w, h: m.h }) { mut g =>
+            g.set_clip(ui.Rect.new(0.0, 0.0, m.w, m.h))
+            tl_strike(mut g, tl_drum(m, c, e, true), m.w)
+        }
+    } else { ink_ribbon(mut v, selected, tl_ribbon(m, c, e, true), lane.ink.view_of()[e.ink_start..e.ink_end]) }
+}

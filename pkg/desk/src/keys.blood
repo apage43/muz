@@ -1,0 +1,113 @@
+namespace desk
+
+priv fn keys_play(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    if action is .Panic && s.keyboard.replay is .Some(_) { replay_capture(mut s) }
+    let now = keys_tick(mut s)
+    let events = keys_gesture(mut s.keyboard, mut s.keys, action, now)
+    key_events(mut s, move events)
+}
+
+priv fn keys_action(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    match action {
+        .Arm | .Panic | .Layout | .Sustain | .Latch | .Strike | .Pointer { .. } => keys_play(mut s, action)
+        .Octave(delta) => keys.shift(mut s.keys, delta)
+        .Velocity(up) => keys.velocity_step(mut s.keys, up)
+        .Scale => s.keyboard.scale = !s.keyboard.scale
+        .Chord => s.keyboard.chord = !s.keyboard.chord
+        .Begin { x, id, add, range } => s.keyboard.drag = .Some(KeysDrag { range, x, to: x, id, add })
+        .Drag(x) => {
+            if s.keyboard.drag is .Some(d) { s.keyboard.drag = .Some(KeysDrag { to: x, ..d }) }
+        }
+        .End { x, w } => keys_finish_drag(mut s.keyboard, mut s.keys, x, w)
+        .Cancel => s.keyboard.drag = .None
+        .Focus(next) => keys_focus(mut s.keyboard, s.keys.captured, next)
+        .Toggle => {
+            if !keys.toggle(mut s.keys, s.keyboard.cursor) {
+                keys_focus(mut s.keyboard, s.keys.captured, true)
+                let _ = keys.toggle(mut s.keys, s.keyboard.cursor)
+            }
+        }
+        .All(select) => {
+            for n in mut s.keys.captured { n.selected = select }
+            s.keyboard.cursor = 0
+        }
+        .Zoom(span) => {
+            s.keyboard.span = span
+            s.keyboard.behind = 0
+        }
+        .Scroll(right) => {
+            let step = s.keyboard.span / 2
+            if step == 0 { return }
+            let held = keys.held(s.keys, s.keyboard.now)
+            let r = keys_range(s.keyboard, s.keys.captured, held)
+            let full = keys_range(Keyboard {}, s.keys.captured, held)
+            let position = r.left.saturating_sub(full.left)
+            let available = full.span.saturating_sub(r.span)
+            let offset = available.saturating_sub(position)
+            let shown = std.num.min(step, available)
+            s.keyboard.behind = if right { offset.saturating_sub(shown) } else { std.num.min(available, offset.saturating_add(shown)) }
+        }
+        .Grid => s.keyboard.grid = (s.keyboard.grid + 1) % 6
+        .Edit(edit) => {
+            if !keys_edit(mut s.keyboard, mut s.keys, edit) { s.live.status = "No change to captured notes" }
+        }
+        .History(redo) => {
+            let restored = if redo {
+                keys_reverse(mut s.keyboard.redo, mut s.keyboard.undo, mut s.keys.captured)
+            } else {
+                keys_reverse(mut s.keyboard.undo, mut s.keyboard.redo, mut s.keys.captured)
+            }
+            if restored { s.keyboard.behind = 0 }
+            else { s.live.status = "No available capture edit · undo a move from Sketch" }
+        }
+        .Replay => replay_capture(mut s)
+        .Move(clip) => transfer_capture(mut s, clip)
+    }
+}
+
+// Plain note keys, Tab, Z/X and C/V belong to the physical controller.
+// Modified bindings work just as well with the controller disarmed.
+priv fn keys_keys(mut v: ui.View<Msg>, s: Studio) {
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true, cmd: true }
+    let alt = ui.Mods { opt: true }
+    let m = ui.Mods {}
+    v.key(.Up, m, .Act(.Select(offset(s.live.selected, -1, s.live.tracks.len()))))
+    v.key(.Down, m, .Act(.Select(offset(s.live.selected, 1, s.live.tracks.len()))))
+    v.key(.Char('e'), ctrl, .Keys(.Arm))
+    v.key(.Char('i'), ctrl, .Keys(.Layout))
+    v.key(.Char('z'), alt, .Keys(.Octave(-1)))
+    v.key(.Char('x'), alt, .Keys(.Octave(1)))
+    v.key(.Char('c'), alt, .Keys(.Velocity(false)))
+    v.key(.Char('v'), alt, .Keys(.Velocity(true)))
+    v.key(.Char('s'), alt, .Keys(.Sustain))
+    v.key(.Char('l'), alt, .Keys(.Latch))
+    v.key(.Char('g'), alt, .Keys(.Scale))
+    v.key(.Char('h'), alt, .Keys(.Chord))
+    v.key(.Char('j'), alt, .Keys(.Strike))
+    v.key(.F(8), m, .Keys(.Panic))
+    v.key(.Char('z'), ctrl, .Keys(.History(false)))
+    v.key(.Char('z'), shift, .Keys(.History(true)))
+    v.key(.Char('g'), ctrl, .Keys(.Grid))
+    v.key(.Char('r'), ctrl, .Keys(.Replay))
+    if s.keys.captured.is_empty() { return }
+    v.key(.Left, m, .Keys(.Focus(false)))
+    v.key(.Right, m, .Keys(.Focus(true)))
+    v.key(.Enter, m, .Keys(.Toggle))
+    v.key(.Char('a'), ctrl, .Keys(.All(true)))
+    v.key(.Char('d'), ctrl, .Keys(.All(false)))
+    v.key(.Delete, m, .Keys(.Edit(.Delete)))
+    v.key(.Backspace, m, .Keys(.Edit(.Drop)))
+    v.key(.Char('t'), ctrl, .Keys(.Edit(.Trim)))
+    v.key(.Char('q'), alt, .Keys(.Edit(.Quantize)))
+    v.key(.Up, ctrl, .Keys(.Edit(.Transpose(1))))
+    v.key(.Down, ctrl, .Keys(.Edit(.Transpose(-1))))
+    v.key(.Up, shift, .Keys(.Edit(.Transpose(12))))
+    v.key(.Down, shift, .Keys(.Edit(.Transpose(-12))))
+    v.key(.Enter, ctrl, .Keys(.Move(false)))
+    v.key(.Enter, shift, .Keys(.Move(true)))
+    v.key(.Home, m, .Keys(.Zoom(0)))
+    v.key(.End, m, .Keys(.Zoom(8 * roll.PPQ)))
+    v.key(.PageUp, m, .Keys(.Scroll(false)))
+    v.key(.PageDown, m, .Keys(.Scroll(true)))
+}

@@ -1,0 +1,108 @@
+namespace gate
+
+priv fn source(text: str, file: u64) -> roll.Source fails { roll.Error } {
+    roll.Source { path: "parts/take$file.mz", text: text.clone(), decls: syntax.declarations(text, file)? }
+}
+
+priv fn environment(text: str) -> muse.Env fails { roll.Error } {
+    muse.initialize([source(text, 0)?], conductor.Clock { sections: [conductor.Section { name: "a", id: "a#1", end: roll.PPQ * 4 }] })?
+}
+
+priv fn perform_notes(move notes: Vec<roll.Note>) -> perform.Plan needs { dsp.Math } fails { roll.Error } {
+    perform.plan("voice", "Poly", "", conductor.Clock {}, roll.Pattern { notes: move notes, span: 4 * roll.PPQ })?
+}
+
+priv fn track(id: str, move device: muse.Value) -> wire.Track {
+    wire.Track { id: id.clone(), part: "voice", instrument: move device, site: roll.Site {}, device_site: roll.Site {}, output_site: roll.Site {}, output: "master" }
+}
+
+test "failed comparisons remain inspectable with numeric and structural operands" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let src = source("let xs = [1, 2, 3]\ncheck (len(xs) > 5), \"need \" + \"more points\"\ncheck {n: 2} == {n: 3}\ncheck 2beats == 2beats", 0)?
+        let ext = source("let xs = []\ncheck len(xs) == 0, \"second file\"", 1)?
+        let inactive = source("check false", 2)?
+        inactive.active = false
+        let env = muse.initialize([move src, move ext, move inactive], conductor.Clock {})?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        assert report.failed && report.assertions.len() == 4
+        assert report.readings[0].target == "take0.mz:2"
+        assert report.readings[0].value == 3.0 && report.readings[0].threshold == .Some(5.0)
+        assert report.readings[1].status == "Failed" && report.readings[2].status == "Passed"
+        assert report.readings[3].status == "Passed"
+        assert failing_human(report).contains("error[check:assert]: need more points: `3 > 5` is false")
+        let bytes = std.bytes.of_str(failing_json(report))
+        let rows = std.json.Cursor.new(bytes)
+        let detail = rows.index(0)?.field("detail")?.field("Assertion")?
+        assert detail.field("comparison")?.field("lhs")?.as_str()? == "3"
+        assert rows.index(1)?.field("detail")?.field("Assertion")?.field("comparison")?.field("rhs")?.as_str()? == "{n: 3}"
+        let metadata = std.bytes.of_str(assertions_json(report))
+        assert std.json.Cursor.new(metadata).index(0)?.field("operands")?.index(1)?.as_f64()? == 5.0
+    }
+}
+
+test "score bounds, tolerance and explicit tracks use the performed notes" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment("let band = C4..D4\ncheck voice: range(band), range(< D4), range(>= C4), monophonic(tolerance = 0.25beats)\ncheck solo: range(> D4)")?
+        let p = perform_notes([roll.Note { pitch: 60 }, roll.Note { at: 3 * roll.PPQ / 4, pitch: 62 }])?
+        let alt = perform_notes([roll.Note { pitch: 67 }])?
+        let route = wire.Routing { tracks: [track("solo", muse.Value { kind: "device", text: "synth.studio" })] }
+        let report = inspect(mut env, "", route, [move p], [move alt])?
+        assert report.readings[0].status == "Passed"
+        assert report.readings[1].status == "Failed" && report.readings[1].notes[0].pitch_midi == 62.0
+        assert report.readings[2].status == "Passed" && report.readings[3].status == "Passed"
+        assert report.readings[3].value == 0.125 && report.readings[3].threshold == .Some(0.125)
+        assert report.readings[4].status == "Passed" && report.readings[4].value == 67.0
+    }
+}
+
+test "monophony measures simultaneous time and ignores only the direct continuation" {
+    provide { dsp.Math } {
+        let p = perform_notes([roll.Note { pitch: 62, dur: 2 * roll.PPQ }, roll.Note { at: roll.PPQ, dur: roll.PPQ / 4 }])?
+        let rule = Rule { name: "monophonic", target: "voice", site: roll.Site {} }
+        assert mono(rule, conductor.Clock {}, p.tones).value == 0.125
+        p.tones[1].tie_from = p.tones[0].id
+        assert mono(rule, conductor.Clock {}, p.tones).value == 0.0
+    }
+}
+
+test "prosody uses CMUdict stress, performed breaths and short clusters" {
+    provide { dsp.Math } {
+        let p = perform_notes([roll.Note { lyric: "a-", dur: roll.PPQ / 2 }, roll.Note { lyric: "bout", at: roll.PPQ / 2, dur: roll.PPQ / 2 }, roll.Note { lyric: "strengths", at: 2 * roll.PPQ, dur: roll.PPQ / 10 }])?
+        let report = Report {}
+        let rule = Rule { name: "prosody", target: "voice", site: roll.Site {}, bound: Bound { low: 0.4 } }
+        prosody(mut report, [], rule, conductor.Clock {}, p)
+        assert report.readings[0].status == "Failed" && report.readings[0].value == 0.5
+        assert report.readings[1].status == "Warned" && report.readings[1].value == 1.0
+        assert report.readings[2].status == "Warned"
+        assert report.readings[3].status == "Passed"
+    }
+}
+
+test "all acoustic checks are typed but never claim a static measurement" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment("check master: lufs(-14LUFS .. -12LUFS, scope = \"a#1\"), true_peak(< -1dBTP), lra(<= 6LU), crest(> 5dB), ms_ratio(> 0), stem_null(< -90dB), ltas(0Hz .. 120Hz, < -20dB), sub_mono_corr(< 150Hz, >= 95%, scope = full)")?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        assert report.rules.len() == 8 && report.readings.is_empty() && !report.unverified
+        assert report.rules[0].section == "a#1" && report.rules[6].band.high == 120.0
+        assert report.rules[7].scope == "full" && report.rules[7].bound.low == 95.0 * 0.01
+    }
+}
+
+test "invalid targets, arguments, bounds, sections and assertion types never pass" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        for (text, expected) in [
+            ("check master: unknown(0)", "E0410"), ("check master: lra()", "E0411"),
+            ("check master: lra(limit = 4)", "E0412"), ("check master: crest(< 10, scope = full, scope = any)", "E0413"),
+            ("check master: true_peak(< -1LUFS)", "E0414"), ("check master: lufs(-14)", "E0415"),
+            ("check master: lra(< true)", "E0416"), ("check master: crest(> missing)", "E0417"),
+            ("check master: ltas(90Hz .. 90Hz, < 1)", "E0418"), ("check master: sub_mono_corr(90Hz, > 2)", "E0418"),
+            ("check ghost: range(C3..C4)", "E0419"), ("check master: monophonic", "E0420"),
+            ("check master: lra(< 8, scope = \"a#2\")", "E0421"), ("check 3", "E0422"), ("check true, 3", "E0423"),
+        ] {
+            let env = environment(text)?
+            let outcome = try inspect(mut env, "", wire.Routing {}, [], [])
+            let .Err(e) = move outcome else { assert false; continue }
+            assert e.code == expected
+        }
+    }
+}

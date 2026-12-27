@@ -1,0 +1,113 @@
+namespace desk
+
+// The tape is linear in frames. Only conductor knows where a beat really lands.
+@derive(Copy, Eq)
+priv enum TimelineUnit { Beat, Bar, Section, Time }
+
+@derive(Copy, Eq)
+priv struct TimelineRange { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct TimelineDrag {
+    camera: Camera
+    x: f32
+    anchor: u64
+    focus: u64
+    handle: bool
+    moved: bool = false
+}
+
+priv fn tl_frame(clock: conductor.Clock, at: u64) -> u64 needs { dsp.Math } { conductor.frame(clock, at, 48000) }
+
+priv fn tl_pixel(c: Camera, width: f32, x: f32) -> u64 {
+    c.left + (std.f64.clamp(x.to_f64() / width.to_f64(), 0.0, 1.0) * c.span.to_f64()).round().to_u64()
+}
+
+// Compare rounded frame boundaries, not reconstructed ticks. At a ramp a
+// boundary can invert to a tick just before the bar it belongs to.
+priv fn tl_bar(clock: conductor.Clock, frame: u64) -> u64 needs { dsp.Math } {
+    let lo = 0u64
+    let hi = clock.bars.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tl_frame(clock, clock.bars[mid].end) <= frame { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn tl_cell(clock: conductor.Clock, frame: u64, unit: TimelineUnit) -> TimelineRange needs { dsp.Math } {
+    let total = tl_frame(clock, clock.end)
+    let at = std.num.min(frame, total - 1)
+    if unit == .Time {
+        let start = at - at % 48000
+        return TimelineRange { start, end: std.num.min(total, start + 48000) }
+    }
+    let b = clock.bars[tl_bar(clock, at)]
+    if unit == .Section {
+        let sec = clock.sections[b.section]
+        return TimelineRange { start: tl_frame(clock, sec.start), end: tl_frame(clock, sec.end) }
+    }
+    let start = b.start
+    let end = b.end
+    if unit == .Beat {
+        let beat = conductor.meter_length(1, b.den)
+        let lo = 0u64
+        let hi = (end - start - 1) / beat
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if tl_frame(clock, start + mid * beat) <= at { lo = mid } else { hi = mid - 1 }
+        }
+        start += lo * beat
+        end = std.num.min(end, start + beat)
+    }
+    TimelineRange { start: tl_frame(clock, start), end: tl_frame(clock, end) }
+}
+
+priv fn tl_step(clock: conductor.Clock, frame: u64, unit: TimelineUnit, forward: bool) -> u64 needs { dsp.Math } {
+    if forward { tl_cell(clock, frame, unit).end }
+    else if frame == 0 { 0 }
+    else { tl_cell(clock, frame - 1, unit).start }
+}
+
+priv fn tl_nearest(clock: conductor.Clock, frame: u64, unit: TimelineUnit, snap: bool) -> u64 needs { dsp.Math } {
+    if !snap { return frame }
+    let cell = tl_cell(clock, frame, unit)
+    if frame - cell.start < cell.end - frame { cell.start } else { cell.end }
+}
+
+priv fn tl_range(a: u64, b: u64) -> TimelineRange {
+    TimelineRange { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+priv fn tl_begin(c: Camera, width: f32, x: f32, handles: bool, span: TimelineRange, frame: u64) -> TimelineDrag {
+    let left = std.f32.abs(x - frame_x(c, width, span.start))
+    let right = std.f32.abs(x - frame_x(c, width, span.end))
+    let l = handles && span.start >= c.left && span.start <= c.left + c.span && left <= 8.0
+    let r = handles && span.end >= c.left && span.end <= c.left + c.span && right <= 8.0
+    let anchor = if l && (!r || left <= right) { span.end } else if r { span.start } else { frame }
+    TimelineDrag { camera: c, x, anchor, focus: frame, handle: l || r }
+}
+
+priv fn tl_move(drag: TimelineDrag, x: f32, frame: u64) -> TimelineDrag {
+    TimelineDrag { moved: drag.moved || std.f32.abs(drag.x - x) > 4.0, focus: frame, ..drag }
+}
+
+priv fn tl_camera(saved: Camera, total: u64, frame: u64, follow: bool) -> Camera {
+    let c = saved
+    c.span = if saved.span == 0 { total } else { std.num.min(total, saved.span) }
+    c.left = std.num.min(total - c.span, c.left)
+    if follow && (frame < c.left || frame >= c.left + c.span) {
+        // Page at fixed intervals, rather than constantly moving under the cursor.
+        c.left = std.num.min(total - c.span, frame - frame % c.span)
+    }
+    c
+}
+
+priv fn tl_zoom(c: Camera, total: u64, pivot: u64, inward: bool) -> Camera {
+    let next = c
+    zoom(mut next, total, std.num.min(total, 1200u64), inward)
+    let offset = std.num.clamp(pivot, c.left, c.left + c.span) - c.left
+    let shift = (offset.to_f64() * next.span.to_f64() / c.span.to_f64()).round().to_u64()
+    next.left = std.num.min(total - next.span, std.num.max(pivot, shift) - shift)
+    next
+}

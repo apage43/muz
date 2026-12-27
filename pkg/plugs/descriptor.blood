@@ -1,0 +1,125 @@
+namespace plugs
+
+@derive(std.Json)
+pub struct Port {
+    name: str
+    input: bool
+    main: bool
+    channels: u64
+}
+
+@derive(std.Json)
+pub struct Control {
+    id: u64
+    name: str
+    module: str
+    min: f64
+    max: f64
+    r#default: f64
+    value: f64
+    is_stepped: bool
+    writable: bool
+    automatable: bool
+    per_voice: bool
+}
+
+@derive(std.Json)
+pub struct Descriptor {
+    id: str
+    name: str
+    vendor: str
+    version: str
+    format: str
+    instrument: bool
+    inputs: u64
+    outputs: u64
+    sidechains: u64
+    latency: u64
+    offline: bool
+    note_input: bool
+    note_expression: bool
+    midi: bool
+    // Older workers only reported the presence of a MIDI mapper.
+    wheel: Option<bool> = .None
+    tail: u64
+    editor: bool
+    params: Vec<Control>
+    ports: Vec<Port>
+}
+
+/// One decoder for the Desk inspector and the headless command. The JSON
+/// originates in the isolated host, not in an alias or a project file.
+pub fn describe(info: str) -> Descriptor fails { Error } {
+    let d = try { std.json.decode<Descriptor>(info)? } catch {
+        std.json.Bad { at, expected, .. } => fail Error { message: "invalid plugin descriptor at byte $at: expected $expected" }
+    }
+    if d.id.is_empty() || d.id.contains("\0") || !(d.format is "clap" | "vst3") {
+        fail Error { message: "invalid plugin identity" }
+    }
+    for p in d.params {
+        if p.id > 4294967295 || !p.min.is_finite() || !p.max.is_finite() || p.min > p.max || !p.r#default.is_finite() || !p.value.is_finite() {
+            fail Error { message: "invalid plugin parameter ${p.name}" }
+        }
+    }
+    d
+}
+
+priv fn label(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) }
+        else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn number(key: str) -> u64 {
+    if key.is_empty() { return std.u64.MAX }
+    let n = 0u64
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 48 || b > 57 { return std.u64.MAX }
+        n = n * 10 + (b - 48).to_u64()
+        if n > 4294967295 { return std.u64.MAX }
+    }
+    n
+}
+
+priv fn numeric(d: Descriptor, key: str) -> Option<u64> {
+    let id = number(key)
+    if id != std.u64.MAX {
+        for i in 0..d.params.len() { if d.params[i].id == id { return .Some(i) } }
+    }
+    .None
+}
+
+/// Resolve exactly as the live worker does: pID, exact unique label, bare
+/// ID, #slot, then a unique case/punctuation-insensitive label. Ambiguity is
+/// not permission to route a lane to an arbitrary control.
+pub fn index(d: Descriptor, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    if key.starts_with("p") && numeric(d, key[1..]) is .Some(i) { return .Some(i) }
+    let found: Option<u64> = .None
+    for i in 0..d.params.len() {
+        if d.params[i].name == key {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    if found.is_some() { return found }
+    if numeric(d, key) is .Some(i) { return .Some(i) }
+    if key.starts_with("#") {
+        let i = number(key[1..])
+        if i < d.params.len() { return .Some(i) }
+    }
+    let want = label(key)
+    if want.is_empty() { return .None }
+    for i in 0..d.params.len() {
+        if label(d.params[i].name) == want {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}

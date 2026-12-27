@@ -1,0 +1,99 @@
+namespace muse
+
+priv fn score_position(tick: u64) -> Value { qty(tick.to_f64() / roll.PPQ.to_f64(), "beats") }
+
+priv fn section_info(clock: conductor.Clock, sec: conductor.Section) -> Value {
+    let count = 0u64
+    for other in clock.sections { if other.name == sec.name { count += 1 } }
+    let result = record()
+    let meter = conductor.bar(clock, "", sec.start)
+    put(mut result, "name", string(if count > 1 { sec.id } else { sec.name }))
+    put(mut result, "id", string(sec.id))
+    put(mut result, "start", score_position(sec.start))
+    put(mut result, "end", score_position(sec.end))
+    put(mut result, "span", score_position(sec.end - sec.start))
+    put(mut result, "bars", num(sec.bars.to_f64()))
+    put(mut result, "start_bar", num(sec.start_bar.to_f64()))
+    put(mut result, "end_bar", num((sec.start_bar + sec.bars).to_f64()))
+    put(mut result, "beats_per_bar", score_position(conductor.meter_length(meter.num, meter.den)))
+    put(mut result, "bpm", qty(sec.bpm, "bpm"))
+    result
+}
+
+priv fn window_record(args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let result = record()
+    let names = ["start", "end", "ramp"]
+    for i in 0u64..3 {
+        if i < args.len() { require_unit("window ${names[i]}", args[i].value, "beats", site)? }
+        let ticks = (arg_n(args, i, 0.08) * roll.PPQ.to_f64()).round()
+        if i == 2 { ticks = ticks.max(0.0) }
+        put(mut result, names[i], qty(ticks / roll.PPQ.to_f64(), "beats"))
+    }
+    if args.len() > 3 { require_unit("window floor_db", args[3].value, "dB", site)? }
+    let floor_db = arg_n(args, 3, -76.0)
+    if floor_db < -160.0 || floor_db > 0.0 { fail problem(site, "E0347", "Window floor must be between -160dB and 0dB") }
+    put(mut result, "floor_db", qty(floor_db, "dB"))
+    put(mut result, "silent", boolean(arg_n(args, 4, 0.0) != 0.0))
+    result
+}
+
+priv fn position_at(clock: conductor.Clock, sec: conductor.Section, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    let bar = 1.0
+    if args.len() > 1 && args[1].value.kind != "null" { bar = whole_count(args[1].value, site)? }
+    if args.len() > 2 { require_unit("at beat", args[2].value, "", site)? }
+    let beat = arg_n(args, 2, 1.0)
+    if bar < 1.0 || beat < 1.0 || bar > sec.bars.to_f64() + 1.0 { fail problem(site, "E0345", "Position outside section `${sec.id}`") }
+    let i = bar.to_u64() - 1
+    if i == sec.bars && beat == 1.0 { return score_position(sec.end) }
+    if i >= sec.bars || sec.first + i >= clock.bars.len() { fail problem(site, "E0345", "Position past section `${sec.id}`") }
+    let selected = clock.bars[sec.first + i]
+    if beat - 1.0 >= (selected.end - selected.start).to_f64() / roll.PPQ.to_f64() {
+        fail problem(site, "E0345", "Beat $beat falls outside bar $bar of `${sec.id}`")
+    }
+    score_position(selected.start + ((beat - 1.0) * roll.PPQ.to_f64()).round().to_u64())
+}
+
+priv fn harmony_info(clock: conductor.Clock, section: u64, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    if args.len() > 1 { require_unit("harmony octave", args[1].value, "", site)? }
+    let base = (arg_n(args, 1, 4.0).round() + 1.0) * 12.0
+    if !base.is_finite() { fail problem(site, "E0347", "Harmony octave is outside the numeric range") }
+    let out = Vec.new<Value>()
+    for chord in clock.harmony {
+        if chord.section != section || chord.root < 0 { continue }
+        let entry = record()
+        let root = base + chord.root.to_f64()
+        let tones = Vec.with_capacity<Value>(chord.intervals.len())
+        for interval in chord.intervals { tones.push(measured(root + interval.to_f64(), "pitch")) }
+        put(mut entry, "at", score_position(chord.start))
+        put(mut entry, "local_at", score_position(chord.start - clock.sections[section].start))
+        put(mut entry, "dur", score_position(chord.end - chord.start))
+        put(mut entry, "symbol", string(chord.symbol))
+        put(mut entry, "root", measured(root, "pitch"))
+        put(mut entry, "bass", measured(base + chord.bass.to_f64(), "pitch"))
+        put(mut entry, "tones", list(move tones))
+        out.push(move entry)
+    }
+    list(move out)
+}
+
+priv fn timeline(clock: conductor.Clock, name: str, args: [Arg], site: roll.Site) -> Value fails {roll.Error} {
+    if name == "window" { return window_record(args, site)? }
+    if name == "sections" {
+        let out = Vec.with_capacity<Value>(clock.sections.len())
+        for sec in clock.sections { out.push(section_info(clock, sec)) }
+        return list(move out)
+    }
+    let first: view Value = args[0].value
+    let wanted = if first.kind == "str" { first.text.clone() }
+        else if has_field(first, "id") { field(first, "id").text }
+        else { field(first, "name").text }
+    if wanted.is_empty() { fail problem(site, "E0327", "Expected a section name or section record with `id` or `name`") }
+    for i in 0..clock.sections.len() {
+        let sec: view conductor.Section = clock.sections[i]
+        if sec.id != wanted && sec.name != wanted { continue }
+        if name == "section" { return section_info(clock, sec) }
+        if name == "at" { return position_at(clock, sec, args, site)? }
+        return harmony_info(clock, i, args, site)?
+    }
+    fail problem(site, "E0343", "Unknown section `$wanted`")
+}

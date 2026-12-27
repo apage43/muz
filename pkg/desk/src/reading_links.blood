@@ -1,0 +1,94 @@
+namespace desk
+
+priv struct ReadStop { title: str, site: roll.Site }
+
+priv fn read_link(mut stops: Vec<ReadStop>, files: [roll.Source], name: str, site: roll.Site) {
+    if read_valid(files, site) { stops.push(ReadStop { title: name.clone(), site }) }
+}
+
+priv fn read_file(files: [roll.Source], tab: ReadTab, requested: u64) -> ReadDoc from { files } {
+    let number = 0u64
+    let count = 0u64
+    let index = files.len()
+    for i in 0..files.len() {
+        if read_group(files[i]) != tab { continue }
+        count += 1
+        if index == files.len() || requested == i { number = count; index = i }
+    }
+    if index == files.len() {
+        return ReadDoc { tab, path: "No files", text: "" }
+    }
+    ReadDoc { tab, path: files[index].path, text: files[index].text, site: roll.Site { file: index }, number, count }
+}
+
+priv fn read_cycle(index: u64, delta: i64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    if delta < 0 { return if index == 0 { count - 1 } else { index - 1 } }
+    (index + 1) % count
+}
+
+priv fn read_adjacent(files: [roll.Source], tab: ReadTab, requested: u64, delta: i64) -> u64 {
+    let doc = read_file(files, tab, requested)
+    let index = doc.site.file
+    for _ in 0..files.len() {
+        index = read_cycle(index, delta, files.len())
+        if read_group(files[index]) == tab { return index }
+    }
+    requested
+}
+
+priv fn read_locations(mut v: ui.View<ReadAction>, files: [roll.Source], doc: ReadDoc, width: f32) {
+    let limit = ((width - 22.0) / 7.6).to_u64()
+    for i in 0..files.len() {
+        if read_group(files[i]) != doc.tab { continue }
+        let active = doc.site.file == i
+        let st = v.style(ui.Style { bg: .Some(rgb(if active { ACTIVE } else { PANEL })), hover_bg: .Some(rgb(if active { ACTIVE } else { RAISED })), radius: 3.0, clip_children: true })
+        v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 7.0, align: .Center, style: st }) { mut v =>
+            v.on_click(.Choose(i))
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, files[i].path)
+            v.rect("current", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if active { ACCENT } else { PANEL }) })
+            v.text_box("name", read_tail(files[i].path, limit), .Fill, .Fixed(18.0), v.style(ui.Style {
+                color: .Some(rgb(INK)), font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true } }))
+        }
+    }
+}
+
+priv fn read_origins(mut v: ui.View<ReadAction>, files: [roll.Source], stops: [ReadStop],
+        selected: u64, width: f32, height: f32) {
+    if stops.is_empty() { return }
+    let page = std.num.max(1u64, (std.f32.max(height - 36.0, 0.0) / 28.0).to_u64())
+    let first = std.num.min(std.num.max(selected, page / 2) - page / 2, std.num.max(page, stops.len()) - page)
+    let limit = ((width - 126.0) / 7.2).to_u64()
+    v.row("trail", ui.Box { h: .Fixed(36.0), gap: 4.0, align: .Center }) { mut v =>
+        caption(mut v, "heading", "ORIGIN   ${selected + 1} / ${stops.len()}")
+        v.space()
+        button(mut v, "prev", "Prev", false, .Step(-1))
+        button(mut v, "next", "Next", false, .Step(1))
+    }
+    v.col("links", ui.Box {}) { mut v =>
+        for i in first..std.num.min(first + page, stops.len()) {
+            let site = stops[i].site
+            let file = files[site.file]
+            let location = "${file.path}:${read_line(file.text, site.start)}"
+            let active = selected == i
+            let st = v.style(ui.Style { bg: .Some(rgb(if active { ACTIVE } else { PLANE })),
+                hover_bg: .Some(rgb(if active { ACTIVE } else { RAISED })), radius: 3.0, clip_children: true })
+            v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+                v.on_click(.Origin(i))
+                v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, "${stops[i].title}, $location")
+                v.rect("current", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if active { ACCENT } else { PLANE }) })
+                label(mut v, "title", stops[i].title, 12.5, if active { INK } else { DIM }, ui.FACE_MEDIUM)
+                v.text_box("target", read_tail(location, limit), .Fill, .Fixed(17.0), v.style(ui.Style {
+                    color: .Some(rgb(if active { LIME } else { DIM })),
+                    font: ui.Font { size_pt: 11.5, align: .Right, face: ui.FACE_MONO, explicit_face: true } }))
+                v.spacer("end", .Fixed(1.0), .Fixed(1.0))
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } if dy != 0.0 => .Send(.Step(if dy > 0.0 { 1 } else { -1 }))
+            _ => .Pass
+        }
+    }
+}

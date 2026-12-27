@@ -1,0 +1,182 @@
+namespace desk
+
+priv fn review_side(width: f32) -> f32 { std.num.clamp(width * 0.34, 276.0f32, 390.0f32) }
+
+priv fn review_bar() -> ui.Box { ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center } }
+
+priv fn review_snip(text: str, cells: u64) -> str {
+    let end = read_cut(text, cells)
+    if end < text.len() { "${text[0..end]}…" } else { text.clone() }
+}
+
+priv fn review_field(mut v: ui.View<Msg>, id: str, title: str, value: str, field: ReviewField) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BASE)), color: .Some(rgb(INK)), hover_bg: .Some(rgb(PANEL)),
+        border: .Some(rgb(EDGE)), border_w: 1.0, pad: ui.Insets.xy(9.0, 6.0), radius: 4.0,
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_REGULAR } })
+    v.field(id, title, value, ui.FieldSpec { style }) { move text => .Discuss(.Text { field, value: move text }) }
+}
+
+priv fn review_anchor(mut v: ui.View<Msg>, live: session.Desk, id: str, base: str, target: str, section: Option<str>, part: Option<str>, span: Option<session.ReviewSpan>, ids: [str]) {
+    let anchor = target.clone()
+    if section is .Some(occ) {
+        // An archived occurrence can belong to a different score revision.
+        if base == live.revision && live.sections.find_index({ row => row.name == occ }) is .Some(i) && i < live.clock.sections.len() {
+            anchor.push(" · ${section_title(live.clock, i)}")
+        } else { anchor.push(" · $occ") }
+    }
+    if part is .Some(track) { anchor.push(" · $track") }
+    if span is .Some(at) { anchor.push(" · ${at.start}…${at.end} ${at.unit}") }
+    if !anchor.is_empty() { text_block(mut v, "where", anchor, 12.5, BLUE, ui.FACE_MEDIUM) }
+    text_block(mut v, "address", "Record  $id\nBase    $base", 11.5, DIM, ui.FACE_MONO)
+    for i in 0..ids.len() {
+        v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            button(mut v, "open", "Draft ${i + 1}", false, .Discuss(.Link(ids[i].clone())))
+            text_block(mut v, "item", ids[i], 11.5, BLUE, ui.FACE_MONO)
+        }
+    }
+}
+
+priv fn review_question(mut v: ui.View<Msg>, q: Question) {
+    v.col("ask", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0), style: surface(mut v, PANEL) }) { mut v =>
+        v.row("type", review_bar()) { mut v =>
+            caption(mut v, "mode", "LISTENING MODE")
+            button(mut v, "blind", if q.blind { "Blind" } else { "Open preference" }, q.blind, .Discuss(.Blind))
+            if q.blind { button(mut v, "external", if q.external { "External · unverified" } else { "Require receipts" }, q.external, .Discuss(.External)) }
+            text_block(mut v, "title", if q.blind { "Use a neutral prompt. Listeners see file numbers only." } else { "For comments only, leave all candidates blank." }, 12.5, DIM, ui.FACE_REGULAR)
+        }
+        review_field(mut v, "prompt", "What should the listener consider?", q.prompt, .Prompt)
+        v.scroll("options", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            text_block(mut v, "syntax", "Candidates     ID:label  or  ID:label:audio.wav     ·     Use a different ID for each of at least two choices.", 13.0, INK, ui.FACE_MEDIUM)
+            if !q.blind {
+                text_block(mut v, "suggest", "The first choice is recommended by default. Append :recommended to another file, or use A:First::false for none.", 12.5, DIM, ui.FACE_REGULAR)
+            } else {
+                let policy = if q.external { "External pair: levels are matched, but alignment is unverified." } else { "Each attached WAV needs its matching BMZ receipt." }
+                text_block(mut v, "policy", policy, 12.5, if q.external { AMBER } else { DIM }, ui.FACE_MEDIUM)
+            }
+            for i in 0..q.candidates.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                    label(mut v, "number", two(i + 1), 12.0, DIM, ui.FACE_MONO)
+                    let hint = if i == 0 { "A:First:saved.wav" } else if i == 1 { "B:Second:trial.wav" } else { "ID:label:optional audio path" }
+                    review_field(mut v, "candidate", hint, q.candidates[i], .Candidate(i))
+                    button(mut v, "remove", "Remove", false, .Discuss(.Remove(i)))
+                }
+            }
+        }
+        v.row("publish", review_bar()) { mut v =>
+            button(mut v, "add", "Add candidate", false, .Discuss(.Add))
+            v.space()
+            button(mut v, "send", "Create request", true, .Discuss(.Submit))
+        }
+    }
+}
+
+priv fn review_archive_bar(mut v: ui.View<Msg>, page: u64, count: u64) {
+    let first = page * 8
+    v.row("pages", review_bar()) { mut v =>
+        if first > 0 { button(mut v, "newer", "Newer", false, .Discuss(.Archive(page - 1))) }
+        text_block(mut v, "records", "${first + 1}–${std.num.min(first + 8, count)} of $count · newest first", 12.5, DIM, ui.FACE_MEDIUM)
+        if first + 8 < count { button(mut v, "older", "Older", false, .Discuss(.Archive(page + 1))) }
+    }
+}
+
+priv fn review_answer(mut v: ui.View<Msg>, r: session.Review, a: session.AnswerRecord) {
+    if r.requests.find_index({ q => q.ulid == a.request_ulid }) is .Some(i) {
+        let q = r.requests[i]
+        let title = if a.chosen_candidate_id is .Some(id) { review_pick(q, id) } else { "Comment only" }
+        v.row("decision", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            text_block(mut v, "pick", title, 15.0, LIME, ui.FACE_SEMIBOLD)
+            button(mut v, "request", "Open request ${i + 1}", false, .Discuss(.Focus(i)))
+        }
+        text_block(mut v, "prompt", q.prompt, 14.0, INK, ui.FACE_MEDIUM)
+    } else {
+        text_block(mut v, "missing", "Request unavailable · choice hidden", 14.0, AMBER, ui.FACE_MEDIUM)
+    }
+    if a.comment is .Some(comment) { text_block(mut v, "comment", comment, 14.0, BLUE, ui.FACE_REGULAR) }
+    text_block(mut v, "id", "Answer ${a.ulid}\nRequest ${a.request_ulid}\nBase ${a.base_revision} · ${a.target_file}", 12.0, DIM, ui.FACE_MONO)
+}
+
+priv fn review_archive(mut v: ui.View<Msg>, s: Studio, notes: bool) {
+    let r = s.live.review
+    let count = if notes { r.notes.len() } else { r.answers.len() }
+    let page = if count == 0 { 0u64 } else { std.num.min(s.discussion.archive, (count - 1) / 8) }
+    let name = if notes { "Notes" } else { "Answers" }
+    v.col(name, ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 12.0), gap: 8.0 }) { mut v =>
+        if notes {
+            let track = s.live.tracks[s.live.selected]
+            let attached = if (s.live.staged || s.live.writing.is_some()) && !s.live.change.is_empty() { " · with staged edits" } else { "" }
+            text_block(mut v, "anchor", "${track.part}    ·    ${s.live.loop_start}–${s.live.loop_end} frames    ·    ${short_id(s.live.revision)}$attached", 13.0, BLUE, ui.FACE_MEDIUM)
+            v.row("write", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                review_field(mut v, "note", "Note for this part and loop", s.discussion.note, .Note)
+                button(mut v, "post", "Post note", true, .Discuss(.Submit))
+            }
+        }
+        if count == 0 {
+            v.scroll("empty", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 8.0), gap: 8.0 }) { mut v =>
+                label(mut v, "title", if notes { "No notes yet" } else { "No answers yet" }, 18.0, INK, ui.FACE_SEMIBOLD)
+                v.describe_heading()
+                if notes {
+                    text_block(mut v, "hint", "Post a note above to keep it with this part and loop.", 13.5, DIM, ui.FACE_REGULAR)
+                } else if r.requests.is_empty() {
+                    text_block(mut v, "hint", "Create a listening request to collect comments and preferences.", 13.5, DIM, ui.FACE_REGULAR)
+                    button(mut v, "ask", "New request", true, .Discuss(.Tab(.Ask)))
+                } else {
+                    text_block(mut v, "hint", "Open a listening request to leave a comment or choose a candidate.", 13.5, DIM, ui.FACE_REGULAR)
+                    button(mut v, "listen", "Open Listen", true, .Discuss(.Tab(.Listen)))
+                }
+            }
+        } else {
+            review_archive_bar(mut v, page, count)
+            v.scroll("page$page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                for offset in page * 8..std.num.min(count, page * 8 + 8) {
+                    let i = count - offset - 1
+                    v.col("entry$i", ui.Box { pad: ui.Insets.xy(14.0, 12.0), gap: 6.0, style: surface(mut v, PANEL) }) { mut v =>
+                        if notes {
+                            let n = r.notes[i]
+                            text_block(mut v, "body", n.body, 14.5, INK, ui.FACE_MEDIUM)
+                            review_anchor(mut v, s.live, n.ulid, n.base_revision, n.target_file, n.section, n.part_id, n.span, n.attached_changes)
+                        } else { review_answer(mut v, r, r.answers[i]) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn discussion_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
+    let tab = s.discussion.tab
+    let wide = width >= 1040.0
+    let r = s.live.review
+    v.row("discussion", ui.Box { h: .Fixed(44.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
+        button(mut v, "edits", "Edits", tab == .Edits, .Discuss(.Tab(.Edits)))
+        if !s.live.unsaved {
+            button(mut v, "drafts", "Drafts", tab == .Drafts, .Discuss(.Tab(.Drafts)))
+            button(mut v, "listen", if wide && !r.requests.is_empty() { "Listen  ${r.requests.len()}" } else { "Listen" }, tab == .Listen, .Discuss(.Tab(.Listen)))
+            button(mut v, "answers", if wide && !r.answers.is_empty() { "Answers  ${r.answers.len()}" } else { "Answers" }, tab == .Answers, .Discuss(.Tab(.Answers)))
+            button(mut v, "notes", if wide && !r.notes.is_empty() { "Notes  ${r.notes.len()}" } else { "Notes" }, tab == .Notes, .Discuss(.Tab(.Notes)))
+            if s.live.staged || s.live.writing.is_some() { button(mut v, "lab", "Edit ABX", tab == .Lab, .Discuss(.Tab(.Lab))) }
+            v.space()
+            button(mut v, "ask", "New request", tab == .Ask, .Discuss(.Tab(.Ask)))
+            button(mut v, "reload", "Refresh", false, .Discuss(.Refresh))
+        } else {
+            if s.live.writing.is_some() { button(mut v, "lab", "Edit ABX", tab == .Lab, .Discuss(.Tab(.Lab))) }
+            text_block(mut v, "unsaved", "Save the new score to share notes and listening requests.", 13.0, DIM, ui.FACE_MEDIUM)
+        }
+    }
+    if session.comparison_pending(s.live) {
+        v.col("busy", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            caption(mut v, "task", "REVIEW   /   COMPARISON")
+            text_block(mut v, "job", session.comparison_status(s.live), 15.0, INK, ui.FACE_SEMIBOLD)
+            button(mut v, "cancel", "C  Cancel job", false, .Discuss(.Run(.Stop)))
+        }
+        return
+    }
+    match tab {
+        .Edits => review(mut v, s)
+        .Drafts => review_draft_view(mut v, s.discussion.drafts, width, body)
+        .Listen => review_listen(mut v, s, width)
+        .Answers => review_archive(mut v, s, false)
+        .Notes => review_archive(mut v, s, true)
+        .Ask => review_question(mut v, s.discussion.question)
+        .Lab => review_lab(mut v, s, width)
+    }
+}

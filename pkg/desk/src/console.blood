@@ -1,0 +1,111 @@
+namespace desk
+
+priv struct Jump {
+    previous: Reader
+    back: Page
+    site: roll.Site
+}
+
+priv fn bind_console(mut s: Studio) {
+    s.console = Console {}
+    s.bounce = Bounce {}
+    s.link = .None
+    s.patch_link = .None
+    s.inspector = Inspector {}
+    s.strip = s.live.selected
+    s.device = 0
+    if s.live.devices.is_empty() { return }
+    if s.live.devices.find_index({ d => !d.opaque && !d.definition }) is .Some(index) { s.device = index }
+    else if s.live.devices.find_index({ d => d.definition }) is .Some(index) { s.device = index }
+    else if s.strip < s.live.strips.len() && !s.live.strips[s.strip].devices.is_empty() { s.device = s.live.strips[s.strip].devices[0] }
+    s.node = initial_node(s.live.devices[s.device].graph)
+}
+
+priv fn select_strip(mut s: Studio, index: u64) needs { dsp.Math } {
+    if index >= s.live.strips.len() { return }
+    s.strip = index
+    let strip = s.live.strips[index]
+    let track = strip.track
+    s.device = if strip.devices.is_empty() { std.u64.MAX } else { strip.devices[0] }
+    s.console.control = 0
+    if track < s.live.tracks.len() && track != s.live.selected {
+        session.select_track(mut s.live, track)
+        seek_selection(mut s)
+    }
+}
+
+priv fn mix_edit(mut s: Studio, move msg: Msg)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    try {
+        match move msg {
+            .Level { strip, db } => {
+                approval_before(mut s, .Level(strip))
+                session.level(mut s.live, strip, db)?
+                approval_touch(mut s, .Level(strip))
+            },
+            .Pan { strip, pan } => {
+                approval_before(mut s, .Pan(strip))
+                session.balance(mut s.live, strip, pan)?
+                approval_touch(mut s, .Pan(strip))
+            },
+            .Switch { strip, solo } => session.switch_strip(mut s.live, strip, solo)?,
+            .Knob { device, control, value } => {
+                let target = session.ControlPoint.Knob { device, control }
+                approval_before(mut s, target)
+                session.knob(mut s.live, device, control, value)?
+                approval_touch(mut s, target)
+            },
+            .Freeze { strip, redo } => session.freeze(mut s.live, strip, redo)?,
+            _ => return,
+        }
+    } catch { e => s.live.status = e.message.clone() }
+}
+
+priv fn expression(mut s: Studio, site: roll.Site) {
+    if !read_valid(s.live.files, site) { return }
+    let current = std.mem.replace(mut s.reader, Reader { tab: read_group(s.live.files[site.file]), file: site.file })
+    s.link = .Some(Jump { previous: move current, back: s.page, site })
+    s.page = .Source
+}
+
+priv fn back_link(mut s: Studio) {
+    if s.link.take() is .Some(jump) { s.reader = move jump.previous; s.page = jump.back }
+}
+
+priv fn patch_at_cursor(s: Studio) -> u64 needs { dsp.Math } {
+    if s.page == .Source && s.link is .Some(jump) && jump.back == .Mix {
+        let device = mix_device(s)
+        if device < s.live.devices.len() { return device }
+    }
+    if s.page == .Source && s.link.is_none() {
+        if s.reader.device is .Some(i) { return i }
+        let doc = read_document(s, read_trace(s))
+        if doc.tab == .Trace && s.live.selected < s.live.strips.len() {
+            let strip = s.live.strips[s.live.selected]
+            for i in strip.devices {
+                let site = s.live.devices[i].site
+                if doc.site.file == site.file && doc.site.start < site.end && doc.site.end > site.start { return i }
+            }
+            if !strip.devices.is_empty() && s.reader.bus.end == 0 { return strip.devices[0] }
+        }
+        if doc.count != 0 {
+            let local = std.u64.MAX
+            for i in 0..s.live.devices.len() {
+                let .Some(site) = read_device_site(s.live.devices[i], doc.site.file) else { continue }
+                if doc.site.start < site.end && doc.site.end > site.start { return i }
+                if local == std.u64.MAX || i == s.device { local = i }
+            }
+            if local != std.u64.MAX { return local }
+        }
+    }
+    if s.device < s.live.devices.len() { return s.device }
+    0
+}
+
+priv fn open_device(mut s: Studio, index: u64) {
+    if index >= s.live.devices.len() { return }
+    if s.page == .Source { s.patch_link = s.link.take() }
+    if s.page != .Patch { s.patch_return = s.page }
+    inspector_open(mut s, index)
+    s.page = if session.is_plugin(s.live, index) { .Plugin } else { .Patch }
+}

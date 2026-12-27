@@ -1,0 +1,276 @@
+namespace journal
+
+@derive(Show)
+pub struct Error { path: str, reason: str }
+
+/// None requires absence. An empty file instead requires Some([]).
+pub struct Edit {
+    path: str
+    before: Option<Vec<u8>>
+    after: Vec<u8>
+}
+
+pub fn replace(path: str, before: str, after: str) -> Edit {
+    Edit { path: path.clone(), before: .Some(std.bytes.of_str(before)), after: std.bytes.of_str(after) }
+}
+
+pub fn create(path: str, after: str) -> Edit {
+    Edit { path: path.clone(), before: .None, after: std.bytes.of_str(after) }
+}
+
+// Calls keep no process-global state. Each transaction owns its handles;
+// independent callers serialize on the project directory's advisory lock.
+pub shareable extern service Os {
+    fn lock(path: [u8]) -> i32 = "bmz_journal_lock"
+    fn close(fd: i32) = "bmz_journal_close"
+    fn mkdir(root: i32, path: [u8], private_dir: i32) -> i32 = "bmz_journal_mkdir"
+    fn mkdir_exclusive(root: i32, path: [u8]) -> i32 = "bmz_journal_mkdir_exclusive"
+    fn directory(root: i32, path: [u8]) -> i32 = "bmz_journal_directory"
+    fn entries(fd: i32, mut data: [u8]) -> i32 = "bmz_journal_entries"
+    fn same_dir(root: i32, path: [u8], fd: i32) -> i32 = "bmz_journal_same_dir"
+    fn rmdir(root: i32, path: [u8]) -> i32 = "bmz_journal_rmdir"
+    fn open(root: i32, path: [u8]) -> i32 = "bmz_journal_open"
+    fn external(path: [u8]) -> i32 = "bmz_journal_external"
+    fn chunk(fd: i32, mut data: [u8]) -> i32 = "bmz_journal_chunk"
+    fn size(fd: i32) -> i64 = "bmz_journal_size"
+    fn writable(root: i32, path: [u8], exists: i32, probe_dir: [u8]) -> i32 = "bmz_journal_writable"
+    fn read(fd: i32, mut data: [u8]) -> i32 = "bmz_journal_read"
+    fn stage(root: i32, path: [u8], data: [u8], like: [u8]) -> i32 = "bmz_journal_stage"
+    fn rename(root: i32, src: [u8], dest: [u8], exchange: i32) -> i32 = "bmz_journal_rename"
+    fn install(root: i32, src: [u8], dest: [u8], exchange: i32) -> i32 = "bmz_journal_install"
+    fn sync_parent(root: i32, path: [u8]) -> i32 = "bmz_journal_sync_parent"
+    fn remove(root: i32, path: [u8]) -> i32 = "bmz_journal_remove"
+}
+
+priv const STORE: str = ".bmz/journal"
+priv const REDO: str = ".bmz/journal/redo"
+priv const REVISION: str = ".bmz/journal/revision"
+priv const NEXT: str = ".bmz/journal/next"
+
+priv fn problem(path: str, reason: str) -> Error {
+    Error { path: path.clone(), reason: reason.clone() }
+}
+
+priv fn check(rc: i32, path: str, action: str) fails { Error } {
+    if rc < 0 { fail problem(path, "$action failed (errno ${-rc})") }
+}
+
+priv fn read(root: i32, path: str) -> Option<Vec<u8>> needs { Os } fails { Error } {
+    let fd = Os.open(root, path)
+    if fd == -2 { return .None }
+    check(fd, path, "open regular file without aliases")?
+    defer Os.close(fd)
+    let size = Os.size(fd)
+    if size < 0 || size > LIMIT.to_i64() { fail problem(path, "cannot read file size or exceeds journal limit") }
+    let data = std.bytes.Bytes.zeroed(size.to_u64()).into_vec()
+    check(Os.read(fd, mut data), path, "read exact file")?
+    .Some(move data)
+}
+
+priv fn revision(root: i32) -> u64 needs { Os } fails { Error } {
+    let .Some(data) = read(root, REVISION)? else { return 0 }
+    let text = std.bytes.to_str(data) ?? ""
+    let number = std.num.parse_u64(text) ?? 0
+    if number == 0 || text != "$number" { fail problem(REVISION, "invalid project revision") }
+    number
+}
+
+priv fn guard(edit: Edit) -> bool {
+    if edit.before is .Some(bytes) { return bytes == edit.after }
+    false
+}
+
+priv fn matches_after(actual: Option<Vec<u8>>, edit: Edit) -> bool {
+    if actual is .Some(bytes) { return bytes == edit.after }
+    false
+}
+
+priv fn verify(root: i32, edit: Edit, replay: bool, probe: bool) -> bool needs { Os } fails { Error } {
+    let actual = read(root, edit.path)?
+    if replay && matches_after(actual, edit) { return true }
+    if actual != edit.before { fail problem(edit.path, "conflict: not the expected file version") }
+    if !guard(edit) {
+        let exists = if edit.before is .Some(_) { 1i32 } else { 0i32 }
+        let dir = if probe { STORE } else { "" }
+        check(Os.writable(root, edit.path, exists, dir), edit.path, "check writable target and metadata")?
+    }
+    false
+}
+
+priv fn sync(root: i32, path: str) needs { Os } fails { Error } {
+    check(Os.sync_parent(root, path), path, "sync parent")?
+}
+
+priv fn stage(root: i32, path: str, data: [u8], like: str) needs { Os } fails { Error } {
+    check(Os.stage(root, path, data, like), path, "write durable stage")?
+}
+
+priv fn remove(root: i32, path: str) needs { Os } fails { Error } {
+    check(Os.remove(root, path), path, "retire stage")?
+}
+
+// Exchange directly into a permanent, revision-specific name. Unlinking
+// even a byte-identical old inode loses saves through an already-open fd.
+priv fn slot_for(base: u64, index: u64) -> str { "$STORE/before-${base + 1}-$index" }
+
+priv fn inspect_slot(root: i32, edit: Edit, slot: str, installed: bool) -> bool needs { Os } fails { Error } {
+    let staged = read(root, slot)?
+    if installed {
+        if staged != edit.before { fail problem(edit.path, "conflict: displaced file missing or changed at $slot") }
+        return false
+    }
+    if staged is .None { return false }
+    if !matches_after(staged, edit) { fail problem(edit.path, "conflict: unexpected journal stage at $slot") }
+    check(Os.writable(root, slot, 1, ""), slot, "check staged file metadata")?
+    true
+}
+
+priv fn install(root: i32, edit: Edit, slot: str) needs { Os } fails { Error } {
+    if guard(edit) { return }
+    let actual = read(root, edit.path)?
+    let installed = matches_after(actual, edit)
+    let ready = inspect_slot(root, edit, slot, installed)?
+    if installed {
+        sync(root, edit.path)?
+        sync(root, slot)?
+    } else {
+        if actual != edit.before { fail problem(edit.path, "conflict: target changed during publication") }
+        let exists = edit.before is .Some(_)
+        if !ready {
+            stage(root, slot, edit.after, if exists { edit.path } else { "" })?
+        }
+        let _ = verify(root, edit, false, false)?
+        let exchange = if exists { 1i32 } else { 0i32 }
+        check(Os.install(root, slot, edit.path, exchange), edit.path, "install replacement")?
+        if exists && read(root, slot)? != edit.before {
+            fail problem(edit.path, "conflict: displaced external edit retained at $slot")
+        }
+    }
+    if slot == NEXT { remove(root, slot)? }
+}
+
+priv fn preflight_revision(root: i32, base: u64) needs { Os } fails { Error } {
+    let exists = if base > 0 { 1i32 } else { 0i32 }
+    check(Os.writable(root, REVISION, exists, STORE), REVISION, "check revision metadata")?
+}
+
+priv fn prepare(root: i32, base: u64, edits: [Edit], guards: Guards, record: [u8]) needs { Os } fails { Error } {
+    check(Os.mkdir(root, ".bmz", 0), ".bmz", "create store")?
+    check(Os.mkdir(root, STORE, 1), STORE, "create private journal")?
+    if read(root, NEXT)? is .Some(_) { fail problem(NEXT, "unexpected revision stage") }
+    preflight_revision(root, base)?
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        let _ = verify(root, edit, false, true)?
+        if !guard(edit) && read(root, slot_for(base, i))? is .Some(_) {
+            fail problem(edit.path, "conflict: reserved journal slot already exists")
+        }
+    }
+    verify_inputs(root, guards, edits, false)?
+    compare_revision(revision(root)?, base)?
+    stage(root, REDO, record, "")?
+}
+
+priv fn commit_revision(root: i32, base: u64) needs { Os } fails { Error } {
+    let next = "${base + 1}"
+    if base == 0 {
+        install(root, create(REVISION, next), NEXT)?
+    } else {
+        install(root, replace(REVISION, "$base", next), NEXT)?
+    }
+}
+
+priv fn finish(root: i32, base: u64, edits: [Edit], guards: Guards, receipts: Publication, replay: bool) needs { Os } fails { Error } {
+    // Check the entire set before advancing even one interrupted file.
+    if replay {
+        check(Os.mkdir(root, STORE, 1), STORE, "check private journal")?
+        preflight_revision(root, base)?
+        verify_inputs(root, guards, edits, true)?
+        let _ = complete(root, receipts)?
+        if read(root, NEXT)? is .Some(staged) && std.bytes.cmp(staged, "${base + 1}") != .Equal {
+            fail problem(NEXT, "unexpected revision stage")
+        }
+        for i in 0..edits.len() {
+            let installed = verify(root, edits[i], true, true)?
+            if !guard(edits[i]) { let _ = inspect_slot(root, edits[i], slot_for(base, i), installed)? }
+        }
+    }
+    for i in 0..edits.len() { install(root, edits[i], slot_for(base, i))? }
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        if !matches_after(read(root, edit.path)?, edit) {
+            fail problem(edit.path, "conflict: file changed before revision commit")
+        }
+        if !guard(edit) { let _ = inspect_slot(root, edit, slot_for(base, i), true)? }
+    }
+    verify_inputs(root, guards, edits, true)?
+    compare_revision(revision(root)?, base)?
+    if receipts.user is .Some(command) { persist(root, command)? }
+    persist(root, receipts.internal)?
+    commit_revision(root, base)?
+    remove(root, REDO)?
+}
+
+priv fn resume(root: i32) -> u64 needs { Os } fails { Error } {
+    let current = revision(root)?
+    let .Some(record) = read(root, REDO)? else { return current }
+    let .Some(tx) = decode(record) else { fail problem(REDO, "incomplete or corrupt journal") }
+    let _ = validate(tx.operation, tx.base, tx.edits, tx.user)?
+    let receipts = identify(tx.operation, tx.base, record, std.mem.take(mut tx.user))
+    if current == tx.base {
+        sync(root, REDO)?
+        finish(root, tx.base, tx.edits, tx.guards, receipts, true)?
+    } else if current == tx.base + 1 && complete(root, receipts)? {
+        // The revision was already published. Do not replay over later edits.
+        sync(root, REVISION)?
+        if read(root, NEXT)? is .Some(old) {
+            if tx.base == 0 || std.bytes.cmp(old, "${tx.base}") != .Equal {
+                fail problem(NEXT, "unexpected displaced revision")
+            }
+            remove(root, NEXT)?
+        }
+        remove(root, REDO)?
+    } else {
+        fail problem(REVISION, "journal and project revision disagree")
+    }
+    tx.base + 1
+}
+
+/// Recover a pending operation and return the current project revision.
+/// Locking a clean project creates no files and requires no write permission.
+pub fn recover(root: str) -> u64 needs { Os } fails { Error } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock project directory")?
+    defer Os.close(fd)
+    resume(fd)?
+}
+
+/// Paths are project-relative, with existing parent directories. Identical
+/// before/after bytes guard a dependency without replacing it. Retry with the
+/// same operation, base and ordered edits to obtain the original revision.
+pub fn publish(root: str, operation: str, expected: u64, edits: [Edit]) -> u64 needs { Os } fails { Error } {
+    let saved = publish_guarded(root, operation, expected, edits, Guards {}, Operation {})?
+    saved.revision
+}
+
+/// Resolve a user retry before comparing the generation. Its exact response,
+/// guards, edits and internal publication identity share one durable redo.
+pub fn publish_guarded(root: str, operation: str, expected: u64, edits: [Edit], guards: Guards, user: Operation)
+        -> Outcome needs { Os } fails { Error } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock project directory")?
+    defer Os.close(fd)
+    let current = resume(fd)?
+    if lookup(fd, current, user.id, user.payload)? is .Some(saved) { return saved }
+    let command = command_receipt(user, operation, expected)?
+    let record = encode(operation, expected, edits, guards, command)?
+    let receipts = identify(operation, expected, record, move command)
+    if complete(fd, receipts)? {
+        if current <= expected { fail problem(REVISION, "receipt ahead of project revision") }
+        return Outcome { revision: expected + 1, result: user.result.clone(), replayed: true }
+    }
+    compare_revision(current, expected)?
+    prepare(fd, expected, edits, guards, record)?
+    finish(fd, expected, edits, guards, receipts, false)?
+    Outcome { revision: expected + 1, result: user.result.clone(), replayed: false }
+}

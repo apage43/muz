@@ -1,0 +1,120 @@
+namespace desk
+
+priv const BOUNCE_LINE: f32 = 20.0
+
+// Keep the original receipt intact. A single JSON string, including a long
+// unbroken hash, must be readable at the narrowest supported window size.
+priv fn bounce_line(text: str, at: u64, cols: u64) -> (u64, u64) {
+    let limit = at + read_cut(text[at..text.len()], cols)
+    let end = std.text.find_byte_in(text, at, limit, '\n')
+    let next = if end < text.len() && text.byte(end) == '\n' { end + 1 } else { end }
+    (end, next)
+}
+
+@derive(Copy)
+priv struct ReceiptPage { number: u64 = 0, start: u64 = 0, more: bool = false }
+
+priv fn bounce_page(text: str, requested: u64, size: ReadSize) -> ReceiptPage {
+    if requested == 0 || text.is_empty() { return ReceiptPage { more: !text.is_empty() } }
+    let at = 0u64
+    let page = 1u64
+    loop {
+        let start = at
+        for _ in 0..size.rows {
+            let (_, next) = bounce_line(text, at, size.cols)
+            at = next
+            if at == text.len() { break }
+        }
+        if page == requested || at == text.len() { return ReceiptPage { number: page, start, more: at < text.len() } }
+        page += 1
+    }
+}
+
+priv fn bounce_proof(mut v: ui.View<Msg>, text: str, start: u64, size: ReadSize) {
+    let at = start
+    for i in 0..size.rows {
+        if at == text.len() { break }
+        let (end, next) = bounce_line(text, at, size.cols)
+        v.row_ix(i, ui.Box { h: .Fixed(BOUNCE_LINE), align: .Center }) { mut v =>
+            read_run(mut v, "json", text[at..end], INK)
+        }
+        at = next
+    }
+}
+
+priv fn bounce_fact(mut v: ui.View<Msg>, id: str, title: str, value: str, ink: u32) {
+    v.row(id, ui.Box { gap: 8.0 }) { mut v =>
+        v.col("key", ui.Box { w: .Fixed(76.0) }) { mut v =>
+            label(mut v, "name", title, 12.5, DIM, ui.FACE_MEDIUM)
+        }
+        text_block(mut v, "value", value, 12.5, ink, ui.FACE_MONO)
+    }
+}
+
+priv fn bounce_summary(mut v: ui.View<Msg>, take: session.Recording) {
+    let storage = if !take.stored { "Memory only · replaced by the next recording" }
+        else if take.hit { "Cache hit · original receipt" } else { "Stored in the listening cache" }
+    let peak = std.text.fmt_f64_fixed(take.peak.to_f64(), 3)
+    let revision = take.revision[0..std.text.floor_char_boundary(take.revision, std.num.min(take.revision.len(), 10u64))]
+    let engine = take.engine[0..std.text.floor_char_boundary(take.engine, std.num.min(take.engine.len(), 10u64))]
+    bounce_fact(mut v, "range", "Frames", "[${take.first}, ${take.first + take.frames})", INK)
+    bounce_fact(mut v, "format", "Format", "${take.rate} Hz   ·   Stereo   ·   ${take.latency} frames latency", INK)
+    bounce_fact(mut v, "pcm", "Audio", "Peak $peak   ·   PCM ${short_id(take.pcm)}", if take.peak > 1.0 { ROSE } else { INK })
+    bounce_fact(mut v, "source", "Source", "$revision   ·   Build $engine", INK)
+    bounce_fact(mut v, "mix", "Mix", short_id(take.mix), INK)
+    bounce_fact(mut v, "id", "Take ID", "${take.id[0..32]}\n${take.id[32..64]}", BLUE)
+    text_block(mut v, "storage", storage, 12.5, if take.stored { MINT } else { AMBER }, ui.FACE_MEDIUM)
+    if !take.verified { text_block(mut v, "verify", "Play checks the original audio before loading it.", 12.5, AMBER, ui.FACE_MEDIUM) }
+    else { text_block(mut v, "policy", "Re-render uses this range with the current mix.", 12.5, DIM, ui.FACE_REGULAR) }
+}
+
+priv fn bounce_receipt(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
+    let r = s.live.recorder
+    let take = r.history[r.selected]
+    let size = ReadSize {
+        rows: std.num.max(1u64, (std.f32.max(0.0, height - 3.0 * BOUNCE_HEAD) / BOUNCE_LINE).to_u64()),
+        cols: std.num.max(8u64, (std.f32.max(0.0, width - 42.0) / 8.8).to_u64())
+    }
+    let page = bounce_page(take.receipt, s.bounce.page, size)
+    let raw = page.number != 0
+    let m = ui.Mods {}
+    if raw { v.key(.Left, m, .Receipt(page.number - 1)) }
+    if page.more { v.key(.Right, m, .Receipt(page.number + 1)) }
+    let style = v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true })
+    v.col("receipt", ui.Box { h: .Fill, style, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(BOUNCE_HEAD), gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("piece", take.piece, .Fill, .Fixed(24.0), v.style(ui.Style {
+                color: .Some(rgb(INK)), font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD },
+                clip_children: true, skip_text_measure: true
+            }))
+            v.describe_heading()
+            if take.stale { label(mut v, "older", "Older mix", 12.5, AMBER, ui.FACE_MEDIUM) }
+            label(mut v, "trust", if take.verified { "Verified audio" } else { "Unverified" }, 12.5, if take.verified { MINT } else { AMBER }, ui.FACE_SEMIBOLD)
+        }
+        v.row("actions", ui.Box { h: .Fixed(BOUNCE_HEAD), gap: 8.0, align: .Center }) { mut v =>
+            if r.busy { mix_label(mut v, "busy", "Finish or cancel the current job to load a take.", DIM) }
+            else {
+                tl_button(mut v, "play", "K  Play recording", 142.0, 30.0, true, .Record(.Play(take.id.clone())))
+                tl_button(mut v, "redo", "F  Re-render current mix", 178.0, 30.0, false, .Record(.Redo))
+            }
+        }
+        v.row("pages", ui.Box { h: .Fixed(BOUNCE_HEAD), gap: 6.0, align: .Center }) { mut v =>
+            if raw {
+                caption(mut v, "raw", "ORIGINAL RECEIPT   /   ${page.number}")
+                v.space()
+                tl_button(mut v, "prev", if page.number == 1 { "‹  Summary" } else { "‹  Previous" }, 99.0, 28.0, false, .Receipt(page.number - 1))
+            } else {
+                caption(mut v, "title", "RECORDING IDENTITY")
+                v.space()
+            }
+            if page.more {
+                tl_button(mut v, "next", if raw { "Next  ›" } else { "Original receipt  ›" }, if raw { 73.0 } else { 144.0 }, 28.0, false, .Receipt(page.number + 1))
+            } else if !raw { label(mut v, "missing", "No receipt", 12.5, AMBER, ui.FACE_MEDIUM) }
+        }
+        if raw {
+            v.col("evidence", ui.Box { h: .Fill }) { mut v => bounce_proof(mut v, take.receipt, page.start, size) }
+        } else {
+            v.scroll("summary", ui.Box { h: .Fill, gap: 4.0 }) { mut v => bounce_summary(mut v, take) }
+        }
+    }
+}

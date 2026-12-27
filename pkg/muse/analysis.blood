@@ -1,0 +1,116 @@
+namespace muse
+
+/// Conservative input dependencies, including default expressions, dead
+/// branches and delayed calls. Propagation terminates even for recursive fns.
+@derive(Copy, Eq)
+pub struct Effects { uses_asset: bool = false, uses_seed: bool = false }
+
+pub fn effects(env: Env, file: u64, name: str) -> Effects fails { roll.Error } {
+    let site = roll.Site { file }
+    if global_index(env, file, name, site)? is .Some(i) { return env.globals[i].effects }
+    fail undefined(env, name, site, false, [])
+}
+
+priv fn builtin_effects(mut env: Env, owner: u64, name: str) {
+    if owner >= env.globals.len() { return }
+    if name is "sampler.sfz" | "sampler.dir" | "sampler.zones" | "audio_info" | "audio_onsets" | "fx.convolution" {
+        env.globals[owner].effects.uses_asset = true
+    }
+    if name is "seed" | "rand" | "humanize" | "humanize_timing" | "humanize_velocity" | "jitter" {
+        env.globals[owner].effects.uses_seed = true
+    }
+}
+
+priv fn propagate_effects(mut env: Env) {
+    let queue = Vec.new<u64>()
+    for i in 0..env.globals.len() {
+        if env.globals[i].effects.uses_asset || env.globals[i].effects.uses_seed { queue.push(i) }
+    }
+    let p = 0u64
+    while p < queue.len() {
+        let i = queue[p]
+        let effects = env.globals[i].effects
+        for k in 0..env.globals[i].clients.len() {
+            let j = env.globals[i].clients[k]
+            let old = env.globals[j].effects
+            let updated = Effects { uses_asset: old.uses_asset || effects.uses_asset, uses_seed: old.uses_seed || effects.uses_seed }
+            if updated != old { env.globals[j].effects = updated; queue.push(j) }
+        }
+        p += 1
+    }
+    for g in mut env.globals { g.clients = [] }
+}
+
+// Unknown is distinct from scalar: a generic helper may only be checked at
+// invocation. Known numeric operands share the evaluator's quantity algebra.
+priv fn static_number(unit: str) -> Value {
+    if unit == "Pitch" { return Value { kind: "pitch" } }
+    if unit == "scalar" || unit == "Int" { return num(0.0) }
+    if unit is "Hz" | "s" | "dB" | "bpm" | "st" | "beats" | "ratio" { return qty(0.0, unit) }
+    Value {}
+}
+
+priv fn static_binary(env: Env, node: Expr) -> str fails { roll.Error } {
+    let op = node.text
+    if op is "&&" | "||" | "<" | "<=" | ">" | ">=" | "==" | "!=" { return "bool" }
+    let a = static_number(env.nodes[node.children[0]].inferred)
+    let b = static_number(env.nodes[node.children[1]].inferred)
+    if !numeric(a) || !numeric(b) || op == "@" { return "" }
+    let dim = try {
+        if op == ".." || op == "->" { compatible(op, a, b, node.site)?; return "range" }
+        arithmetic_unit(op, a, b, node.site)?
+    } catch {
+        roll.Error { message, .. } => fail problem(node.site, "E0201", message),
+    }
+    if dim == "" { return "scalar" }
+    if dim == "pitch" { return "Pitch" }
+    move dim
+}
+
+priv fn inferred(env: Env, node: Expr) -> str fails { roll.Error } {
+    match node.kind {
+        "num" => if node.ty == "" { "scalar" } else { node.ty.clone() },
+        "pitch" => "Pitch",
+        "constant" => match node.text {
+            "true" | "false" => "bool", "null" | "none" => "", _ => "scalar",
+        },
+        "str" | "list" | "record" | "fn" => node.kind.clone(),
+        "local" => env.nodes[node.slot].inferred.clone(),
+        "global" => env.nodes[env.globals[node.slot].root].inferred.clone(),
+        "unary" => if node.text == "!" { "bool" } else { env.nodes[node.children[0]].inferred.clone() },
+        "binary" => static_binary(env, node)?,
+        "block" if !node.children.is_empty() => env.nodes[node.children[node.children.len() - 1]].inferred.clone(),
+        "param" | "let" => {
+            if node.ty == "" {
+                if node.kind == "param" { return "" }
+                return env.nodes[node.children[0]].inferred.clone()
+            }
+            let expected = type_key(node.ty)
+            if !node.children.is_empty() {
+                let value = env.nodes[node.children[0]]
+                let actual = static_number(value.inferred)
+                if numeric(actual) && numeric(static_number(expected)) && value.inferred != "scalar" && value.inferred != "Int" && value.inferred != expected && !(expected == "scalar" && value.inferred == "ratio") {
+                    fail problem(value.site, "E0202", "`${node.text}` expects ${node.ty}, found ${value.inferred}")
+                }
+            }
+            move expected
+        },
+        "call" => {
+            let head = env.nodes[node.children[0]]
+            if head.kind == "global" {
+                let f = env.nodes[env.globals[head.slot].root]
+                if f.kind == "fn" && f.ty != "" { return type_key(f.ty) }
+            }
+            if head.kind == "builtin" && node.children.len() > 1 && (head.text is "abs" | "min" | "max" | "clamp" | "memo") {
+                return env.nodes[node.children[1]].inferred.clone()
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn infer(mut env: Env, id: u64) fails { roll.Error } {
+    let ty = inferred(env, env.nodes[id])?
+    env.nodes[id].inferred = move ty
+}

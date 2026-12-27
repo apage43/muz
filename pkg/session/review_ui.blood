@@ -1,0 +1,138 @@
+namespace session
+
+// Desk gets a read model, not an editable copy of a publication record.
+pub struct ReviewDraft {
+    id: str, state: str, by: str, stale: bool, base: str, target: str
+    summary: str, scope: str, diff: str, review: str
+    rewrite: bool = false
+}
+
+priv fn review_impact(c: Change) -> str {
+    if c.rewrite is .Some(r) {
+        let d = r.draft
+        return "${d.track} · ${d.part} · ${d.path} · ${d.section} · ${d.start}…${d.end} ticks"
+    }
+    let kind = if c.linked { "Linked" } else { "Local" }
+    let text = "$kind · ${c.node}.${c.param}"
+    if !c.target_file.is_empty() { text.push(" · ${c.target_file}") }
+    if c.controls.is_empty() {
+        text.push(" · ${c.from_db} to ${c.to_db} dB · ${std.text.join(c.impact, ", ")}")
+    }
+    for m in c.controls {
+        text.push("\n${m.owner} · ${m.node}.${m.param}[${m.index}]  ${m.from_value} to ${m.to_value} ${m.unit}")
+        if !m.inputs.is_empty() { text.push(" · inputs: ${std.text.join(m.inputs, ", ")}") }
+        if !m.routes.is_empty() { text.push(" · routes: ${std.text.join(m.routes, ", ")}") }
+    }
+    text
+}
+
+priv fn review_title(c: Change) -> str {
+    if c.summary.is_empty() { "${c.node} · ${c.param}" } else { c.summary.clone() }
+}
+
+pub fn review_drafts(s: Desk, history: bool) -> Vec<ReviewDraft> needs { std.sys.Fs, journal.Os } fails { Error } {
+    let rows: Vec<ReviewDraft> = []
+    if s.unsaved { return rows }
+    let .Some(p) = s.saved else { fail conflict("No saved score to review") }
+    let generation = recover(p.root)?
+    let records = change_rows(p, history)?
+    for row in move records {
+        let scope = review_impact(row.draft)
+        let summary = review_title(row.draft)
+        rows.push(ReviewDraft { id: move row.id, state: move row.status, by: move row.by, stale: row.stale,
+            base: move row.draft.base, target: move row.draft.target, diff: move row.draft.diff,
+            review: move row.draft.review, summary, scope, rewrite: row.draft.rewrite.is_some() })
+    }
+    if history {
+        let legacy = legacy_changes(p.root)?
+        for old in move legacy {
+            rows.push(ReviewDraft { id: move old.id, state: "legacy · ${old.status}", by: move old.superseded_by,
+                stale: false, base: "legacy:${old.base_revision}", target: move old.target, summary: move old.summary,
+                scope: "Read-only · ${old.path} · ${old.base_check}", diff: "", review: move old.review })
+        }
+        let dir = std.path.join(p.root, ".bmz")
+        for name in review_files(dir)? {
+            if !name.starts_with("write-") || name.len() != 75 { continue }
+            let id = name[6..70]
+            let data = text(std.path.join(dir, name))?
+            if digest(data) != id { fail conflict("modified passage attachment $id") }
+            let d = try { std.json.decode<Draft>(data)? } catch { _ => fail conflict("invalid passage attachment $id") }
+            rows.push(ReviewDraft { id: id.clone(), state: "published passage", by: "", stale: false, base: move d.base,
+                target: move d.target, summary: "Rewrite ${d.part} · ${d.section}", review: "",
+                scope: "${d.track} · ${d.path} · ${d.start}…${d.end} ticks · published source", diff: move d.body })
+        }
+    }
+    consistent(p.root, generation)?
+    rows
+}
+
+// Validate the entire ordered set before changing any part of the installed
+// decision. A partial preview, or the first member alone, is not this pair.
+priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let next = resolve(p, id)?
+    let ids = std.text.split_views(id, ",")
+    let scope = ""
+    let summary = ""
+    let selected = s.selected
+    for i in 0..ids.len() {
+        let c = load_change(p.root, ids[i])?
+        if i == 0 {
+            if c.rewrite is .Some(r) { selected = track(p.music, r.draft.track)? }
+            else if s.tracks.find_index({ lane => lane.name == c.owner || lane.name == c.node }) is .Some(index) { selected = index }
+        } else { scope.push("\n"); summary.push(" · ") }
+        if ids.len() > 1 { scope.push("${i + 1}. ${ids[i]}\n") }
+        scope.push(review_impact(c))
+        summary.push(review_title(c))
+    }
+    s.selected = selected
+    s.candidate_db = next.music.routing.tracks[selected].db
+    s.change = id.clone()
+    s.diff = difference(p, next)
+    s.staged = true
+    s.scope = move scope
+    s.summary = move summary
+    forget_comparison(mut s)
+    let changes = if ids.len() == 1 { "1 change" } else { "${ids.len()} changes" }
+    s.status = "Staged · $changes · saved source unchanged"
+}
+
+pub fn review_change(mut s: Desk, action: str, ids: Vec<str>) -> Reply
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    if ids.is_empty() { fail conflict("Select a pending change") }
+    let p = fresh(s)?
+    if action == "review" {
+        if s.writing.is_some() { fail conflict("Save or return to Sketch before reviewing a mix change") }
+        review_attach(mut s, p, std.text.join(ids, ","))?
+        return Reply { text: s.status.clone(), json: "" }
+    }
+    if action == "discard" && ids.len() != 1 { fail conflict("Discard one selected change at a time") }
+    if !(action is "discard" | "preview" | "rebase") { fail conflict("Unknown draft action") }
+    let req = Request { job: .Changes, action: action.clone(), path: s.project.clone(),
+        id: if action == "discard" { ids[0].clone() } else { "" },
+        changes: if action == "discard" { [] } else { ids.clone() } }
+    let reply = changes(p, req)?
+    if action is "preview" | "rebase" {
+        let complete = try { std.json.Cursor.new(reply.json).field("complete")?.as_bool()? }
+            catch { _ => fail conflict("invalid draft review result") }
+        if !complete { reply.exit = 4 }
+    }
+    if action == "preview" { return reply }
+    forget_comparison(mut s)
+    if s.writing.is_some() && ids.contains(s.change) && !pending(p.root, s.change)? { discard_score(mut s) }
+    let affected = false
+    if s.staged {
+        for id in std.text.split_views(s.change, ",") {
+            if ids.contains(id) && !pending(p.root, id)? { affected = true; break }
+        }
+    }
+    if affected {
+        s.change = ""; s.summary = ""; s.diff = ""; s.scope = ""; s.staged = false
+        s.candidate_db = s.tracks[s.selected].db
+    }
+    let generation = recover(p.root)?
+    if s.saved.take() is .Some(saved) {
+        saved.generation = generation
+        s.saved = .Some(move saved)
+    }
+    reply
+}

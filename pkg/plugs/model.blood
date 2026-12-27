@@ -1,0 +1,23 @@
+namespace plugs
+
+pub struct Error { message: str }
+
+pub struct Param { key: str, value: f64 }
+
+/// Data only. Resolving a reference never loads a module, enumerates a
+/// factory, runs a supervisor or invokes an editor.
+pub struct Resolved {
+    reference: str
+    path: str
+    format: str
+    plugin_id: str = ""
+    default_state_path: str = ""
+    params: Vec<Param> = []
+    extra_args: Vec<str> = []
+    bend_up: f64 = 2.0
+    bend_down: f64 = 2.0
+    keyswitch_mode: str = "transient"
+}
+
+pub const MAX_STATE: u64 = 268435456
+priv const MAX_CONFIG: u64 = 8388608

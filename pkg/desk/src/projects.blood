@@ -1,0 +1,371 @@
+namespace desk
+
+// The loader owns no window or device. Results carry the request epoch; a
+// newer choice always wins even if the user opens the same path twice.
+priv enum Load {
+    Piece { ticket: u64, path: str }
+    Roots { ticket: u64, primary: str, roots: Vec<str> }
+    Watch { ticket: u64, path: str, previous: session.SourceWatch, force: bool }
+}
+priv enum Loaded {
+    Piece { ticket: u64, live: session.Desk }
+    Roots { ticket: u64, index: catalog.Index }
+    Watch { ticket: u64, result: session.SourceWatch }
+}
+
+priv fn loader(inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>, move env: std.sys.EnvMap)
+        needs { dsp.Math, std.sys.Fs, std.sys.Process, journal.Os, waves.Codec } {
+    provide { std.sys.Env.Fixed(move env) } {
+        loop {
+            let job = inbox.recv() ?? break
+            let result = match move job {
+                .Piece { ticket, path } => Loaded.Piece { ticket, live: session.open(path) }
+                .Roots { ticket, primary, roots } => Loaded.Roots { ticket, index: catalog.scan(primary, roots) }
+                .Watch { ticket, path, previous, force } => Loaded.Watch { ticket, result: session.rescan(path, move previous, force) }
+            }
+            if outbox.send(move result) is .Err(_) { break }
+        }
+    }
+}
+
+priv struct Bench {
+    blank: str = ""
+    buffers: Map<str, sketch.Sketch>
+    timeline: Timeline
+    keyboard: Keyboard
+    keys: keys.State
+    clock: keys.Clock
+    mode: u64
+    staged: Option<session.Draft>
+    decision: str
+    note: str
+}
+
+priv fn remember(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+    if !s.live.playable { return }
+    disarm(mut s)
+    pin_scope(mut s)
+    let blank = if s.live.unsaved { s.live.files[s.live.entry].text.clone() } else { "" }
+    let bench = Bench {
+        blank, mode: s.pencil.mode,
+        buffers: std.mem.replace(mut s.pinned, Map.new<str, sketch.Sketch>()),
+        timeline: std.mem.replace(mut s.timeline, Timeline {}), keyboard: std.mem.replace(mut s.keyboard, Keyboard {}),
+        keys: std.mem.replace(mut s.keys, keys.State {}), clock: std.mem.replace(mut s.capture_clock, keys.Clock {}),
+        staged: s.live.writing.take(), decision: s.live.change.clone(), note: std.mem.take(mut s.annotation)
+    }
+    let versions = s.benches.remove(s.live.project) ?? Map.new<str, Bench>()
+    let key = if s.live.unsaved { "" } else { s.live.revision.clone() }
+    versions.insert(move key, move bench)
+    s.benches.insert(s.live.project.clone(), move versions)
+}
+
+priv fn bind_score(mut s: Studio) needs { dsp.Math } {
+    s.approval = Approval {}
+    s.discussion = Discussion {}
+    bind_console(mut s)
+    s.reader = Reader {}
+    s.event = first_event(s.live)
+    timeline_bind(mut s)
+    if !s.live.playable {
+        if !s.live.evidence_path.is_empty() { read_action(mut s, .Evidence) }
+        else if !s.live.files.is_empty() { read_action(mut s, .Choose(s.live.entry)) }
+        else { s.page = .Library }
+        return
+    }
+    sketch_scope(mut s, s.pencil.mode)
+    keys_guide(mut s)
+}
+
+priv fn restore(mut s: Studio) needs { dsp.Math } {
+    s.pencil = Pencil {}
+    if !s.live.playable { bind_score(mut s); return }
+    let .Some(versions) = s.benches.remove(s.live.project) else { bind_score(mut s); return }
+    let previous = versions.remove(if s.live.unsaved { "" } else { s.live.revision })
+    if versions.len() != 0 {
+        if previous.is_none() {
+            for b in versions.values_view() {
+                if b.buffers.len() != 0 || b.staged.is_some() || !b.keys.captured.is_empty() {
+                    s.live.status = "Source changed · earlier drafts and captures kept with their original revision"
+                    break
+                }
+            }
+        }
+        s.benches.insert(s.live.project.clone(), move versions)
+    }
+    match move previous {
+        .None => bind_score(mut s)
+        .Some(b) => {
+            s.keys = std.mem.replace(mut b.keys, keys.State {})
+            s.keyboard = std.mem.replace(mut b.keyboard, Keyboard {})
+            s.capture_clock = std.mem.replace(mut b.clock, keys.Clock {})
+            s.pencil.mode = b.mode
+            s.pinned = std.mem.replace(mut b.buffers, Map.new<str, sketch.Sketch>())
+            s.annotation = std.mem.take(mut b.note)
+            bind_score(mut s)
+            s.timeline = std.mem.replace(mut b.timeline, Timeline {})
+            s.timeline.drag = .None
+            match b.staged.take() {
+                .Some(d) => {
+                    session.restore_draft(mut s.live, move d)
+                    if s.live.writing.is_some() { s.live.change = std.mem.take(mut b.decision); s.live.staged = false }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn form(live: session.Desk) -> str {
+    let result = "${live.clock.pickup};"
+    for section in live.clock.sections { result.push("${section.id}:${section.bars};") }
+    for bar in live.clock.bars { result.push("${bar.num}/${bar.den};") }
+    result
+}
+
+priv fn bar_edges(live: session.Desk) -> Vec<u64> {
+    let edges: Vec<u64> = []
+    for bar in live.clock.bars { edges.push(bar.start) }
+    edges.push(live.clock.end)
+    edges
+}
+
+priv fn load_error(live: session.Desk) -> str {
+    if live.files.is_empty() || !live.evidence_path.is_empty() { live.status.clone() } else { "" }
+}
+
+priv fn completed(mut lib: catalog.Library, ticket: u64, live: session.Desk) -> str {
+    catalog.finish_form(mut lib, ticket, load_error(live), bar_edges(live), form(live))
+}
+
+priv fn cancel_open(mut s: Studio) {
+    s.load = .None
+    catalog.cancel(mut s.library)
+}
+
+priv fn rejected(mut s: Studio, ticket: u64, error: str) {
+    let _ = catalog.finish_form(mut s.library, ticket, error, [], "")
+    s.shelf.error = error.clone()
+    s.live.status = if s.live.playable { "$error · still on ${s.live.project}" } else { error.clone() }
+}
+
+priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.sys.Fs, output.Linux, relay.Os, patch.Jit, host.Worker } {
+    if ticket != s.library.generation || s.library.pending.is_empty() { return }
+    if !health_accept(mut s, ticket) { return }
+    if !choir_accept(mut s, ticket, next) { return }
+    let monitoring = s.page == .Health && s.health.watch.open == ticket
+    let edges = bar_edges(next)
+    let signature = form(next)
+    let verdict = catalog.decision(s.library, ticket, load_error(next), edges, signature)
+    if verdict == "failed" {
+        s.link = .None
+        s.patch_link = .None
+        s.live.evidence_path = std.mem.take(mut next.evidence_path)
+        s.live.evidence_text = std.mem.take(mut next.evidence_text)
+        rejected(mut s, ticket, next.status)
+        read_action(mut s, .Evidence)
+        return
+    }
+    let compatible = verdict == "preserve"
+    if s.disconnected && s.live.project == next.project {
+        rejected(mut s, ticket, "Session lost · reconnect in Health before reloading")
+        return
+    }
+    if s.page == .Plugin && !plugin_leave(mut s) { rejected(mut s, ticket, "Capture or discard plugin edits first"); return }
+    let incoming = relay.client()
+    let switching = s.live.project != next.project || s.client.id == 0
+    if switching {
+        let error = if s.managed { relay.desk(mut incoming, next.project, s.live.daemon) }
+            else { relay.connect(mut incoming, next.project, "forbidden", "desk") }
+        if !error.is_empty() { rejected(mut s, ticket, error); return }
+        if incoming.root == s.client.root && s.client.id != 0 {
+            relay.close(mut incoming); switching = false
+        } else if compatible && (s.live.active || s.live.requested || session.updating(s.live)) {
+            let occupied = relay.acquire(mut incoming, true)
+            if !occupied.is_empty() { relay.close(mut incoming); rejected(mut s, ticket, occupied); return }
+        }
+    }
+    let trust = !s.trusted_root.is_empty() && next.project == s.trusted_root
+    let _ = session.configure(mut next, s.live.sink, s.live.midi_source, trust, s.live.daemon)
+    let camera = s.timeline.camera
+    let follow = s.timeline.follow
+    let snap = s.timeline.snap
+    let time = if compatible && s.live.playable { conductor.frame_tick(s.live.clock, camera.left, 48000) } else { 0u64 }
+    let right = if compatible && s.live.playable { conductor.frame_tick(s.live.clock, camera.left + camera.span, 48000) } else { 0u64 }
+    remember(mut s)
+    try { session.install(mut s.live, move next, compatible)? } catch { e => {
+        relay.close(mut incoming)
+        restore(mut s)
+        rejected(mut s, ticket, e.message)
+        return
+    } }
+    if switching {
+        relay.close(mut s.client)
+        s.client = move incoming
+        s.disconnected = false
+    }
+    s.trust = trust
+    if !s.live.active { start_input(mut s) }
+    let _ = catalog.finish_form(mut s.library, ticket, "", edges, signature)
+    s.shelf.error = ""
+    let stay = s.page == .Library && s.library.moved
+    s.page = if stay { .Library } else { .Arrange }
+    s.shelf.back = .Arrange
+    s.shelf.filter = s.library.query.clone()
+    restore(mut s)
+    if compatible && s.live.playable {
+        s.timeline.camera = camera
+        s.timeline.camera.left = conductor.frame(s.live.clock, time, 48000)
+        s.timeline.camera.span = conductor.frame(s.live.clock, right, 48000).saturating_sub(s.timeline.camera.left)
+        s.timeline.follow = follow; s.timeline.snap = snap
+    }
+    if !stay { s.shelf.focus = .None }
+    if monitoring { s.page = .Health }
+    if choir_installed(mut s, ticket) { s.page = .Choir }
+}
+
+priv fn home_path(path: str) -> str needs { std.sys.Env } {
+    let clean = path.trim()
+    if clean.starts_with("~/") { return std.path.join(std.sys.Env.var("HOME") ?? "~", clean[2..].clone()) }
+    std.path.normalize(clean)
+}
+
+priv fn new_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = home_path(path)
+    let dir = std.path.parent(p) ?? "."
+    let root = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() }) ?? return p
+    std.path.join(root, std.path.file_name(p) ?? "")
+}
+
+priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    // Resolve the parent only. The selected leaf may be a link to a
+    // read-only dependency outside this project's publication boundary.
+    let target = new_path(path)
+    if s.live.unsaved && s.live.project == target { cancel_open(mut s); s.page = .Arrange; return }
+    let ticket = catalog.begin(mut s.library, target)
+    s.shelf.error = ""
+    if s.benches.get_view(target) is .Some(versions) && versions.get_view("") is .Some(bench) {
+        let live = try { session.resume_blank(target, bench.blank)? } catch { e => {
+            catalog.cancel(mut s.library); s.shelf.error = e.message.clone(); return
+        } }
+        adopt(mut s, ticket, move live)
+        return
+    }
+    s.load = .Some(.Piece { ticket, path: target.clone() })
+    s.live.status = "Opening $target…"
+}
+
+priv fn request_root(mut s: Studio, path: str) needs { std.sys.Env } {
+    let dir = home_path(path)
+    if !s.roots.contains(dir) { s.roots.push(dir.clone()) }
+    let ticket = catalog.begin_refresh(mut s.library)
+    s.scan = .Some(.Roots { ticket, primary: s.primary.clone(), roots: s.roots.clone() })
+    s.live.status = "Scanning $dir…"
+}
+
+priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, bpm: u64, part: str)
+        needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    let source = try { catalog.new_piece(bars, top, bottom, bpm, part)? } catch { e => { s.shelf.error = e.message.clone(); return } }
+    let name = new_path(path)
+    if name == s.live.project || s.benches.contains(name) { s.shelf.error = "A draft already owns this name · return to it or choose another"; return }
+    let live = try { session.untitled(name, source)? } catch { e => { s.shelf.error = e.message.clone(); return } }
+    let ticket = catalog.begin(mut s.library, name)
+    adopt(mut s, ticket, move live)
+    if s.live.unsaved { s.page = .Keys; s.keys.armed = true; s.shelf.mode = .Tree }
+}
+
+priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    if s.pad.dirty && s.live.writing.is_none() { sketch_stage(mut s); return }
+    let published = ""
+    if s.live.writing is .Some(d) {
+        published = proposal_name(d)
+        if !reviewed(s, d, published) {
+            s.live.status = "Sketch changed since review · stage the passage again before saving"
+            return
+        }
+        if s.pad.dirty && scope_name(s.pad.scope) != published && s.page != .Review {
+            s.page = .Review
+            s.live.status = "Save only the reviewed passage · the other Sketch draft will stay pinned"
+            return
+        }
+    }
+    if !claim_edit(mut s) { return }
+    let old = s.live.project.clone()
+    try { session.save_score(mut s.live, s.annotation)? } catch { e => {
+        s.shelf.error = e.message.clone(); s.live.status = "${e.message} · draft retained"; return
+    } }
+    let _ = relay.release(mut s.client, false)
+    cancel_open(mut s)
+    if scope_name(s.pad.scope) == published { s.pad = empty_pad() }
+    else { let _ = s.pinned.remove(published); pin_scope(mut s) }
+    s.annotation = ""; s.shelf.error = ""
+    bind_score(mut s)
+    s.page = .Arrange
+    let label = s.live.status.clone()
+    request_root(mut s, old)
+    s.live.status = label
+}
+
+priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    if s.pad.dirty || s.pinned.len() != 0 || s.live.unsaved || s.live.writing.is_some() || s.live.staged {
+        s.shelf.error = "Finish pending edits before splitting"
+        return
+    }
+    let files = try { catalog.split(s.live.files[s.live.entry].text)? } catch { e => { s.shelf.error = e.message.clone(); return } }
+    let dest = new_path(path)
+    if s.benches.contains(dest) { s.shelf.error = "A draft already owns this destination"; return }
+    if !claim_edit(mut s) { return }
+    remember(mut s)
+    try { session.split_score(mut s.live, dest, files)? } catch { e => {
+        restore(mut s)
+        s.shelf.error = e.message.clone(); s.live.status = e.message.clone()
+        return
+    } }
+    disconnect(mut s)
+    s.trust = false
+    let attached = if s.managed { connect_project(mut s) } else {
+        let error = relay.connect(mut s.client, s.live.project, "forbidden", "desk")
+        s.disconnected = !error.is_empty()
+        if s.disconnected { s.live.status = move error }
+        !s.disconnected
+    }
+    if attached { start_input(mut s); s.live.status = "Split and reopened · original retained" }
+    s.load = .None
+    s.shelf.error = ""
+    let ticket = catalog.begin(mut s.library, dest)
+    let _ = completed(mut s.library, ticket, s.live)
+    restore(mut s)
+    s.page = .Arrange
+    let label = s.live.status.clone()
+    request_root(mut s, dest)
+    s.live.status = label
+}
+
+priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>) -> bool needs { std.sys.Fs, output.Linux, relay.Os, patch.Jit, host.Worker } {
+    match s.load.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
+    match s.scan.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
+    match s.health.watch.queue.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
+    let changed = false
+    loop {
+        let result = outbox.try_recv()
+        match move result {
+            .Err(_) => break
+            .Ok(item) => {
+                if !(item is .Watch { .. }) { changed = true }
+                match move item {
+                    .Piece { ticket, live } => adopt(mut s, ticket, move live)
+                    .Watch { ticket, result } => {
+                        if health_scanned(mut s, ticket, move result) { changed = true }
+                    }
+                    .Roots { ticket, index } => {
+                        if catalog.finish_refresh(mut s.library, ticket, move index) {
+                            if s.shelf.mode == .Picker { s.shelf.picker = browse_find(s.library.index, s.shelf.picker.query.clone()) }
+                            if !s.library.index.warnings.is_empty() { s.shelf.error = s.library.index.warnings[0].clone() }
+                            if s.live.status.starts_with("Scanning ") { s.live.status = "Library · ${s.library.index.nodes.len()} entries" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}

@@ -1,0 +1,487 @@
+namespace journal
+
+// Stop at real protocol boundaries and release all OS resources. Reopening
+// must use only the durable redo, never the original in-memory request.
+priv fn interrupt(root: str, edits: [Edit], count: u64) needs { Os } fails { Error } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock")?
+    defer Os.close(fd)
+    prepare(fd, 0, edits, Guards {}, encode("apply-1", 0, edits, Guards {}, .None)?)?
+    for i in 0..count { install(fd, edits[i], slot_for(0, i))? }
+}
+
+priv fn refused(root: str, id: str, base: u64, edits: [Edit]) -> bool needs { Os } {
+    let result = try publish(root, id, base, edits)
+    result is .Err(_)
+}
+
+test "interrupted apply reopens source and status together; lost replies are idempotent" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        assert recover(root)? == 0
+        assert !std.sys.Fs.exists("$root/.bmz")?
+        std.sys.Fs.write("$root/song.mz", b"level = 1")?
+        std.sys.Fs.make_dir_all("$root/.bmz/changes")?
+        std.sys.Fs.write("$root/.bmz/changes/change", b"pending")?
+        let edits = [replace("song.mz", "level = 1", "level = 2"), replace(".bmz/changes/change", "pending", "applied")]
+        interrupt(root, edits, 1)?
+        assert std.sys.Fs.read_text("$root/song.mz")? == "level = 2"
+        assert std.sys.Fs.read_text("$root/.bmz/changes/change")? == "pending"
+        assert !std.sys.Fs.exists("$root/$REVISION")?
+        assert recover(root)? == 1
+        assert std.sys.Fs.read_text("$root/.bmz/changes/change")? == "applied"
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        assert publish(root, "apply-1", 0, edits)? == 1
+        assert publish(root, "apply-2", 1, [replace("song.mz", "level = 2", "level = 3")])? == 2
+        assert publish(root, "apply-1", 0, edits)? == 1
+        assert recover(root)? == 2
+        assert std.sys.Fs.read_text("$root/song.mz")? == "level = 3"
+        assert refused(root, "apply-1", 2, [replace("song.mz", "level = 3", "bad")])
+        assert refused(root, "stale", 1, [replace("song.mz", "level = 3", "bad")])
+    }
+}
+
+test "third versions block recovery and retry without changing any other entry" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/b", b"old")?
+        let edits = [create("a", "new"), replace("b", "old", "new")]
+        interrupt(root, edits, 0)?
+        std.sys.Fs.write("$root/b", b"personal edit")?
+        let result = try recover(root)
+        assert result is .Err(_)
+        assert refused(root, "apply-1", 0, edits)
+        assert !std.sys.Fs.exists("$root/a")?
+        assert std.sys.Fs.read_text("$root/b")? == "personal edit"
+        assert std.sys.Fs.exists("$root/$REDO")?
+        assert !std.sys.Fs.exists("$root/$REVISION")?
+        std.sys.Fs.write("$root/b", b"old")?
+        assert publish(root, "apply-1", 0, edits)? == 1
+        assert std.sys.Fs.read_text("$root/b")? == "new"
+        assert std.sys.Fs.read_text("$root/a")? == "new"
+    }
+}
+
+test "stale guards reject before the first write and remain guarded on recovery" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/scope", b"three")?
+        let edits = [create("notes", "one"), replace("scope", "two", "two")]
+        assert refused(root, "stale", 0, edits)
+        assert !std.sys.Fs.exists("$root/notes")?
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        std.sys.Fs.write("$root/scope", b"two")?
+        interrupt(root, edits, 1)?
+        std.sys.Fs.write("$root/scope", b"three")?
+        assert refused(root, "apply-1", 0, edits)
+        assert std.sys.Fs.read_text("$root/scope")? == "three"
+        assert !std.sys.Fs.exists("$root/$REVISION")?
+    }
+}
+
+test "unsafe or aliased paths never reach the redo log" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.join("project")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(outside, b"safe")?
+        std.sys.Fs.symlink("../outside", "$root/leaf")?
+        std.sys.Fs.symlink("..", "$root/alias")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str("$root/hard"))?
+        for path in ["../outside", "leaf", "alias/outside", "hard", "", "a/./b", "a//b", "/absolute", ".bmz/journal/redo", ".bmz/journal", "bad\0suffix"] {
+            assert refused(root, "unsafe", 0, [replace(path, "safe", "bad")])
+        }
+        assert refused(root, "unsafe", 0, [create("alias/create", "bad")])
+        assert refused(root, "duplicate", 0, [create("a", "one"), create("a", "two")])
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        assert std.sys.Fs.read_text(outside)? == "safe"
+        assert !std.sys.Fs.exists(temp.join("create")?)?
+    }
+}
+
+test "an exchange racing an editor leaves its displaced inode for resolution" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/song.mz", b"base")?
+        let edits = [replace("song.mz", "base", "new")]
+        interrupt(root, edits, 0)?
+        let slot = "$root/${slot_for(0, 0)}"
+        std.sys.Fs.write(slot, b"new")?
+        std.sys.Fs.write("$root/song.mz", b"external save")?
+        std.sys.Fs.exchange(slot, "$root/song.mz")?
+        assert refused(root, "apply-1", 0, edits)
+        assert std.sys.Fs.read_text(slot)? == "external save"
+        assert !std.sys.Fs.exists("$root/$REVISION")?
+    }
+}
+
+test "an editor saving through the prior inode after commit retains a durable name" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let path = "$root/song.mz"
+        std.sys.Fs.write(path, b"base")?
+        {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            assert publish(root, "apply", 0, [replace("song.mz", "base", "approved")])? == 1
+            std.sys.Fs.write_all(fd, b"late editor save")?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        assert publish(root, "next", 1, [replace("song.mz", "approved", "second")])? == 2
+        assert std.sys.Fs.read_text("$root/${slot_for(0, 0)}")? == "late editor save"
+        assert std.sys.Fs.read_text("$root/${slot_for(1, 0)}")? == "approved"
+        assert std.sys.Fs.read_text(path)? == "second"
+    }
+}
+
+test "reopening an interrupted exchange respects newly restricted access" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let path = "$root/song.mz"
+        std.sys.Fs.write(path, b"base")?
+        {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 0o644)?
+            let edits = [replace("song.mz", "base", "new")]
+            interrupt(root, edits, 0)?
+            let dir = Os.lock(root)
+            check(dir, root, "lock")?
+            defer Os.close(dir)
+            stage(dir, slot_for(0, 0), b"new", "song.mz")?
+            std.sys.set_file_mode(fd, 0o600)?
+        }
+        assert recover(root)? == 1
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+    }
+}
+
+test "a conflict in a later displaced slot prevents earlier recovery writes" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/b", b"old")?
+        let edits = [create("a", "first"), replace("b", "old", "second")]
+        interrupt(root, edits, 0)?
+        let slot = "$root/${slot_for(0, 1)}"
+        std.sys.Fs.write(slot, b"second")?
+        std.sys.Fs.write("$root/b", b"late")?
+        std.sys.Fs.exchange(slot, "$root/b")?
+        let result = try recover(root)
+        assert result is .Err(_)
+        assert !std.sys.Fs.exists("$root/a")?
+        assert std.sys.Fs.read_text(slot)? == "late"
+    }
+}
+
+test "corrupt redo cannot publish even when its modified bytes decode" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        interrupt(root, [create("song.mz", "new")], 0)?
+        let data = std.sys.Fs.read("$root/$REDO")?
+        let pos = data.len() - 33
+        data[pos] = 'x'
+        std.sys.Fs.write("$root/$REDO", data)?
+        let result = try recover(root)
+        assert result is .Err(_)
+        assert !std.sys.Fs.exists("$root/song.mz")?
+    }
+}
+
+test "a crash after revision installation never replays over a later user edit" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let edits = [create("song.mz", "original")]
+        let record = encode("first", 0, edits, Guards {}, .None)?
+        assert publish(root, "first", 0, edits)? == 1
+        std.sys.Fs.write("$root/$REDO", record)?
+        std.sys.Fs.write("$root/song.mz", b"my edit")?
+        assert recover(root)? == 1
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        assert publish(root, "first", 0, edits)? == 1
+        assert std.sys.Fs.read_text("$root/song.mz")? == "my edit"
+    }
+}
+
+test "binary attachments survive recovery while verified dependencies retain their inode" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/helper.mz", b"shared")?
+        let before = std.sys.Fs.stat("$root/helper.mz")?
+        let payload = std.bytes.Bytes.zeroed(131071).into_vec()
+        payload[0] = 255
+        payload[131070] = 128
+        let edits = [
+            replace("helper.mz", "shared", "shared"),
+            Edit { path: ".bmz/attachment", before: .None, after: payload },
+            create(".bmz/change-1.json", "{}"),
+        ]
+        interrupt(root, edits, 0)?
+        assert recover(root)? == 1
+        assert std.sys.Fs.read("$root/.bmz/attachment")? == edits[1].after
+        assert std.sys.Fs.read_text("$root/.bmz/change-1.json")? == "{}"
+        let after = std.sys.Fs.stat("$root/helper.mz")?
+        assert before.file_id() == after.file_id()
+        assert before.changed.ns == after.changed.ns
+    }
+}
+
+test "user retries retain the first reply through newer publications and refuse substitution" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let op = Operation { id: "lost-response", payload: "note: first", result: "note 1\n{\"body\":\"first\"}" }
+        let attempt = try publish_guarded(root, "note-1", 2, [create("first", "note")], Guards {}, op)
+        assert attempt is .Err(_)
+        assert replay(root, op.id, op.payload)? is .None
+        let initial = publish_guarded(root, "note-1", 0, [create("first", "note")], Guards {}, op)?
+        assert !initial.replayed && initial.revision == 1 && initial.result == op.result
+        assert committed(root, "note-1")?
+        assert publish(root, "later", 1, [create("second", "later")])? == 2
+        let repeated = Operation { id: op.id.clone(), payload: op.payload.clone(), result: "recomputed reply" }
+        let retry = publish_guarded(root, "new-computation", 0, [create("third", "bad")], Guards {}, repeated)?
+        assert retry.replayed && retry.revision == 1 && retry.result == op.result
+        assert !std.sys.Fs.exists("$root/third")?
+        let wrong = try replay(root, op.id, "note: changed")
+        assert wrong is .Err(_)
+        let clash = try publish_guarded(root, "note-2", 2, [create("third", "bad")], Guards {},
+            Operation { id: op.id.clone(), payload: "note: changed", result: "other" })
+        assert clash is .Err(_)
+        assert recover(root)? == 2
+        let receipt = "$root/${command_path(op.id)}"
+        let saved = std.sys.Fs.read_text(receipt)?
+        std.sys.Fs.write(receipt, std.bytes.of_str(saved.replace("note 1", "note 9")))?
+        let forged = try replay(root, op.id, op.payload)
+        assert forged is .Err(_)
+        let invalid = try committed(root, "note-1")
+        assert invalid is .Err(_)
+    }
+}
+
+test "membership and read-only imports guard CAS, including negative resolution" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.join("piece")?
+        std.sys.Fs.make_dir_all("$root/archive")?
+        let outside = temp.join("shared.mz")?
+        std.sys.Fs.write(outside, b"bpm = 80")?
+        std.sys.Fs.write("$root/spine.mz", b"base")?
+        let guards = Guards {
+            members: .Some(["spine.mz"]),
+            inputs: [input(outside, b"bpm = 80"), input("spine.mz", b"base"), Input { path: "local/helper.mz", digest: "" }]
+        }
+        check_base(root, 0, guards)?
+        let user = Operation { id: "one", payload: "apply", result: "saved" }
+        let edits = [replace("spine.mz", "base", "approved")]
+        std.sys.Fs.write("$root/late.mz", b"part")?
+        let stale = try publish_guarded(root, "apply", 0, edits, guards, user)
+        assert stale is .Err(_)
+        std.sys.Fs.remove("$root/late.mz")?
+        std.sys.Fs.write(outside, b"bpm = 90")?
+        let changed = try publish_guarded(root, "apply", 0, edits, guards, user)
+        assert changed is .Err(_)
+        assert std.sys.Fs.read_text(outside)? == "bpm = 90"
+        assert std.sys.Fs.read_text("$root/spine.mz")? == "base"
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        assert replay(root, user.id, user.payload)? is .None
+        std.sys.Fs.write(outside, b"bpm = 80")?
+        std.sys.Fs.make_dir_all("$root/local")?
+        std.sys.Fs.write("$root/local/helper.mz", b"shadow")?
+        let shadow = try check_base(root, 0, guards)
+        assert shadow is .Err(_)
+        std.sys.Fs.remove("$root/local/helper.mz")?
+        std.sys.Fs.write("$root/archive/unused.mz", b"unused")?
+        std.sys.Fs.write("$root/snapshot.mz.bak", b"unused")?
+        let result = publish_guarded(root, "apply", 0, edits, guards, user)?
+        assert result.revision == 1
+        assert std.sys.Fs.read_text("$root/spine.mz")? == "approved"
+        assert std.sys.Fs.read_text(outside)? == "bpm = 80"
+    }
+}
+
+test "external aliases and rooted member links cannot redirect guarded publication" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.join("piece")?
+        std.sys.Fs.make_dir_all(root)?
+        let shared = temp.join("shared")?
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.write("$shared/base", b"s")?
+        let alias = temp.join("alias")?
+        std.sys.Fs.symlink(shared, alias)?
+        let through = try check_base(root, 0, Guards { inputs: [input("$alias/base", b"s")] })
+        assert through is .Err(_)
+        std.sys.Fs.symlink("$shared/base", "$root/member.mz")?
+        let link = try check_base(root, 0, Guards { members: .Some(["member.mz"]) })
+        assert link is .Err(_)
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$shared/base"), std.path.OsPath.from_str("$root/hard"))?
+        let hard = try check_base(root, 0, Guards { inputs: [input("$shared/base", b"s")] })
+        assert hard is .Err(_)
+    }
+}
+
+test "an interrupted creation knows its own member but refuses unrelated additions and changed imports" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.join("piece")?
+        std.sys.Fs.make_dir_all(root)?
+        let outside = temp.join("shared.mz")?
+        std.sys.Fs.write(outside, b"before")?
+        let guards = Guards { members: .Some([]), inputs: [input(outside, b"before")] }
+        let edits = [create("part.mz", "new"), create("decision", "yes")]
+        let op = Operation { id: "create", payload: "new part", result: "accepted" }
+        {
+            let fd = Os.lock(root)
+            check(fd, root, "lock")?
+            defer Os.close(fd)
+            let command = command_receipt(op, "make", 0)?
+            prepare(fd, 0, edits, guards, encode("make", 0, edits, guards, command)?)?
+            install(fd, edits[0], slot_for(0, 0))?
+        }
+        std.sys.Fs.write("$root/extra.mz", b"my edit")?
+        let changed = try recover(root)
+        assert changed is .Err(_)
+        std.sys.Fs.remove("$root/extra.mz")?
+        std.sys.Fs.write(outside, b"after")?
+        let stale = try recover(root)
+        assert stale is .Err(_)
+        assert !std.sys.Fs.exists("$root/decision")?
+        assert !std.sys.Fs.exists("$root/${command_path(op.id)}")?
+        std.sys.Fs.write(outside, b"before")?
+        let .Some(answer) = replay(root, op.id, op.payload)? else { assert false; return }
+        assert answer.revision == 1 && answer.result == "accepted"
+        assert std.sys.Fs.read_text("$root/decision")? == "yes"
+    }
+}
+
+// Leave each durable prefix of a replacement + feedback append under a
+// nonzero base, including the exchanged-but-not-retired revision inode.
+priv fn stop_after(root: str, phase: u64, op: Operation) needs { Os, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = Os.lock(root)
+    check(fd, root, "lock")?
+    defer Os.close(fd)
+    let edits = [replace("piece.mz", "old", "new"), create("note", "feedback")]
+    let guards = Guards { members: .Some(["piece.mz"]) }
+    let command = command_receipt(op, "publish", 1)?
+    let record = encode("publish", 1, edits, guards, command)?
+    let receipts = identify("publish", 1, record, move command)
+    prepare(fd, 1, edits, guards, record)?
+    if phase == 0 { return }
+    let slot = slot_for(1, 0)
+    stage(fd, slot, edits[0].after, "piece.mz")?
+    if phase == 1 { return }
+    std.sys.Fs.exchange("$root/$slot", "$root/piece.mz")?
+    if phase == 2 { return }
+    sync(fd, "piece.mz")?
+    if phase == 3 { return }
+    sync(fd, slot)?
+    stage(fd, slot_for(1, 1), edits[1].after, "")?
+    if phase == 4 { return }
+    install(fd, edits[1], slot_for(1, 1))?
+    if phase == 5 { return }
+    if receipts.user is .Some(saved) { persist(fd, saved)? }
+    if phase == 6 { return }
+    persist(fd, receipts.internal)?
+    if phase == 7 { return }
+    stage(fd, NEXT, b"2", REVISION)?
+    if phase == 8 { return }
+    std.sys.Fs.exchange("$root/$NEXT", "$root/$REVISION")?
+    if phase == 9 { return }
+    sync(fd, REVISION)?
+    if phase == 10 { return }
+    remove(fd, NEXT)?
+}
+
+test "reopen at every publication boundary then retry the user command exactly once" {
+    provide { std.sys.Host, Os } {
+        let op = Operation { id: "lost", payload: "edit + note", result: "original response" }
+        for phase in 0..12 {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let root = temp.path()
+            assert publish(root, "seed", 0, [create("piece.mz", "old")])? == 1
+            stop_after(root, phase, op)?
+            if phase >= 9 { std.sys.Fs.write("$root/piece.mz", b"later edit")? }
+            let .Some(saved) = replay(root, op.id, op.payload)? else { assert false; return }
+            assert saved.replayed && saved.revision == 2 && saved.result == op.result
+            let retry = publish_guarded(root, "another", 1, [create("duplicate", "bad")], Guards {}, op)?
+            assert retry.replayed && retry.revision == 2 && retry.result == op.result
+            assert !std.sys.Fs.exists("$root/duplicate")?
+            assert !std.sys.Fs.exists("$root/$NEXT")?
+            assert !std.sys.Fs.exists("$root/$REDO")?
+            assert std.sys.Fs.read_text("$root/note")? == "feedback"
+            let expected = if phase >= 9 { "later edit" } else { "new" }
+            assert std.sys.Fs.read_text("$root/piece.mz")? == expected
+            assert std.sys.Fs.read_text("$root/${slot_for(1, 0)}")? == "old"
+            assert recover(root)? == 2
+        }
+    }
+}
+
+test "a matching postimage without the displaced inode is not a completed exchange" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/source", b"base")?
+        interrupt(root, [create("decision", "yes"), replace("source", "base", "new")], 0)?
+        std.sys.Fs.write("$root/source", b"new")?
+        let conflict = try recover(root)
+        assert conflict is .Err(_)
+        assert !std.sys.Fs.exists("$root/decision")?
+        assert !std.sys.Fs.exists("$root/$REVISION")?
+        assert std.sys.Fs.read_text("$root/source")? == "new"
+    }
+}
+
+test "receipt-only acknowledgement checks the snapshot and cannot reserve a failed command" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let op = Operation { id: "ack", payload: "confirm review", result: "acknowledged" }
+        let guards = Guards { inputs: [input("source", b"reviewed")] }
+        let missing = try publish_guarded(root, "confirm", 0, [], guards, op)
+        assert missing is .Err(_)
+        assert replay(root, op.id, op.payload)? is .None
+        std.sys.Fs.write("$root/source", b"reviewed")?
+        let original = std.sys.Fs.stat("$root/source")?
+        let result = publish_guarded(root, "confirm", 0, [], guards, op)?
+        assert result.revision == 1 && !result.replayed
+        assert std.sys.Fs.stat("$root/source")?.file_id() == original.file_id()
+        let fd = std.sys.Fs.open("$root/$REVISION", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o400)?
+        assert refused(root, "next", 1, [create("later", "bad")])
+        assert !std.sys.Fs.exists("$root/later")?
+        assert !std.sys.Fs.exists("$root/$REDO")?
+        let .Some(lost) = replay(root, op.id, op.payload)? else { assert false; return }
+        assert lost.result == "acknowledged" && lost.revision == 1
+    }
+}

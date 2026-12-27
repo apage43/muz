@@ -1,0 +1,407 @@
+namespace output
+
+// Only the worker maps the sealed file and opens live devices. A generation
+// changes at a period boundary, while previously queued frames may still play.
+priv extern service Worker {
+    fn attach() -> i32 = "bmz_output_attach"
+    fn accept(mut command: [u64], initial: i32) -> i64 = "bmz_output_accept"
+    fn install(id: u64) -> i32 = "bmz_output_install"
+    fn retire(id: u64) = "bmz_output_retire"
+    fn copy(id: u64, offset: u64, mut dst: [f32]) -> i32 = "bmz_output_copy"
+    fn reply(receipt: [u64]) -> i32 = "bmz_output_reply"
+    fn release() = "bmz_output_release"
+    fn now() -> u64 = "bmz_output_now"
+    fn until(deadline: u64) -> i32 = "bmz_output_until"
+    fn open() -> i32 = "bmz_output_open"
+    fn write(block: [f32]) -> i64 = "bmz_output_write"
+    fn promote() -> i32 = "bmz_output_promote"
+    fn cpu() -> u64 = "bmz_output_cpu"
+    fn device(backend: u64, quantum: u64) -> i32 = "bmz_output_device_open"
+    fn transfer(block: [f32], serving: i32, mut stats: [u64]) -> i32 = "bmz_output_transfer"
+    fn loopback(rate: u64, quantum: u64, budget: u64) -> i32 = "bmz_output_loopback"
+    fn subscribe(source: [u64]) -> i32 = "bmz_output_subscribe"
+    fn message() -> i64 = "bmz_output_message"
+}
+
+priv const PERIOD: u64 = 480
+priv const PERIOD_NS: u64 = 10_000_000
+priv const CONTROL: i64 = -2
+priv const TRANSPORT: u64 = 384
+priv const INPUT_PACKET: u64 = 10
+priv const DEVICE_CHANGE: u64 = 11
+
+// Fill at most one traversal from the mapping, then double the prefix for
+// tiny loops. In particular a one-frame loop needs only one boundary call.
+priv fn period(mut block: [f32], cursor: u64, frames: u64) -> bool needs { Worker } {
+    let first = std.num.min(frames - cursor, PERIOD)
+    if Worker.copy(TRANSPORT, cursor * 2, mut block[0..first * 2]) != 0 { return false }
+    let second = std.num.min(cursor, PERIOD - first)
+    if second > 0 && Worker.copy(TRANSPORT, 0, mut block[first * 2..(first + second) * 2]) != 0 { return false }
+    let filled = (first + second) * 2
+    while filled < block.len() {
+        let n = std.num.min(filled, block.len() - filled)
+        std.slice.copy_within(mut block, filled, 0, n)
+        filled += n
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Song {
+    playing: bool = false
+    frames: u64 = 0
+    cursor: u64 = 0
+    elapsed: u64 = 0
+    // elapsed at installation and one-off frames before loop frame zero.
+    began: u64 = 0
+    intro: u64 = 0
+}
+
+priv fn advance(mut song: Song, count: u64) {
+    if !song.playing { return }
+    song.cursor = (song.cursor + count) % song.frames
+    song.elapsed += count
+}
+
+@derive(Copy)
+priv struct Moment {
+    blending: bool = false
+    song: Song = Song {}
+    left: f32 = 0.0
+    right: f32 = 0.0
+}
+
+priv struct Timeline {
+    queued: u64 = 0
+    consumed: u64 = 0
+    missing: u64 = 0
+    installed: u64 = 1
+    first: u64 = 0
+    deadline: u64 = 0
+    song: Song = Song {}
+    strikes: u64 = 0
+    rate: u64 = 48000
+    period: u64 = PERIOD
+    periods: u64 = 0
+    underruns: u64 = 0
+    cpu_ns: u64 = 0
+    peak_ns: u64 = 0
+    fallback: bool = false
+    audible: bool = false
+    signal_at: u64 = 0
+    glide_end: u64 = 0
+    starved: u64 = 0
+    midi_connected: bool = false
+    midi_lost: bool = false
+    unsupported: u64 = 0
+    // Map sink progress back through pauses, loop changes and seeks. Keep
+    // just over the five-second stall limit; never assume constant latency.
+    history: [Moment; 512] = [Moment {}; 512]
+}
+
+priv fn paced(mut t: Timeline, now: u64, serving: bool) {
+    // Only the block in hand was served. Do not rush later blocks to catch
+    // up after a scheduling gap, or count silent gaps as song progression.
+    let missed = (now - t.deadline) / PERIOD_NS
+    if serving { t.missing += missed * PERIOD; t.underruns += missed }
+    t.periods += missed + 1
+    t.deadline += (missed + 1) * PERIOD_NS
+    t.queued += PERIOD
+    t.consumed = t.queued
+}
+
+priv fn accepted(mut t: Timeline, latency_us: u64) {
+    // Pulse reports the outstanding latency of an accepted write. Round UP
+    // to whole frames and never advance the cursor on a latency spike.
+    t.queued += PERIOD
+    t.periods += 1
+    let buffered = (latency_us * 48 + 999) / 1000
+    if buffered < t.queued { t.consumed = std.num.max(t.consumed, t.queued - buffered) }
+}
+
+priv fn mark(mut t: Timeline, block: [f32]) -> bool {
+    if t.queued - t.consumed >= (t.history.len() - 1) * PERIOD { return false }
+    let m = Moment { song: t.song, blending: t.queued < t.glide_end }
+    for i in 0..PERIOD {
+        m.left = m.left.max(block[2 * i].abs())
+        m.right = m.right.max(block[2 * i + 1].abs())
+    }
+    t.history[t.queued / PERIOD % t.history.len()] = m
+    advance(mut t.song, PERIOD)
+    true
+}
+
+// Remember the first eligible *dry* frame, not just a block peak. A key
+// over a silent song, or either side of a transition, proves no audition.
+priv fn signal(mut t: Timeline, block: [f32]) {
+    if !t.audible || t.signal_at != 0 || !t.song.playing || t.queued < t.glide_end { return }
+    for i in 0..PERIOD {
+        if block[2 * i] != 0.0 || block[2 * i + 1] != 0.0 {
+            t.signal_at = t.queued + i + 1
+            return
+        }
+    }
+}
+
+priv fn flag(value: bool) -> u64 { if value { 1 } else { 0 } }
+
+priv fn report(t: Timeline) -> [u64; 24] {
+    let m = Moment {}
+    if t.consumed > 0 {
+        // At an exact period boundary the newest consumed sample still
+        // belongs to the previous block, not an installed replacement.
+        let last = t.consumed - 1
+        m = t.history[last / PERIOD % t.history.len()]
+        advance(mut m.song, last % PERIOD + 1)
+    }
+    [WIRE, t.installed, t.consumed, t.first, t.missing + t.starved, 0u64,
+     m.song.elapsed, m.song.cursor, if m.song.playing { 1u64 } else { 0u64 },
+     m.left.to_bits().to_u64(), m.right.to_bits().to_u64(), t.rate, t.period,
+     t.periods, t.underruns, t.cpu_ns, t.peak_ns, flag(t.fallback),
+     flag(t.midi_connected), flag(t.midi_lost), t.unsupported,
+     if m.blending || (t.glide_end != 0 && t.consumed <= t.glide_end) { 2u64 }
+     else { flag(t.signal_at != 0 && t.consumed >= t.signal_at) }, 0u64, source_frame(m.song)]
+}
+
+priv fn initial(mut t: Timeline, command: [u64], size: i64) -> bool {
+    if command[0] != WIRE || command[1] != 1 { return false }
+    let mode = command[3]
+    if mode == KEYS_AUDIBLE || mode == KEYS_SILENT {
+        return size == CONTROL && command[2] == 0
+    }
+    if (mode != AUDIBLE && mode != SILENT) || size <= 0 || command[2] >= size.to_u64() { return false }
+    t.song = Song { playing: true, frames: size.to_u64(), cursor: command[2] }
+    true
+}
+
+priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i64) -> bool {
+    if command[0] != WIRE { return false }
+    let mode = command[3]
+    let value = command[2]
+    if mode == KEY_PCM {
+        if size <= 0 || command[1] != t.installed { return false }
+        t.strikes += 1
+        return take_event(mut voices, command, size.to_u64(), t.strikes)
+    }
+    if mode == KEY || mode == PANIC {
+        if size != CONTROL || command[1] != t.installed { return false }
+        if mode == KEY { return key_event(mut voices, command) }
+        if value != 0 { return false }
+        silence(mut voices)
+        return true
+    }
+    if command[1] != t.installed + 1 { return false }
+    if mode == PAUSE {
+        if size != CONTROL || value != 0 { return false }
+        t.song.playing = false
+    } else if mode == PLAY {
+        if size <= 0 || value >= size.to_u64() { return false }
+        t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed }
+    } else if mode == SEEK {
+        if command.len() < 5 { return false }
+        let frames = command[4]
+        if value >= frames || frames > PAGE_FRAMES * MAX_PAGES / 2 || size <= 0 ||
+                size.to_u64() != std.num.min(PAGE_FRAMES, span(value, frames)) { return false }
+        t.song = Song { playing: true, frames, cursor: value, elapsed: t.song.elapsed, began: t.song.elapsed,
+            intro: span(value, frames) - frames }
+    } else if mode == SWAP {
+        if size <= 0 || size.to_u64() != t.song.frames || value > 1 { return false }
+    } else { return false }
+    t.installed = command[1]
+    t.first = t.queued
+    t.signal_at = 0
+    t.glide_end = if mode == SWAP && value == 1 && t.song.playing { t.queued + 2 * PERIOD } else { 0 }
+    true
+}
+
+// Smooth a live change once, at the actual installation cursor. Baking the
+// transition into the loop would restore the old setting on every traversal.
+priv struct Blend {
+    old: [f32; 1920] = [0.0; 1920]
+    offset: u64 = 960
+}
+
+priv fn glide_period(mut g: Blend, mut block: [f32]) {
+    if g.offset == 2 * PERIOD { return }
+    for i in 0..PERIOD {
+        let t = (g.offset + i).to_f32() / (2 * PERIOD).to_f32()
+        let k = 2 * (g.offset + i)
+        block[2 * i] = (1.0 - t) * g.old[k] + t * block[2 * i]
+        block[2 * i + 1] = (1.0 - t) * g.old[k + 1] + t * block[2 * i + 1]
+    }
+    g.offset += PERIOD
+}
+
+priv fn glide_start(mut g: Blend, prior: Song, pages: Pages, mut scratch: [f32]) -> bool needs { Worker } {
+    let song = prior
+    for i in 0..2u64 {
+        if !read_period(mut scratch, song, pages) { return false }
+        advance(mut song, PERIOD)
+        // A second move can arrive halfway through the previous transition.
+        glide_period(mut g, mut scratch)
+        for j in 0..scratch.len() { g.old[2 * i * PERIOD + j] = scratch[j] }
+    }
+    g.offset = 0
+    true
+}
+
+priv fn stream() -> u64 needs { Worker } {
+    let command = [0u64; 18]
+    let size = Worker.accept(mut command, 1)
+    let t = Timeline {}
+    if !initial(mut t, command, size) { return PROTOCOL }
+    if size > 0 && Worker.install(TRANSPORT) != 0 { return PROTOCOL }
+    let silent = command[3] == SILENT || command[3] == KEYS_SILENT
+    let backend = command[4]
+    let loopback = backend == LOOPBACK
+    let router = Router {}
+    if silent {
+        if loopback {
+            if command[5] != 480 && command[5] != 512 { return CONFIG }
+            for word in command[6..] { if word != 0 { return CONFIG } }
+            if Worker.device(backend, command[5]) != 0 { return OPEN }
+        } else {
+            for word in command[4..] { if word != 0 { return CONFIG } }
+        }
+    } else {
+        if backend > LOOPBACK { return CONFIG }
+        if backend == PULSE {
+            if Worker.open() != 0 { return OPEN }
+        } else if Worker.device(backend, if loopback { command[5] } else { 0 }) != 0 { return OPEN }
+        t.audible = backend < ALSA_NULL
+        if loopback { t.midi_connected = command[6] == 1 }
+        else if command[5] != 0 {
+            if !t.audible { return CONFIG }
+            t.midi_connected = Worker.subscribe(command[5..]) == 0
+            t.midi_lost = !t.midi_connected
+        }
+        if t.audible { t.fallback = Worker.promote() != 0 }
+    }
+    let block = [0f32; 960]
+    let blend = Blend {}
+    let pages = Pages {}
+    let voices = [LiveVoice {}; 384]
+    let stats = [0u64; 6]
+    if silent && !loopback { t.deadline = Worker.now() + PERIOD_NS }
+    while true {
+        let began = Worker.cpu()
+        // Drain a chord together, but give each requested PCM generation a
+        // period and keep the sink moving under a continuous control flood.
+        for _ in 0..256 {
+            // The launch PCM also owns its first complete producer block.
+            if t.queued == 0 && t.song.playing { break }
+            let next = Worker.accept(mut command, 0)
+            if next == 0 { break }
+            if next == -1 { return LOST }
+            if loopback && !silent && (command[3] == INPUT_PACKET || command[3] == DEVICE_CHANGE) {
+                if command[0] != WIRE || command[1] != t.installed || next != CONTROL { return PROTOCOL }
+                if command[3] == DEVICE_CHANGE {
+                    if Worker.loopback(command[2], command[4], command[5]) != 0 { return WRITE }
+                } else if t.midi_connected {
+                    if command[2] > 0xffffff { return PROTOCOL }
+                    let value = if command[2] == 0 { -1i64 } else { command[2].to_i64() }
+                    if !deliver_midi(mut t, mut router, mut voices, value) { return MIDI_OVERFLOW }
+                }
+                continue
+            }
+            if command[3] == MORE {
+                if !append_page(mut pages, t, command, next) { return PROTOCOL }
+                continue
+            }
+            if command[3] == PANIC { router = Router {} }
+            let installed = t.installed
+            if !update(mut t, mut voices, command, next) { return PROTOCOL }
+            if installed != t.installed {
+                if command[3] == SWAP && command[2] == 1 && t.song.playing {
+                    if !glide_start(mut blend, t.song, pages, mut block) { return PROTOCOL }
+                } else { blend.offset = 2 * PERIOD }
+                if command[3] != PAUSE {
+                    pages.loaded = 0
+                    if command[3] != SEEK { t.song.intro = 0 }
+                }
+            }
+            if command[3] == SEEK {
+                if !install_page(mut pages, next.to_u64()) { return PROTOCOL }
+            } else if next > 0 {
+                let id = if command[3] == KEY_PCM { command[2] / 128 } else { TRANSPORT }
+                if Worker.install(id) != 0 { return PROTOCOL }
+            } else if command[3] == KEY && command[2] % 128 != 0 {
+                // A Studio retrigger may steal a prepared note at this pitch.
+                Worker.retire(command[2] / 128)
+            }
+            // A selected-instrument attack prepared by Desk can arrive after
+            // its gate-off. Keep the tap but never leave a delayed key held.
+            if (command[3] == KEY || command[3] == KEY_PCM) && command[2] % 128 != 0 {
+                let slot = command[2] / 128
+                if slot >= MIDI_BASE && router.sounding[slot - MIDI_BASE] == 0 {
+                    release_midi(mut voices, slot - MIDI_BASE)
+                }
+            }
+            if installed != t.installed { break }
+        }
+        if !loopback && t.midi_connected {
+            for _ in 0..128 {
+                let value = Worker.message()
+                if value == 0 { break }
+                if !deliver_midi(mut t, mut router, mut voices, value) { return MIDI_OVERFLOW }
+                if !t.midi_connected { break }
+            }
+        }
+        // A late producer never earns consumption or repeats a short page
+        // as if it were a loop. Keep Keys and device servicing independent.
+        let waiting = t.song.playing && !available(t.song, pages)
+        if waiting {
+            t.starved += PERIOD
+            pages.waiting += PERIOD
+            if pages.waiting >= 5 * 48000 { return STARVED }
+            t.song.playing = false
+        } else { pages.waiting = 0 }
+        if t.song.playing {
+            if !read_period(mut block, t.song, pages) { return PROTOCOL }
+            if blend.offset == 2 * PERIOD { signal(mut t, block) }
+            glide_period(mut blend, mut block)
+        } else {
+            std.slice.fill(mut block, 0f32)
+        }
+        let live = mix_keys(mut voices, mut block)
+        let prepared_audio = mix_takes(mut voices, mut block)
+        if prepared_audio < 0 { return PROTOCOL }
+        if !mark(mut t, block) { return STALLED }
+        let serving = t.song.playing || live || prepared_audio > 0
+        if waiting { t.song.playing = true }
+        retire_pages(mut pages, t.song)
+        if silent && !loopback {
+            if Worker.until(t.deadline) != 0 { return PACER }
+            paced(mut t, Worker.now(), serving)
+        } else if backend == PULSE {
+            let latency = Worker.write(block)
+            if latency < 0 { return WRITE }
+            accepted(mut t, latency.to_u64())
+        } else {
+            if Worker.transfer(block, if serving { 1 } else { 0 }, mut stats) != 0 { return WRITE }
+            t.queued += PERIOD
+            t.consumed = stats[0]
+            t.periods = stats[1]
+            t.underruns = stats[2]
+            t.missing = stats[3]
+            t.rate = stats[4]
+            t.period = stats[5]
+        }
+        t.cpu_ns = Worker.cpu() - began
+        t.peak_ns = std.num.max(t.peak_ns, t.cpu_ns)
+        if Worker.reply(report(t)) < 0 { return LOST }
+    }
+    LOST
+}
+
+pub fn main() -> u8 {
+    provide { Worker } {
+        if Worker.attach() != 0 { return 2 }
+        defer Worker.release()
+        let code = stream()
+        let error = [0u64; 24]
+        error[0] = WIRE; error[5] = code
+        let _ = Worker.reply(error)
+        1
+    }
+}

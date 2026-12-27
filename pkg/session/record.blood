@@ -1,0 +1,243 @@
+namespace session
+
+@derive(Copy, Eq)
+pub enum RecordMode { Auto, Live, Bounce }
+
+pub enum RecordCommand {
+    Mode { mode: RecordMode }, Whole, Loop, Cancel, Retry, Redo, Update, Dismiss,
+    Select { index: u64 }, Play { id: str }
+}
+
+@derive(Copy)
+priv struct TakeSpan { first: u64 = 0, end: u64 = 0 }
+
+priv struct TakeRequest {
+    span: TakeSpan, play: bool = false, force: bool = false, resume: bool = false
+    // Nonempty only for playback pinned to a particular recording. A failed
+    // lookup in that case must never silently become a new performance.
+    id: str = ""
+}
+
+@derive(Copy)
+priv enum TakeStage { Check, Load, Render, Worker, Receive, Publish }
+
+priv struct TakeWork {
+    stage: TakeStage = .Check
+    index: u64 = 0, row: Option<Recording> = .None
+    engine: Option<sound.Engine> = .None, write: Option<TakeWrite> = .None
+    task: relay.Task = relay.idle(), rendered: Option<TakeRendered> = .None
+    samples: Vec<f32> = [], bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    hash: std.hash.Blake3 = std.hash.Blake3.new(), peak: f32 = 0.0
+    block: u64 = 0, frames: u64 = 0, memory: bool = false
+}
+
+pub struct Recorder {
+    mode: RecordMode = .Auto, history: Vec<Recording> = [], selected: u64 = 0
+    active: str = "", busy: bool = false, progress: f32 = 0.0, notice: str = ""
+    stale: bool = false, dropout: bool = false, retry: bool = false
+    priv workspace: str = "", priv mix: str = "", priv dir: str = ""
+    priv request: TakeRequest = TakeRequest { span: TakeSpan {} }
+    priv invalidated: bool = false
+    priv work: Option<TakeWork> = .None
+    priv missing: u64 = 0, priv last_gap: u64 = 0, priv prior_gap: u64 = 0
+}
+
+priv fn take_capture(s: Desk) -> Option<TakeCapture> {
+    if !s.trust || s.plugin_preview.path.is_empty() { return .None }
+    let .Some(state) = s.plugin_preview.captures.get_view(s.plugin_preview.path) else { return .None }
+    .Some(TakeCapture { path: s.plugin_preview.path.clone(), format: state.format.clone(),
+        class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len() })
+}
+
+priv fn take_mix(p: Project, opts: sound.Options, cuts: [sound.Cut], capture: Option<TakeCapture>) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("desk/1:${p.revision}:${p.engine}:${p.rig.digest}:${opts.rate}:${opts.block}:${opts.interpreted}:")
+    hash.update(std.json.encode(opts.changes))
+    hash.update(std.json.encode(opts.only))
+    hash.update(std.json.encode(opts.muted))
+    for cut in cuts { hash.update("${cut.id.len()}:${cut.id}:${cut.digest}") }
+    if capture is .Some(state) { hash.update("session:"); hash.update(std.json.encode(state)) }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn record_changed(mut s: Desk) {
+    let .Some(p) = s.saved else { return }
+    let mix = take_mix(p, live_options(s), s.cuts, take_capture(s))
+    if s.recorder.mix == mix { return }
+    s.recorder.mix = move mix
+    s.recorder.stale = false
+    for row in mut s.recorder.history {
+        row.stale = row.mix != s.recorder.mix || row.revision != p.revision || row.engine != p.engine
+        if row.id == s.recorder.active { s.recorder.stale = row.stale }
+    }
+    // Changes can arrive from outside the recording pane. Do not step a
+    // partially executed graph against a different cut, even after an undo.
+    // Loading an explicitly selected historical take never runs that graph.
+    if s.recorder.busy && s.recorder.request.id.is_empty() { s.recorder.invalidated = true }
+}
+
+priv fn record_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(p) = s.saved else { return }
+    let root = std.sys.Fs.resolve(p.root) ?? p.root.clone()
+    let workspace = digest("${root.len()}:$root:${p.file}")
+    let dir = if s.unsaved { "" } else { take_dir(take_base(), false) ?? "" }
+    let rows = take_history(dir, workspace) ?? []
+    s.recorder = Recorder { workspace, dir, history: rows }
+    record_changed(mut s)
+}
+
+priv fn record_stop(mut s: Desk) { s.recorder.request.play = false }
+
+pub fn record_waiting(s: Desk) -> bool {
+    if s.recorder.work is .Some(w) { return w.stage is .Worker }
+    false
+}
+
+pub fn record_wants_play(s: Desk, cmd: RecordCommand) -> bool {
+    match cmd {
+        .Play(_) | .Update => true
+        .Retry => s.recorder.retry && s.recorder.request.play
+        .Mode(mode) => if mode == .Bounce { s.requested || updating(s) }
+            else { s.requested && !s.history_playing.is_empty() }
+        _ => false
+    }
+}
+
+priv fn take_release(mut w: TakeWork) needs { patch.Jit, host.Worker, std.sys.Fs, relay.Os } {
+    relay.cancel(mut w.task)
+    match w.engine.take() { .Some(e) => sound.close(mut e), .None => {} }
+    if w.write is .Some(write) { take_abort(write) }
+}
+
+pub fn record_close(mut s: Desk) needs { patch.Jit, host.Worker, std.sys.Fs, relay.Os } {
+    match s.recorder.work.take() { .Some(w) => take_release(mut w), .None => {} }
+    s.recorder.busy = false
+    s.recorder.progress = 0.0
+}
+
+priv fn take_span(row: Recording) -> TakeSpan {
+    if row.looped { TakeSpan { first: row.first, end: row.first + row.frames } } else { TakeSpan {} }
+}
+
+priv fn take_loop(s: Desk) -> TakeSpan { TakeSpan { first: s.loop_start, end: s.loop_end } }
+
+priv fn take_match(r: Recorder, span: TakeSpan) -> Option<u64> {
+    r.history.find_index({ row => !row.stale && row.mix == r.mix && row.first == span.first &&
+        (if span.end == 0 { !row.looped } else { row.looped && row.first + row.frames == span.end }) })
+}
+
+priv fn take_queue(mut s: Desk, move req: TakeRequest) needs { std.sys.Fs, patch.Jit, host.Worker, relay.Os } fails { Error } {
+    if !s.playable || s.saved.is_none() { fail conflict("Choose a playable score to record") }
+    if req.span.end != 0 && req.span.end <= req.span.first { fail conflict("Choose a nonempty recording loop") }
+    if req.play && !s.requested { cancel_remix(mut s) }
+    record_close(mut s)
+    record_changed(mut s)
+    s.recorder.request = move req
+    s.recorder.invalidated = false
+    s.recorder.busy = true
+    s.recorder.retry = false
+    s.recorder.dropout = false
+    s.recorder.notice = if s.recorder.request.id.is_empty() { "Checking recording inputs" } else { "Checking recording identity" }
+    s.recorder.work = .Some(TakeWork {})
+}
+
+priv fn take_dismiss(mut r: Recorder) {
+    r.dropout = false
+    r.last_gap = 0
+    r.prior_gap = 0
+}
+
+priv fn take_gaps(mut r: Recorder, missing: u64, live: bool, now: u64) {
+    let gap = missing > r.missing
+    r.missing = missing
+    if !live { r.last_gap = 0; r.prior_gap = 0; return }
+    if !gap || r.dropout { return }
+    // `missing` counts frames; each observed increase is one underrun, not
+    // one incident per frame of silence.
+    if r.prior_gap != 0 && now - r.prior_gap <= 5000000000 { r.dropout = true }
+    r.prior_gap = r.last_gap
+    r.last_gap = now
+}
+
+pub fn record_command(mut s: Desk, move cmd: RecordCommand)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    match move cmd {
+        .Select(i) => { if i < s.recorder.history.len() { s.recorder.selected = i } }
+        .Dismiss => take_dismiss(mut s.recorder)
+        .Cancel => {
+            record_close(mut s)
+            s.recorder.retry = false
+            s.recorder.notice = "Recording cancelled · previous takes unchanged"
+        }
+        .Mode(mode) => {
+            record_close(mut s)
+            take_dismiss(mut s.recorder)
+            s.recorder.mode = mode
+            s.recorder.retry = false
+            if mode == .Bounce {
+                let req = TakeRequest { span: take_loop(s), play: s.requested || updating(s), resume: true }
+                take_queue(mut s, move req)?
+            } else {
+                s.recorder.active = ""
+                s.recorder.stale = false
+                s.recorder.notice = if mode == .Live { "Live playback" } else { "Auto · matching takes or live playback" }
+                if !s.history_playing.is_empty() {
+                    let resume = s.requested
+                    stop(mut s)
+                    if resume { play_saved(mut s)? }
+                }
+            }
+        }
+        .Whole => {
+            s.recorder.mode = .Bounce
+            take_queue(mut s, TakeRequest { span: TakeSpan {} })?
+        }
+        .Loop => {
+            if s.loop_end <= s.loop_start { fail conflict("Select a nonempty loop to record") }
+            let span = take_loop(s)
+            s.recorder.mode = .Bounce
+            take_queue(mut s, TakeRequest { span })?
+        }
+        .Play(id) => {
+            let .Some(i) = s.recorder.history.find_index({ row => row.id == id }) else { fail conflict("Recording no longer in history") }
+            let span = take_span(s.recorder.history[i])
+            s.recorder.mode = .Bounce
+            take_queue(mut s, TakeRequest { span, play: true, id })?
+        }
+        .Retry => {
+            if !s.recorder.retry { return }
+            let req = s.recorder.request.clone()
+            take_queue(mut s, move req)?
+        }
+        .Update => {
+            let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else { fail conflict("Choose a recording to update") }
+            let span = take_span(s.recorder.history[i])
+            s.recorder.mode = .Bounce
+            take_queue(mut s, TakeRequest { span, force: true, play: true, resume: true })?
+        }
+        .Redo => {
+            let i = s.recorder.selected
+            if i >= s.recorder.history.len() { fail conflict("Choose a recording to re-render") }
+            let span = take_span(s.recorder.history[i])
+            s.recorder.mode = .Bounce
+            take_queue(mut s, TakeRequest { span, force: true })?
+        }
+    }
+}
+
+priv fn record_play(mut s: Desk) -> bool
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    if s.comparing || s.comparison.is_some() || s.recorder.mode == .Live { return false }
+    if s.recorder.busy { s.recorder.request.play = true; return true }
+    if !s.recorder.active.is_empty() && (s.recorder.mode == .Bounce || !s.history_playing.is_empty()) {
+        let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else { fail conflict("Active recording is no longer available") }
+        let row = s.recorder.history[i]
+        let req = TakeRequest { span: take_span(row), play: true, id: row.id.clone(), resume: true }
+        take_queue(mut s, move req)?
+        return true
+    }
+    let span = take_loop(s)
+    if s.recorder.mode == .Auto && take_match(s.recorder, span).is_none() { return false }
+    take_queue(mut s, TakeRequest { span, play: true, resume: true })?
+    true
+}

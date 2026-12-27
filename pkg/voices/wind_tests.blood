@@ -1,0 +1,358 @@
+namespace voices
+
+priv fn wind_bank(id: str) -> Vec<f64> {
+    let values = Vec.new<f64>()
+    for spec in device.CATALOGUE {
+        if spec.id == id {
+            for param in spec.params { values.push(param.default_value) }
+            break
+        }
+    }
+    values
+}
+
+priv fn wind_note(pitch: f64) -> perform.Tone {
+    let site = roll.Site {}
+    perform.Tone { index: 0, id: 1, group: 1, at: 0, dur: 960000, onset: 0.0, release: 0.5,
+        pitch, velocity: 0.76, written: site, pitch_site: site, call: site, placement: site }
+}
+
+priv fn wind_energy(mut v: WindVoice, p: [f64], g: Gesture, n: u64) -> f64 {
+    let sum = 0.0f64
+    for _ in 0..n {
+        let (x, y) = wind_tick(mut v, p, g)
+        assert x == y && x.is_finite()
+        sum += x.to_f64() * x.to_f64()
+    }
+    sum / n.to_f64()
+}
+
+// Two successive eight-cycle projections: require a substantial fundamental
+// (not hiss, a harmonic or the vented subharmonic), then measure phase drift.
+priv fn wind_tuning(mut v: WindVoice, p: [f64], g: Gesture, rate: u64, bend: f64 = 0.0) -> f64 {
+    let freq = 440.0 * ((g.pitch - 69.0) / 12.0).exp2()
+    let radians = std.f64.TAU * freq / rate.to_f64()
+    let frames = (rate.to_f64() * 8.0 / freq).round().to_u64()
+    let energy = 0.0f64
+    let a = 0.0f64
+    let b = 0.0f64
+    let c = 0.0f64
+    let d = 0.0f64
+    for i in 0..2 * frames {
+        let (x, y) = wind_tick(mut v, p, g, bend)
+        assert x == y && x.abs() < 1.0
+        let s = x.to_f64()
+        energy += s * s
+        let phase = i.to_f64() * radians
+        if i < frames { a += s * phase.cos(); b -= s * phase.sin() }
+        else { c += s * phase.cos(); d -= s * phase.sin() }
+    }
+    assert a * a + b * b + c * c + d * d > energy * frames.to_f64() * 0.05
+    let drift = (a * d - b * c).atan2(a * c + b * d)
+    let cents = 1200.0 * (1.0 + drift / (radians * frames.to_f64())).log2()
+    assert cents.abs() < 30.0
+    energy / (2.0 * frames.to_f64())
+}
+
+test "wind pipes speak in tune across the register vents and die away under held keys" {
+    let keys: [f64; 15] = [60.0, 76.0, 96.0, 58.0, 74.0, 91.0, 50.0, 69.0, 88.0, 38.0, 57.0, 76.0, 34.0, 53.0, 72.0]
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[6] = 0.0
+    for i in 0..keys.len() {
+        p[1] = (i / 3).to_f64()
+        let rate = if i % 3 == 1 { 44100u64 } else { 48000u64 }
+        let v = wind_new(plan.instrument, rate, p.view_of())
+        let tone = wind_note(keys[i])
+        let g = Gesture { pitch: tone.pitch, velocity: tone.velocity }
+        wind_on(mut v, tone, plan, p.view_of(), 0)
+        let attack = 0.0f64
+        let energy = 0.0f64
+        for _ in 0..20 {
+            let window = wind_energy(mut v, p.view_of(), g, rate / 100)
+            attack = attack.max(window)
+            energy += window
+        }
+        assert energy / 20.0 > 1e-7
+        let held = wind_tuning(mut v, p.view_of(), g, rate)
+        assert held > 1e-6 && attack > 0.01 * held
+        g.pressure = 0.0
+        let _ = wind_energy(mut v, p.view_of(), g, rate * 2 / 5)
+        assert wind_energy(mut v, p.view_of(), g, rate / 20) < held * 0.0001
+        assert wind_active(v)
+        if i % 3 == 1 {
+            g.pressure = 0.75
+            assert wind_energy(mut v, p.view_of(), g, rate / 5) > held * 0.05
+            g.gate = false
+            assert wind_energy(mut v, p.view_of(), g, rate / 50) > 1e-8
+            let _ = wind_energy(mut v, p.view_of(), g, rate / 2)
+            assert !wind_active(v)
+        }
+    }
+}
+
+test "closed tongue leaves only the signed onset key click, seeded by the player pitch and frame" {
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[1] = 2.0
+    p[4] = 1.0
+    p[8] = 431.0
+    p[9] = 1.0
+    let v = wind_new(plan.instrument, 48000, p.view_of())
+    let tone = wind_note(61.0000001)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity }
+    wind_on(mut v, tone, plan, p.view_of(), 12000)
+    let (x, y) = wind_tick(mut v, p.view_of(), g)
+    // At player precision this is key 61, frame 12000. The folded stream
+    // starts at 1778526226 (even), giving this signed first xorshift word.
+    let noise = -821064238.0f64 / 2147483648.0
+    let key = 0.5 * noise * tone.velocity
+    let pole = -(-std.f64.TAU * p[10] / 48000.0).expm1()
+    assert x == y && (x.to_f64() - pole * 0.5 * 0.009 * key).abs() < 1e-9
+}
+
+test "woodwind pans after radiation, smooths changes and clears jet history on all sound off" {
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    let v = wind_new(plan.instrument, 48000, p.view_of())
+    let dry = wind_new(plan.instrument, 48000, p.view_of())
+    let tone = wind_note(74.0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity }
+    wind_on(mut v, tone, plan, p.view_of(), 0)
+    wind_on(mut dry, tone, plan, p.view_of(), 0)
+    let power = 0.0f64
+    for _ in 0..8192 {
+        let (x, _) = wind_tick(mut dry, p.view_of(), g)
+        let (l, r) = wind_tick(mut v, p.view_of(), g, 0.0, 0.5, 1.0)
+        assert l == 0.0 && (r.to_f64() - x.to_f64() * 0.5f64.sqrt()).abs() < 1e-6
+        power += r.to_f64() * r.to_f64()
+    }
+    assert power > 1e-4
+    let tail = 0.0f64
+    for _ in 0..48 {
+        let (l, r) = wind_tick(mut v, p.view_of(), g, 0.0, 0.5, -1.0)
+        assert r.abs() >= l.abs()
+        tail += r.to_f64().abs()
+    }
+    assert tail > 1e-5
+    wind_silence(mut v)
+    assert !wind_active(v) && wind_energy(mut v, p.view_of(), g, 32) == 0.0
+    let fresh = wind_new(plan.instrument, 48000, p.view_of())
+    wind_on(mut fresh, tone, plan, p.view_of(), 0)
+    wind_on(mut v, tone, plan, p.view_of(), 0)
+    for _ in 0..2048 {
+        let (x, _) = wind_tick(mut fresh, p.view_of(), g)
+        let (y, _) = wind_tick(mut v, p.view_of(), g)
+        assert x == y
+    }
+}
+
+test "unset controller 74 is a neutral embouchure across wind attacks and release, not a closed lip" {
+    let plan = perform.Plan { part: "wind", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    for profile in [0.0f64, 2.0] {
+        p[1] = profile
+        let neutral = wind_new(plan.instrument, 48000, p.view_of())
+        let unset = wind_new(plan.instrument, 48000, p.view_of())
+        let dark = wind_new(plan.instrument, 48000, p.view_of())
+        let delta = 0.0f64
+        for pitch in [60.0f64, 62.0] {
+            let tone = wind_note(pitch)
+            if pitch == 62.0 { tone.id = 2 }
+            let frame = if tone.id == 2 { 6000u64 } else { 0u64 }
+            wind_on(mut neutral, tone, plan, p.view_of(), frame)
+            wind_on(mut unset, tone, plan, p.view_of(), frame)
+            wind_on(mut dark, tone, plan, p.view_of(), frame)
+            for i in 0..6000 {
+                let g = Gesture { pitch, velocity: tone.velocity, brightness: 0.5, gate: i < 5400 }
+                let (expected, _) = wind_tick(mut neutral, p.view_of(), g)
+                g.brightness = -1.0
+                let (actual, _) = wind_tick(mut unset, p.view_of(), g)
+                assert expected == actual
+                g.brightness = 0.0
+                let (closed, _) = wind_tick(mut dark, p.view_of(), g)
+                delta += (closed - expected).to_f64().abs()
+            }
+        }
+        assert delta > 0.1
+    }
+}
+
+test "woodwind breath and expression controllers act on pressure before the air column" {
+    let plan = perform.Plan { part: "wind", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[1] = 2.0
+    p[2] = 1.0
+    let tone = wind_note(65.0)
+    let cc = wind_new(plan.instrument, 48000, p.view_of())
+    let lane = wind_new(plan.instrument, 48000, p.view_of())
+    wind_on(mut cc, tone, plan, p.view_of(), 0)
+    wind_on(mut lane, tone, plan, p.view_of(), 0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity, pressure: 0.89, expression: 0.79 }
+    let supply = 0.89f32 * 0.68 * 0.73 * 0.79
+    let pressure = Gesture { pitch: tone.pitch, velocity: tone.velocity, pressure: supply.to_f64() }
+    let energy = 0.0f64
+    for i in 0..8192 {
+        let breath = if i < 6144 { 0.68f64 } else { 0.0 }
+        if i == 6144 { pressure.pressure = 0.0 }
+        let (x, _) = wind_tick(mut cc, p.view_of(), g, 0.0, 1.0, 0.0, breath, 0.73)
+        let (y, _) = wind_tick(mut lane, p.view_of(), pressure)
+        assert x == y
+        energy += x.to_f64() * x.to_f64()
+    }
+    assert energy > 1e-4
+}
+
+test "woodwind wheel crosses a register gradually without doubling the host pitch offset" {
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[1] = 2.0
+    p[6] = 0.0
+    let dry = wind_new(plan.instrument, 96000, p.view_of())
+    let wheel = wind_new(plan.instrument, 96000, p.view_of())
+    let tone = wind_note(68.0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity }
+    wind_on(mut dry, tone, plan, p.view_of(), 0)
+    wind_on(mut wheel, tone, plan, p.view_of(), 0)
+    let power = wind_energy(mut dry, p.view_of(), g, 19200)
+    assert wind_energy(mut wheel, p.view_of(), g, 19200) == power
+    let bent = Gesture { pitch: 70.0, velocity: tone.velocity }
+    let difference = 0.0f64
+    for _ in 0..48 {
+        let (x, _) = wind_tick(mut dry, p.view_of(), g)
+        let (y, _) = wind_tick(mut wheel, p.view_of(), bent, 2.0)
+        let delta = (y - x).to_f64()
+        difference += delta * delta
+    }
+    assert difference < 0.01 * 48.0 * power
+    for _ in 0..9600 { let _ = wind_tick(mut wheel, p.view_of(), bent, 2.0) }
+    assert wind_tuning(mut wheel, p.view_of(), bent, 96000, 2.0) > 1e-6
+}
+
+test "wind plan binds a fresh tongue but same-key slur continues the entire resonant state" {
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[1] = 2.0
+    let tone = wind_note(67.0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity, pressure: 0.0 }
+    let held = wind_new(plan.instrument, 48000, p.view_of())
+    let slur = wind_new(plan.instrument, 48000, p.view_of())
+    let attack = wind_new(plan.instrument, 48000, p.view_of())
+    wind_on(mut held, tone, plan, p.view_of(), 0)
+    wind_on(mut slur, tone, plan, p.view_of(), 0)
+    wind_on(mut attack, tone, plan, p.view_of(), 0)
+    assert wind_energy(mut held, p.view_of(), g, 2048) == 0.0
+    assert wind_energy(mut slur, p.view_of(), g, 2048) == 0.0
+    assert wind_energy(mut attack, p.view_of(), g, 2048) == 0.0
+    g.pressure = -1.0
+    let level = wind_energy(mut held, p.view_of(), g, 12288)
+    assert level > 1e-6
+    assert wind_energy(mut slur, p.view_of(), g, 12288) == level
+    assert wind_energy(mut attack, p.view_of(), g, 12288) == level
+    tone.id = 2
+    plan.winds.push(perform.Wind { tone: 2, profile: "clarinet", breath: 1, tongue: false,
+        pressure: tone.velocity, pitch: tone.pitch, previous_pitch: tone.pitch, end: 0.5 })
+    wind_on(mut slur, tone, plan, p.view_of(), 14336)
+    plan.winds[0].tongue = true
+    wind_on(mut attack, tone, plan, p.view_of(), 14336)
+    let diff = 0.0f64
+    for _ in 0..2400 {
+        let (x, _) = wind_tick(mut held, p.view_of(), g)
+        let (y, _) = wind_tick(mut slur, p.view_of(), g)
+        let (z, _) = wind_tick(mut attack, p.view_of(), g)
+        assert x == y
+        diff += (x - z).to_f64().abs()
+    }
+    assert diff > 24.0 * level.sqrt()
+    tone.pitch = 71.0
+    g.pitch = tone.pitch
+    plan.winds[0].tongue = false
+    wind_on(mut slur, tone, plan, p.view_of(), 16736)
+    assert wind_energy(mut slur, p.view_of(), g, 2400) > 0.01 * level
+    let _ = wind_energy(mut slur, p.view_of(), g, 9600)
+    assert wind_tuning(mut slur, p.view_of(), g, 48000) > 1e-6
+}
+
+priv fn wind_colour(profile: u64, pressure: f64, brightness: f64) -> (f64, f64) {
+    let plan = perform.Plan { part: "solo", instrument: "synth.woodwind", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    p[1] = profile.to_f64()
+    p[6] = 0.0
+    let v = wind_new(plan.instrument, 48000, p.view_of())
+    let tone = wind_note(65.0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity, pressure, brightness }
+    wind_on(mut v, tone, plan, p.view_of(), 0)
+    let _ = wind_energy(mut v, p.view_of(), g, 12000)
+    let energy = 0.0f64
+    let diff = 0.0f64
+    let prev = 0.0f64
+    for _ in 0..6000 {
+        let (x, _) = wind_tick(mut v, p.view_of(), g)
+        let s = x.to_f64()
+        energy += s * s
+        diff += (s - prev) * (s - prev)
+        prev = s
+    }
+    ((energy / 6000.0).sqrt(), (diff / energy).sqrt())
+}
+
+test "pressure changes dynamics and embouchure changes spectral balance in five distinct profiles" {
+    let colours = [0.0f64; 5]
+    for i in 0..5 {
+        let (soft, _) = wind_colour(i, 0.35, 0.5)
+        let (loud, colour) = wind_colour(i, 0.85, 0.5)
+        let (_, dark) = wind_colour(i, 0.7, 0.15)
+        let (_, bright) = wind_colour(i, 0.7, 0.85)
+        assert soft > 0.0001 && loud > 1.2 * soft
+        assert (bright - dark).abs() > 0.005 * dark
+        for j in 0..i { assert (colours[j] - colour).abs() > 0.0001 }
+        colours[i] = colour
+    }
+}
+
+test "waveguide launches one travelling burst, sustains friction or breath, and damps on release" {
+    let plan = perform.Plan { part: "pluck", instrument: "synth.waveguide", mode: "Poly" }
+    let tone = wind_note(69.0)
+    let p = wind_bank(plan.instrument)
+    p[1] = 0.95
+    let levels = [0.0f64; 3]
+    for i in 0..3 {
+        p[3] = i.to_f64()
+        let v = wind_new(plan.instrument, 44000, p.view_of())
+        let g = Gesture { pitch: tone.pitch, velocity: tone.velocity }
+        wind_on(mut v, tone, plan, p.view_of(), 0)
+        assert wind_energy(mut v, p.view_of(), g, 100) == 0.0
+        assert wind_energy(mut v, p.view_of(), g, 100) > 0.001
+        let _ = wind_energy(mut v, p.view_of(), g, 12000)
+        levels[i] = wind_energy(mut v, p.view_of(), g, 4400)
+        g.gate = false
+        let _ = wind_energy(mut v, p.view_of(), g, 44000)
+        assert !wind_active(v) && wind_energy(mut v, p.view_of(), g, 100) == 0.0
+    }
+    assert levels[1] > levels[0] * 10.0 && levels[2] > levels[1] * 2.0
+}
+
+test "waveguide volume excites the string, and a slur carries the launched impulse through a linear Hz glide" {
+    let plan = perform.Plan { part: "pluck", instrument: "synth.waveguide", mode: "MonoLegato" }
+    let p = wind_bank(plan.instrument)
+    let v = wind_new(plan.instrument, 44000, p.view_of())
+    let tone = wind_note(69.0)
+    let g = Gesture { pitch: tone.pitch, velocity: tone.velocity, expression: 0.0 }
+    wind_on(mut v, tone, plan, p.view_of(), 0)
+    let (first, _) = wind_tick(mut v, p.view_of(), g)
+    assert first == 0.0
+    tone.legato = true
+    tone.tie_from = tone.id
+    tone.id = 2
+    tone.pitch = 81.0
+    tone.glide_s = 100.0 / 44000.0
+    wind_on(mut v, tone, plan, p.view_of(), 1)
+    // At offset j the head is 1+j, and the delay is 100/(1+j/100).
+    // The integer tap first reaches the impulse at j=61 (head=62).
+    for j in 0..62 {
+        g.pitch = 69.0 + 12.0 * j.to_f64() / 100.0
+        let (x, y) = wind_tick(mut v, p.view_of(), g, 0.0, 0.0, -1.0)
+        assert x == y
+        if j < 61 { assert x == 0.0 } else { assert x.abs() > 1e-6 }
+    }
+}

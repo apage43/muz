@@ -1,0 +1,17 @@
+namespace fx
+
+/// All clocks describe this exact sample. When a processor is beat-bound,
+/// interval is elapsed seconds since the requested beat in the tempo map.
+@derive(Copy)
+pub struct Frame {
+    left: f32
+    right: f32
+    key_left: f32 = 0.0
+    key_right: f32 = 0.0
+    keyed: bool = false
+    at: u64 = 0
+    beats: f64 = 0.0
+    bpm: f64 = 120.0
+    interval: f64 = 0.0
+    synced: bool = false
+}

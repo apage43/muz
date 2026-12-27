@@ -1,0 +1,217 @@
+namespace desk
+
+priv fn ribbon_event(key: i32) -> session.Hit {
+    session.Hit { start: 100, end: 200, through: 200, key, line: 1, note: 0, at: 0, dur: roll.PPQ,
+        voice: 0, velocity: 0.8, written: roll.Site {}, pitch_site: roll.Site {}, call: roll.Site {}, placement: roll.Site {} }
+}
+
+test "ribbon picking keeps performed phase and swelling width across both clipped edges" {
+    let r = Ribbon { left: -50.0, right: 150.0, pitch: 60.0, y: 40.0, rise: 5.0,
+        width: 100.0, height: 80.0, weight: 8.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0, level: 0.5, brightness: 0.1 },
+        session.ContourPoint { phase: 1.0, pitch: 64.0, level: 1.5, brightness: 0.9 }
+    ]
+    assert ink_hit(r, points, 0.0, 35.0) && !ink_hit(r, points, 0.0, 40.0)
+    assert ink_hit(r, points, 50.0, 33.5) && !ink_hit(r, points, 50.0, 34.0)
+    assert ink_hit(r, points, 99.0, 29.5) && !ink_hit(r, points, 100.0, 25.0)
+    assert !ink_hit(r, points, -1.0, 35.0)
+    r.selected = true
+    assert ink_hit(r, points, 50.0, 35.0) && !ink_hit(r, points, 50.0, 37.0)
+}
+
+test "equal phases step at the exact pixel without painting or picking a connecting ramp" {
+    let r = Ribbon { left: 0.0, right: 100.0, pitch: 60.0, y: 50.0, rise: 4.0,
+        width: 120.0, height: 80.0, weight: 4.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0, level: 1.0, brightness: 0.5 },
+        session.ContourPoint { phase: 0.5, pitch: 60.0, level: 1.0, brightness: 0.5 },
+        session.ContourPoint { phase: 0.5, pitch: 65.0, level: 1.0, brightness: 0.5 },
+        session.ContourPoint { phase: 1.0, pitch: 65.0, level: 1.0, brightness: 0.5 }
+    ]
+    assert ink_hit(r, points, 49.99, 50.0) && !ink_hit(r, points, 49.99, 30.0)
+    assert ink_hit(r, points, 50.0, 30.0) && !ink_hit(r, points, 50.0, 40.0)
+    assert !ink_hit(r, points, 50.0, 50.0) && !ink_hit(r, points, 100.0, 30.0)
+    let g = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, r.width, r.height), 0)
+    ink_paint(mut g, r, points, 0, 3)
+    assert g.tri_len() == 4 && g.dropped() == 0
+}
+
+test "two-pixel portamenti cover every pixel row in both directions with the same marquee and point geometry" {
+    let r = Ribbon { left: 0.0, right: 128.0, pitch: 60.0, y: 160.0, rise: 10.0,
+        width: 128.0, height: 180.0, weight: 6.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0 },
+        session.ContourPoint { phase: 0.375, pitch: 60.0, brightness: 0.1 },
+        session.ContourPoint { phase: 0.390625, pitch: 74.0, brightness: 0.9 },
+        session.ContourPoint { phase: 0.5, pitch: 74.0 },
+        session.ContourPoint { phase: 0.515625, pitch: 60.0 },
+        session.ContourPoint { phase: 1.0, pitch: 60.0 }
+    ]
+    for row in 20..160u64 {
+        let y = row.to_f32() + 0.5
+        let dx = (y - 20.0) / 70.0
+        assert ink_hit(r, points, (50.0 - dx).floor() + 0.5, y)
+        assert ink_hit(r, points, (64.0 + dx).floor() + 0.5, y)
+    }
+    assert ink_intersects(r, points, 49.6, 49.9, 89.0, 91.0)
+    assert !ink_intersects(r, points, 51.0, 52.0, 89.0, 91.0)
+    assert !ink_hit(r, points, 51.0, 90.0)
+    let strip = ink_strip(r, points, 1, 2)
+    let .Some(band) = ink_next(mut strip, r, points, 0.0) else { assert false; return }
+    assert band.steep && band.a.light == 0.9 && band.b.light == 0.1
+    let g = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, r.width, r.height), 0)
+    ink_paint(mut g, r, points, 0, 5)
+    assert g.tri_len() == 10 && g.dropped() == 0
+    r.selected = true
+    assert ink_hit(r, points, 51.0, 90.0) && !ink_hit(r, points, 53.0, 90.0)
+}
+
+test "steep flanks clip to the whole continuous run, including across a strip boundary" {
+    let r = Ribbon { left: 0.0, right: 64.0, pitch: 60.0, y: 120.0, rise: 10.0,
+        width: 64.0, height: 240.0, weight: 6.0, color: BLUE, selected: true }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0 },
+        session.ContourPoint { phase: 28.0 / 64.0, pitch: 60.0 },
+        session.ContourPoint { phase: 30.0 / 64.0, pitch: 66.0 },
+        session.ContourPoint { phase: 31.0 / 64.0, pitch: 67.0 },
+        session.ContourPoint { phase: 0.5, pitch: 68.0 },
+        session.ContourPoint { phase: 0.5, pitch: 52.0 },
+        session.ContourPoint { phase: 33.0 / 64.0, pitch: 53.0 },
+        session.ContourPoint { phase: 34.0 / 64.0, pitch: 54.0 },
+        session.ContourPoint { phase: 36.0 / 64.0, pitch: 60.0 },
+        session.ContourPoint { phase: 1.0, pitch: 60.0 }
+    ]
+    assert ink_hit(r, points, 31.9, 55.0) && !ink_hit(r, points, 32.0, 55.0)
+    assert !ink_hit(r, points, 31.9, 185.0) && ink_hit(r, points, 32.1, 185.0)
+    assert !ink_intersects(r, points, 31.9, 32.1, 105.0, 135.0)
+    let before = ink_strip(r, points, 2, 3)
+    let after = ink_strip(r, points, 6, 7)
+    assert ink_hit(r, points, 32.0, 200.0) && !ink_hit(r, points, 32.0, 40.0)
+    let .Some(a) = ink_next(mut before, r, points, INK_RIM) else { assert false; return }
+    let .Some(b) = ink_next(mut after, r, points, INK_RIM) else { assert false; return }
+    assert !ink_overlaps(a, 54.0, 56.0, 32.0, 34.0)
+    assert !ink_overlaps(b, 184.0, 186.0, 30.0, 32.0)
+}
+
+test "eight-sample vibrato stays continuous through its zero crossing without filling the gap between flanks" {
+    let r = Ribbon { left: 0.0, right: 84.0, pitch: 60.0, y: 40.0, rise: 64.0,
+        width: 84.0, height: 80.0, weight: 6.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [session.ContourPoint { phase: 0.0, pitch: 60.0 }]
+    let cycle = [60.0f32, 60.35, 60.5, 60.35, 60.0, 59.65, 59.5, 59.65, 60.0]
+    for i in 0..cycle.len() {
+        points.push(session.ContourPoint { phase: (i + 8).to_f32() / 64.0, pitch: cycle[i] })
+    }
+    points.push(session.ContourPoint { phase: 1.0, pitch: 60.0 })
+    for row in 8..72u64 {
+        let covered = false
+        for col in 13..19u64 {
+            if ink_hit(r, points, col.to_f32() + 0.5, row.to_f32() + 0.5) { covered = true; break }
+        }
+        assert covered
+    }
+    assert !ink_hit(r, points, 13.0, 40.0) && !ink_hit(r, points, 18.5, 40.0)
+    r.selected = true
+    assert ink_hit(r, points, 13.5, 40.0) && ink_hit(r, points, 18.0, 40.0)
+}
+
+test "a bowed swell does not pinch or lose its grab area at a vibrato crossing" {
+    let r = Ribbon { left: 0.0, right: 16.0, pitch: 60.0, y: 40.0, rise: 16.0,
+        width: 16.0, height: 80.0, weight: 12.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.5 },
+        session.ContourPoint { phase: 0.375, pitch: 60.375, level: 1.5 },
+        session.ContourPoint { phase: 0.625, pitch: 59.625, level: 1.5 },
+        session.ContourPoint { phase: 1.0, pitch: 59.5 }
+    ]
+    assert ink_hit(r, points, 8.0, 32.0) && ink_hit(r, points, 8.0, 48.0)
+    assert !ink_hit(r, points, 8.0, 30.0) && !ink_hit(r, points, 8.0, 50.0)
+}
+
+test "a clipped vibrato flank remains visible and pickable after its centre leaves the viewport" {
+    let r = Ribbon { left: -3.0, right: 5.0, pitch: 60.0, y: 70.0, rise: 10.0,
+        width: 6.0, height: 80.0, weight: 6.0, color: BLUE, selected: false }
+    let points: Vec<session.ContourPoint> = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0 },
+        session.ContourPoint { phase: 0.25, pitch: 60.0 },
+        session.ContourPoint { phase: 0.3125, pitch: 66.0 },
+        session.ContourPoint { phase: 1.0, pitch: 66.0 }
+    ]
+    assert ink_hit(r, points, 0.1, 40.0) && !ink_hit(r, points, 0.8, 40.0)
+    assert !ink_hit(r, points, -0.1, 40.0) && !ink_hit(r, points, 5.0, 10.0)
+    let g = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, r.width, r.height), 0)
+    ink_paint(mut g, r, points, 0, 3)
+    assert g.tri_len() == 4 && g.dropped() == 0
+}
+
+test "long selected vibrato retains its final crest across canvas batches" {
+    let r = Ribbon { left: 0.0, right: 512.0, pitch: 60.0, y: 40.0, rise: 6.0,
+        width: 512.0, height: 80.0, weight: 5.0, color: BLUE, selected: true }
+    let points: Vec<session.ContourPoint> = []
+    for i in 0..=128u64 {
+        points.push(session.ContourPoint { phase: i.to_f32() / 128.0, pitch: if i % 2 == 0 { 60.0 } else { 62.0 },
+            level: 1.0, brightness: 0.5 })
+    }
+    let g = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, r.width, r.height), 0)
+    let start = 0u64
+    let total = 0u64
+    while start < points.len() - 1 {
+        let end = std.num.min(points.len() - 1, start + ink_capacity(true))
+        g.begin()
+        ink_paint(mut g, r, points, start, end)
+        assert g.dropped() == 0
+        total += g.tri_len()
+        start = end
+    }
+    assert total == 128 * 6 && ink_hit(r, points, 508.0, 28.0) && !ink_hit(r, points, 508.0, 40.0)
+}
+
+test "arrange projects octaves and performed extremes monotonically, and drum corners remain gaps" {
+    let c = Camera { left: 125, span: 100 }
+    let m = tl_ink(100.0, 120.0, 42.0, 90.0, MINT, false)
+    let low = tl_ribbon(m, c, ribbon_event(48), false)
+    let mid = tl_ribbon(m, c, ribbon_event(60), false)
+    let high = tl_ribbon(m, c, ribbon_event(72), false)
+    assert low.y > mid.y && mid.y > high.y && low.left == -25.0 && low.right == 75.0
+    let flat: Vec<session.ContourPoint> = []
+    assert ink_hit(mid, flat, 0.0, mid.y) && !ink_hit(mid, flat, 0.0, low.y)
+    let kit = Camera { span: 400 }
+    let kick = tl_drum(m, kit, ribbon_event(36), false)
+    let snare = tl_drum(m, kit, ribbon_event(38), false)
+    let hat = tl_drum(m, kit, ribbon_event(42), false)
+    assert kick.y > snare.y && snare.y > hat.y
+    assert tl_drum_hit(hat, hat.x, hat.y) && !tl_drum_hit(hat, hat.x + hat.rx, hat.y + hat.ry)
+    assert tl_drum_hit(kick, kick.end - 1.0, kick.y) && !tl_drum_hit(kick, kick.end, kick.y)
+}
+
+test "lyric rows keep sustained syllables at the left edge and never reuse occupied space" {
+    let words: Vec<session.ChoirWord> = [
+        session.ChoirWord { text: "hold", event: 0, start: 20, end: 80 },
+        session.ChoirWord { text: "on", event: 1, start: 90, end: 110 }
+    ]
+    assert tl_first_word(words, 55) == 0 && tl_first_word(words, 80) == 1
+    let ends = [60.0f32, 42.0f32, 0.0f32]
+    assert tl_caption_row(ends, 2, 41.0).is_none()
+    assert tl_caption_row(ends, 2, 42.0) is .Some(1)
+}
+
+test "per-point automation holds do not drift until the exact next tick" {
+    let lane = roll.Lane { name: "pressure", points: [
+        roll.Point { at: 10, value: 0.2, hold: true }, roll.Point { at: 20, value: 0.8 }
+    ] }
+    assert tl_value(lane, 19) == 0.2 && tl_value(lane, 20) == 0.8
+}
+
+test "performance curves keep pitch and pan centered, CC anchored across the viewport" {
+    let lane = roll.Lane { name: "Wheel", unit: "st", points: [
+        roll.Point { at: 0, value: -5.0 }, roll.Point { at: 30, value: 0.25 }
+    ] }
+    let pitch = tl_curve_axis(lane)
+    assert pitch.low == -5.0 && pitch.high == 5.0 && tl_curve_y(0.0, pitch.low, pitch.high, 34.0) == 17.0
+    lane.unit = ""
+    let pan = tl_expr_axis(roll.Arg { name: "pan", value: 0.75 })
+    assert pan.low == -1.0 && pan.high == 1.0
+    lane.name = "CC1"
+    let cc = tl_curve_axis(lane)
+    assert cc.low == 0.0 && cc.high == 1.0 && tl_curve_y(0.25, cc.low, cc.high, 34.0) > 17.0
+}

@@ -1,0 +1,241 @@
+namespace sound
+
+@derive(Copy)
+priv struct Switch { key: u64, note: i64, release: u64 }
+
+@derive(Copy)
+priv struct NoteState {
+    tone: u64 = 0
+    note: i64 = -1
+    key: u64 = 0
+    onset_tuning: f64 = 0.0
+    pitch: Glide = Glide {}
+    lanes: [Glide; 10] = [Glide {}; 10]
+    moving: u64 = 0
+}
+
+priv fn press(mut h: Hosted, key: u64, value: f64, offset: u64) -> i64 {
+    let note = h.serial
+    h.serial = if note == 2147483647 { 0i64 } else { note + 1 }
+    h.events.push(host.Event { kind: 1, offset, key, note, value: value.clamp(0.0, 1.0).to_f32().to_f64() })
+    note
+}
+
+priv fn lift(mut h: Hosted, key: u64, note: i64, offset: u64) {
+    h.events.push(host.Event { kind: 2, offset, key, note })
+}
+
+priv fn switch_key(mut h: Hosted, key: u64, frame: u64, offset: u64, latched: bool) {
+    for i in 0..h.switches.len() {
+        let old = h.switches[i]
+        if latched && old.key == key { return }
+        if latched || old.key == key {
+            lift(mut h, old.key, old.note, offset)
+            let last = h.switches.pop() ?? return
+            if i < h.switches.len() { h.switches[i] = last }
+            break
+        }
+    }
+    let note = press(mut h, key, 100.0 / 127.0, offset)
+    h.switches.push(Switch { key, note, release: if latched { std.u64.MAX } else { frame + 64 } })
+}
+
+priv fn wheel_value(value: f64, up: f64, down: f64) -> f64 {
+    let travel = if value < 0.0 { down } else { up }
+    if travel == 0.0 { return 8192.0 }
+    let scale = if value < 0.0 { 8192.0f64 } else { 8191.0f64 }
+    let fraction = (value.to_f32() / travel.to_f32()).clamp(-1.0, 1.0)
+    8192.0 + (scale.to_f32() * fraction).round().to_f64()
+}
+
+priv fn wheel(mut h: Hosted, spec: plugs.Resolved, value: f64, offset: u64) {
+    h.events.push(host.Event { kind: 5, offset, value: wheel_value(value, spec.bend_up, spec.bend_down) })
+}
+
+priv fn send_lane(mut h: Hosted, spec: plugs.Resolved, slot: u64, lane: u64, offset: u64) {
+    let v = h.notes[slot]
+    // The score lane is f32; the host transforms its value in f64. In
+    // particular, pan must not round a second time after recentering.
+    let value = v.lanes[lane].value.to_f32().to_f64()
+    let kind = match lane {
+        0 | 4 => 7u64, 1 => 8u64, 2 => 10u64, 3 | 8 => 6u64, 5 => 9u64,
+        6 | 9 => 11u64, _ => 12u64,
+    }
+    if kind == 6 {
+        let bend = v.lanes[8].value.clamp(-spec.bend_down, spec.bend_up)
+        value = v.pitch.value - v.key.to_f64() + v.lanes[3].value + bend
+        if !h.wheel { value += h.bend }
+        if spec.format == "Vst3" { value -= v.onset_tuning }
+        value = value.to_f32().to_f64()
+    } else if kind == 7 { value = value.clamp(0.0, 4.0) }
+    else if kind == 8 { value = ((value + 1.0) * 0.5).clamp(0.0, 1.0) }
+    else { value = value.clamp(0.0, 1.0) }
+    h.events.push(host.Event { kind, offset, key: v.key, note: v.note, value })
+}
+
+priv fn release_slot(mut h: Hosted, slot: u64, offset: u64) {
+    let v = h.notes[slot]
+    if v.note < 0 { return }
+    lift(mut h, v.key, v.note, offset)
+    h.notes[slot] = NoteState {}
+}
+
+// Control ticks are shared by moving voices. A new run starts at its first
+// gesture, not at block zero or at a multiple of 64 on the song timeline.
+priv fn moving_voice(mut h: Hosted, slot: u64) {
+    if h.moving.is_empty() { h.phase = 0 }
+    if !h.moving.contains(slot) { h.moving.push(slot) }
+}
+
+priv fn hosted_attack(mut h: Hosted, d: Device, plan: perform.Plan, event: Event, rate: u64, offset: u64) {
+    let t = plan.tones[event.index]
+    let slot = event.slot
+    let prior = h.notes[slot]
+    let linked = prior.note >= 0 && t.legato && t.tie_from == prior.tone
+    let pitch = if !linked && !d.legato_notes && t.legato && event.chased {
+        attack_pitch(plan, event.index, event.frame, rate)
+    } else { Glide { value: t.pitch } }
+    let v = NoteState { tone: t.id, key: pitch.value.round().clamp(0.0, 127.0).to_u64(), pitch }
+    v.lanes[0].value = 1.0
+    v.lanes[2].value = 1.0
+    v.lanes[4].value = 1.0
+    let reset = 0u64
+    if linked && !d.legato_notes {
+        v.key = prior.key
+        v.note = prior.note
+        v.onset_tuning = prior.onset_tuning
+        v.pitch.value = prior.pitch.value
+        glide(mut v.pitch, t.pitch, sample_at(t.glide_s, rate))
+        reset = prior.moving
+        for lane in 0..10u64 {
+            if prior.lanes[lane].value != v.lanes[lane].value { reset |= 1u64 << lane }
+        }
+    } else {
+        if !linked { release_slot(mut h, slot, offset) }
+        v.note = press(mut h, v.key, t.velocity, offset)
+        v.onset_tuning = v.pitch.value - v.key.to_f64()
+        if !h.wheel { v.onset_tuning += h.bend }
+        if v.onset_tuning != 0.0 && (h.expression || d.plugin.format == "Vst3") {
+            h.events.push(host.Event { kind: 6, offset, key: v.key, note: v.note, id: 1,
+                value: v.onset_tuning.to_f32().to_f64() })
+        }
+        // Synths with an internal legato detector must observe the overlapping
+        // press, not two detached keys at the same sample.
+        if linked { release_slot(mut h, slot, offset) }
+    }
+    h.notes[slot] = v
+    if v.pitch.left != 0 { moving_voice(mut h, slot) }
+    if linked && !d.legato_notes {
+        for lane in 0..10u64 {
+            if lane != 3 && lane != 8 && (reset & (1u64 << lane)) != 0 { send_lane(mut h, d.plugin, slot, lane, offset) }
+        }
+        if v.pitch.left == 0 || (reset & ((1u64 << 3) | (1u64 << 8))) != 0 { send_lane(mut h, d.plugin, slot, 3, offset) }
+    }
+}
+
+priv fn hosted_control(mut h: Hosted, d: Device, c: perform.Control, event: Event, offset: u64) {
+    if c.kind == "ks" {
+        switch_key(mut h, c.number.to_u64(), event.frame, offset, d.plugin.keyswitch_mode == "latched")
+        return
+    }
+    if c.kind == "cc" {
+        let data = c.value.to_f32()
+        let value = (if data <= 1.0 { 127.0f32 * data } else { data }).round().clamp(0.0, 127.0).to_f64()
+        h.events.push(host.Event { kind: 4, offset, id: c.number.to_u64(), value })
+        return
+    }
+    // @bend and performed vibrato are channel gestures even when their
+    // originating tone is known. Only expression lanes are note-local.
+    if c.kind == "bend" {
+        h.bend = c.value.clamp(-d.plugin.bend_down, d.plugin.bend_up)
+        if h.wheel { wheel(mut h, d.plugin, h.bend, offset) }
+        else {
+            for i in 0..h.notes.len() { if h.notes[i].note >= 0 { send_lane(mut h, d.plugin, i, 3, offset) } }
+        }
+        return
+    }
+    for i in 0..h.notes.len() {
+        if h.notes[i].note < 0 || (c.tone != 0 && h.notes[i].tone != c.tone) { continue }
+        let mask = 1u64 << event.lane
+        glide(mut h.notes[i].lanes[event.lane], event.value, event.duration)
+        if event.duration != 0 {
+            h.notes[i].moving |= mask
+            moving_voice(mut h, i)
+        } else {
+            h.notes[i].moving &= ~mask
+            send_lane(mut h, d.plugin, i, event.lane, offset)
+        }
+    }
+}
+
+priv fn progress_note(mut h: Hosted, spec: plugs.Resolved, slot: u64, tick: bool, offset: u64) -> bool {
+    if h.notes[slot].note < 0 { return false }
+    let due = 0u64
+    if h.notes[slot].pitch.left > 0 {
+        let _ = next_value(mut h.notes[slot].pitch)
+        if h.notes[slot].pitch.left == 0 || tick { due |= 1u64 << 3 }
+    }
+    let lanes = h.notes[slot].moving
+    for lane in 0..10u64 {
+        let bit = 1u64 << lane
+        if (lanes & bit) == 0 { continue }
+        let _ = next_value(mut h.notes[slot].lanes[lane])
+        let ended = h.notes[slot].lanes[lane].left == 0
+        if ended { h.notes[slot].moving &= ~bit }
+        if ended || tick { due |= bit }
+    }
+    if due != 0 {
+        // Settle both pitch and tuning before sending one combined value.
+        for lane in 0..10u64 {
+            if (due & (1u64 << lane)) != 0 { send_lane(mut h, spec, slot, lane, offset) }
+        }
+    }
+    h.notes[slot].moving != 0 || h.notes[slot].pitch.left != 0
+}
+
+priv fn play_events(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan, t: Time, offset: u64) {
+    let frame = t.frame
+    if !h.moving.is_empty() {
+        h.phase = (h.phase + 1) % 64
+        let i = 0u64
+        while i < h.moving.len() {
+            let slot = h.moving[i]
+            let tick = h.phase == 0
+            if progress_note(mut h, d.plugin, slot, tick, offset) { i += 1 }
+            else {
+                let last = h.moving.pop() ?? return
+                if i < h.moving.len() { h.moving[i] = last }
+            }
+        }
+    }
+    // At the same frame switch/CC/wheel gestures precede automation,
+    // followed by releases, attacks/glides and their expression.
+    while s.cursor < s.events.len() && s.events[s.cursor].frame <= frame {
+        let e = s.events[s.cursor]
+        if e.order != 1 && !(e.order == 4 && plan.controls[e.index].kind == "bend") { break }
+        s.cursor += 1
+        hosted_control(mut h, d, plan.controls[e.index], e, offset)
+    }
+    host_automation(mut h, mut s.bank, t, offset)
+    while s.cursor < s.events.len() && s.events[s.cursor].frame <= frame {
+        let e = s.events[s.cursor]
+        s.cursor += 1
+        match e.order {
+            0 => { if h.notes[e.slot].tone == plan.tones[e.index].id { release_slot(mut h, e.slot, offset) } }
+            2 => { for slot in 0..s.voices.len() { release_slot(mut h, slot, offset) } }
+            3 => hosted_attack(mut h, d, plan, e, s.rate, offset),
+            _ => hosted_control(mut h, d, plan.controls[e.index], e, offset),
+        }
+    }
+    // A transient due exactly at a gesture boundary is released *after*
+    // those gestures. Re-pressing that key already released its old ID.
+    let i = 0u64
+    while i < h.switches.len() {
+        let sw = h.switches[i]
+        if sw.release <= frame {
+            lift(mut h, sw.key, sw.note, offset)
+            let last = h.switches.pop() ?? return
+            if i < h.switches.len() { h.switches[i] = last }
+        } else { i += 1 }
+    }
+}

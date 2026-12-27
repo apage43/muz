@@ -1,0 +1,24 @@
+namespace session
+
+test "Desk displays the performed pedal and wheel at the played instant, including same-tick resets" {
+    provide { dsp.Math } {
+        let plan = perform.Plan { part: "reed", mode: "Mono", instrument: "synth.woodwind", controls: [
+            perform.Control { kind: "cc", number: 64, at: 0.5, value: 0.7, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: 8, at: 0.5, value: -1.5, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: 8, at: 1.0, value: 0.0, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: 9, at: 1.0, value: 2.0, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 64, at: 1.25, value: 0.0, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 1, at: 1.25, value: 63.0, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: 9, at: 1.5, value: 0.0, site: roll.Site {} },
+        ] }
+        let lanes = Vec.new<roll.Lane>()
+        performance_lanes(mut lanes, conductor.Clock {}, plan)
+        assert lanes.len() == 3 && lanes[0].shape == "step" && lanes[0].name.contains("sustain")
+        assert lanes[0].points[0].value == 0.0 && lanes[0].points[1].at == roll.PPQ && lanes[0].points[1].value == 0.7
+        assert lanes[0].points[2].value == 0.0 && lanes[0].points[2].at == 5 * roll.PPQ / 2
+        assert lanes[1].unit == "st" && lanes[1].points.len() == 4 && lanes[1].points[0].value == 0.0
+        assert lanes[1].points[1].value == -1.5 && lanes[1].points[2].value == 2.0 && lanes[1].points[3].value == 0.0
+        assert lanes[1].points[2].at == 2 * roll.PPQ && lanes[1].points[3].at == 3 * roll.PPQ
+        assert (lanes[2].points[1].value - 63.0 / 127.0).abs() < 0.000001
+    }
+}

@@ -1,0 +1,294 @@
+namespace perform
+
+@derive(Copy)
+priv struct State { code: u64, pose: Position, cost: f64, previous: u64 }
+
+priv fn conflict(t: Tone, prior: Tone, reason: str) -> roll.Error {
+    roll.Error { site: t.written, related: [prior.written], code: "E0558", message: "cannot play ${prior.pitch} and ${t.pitch} together: $reason" }
+}
+
+priv fn check_pair(t: Tone, old: Tone, a: Mark, b: Mark, clock: conductor.Clock) needs { dsp.Math } fails { roll.Error } {
+    if a.stroke == "lh_pizz" || b.stroke == "lh_pizz" { return }
+    if !shares(a.stroke) || !shares(b.stroke) { fail conflict(t, old, "incompatible strokes") }
+    if t.onset == old.onset {
+        if !a.direction.is_empty() && !b.direction.is_empty() && (a.direction == "up") != (b.direction == "up") {
+            fail conflict(t, old, "opposite bow directions")
+        }
+    } else if a.direction == "retake" { fail conflict(t, old, "retake interrupts a held bow") }
+    if !a.contact.is_empty() && !b.contact.is_empty() && a.contact != b.contact { fail conflict(t, old, "different bow contacts") }
+    if a.division != 0 && b.division != 0 {
+        let x = conductor.tick(clock, t.onset)
+        let y = conductor.tick(clock, old.onset)
+        let delta = (t.onset - conductor.seconds(clock, x)) - (old.onset - conductor.seconds(clock, y))
+        if a.division != b.division || ((x - y) * a.division) % 3840000 != 0 || delta.abs() > 0.000000000001 {
+            fail conflict(t, old, "incompatible measured tremolo phases")
+        }
+    } else if (a.division != 0 && b.stroke == "tremolo(0)") || (b.division != 0 && a.stroke == "tremolo(0)") {
+        fail conflict(t, old, "measured and free tremolo cannot share a bow")
+    }
+}
+
+/// Dynamic programming state is the string occupied by each retained note,
+/// packed in base six. Keep the cheapest path for each distinct occupancy:
+/// an inexpensive open string now may block a forced stop in the next chord.
+priv fn solve(out: Plan, clock: conductor.Clock, marks: Vec<Mark>, ends: Vec<f64>, opens: Vec<u64>, reach: f64, mut poses: Vec<Position>, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    if out.tones.is_empty() { return }
+    let history: Vec<State> = [State { code: 0, pose: Position { idx: 0, hand: 0.0, cost: 0.0 }, cost: 0.0, previous: 0 }]
+    let active = Vec.new<u64>()
+    let first = 0u64
+    let last = 1u64
+    let previous = 0u64
+    let frontier = Vec.new<State>()
+    for i in 0..out.tones.len() {
+        let t = out.tones[i]
+        let m = marks[i]
+        let choices = options(t, m, opens, reach)?
+        let keep = Vec.new<u64>()
+        let radix = Vec.new<u64>()
+        let bowed = 0u64
+        let scale = 1u64
+        for _ in active { scale *= 6 }
+        for j in active {
+            scale /= 6
+            let old = out.tones[j]
+            if ends[j] > t.onset || (!old.sustained && t.onset == old.onset) {
+                check_pair(t, old, m, marks[j], clock)?
+                if marks[j].stroke != "lh_pizz" { bowed += 1 }
+                keep.push(j)
+                radix.push(scale)
+            }
+        }
+        if bowed >= 2 && m.stroke != "lh_pizz" { fail conflict(t, out.tones[keep[0]], "one bow can hold at most two strings; roll the chord or divide the players") }
+        if keep.len() >= opens.len() { fail conflict(t, out.tones[keep[0]], "all strings are occupied") }
+        let next = Map.new<u64, u64>()
+        frontier.clear()
+        charge(mut budget, (last - first) * choices.len() * 8, t.written)?
+        for h in first..last {
+            let prev = history[h]
+            for c in choices {
+                let compatible = true
+                let code = 0u64
+                for k in 0..keep.len() {
+                    let string = (prev.code / radix[k]) % 6
+                    let together = m.stroke != "lh_pizz" && marks[keep[k]].stroke != "lh_pizz"
+                    if string == c.idx || (together && (string.to_f64() - c.idx.to_f64()).abs() != 1.0) { compatible = false; break }
+                    code = code * 6 + string
+                }
+                if !compatible { continue }
+                code = code * 6 + c.idx
+                let cost = prev.cost + c.cost
+                if i != 0 && keep.is_empty() && t.onset - ends[previous] <= 0.35 {
+                    let cross = (prev.pose.idx.to_f64() - c.idx.to_f64()).abs()
+                    cost += cross * 0.65 + (prev.pose.hand - c.hand).abs() * 0.45 + (cross - 1.0).max(0.0) * 1.2
+                }
+                if i != 0 && t.legato && t.tie_from == out.tones[previous].id && c.idx == prev.pose.idx && t.pitch != out.tones[previous].pitch { cost -= 0.35 }
+                let state = State { code, pose: c, cost, previous: h }
+                if next.lookup(code) is .Some(idx) {
+                    if cost < frontier[idx].cost { frontier[idx] = state }
+                } else {
+                    next.insert(code, frontier.len())
+                    frontier.push(state)
+                }
+            }
+        }
+        if next.is_empty() { fail conflict(t, out.tones[keep[0]], "stops must use separate, adjacent strings") }
+        // The Rust frontier is lexicographic in occupied-string order.
+        // Preserve its first path for equal-cost candidates.
+        frontier.sort_by { a, b => a.code.cmp(b.code) }
+        for state in frontier { history.push(state) }
+        first = last
+        last = history.len()
+        if out.player.players == 1 { keep.push(i) }
+        active = move keep
+        previous = i
+    }
+    let best = first
+    for i in first + 1..last { if history[i].cost < history[best].cost { best = i } }
+    let i = out.tones.len()
+    while i > 0 {
+        i -= 1
+        poses[i] = history[best].pose
+        best = history[best].previous
+    }
+}
+
+@derive(Copy)
+priv struct Bow {
+    span: u64 = 0
+    group: u64 = 0
+    up: bool = false
+    elapsed: f64 = 0.0
+    until: f64 = -1.0
+    last: f64 = -1.0
+    measured_until: f64 = -1.0
+    origin: u64 = 0
+    residual: f64 = 0.0
+    division: u64 = 0
+    initial_up: bool = false
+    emitted: u64 = 0
+}
+
+priv fn turn_at(clock: conductor.Clock, bow: Bow, turn: u64) -> f64 needs { dsp.Math } {
+    let delta = (turn * 3840000 + bow.division / 2) / bow.division
+    conductor.seconds(clock, bow.origin + delta) + bow.residual
+}
+
+priv fn up_at(bow: Bow, clock: conductor.Clock, at: f64) -> bool needs { dsp.Math } {
+    let lo = 0u64
+    let hi = bow.emitted
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if turn_at(clock, bow, mid) > at { hi = mid - 1 } else { lo = mid }
+    }
+    bow.initial_up != (lo % 2 == 1)
+}
+
+priv fn native(t: Tone, name: str, at: f64, value: f64, duration: f64) -> Control {
+    Control { kind: "string", lane: name.clone(), at, value, duration, tone: t.id, voice: t.voice,
+        shape: if duration == 0.0 { "step" } else { "linear" }, site: t.written }
+}
+
+priv fn string_controls(mut controls: Vec<Control>, t: Tone, m: Mark, end: f64, clock: conductor.Clock, mut bow: Bow, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    if m.grams > 0.0 { controls.push(native(t, "mute_grams", t.onset, m.grams, 0.0)) }
+    if m.division != 0 {
+        if bow.division == 0 {
+            bow.origin = conductor.tick(clock, t.onset)
+            bow.residual = t.onset - conductor.seconds(clock, bow.origin)
+            bow.division = m.division
+            bow.initial_up = bow.up
+            bow.emitted = 0
+        }
+        // The earlier note owns all overlapping turns. A later register
+        // continues that exact grid after the earlier note's release.
+        while true {
+            charge(mut budget, 16, t.written)?
+            let at = turn_at(clock, bow, bow.emitted + 1)
+            if at >= end { break }
+            bow.emitted += 1
+            let up = bow.initial_up != (bow.emitted % 2 == 1)
+            controls.push(native(t, "bow_turn", at, if up { 1.0 } else { -1.0 }, 0.0))
+        }
+        bow.measured_until = bow.measured_until.max(end)
+    }
+}
+
+priv fn string_vibrato(mut controls: Vec<Control>, mut ramps: Vec<Control>, t: Tone, m: Mark, end: f64) {
+    if m.vibrato == "non_vib" { return }
+    controls.push(native(t, "vibrato_rate", t.onset, t.vibrato_rate.clamp(2.0, 9.0), 0.0))
+    let depth = t.vibrato_depth.clamp(0.0, 60.0)
+    if t.vibrato_delay > 0.005 {
+        controls.push(native(t, "vibrato_depth", t.onset, 0.0, 0.0))
+        let at = t.onset + t.vibrato_delay
+        if at < end { ramps.push(native(t, "vibrato_depth", at, depth, (end - at).clamp(0.02, 0.15))) }
+    } else { controls.push(native(t, "vibrato_depth", t.onset, depth, 0.0)) }
+}
+
+priv fn string_plan(mut out: Plan, player: Player, clock: conductor.Clock, mut budget: u64) needs { dsp.Math } fails { roll.Error } {
+    let reach = reach_for(player.family)
+    let n = out.tones.len()
+    let marks = Vec.with_capacity<Mark>(n)
+    let ends = Vec.with_capacity<f64>(n)
+    let by_id = Map.new<u64, u64>()
+    for i in 0..n {
+        let t = out.tones[i]
+        let m = mark(t)?
+        marks.push(move m)
+        ends.push(t.release)
+        if t.legato { if by_id.lookup(t.tie_from) is .Some(k) { ends[k] = t.onset } }
+        by_id.insert(t.id, i)
+    }
+    let opens = open_pitches(out.player)?
+    let busy = Vec.filled<f64>(player.players, 0.0)
+    let owner = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        let t = out.tones[i]
+        let which = 0u64
+        if t.legato { if by_id.lookup(t.tie_from) is .Some(k) { which = owner[k] } }
+        else {
+            for j in 1..player.players {
+                if busy[which] <= t.onset { break }
+                if busy[j] < busy[which] { which = j }
+            }
+        }
+        owner[i] = which
+        busy[which] = busy[which].max(ends[i])
+    }
+    let poses = Vec.filled<Position>(n, Position { idx: 0, hand: 0.0, cost: 0.0 })
+    solve(out, clock, marks, ends, opens, reach, mut poses, mut budget)?
+    // Section players share the phrase and bow plan. Their individual seat
+    // hints do not impose a solo instrument's simultaneous-stop restrictions.
+    let solo = player.players == 1
+    let bow = Bow {}
+    let sequence = 0u64
+    for i in 0..n {
+        let t = out.tones[i]
+        let m = marks[i]
+        let pos = poses[i]
+        if pos.hand > reach { out.warnings.push(issue(t.written, "W0356", "position ${pos.hand} on string ${pos.idx} exceeds comfortable reach $reach")) }
+        let span = 0u64
+        let dir = ""
+        if bow.division != 0 {
+            bow.up = up_at(bow, clock, t.onset)
+            if t.onset >= bow.measured_until { bow.division = 0 }
+        }
+        if plucked(m.stroke) {
+            if m.stroke != "lh_pizz" { bow = Bow {} }
+        } else {
+            let desired = m.direction.clone()
+            if solo && desired.is_empty() && shares(m.stroke) && t.onset >= bow.until {
+                let j = i + 1
+                while j < n && out.tones[j].onset == t.onset {
+                    if shares(marks[j].stroke) && !marks[j].direction.is_empty() { desired = marks[j].direction.clone(); break }
+                    j += 1
+                }
+            }
+            let change = desired == "retake" || (!desired.is_empty() && (bow.span == 0 || (desired == "up") != bow.up))
+            let shared = bow.span > 0 && (t.onset == bow.last || (solo && t.onset < bow.until) || (!solo && t.group == bow.group && !change))
+            let tied = false
+            if t.legato && by_id.lookup(t.tie_from) is .Some(k) { tied = !plucked(marks[k].stroke) }
+            let connected = tied || (i > 0 && !plucked(marks[i - 1].stroke) && (m.stroke == "legato" || m.stroke == "loure") && t.onset - out.tones[i - 1].release <= 0.025)
+            let duration = (ends[i] - t.onset).max(0.0)
+            let allowance = 4.5 / t.velocity.clamp(0.25, 1.0)
+            let continuing = bow.span > 0 && connected && !change
+            if shared {
+                dir = if bow.up { "up" } else { "down" }
+                if change && t.onset != bow.last {
+                    if t.onset < bow.measured_until { fail issue(t.written, "E0558", "cannot reverse a continuing measured tremolo") }
+                    bow.up = desired == "up"
+                    out.controls.push(native(t, "bow_turn", t.onset, if bow.up { 1.0 } else { -1.0 }, 0.0))
+                }
+                bow.elapsed += (ends[i] - bow.until).max(0.0)
+            } else if continuing && bow.elapsed + duration <= allowance {
+                bow.elapsed += duration
+                bow.group = t.group
+            } else {
+                if continuing { out.warnings.push(issue(t.written, "W0355", "slur exceeds the ${allowance} s bow budget; changing direction")) }
+                sequence += 1
+                bow.span = sequence
+                bow.group = t.group
+                bow.up = if desired.is_empty() { bow.last >= 0.0 && !bow.up } else { desired == "up" }
+                dir = if desired == "retake" { "retake" } else if bow.up { "up" } else { "down" }
+                bow.elapsed = duration
+                bow.measured_until = -1.0
+                bow.division = 0
+            }
+            bow.last = t.onset
+            bow.until = bow.until.max(ends[i])
+            span = bow.span
+        }
+        string_controls(mut out.controls, t, m, ends[i], clock, mut bow, mut budget)?
+        if !solo { bow.division = 0; bow.measured_until = -1.0 }
+        out.strings.push(Fingering { tone: t.id, player: owner[i], string_idx: pos.idx, hand_position: pos.hand,
+            bow_dir: move dir, bow_span_id: span, stroke: m.stroke.clone(), contact: m.contact.clone(),
+            harmonic: m.partial, artificial: m.artificial, mute: m.mute.clone(), vibrato: m.vibrato.clone() })
+    }
+    // All technique changes precede vibrato gestures, which precede timed
+    // swells. The distinction matters when several events share a frame.
+    let ramps = Vec.new<Control>()
+    for i in 0..n {
+        if out.tones[i].vibrato_rate > 0.0 {
+            string_vibrato(mut out.controls, mut ramps, out.tones[i], marks[i], ends[i])
+        }
+    }
+    out.controls.append_move(move ramps)
+}

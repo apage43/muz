@@ -1,0 +1,101 @@
+namespace desk
+
+priv fn health_deliver_scan(mut s: Studio) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(.Watch { ticket, path, previous, force }) = s.health.watch.queue.take() else { return false }
+    health_scanned(mut s, ticket, session.rescan(path, move previous, force))
+}
+
+test "automatic reload defers for a draft created during compile, then consumes the change once" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-watch-adopt")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        let text = catalog.new_piece(1, 4, 4, 120, "voice")?
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), false)
+        let installed = s.live.revision.clone()
+        let first = catalog.begin(mut s.library, path)
+        let _ = completed(mut s.library, first, s.live)
+        std.sys.write_text(path, "$text\n// change before first scan\n")?
+        let _ = health_tick(mut s, 0)
+        assert health_deliver_scan(mut s) && s.health.watch.reload
+        assert health_tick(mut s, 1)
+        let .Some(.Piece { ticket, .. }) = s.load.take() else { assert false; return }
+        s.pad.dirty = true
+        adopt(mut s, ticket, session.open(path))
+        assert s.live.revision == installed && s.pad.dirty && s.library.pending.is_empty()
+        s.pad.dirty = false
+        s.live.history_playing = "old-take"
+        let _ = health_tick(mut s, 2)
+        assert s.load.is_none() && s.live.history_playing == "old-take"
+        s.live.history_playing = ""
+        s.live.review.ready = true
+        let _ = health_tick(mut s, 3)
+        assert s.load.is_none() && s.health.watch.reload
+        s.live.review.ready = false
+        assert health_tick(mut s, 4)
+        let .Some(.Piece { ticket: next, .. }) = s.load.take() else { assert false; return }
+        adopt(mut s, next, session.open(path))
+        assert s.live.revision != installed && s.live.files[s.live.entry].text.contains("before first scan")
+        let _ = health_tick(mut s, 5)
+        let _ = health_deliver_scan(mut s)
+        let _ = health_tick(mut s, 6)
+        assert !s.health.watch.changed && s.load.is_none() && !s.health.watch.reload
+    }
+}
+
+test "an earlier rescan does not reopen a project after another choice or deliver an old gate" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-watch-epoch")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        std.sys.write_text(path, catalog.new_piece(1, 4, 4, 120, "voice")?)?
+        let s = studio(session.open(path), false)
+        let _ = health_tick(mut s, 0)
+        s.health.job = HealthJob { id: 9, phase: .Verifying, revision: s.live.revision.clone(), generation: s.library.generation }
+        std.sys.write_text(path, "fn broken(\n")?
+        let _ = catalog.begin(mut s.library, "new.mz")
+        assert !health_deliver_scan(mut s)
+        assert health_poll(mut s) && s.health.job.phase == .Stale
+        assert !s.health.watch.reload && s.library.pending == "new.mz" && s.live.playable
+    }
+}
+
+test "a narrow Health page keeps exact checks reachable and never jumps from stale diagnostics" {
+    provide { dsp.Math, std.sys.Host, journal.Os, relay.Os, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-health-links")?
+        defer dir.close_quiet()
+        let path = dir.join("lead.mz")?
+        let music = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(path, "$music\ncheck false, \"inspect this check\"\n")?
+        let s = studio(session.open(path), false)
+        s.page = .Health
+        health_bind(mut s)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+        let base = ui.key("desk").child("body")
+        let .Some(r) = scene.rect_of(base.child("tools").child("exact")) else { assert false; return }
+        assert r.x >= 0.0 && r.w > 0.0 && r.x + r.w <= 800.0
+        let x = r.x + r.w / 2.0
+        let y = r.y + r.h / 2.0
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        assert s.pending.take() is .Some(.Health(.Run(true)))
+        scene.input_with(mut s, .Key { key: .Char('j') }, studio_draw, enqueue)
+        let .Some(.Health(tab)) = s.pending.take() else { assert false; return }
+        health_action(mut s, move tab)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        let source = base.child("monitor").child("details").child("navigate").child("locate")
+        scene.input_with(mut s, .Focus { id: source }, studio_draw, enqueue)
+        scene.input_with(mut s, .Key { key: .Enter }, studio_draw, enqueue)
+        let .Some(.Health(jump)) = s.pending.take() else { assert false; return }
+        health_action(mut s, move jump)
+        assert s.page == .Source && s.link.is_some()
+        back_link(mut s)
+        s.health.watch.changed = true
+        health_action(mut s, .Locate)
+        assert s.page == .Health && s.link.is_none()
+    }
+}

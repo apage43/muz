@@ -1,0 +1,191 @@
+namespace desk
+
+priv fn sk_test_point(x: f32, y: f32) -> SketchPoint {
+    SketchPoint { x, y, width: 960.0, height: 250.0 }
+}
+
+test "Sketch drawing keeps triplets exact at the last cell and does not commit a cancelled stroke" {
+    let pad = sketch.open(sketch.Scope { part: "flute", start: 72, end: 72 + roll.PPQ }, [])
+    let pencil = Pencil {}
+    pad.grid = sketch.grid("1/8T")
+    let p = sk_test_point(946.0, 125.0)
+    let _ = sk_press(mut pad, mut pencil, p, .Left, [])
+    let .Some(stroke) = pencil.stroke else { assert false; return }
+    let preview = sk_ghost(pad, stroke)
+    assert preview[0].start == 640072 && preview[0].end == 960072 && preview[0].midi == 60
+    sk_cancel(mut pad, mut pencil)
+    let _ = sk_motion(mut pad, mut pencil, p, true, [])
+    assert pad.notes.is_empty() && !pad.dirty
+    let _ = sk_press(mut pad, mut pencil, p, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, p, true, [])
+    assert pad.notes[0] == preview[0]
+}
+
+test "Sketch off-grid group moves keep grab offset, resize affects only one note, held notes survive erase" {
+    let pad = sketch.open(sketch.Scope { part: "chorus", start: 0, end: roll.PPQ }, [
+        sketch.Note { start: 100000, end: 400000, midi: 60 },
+        sketch.Note { start: 100012, end: 400012, midi: 64 },
+        sketch.Note { start: 100000, end: 400000, midi: 56, held: true }
+    ])
+    let pencil = Pencil {}
+    sketch.select_all(mut pad)
+    let down = SketchPoint { mods: ui.Mods { opt: true }, ..sk_test_point(256.0, 125.0) }
+    let _ = sk_press(mut pad, mut pencil, down, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, sk_test_point(352.0, 115.0), false, [])
+    assert pad.notes[0].start == 100000 && pad.notes[1].midi == 64
+    let _ = sk_motion(mut pad, mut pencil, sk_test_point(352.0, 115.0), true, [])
+    assert pad.notes[0].start == 196000 && pad.notes[1].start == 196012
+    assert pad.notes[1].midi == 65 && pad.notes[2].midi == 56
+    let edge = SketchPoint { x: 493.0, y: 115.0, ..down }
+    let _ = sk_press(mut pad, mut pencil, edge, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, sk_test_point(589.0, 115.0), true, [])
+    assert pad.notes[0].start == 196000 && pad.notes[0].end == 592000
+    assert pad.notes[1].end == 496012
+    assert sketch.undo(mut pad) && pad.notes[0].end == 496000
+    assert sketch.undo(mut pad) && !pad.dirty
+    let blocked = sk_press(mut pad, mut pencil, sk_test_point(200.0, 165.0), .Right, [])
+    assert blocked is .Locked && pad.notes.len() == 3
+}
+
+test "Sketch selection intersects sustains and the ruler pans without pitching notes" {
+    let pad = sketch.open(sketch.Scope { part: "duo", start: 0, end: roll.PPQ }, [
+        sketch.Note { start: 0, end: 320000, midi: 60 }, sketch.Note { start: 600000, end: 750000, midi: 64 }
+    ])
+    let pencil = Pencil {}
+    pad.draw = false
+    let _ = sk_press(mut pad, mut pencil, sk_test_point(400.0, 165.0), .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, sk_test_point(200.0, 120.0), true, [])
+    assert pad.notes[0].selected && !pad.notes[1].selected
+    let pivot = sk_test_point(480.0, 55.0)
+    sk_scroll(mut pad, pivot, 0.0, -1.0)
+    assert sk_tick(pad.view, pivot) == 480000 && pad.view.start == 120000
+    let original = pad.view
+    let _ = sk_press(mut pad, mut pencil, sk_test_point(480.0, -9.0), .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, sk_test_point(384.0, 90.0), false, [])
+    assert pad.view.start == 192000 && pad.view.low == original.low
+    sk_cancel(mut pad, mut pencil)
+    assert pad.view == original && !pad.dirty
+}
+
+test "Sketch cannot paint on protected incoming notes until trim is explicit" {
+    let pad = sketch.open(sketch.Scope { part: "flute", start: roll.PPQ, end: 2 * roll.PPQ },
+        [sketch.Note { start: 0, end: roll.PPQ + 320000, midi: 60 }])
+    let pencil = Pencil {}
+    let p = sk_test_point(90.0, 125.0)
+    assert sk_press(mut pad, mut pencil, p, .Left, []) is .Locked
+    let _ = sk_motion(mut pad, mut pencil, p, true, [])
+    assert !pad.dirty && pad.notes.is_empty()
+    pad.boundary = "clip"
+    let _ = sk_press(mut pad, mut pencil, p, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, p, true, [])
+    assert pad.notes[0].start == roll.PPQ && pad.notes[0].midi == 60
+}
+
+priv fn sk_test_lane(row: u64) -> session.Lane {
+    let site = roll.Site {}
+    let hit = session.Hit { note: row, key: 60, start: 0, end: 48000, through: 48000,
+        at: 0, dur: roll.PPQ, velocity: 0.75, line: 1, voice: 1, written: site, pitch_site: site,
+        call: site, placement: site, ink_start: 0, ink_end: 2 }
+    session.Lane { name: "lead", part: "top", binding: "", linked: [], instrument: "", output: "",
+        site, device: site, db: 0.0, events: [hit], ink: [
+            session.ContourPoint { phase: 0.0, pitch: 60.0 },
+            session.ContourPoint { phase: 1.0, pitch: 68.0 }
+        ] }
+}
+
+test "Sketch picks the performed curve, keeps its grab offset, and never lends it to a copy" {
+    let notes: Vec<roll.Note> = [
+        roll.Note { at: roll.PPQ, dur: roll.PPQ / 2, pitch: 60, identity: 74 },
+        roll.Note { at: 0, pitch: 72, identity: 1 },
+        roll.Note { at: roll.PPQ, pitch: 62, muted: true }
+    ]
+    let pad = sketch.from_score(sketch.Scope { part: "top", track: "lead", start: roll.PPQ, end: 2 * roll.PPQ }, notes)
+    let pencil = Pencil {}
+    let lane = sk_test_lane(0)
+    // A generated lead-in shares the written index but has a different
+    // pitch. Its envelope must not replace the principal note's bend.
+    let principal = lane.events[0]
+    lane.ink.push(session.ContourPoint { phase: 0.0, pitch: 69.0 })
+    lane.ink.push(session.ContourPoint { phase: 1.0, pitch: 70.0 })
+    lane.events[0] = session.Hit { generated: true, key: 69, ink_start: 2, ink_end: 4, ..principal }
+    lane.events.push(principal)
+    sk_bind_ink(mut pencil, lane, notes, pad)
+    let point = SketchPoint { mods: ui.Mods { opt: true }, ..sk_test_point(240.0, 85.0) }
+    let missed = sk_test_point(240.0, 125.0)
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, missed, roll.PPQ + 240000, 60, false).is_none()
+    let .Attack(id) = sk_press(mut pad, mut pencil, point, .Left, lane.ink) else { assert false; return }
+    assert id == pad.notes[0].id && pad.notes[0].selected
+    let moved = sk_test_point(336.0, 85.0)
+    let _ = sk_motion(mut pad, mut pencil, moved, true, lane.ink)
+    let original = pad.notes[0]
+    assert original.start == roll.PPQ + 96000 && original.midi == 60
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, moved, original.start + 240000, 64, false) == .Some(0)
+    assert sketch.draw(mut pad, original, true) != 0
+    assert sk_contour(pencil, pad.notes[1]).is_none()
+    assert sketch.undo(mut pad) && sketch.undo(mut pad)
+    assert pad.notes[0].start == roll.PPQ && sk_contour(pencil, pad.notes[0]).is_some()
+}
+
+test "Sketch protects a clipped incoming bend by its unsorted tie attack, not the continuation" {
+    let notes: Vec<roll.Note> = [
+        roll.Note { at: roll.PPQ, pitch: 60 },
+        roll.Note { at: 0, pitch: 60, tie: true }
+    ]
+    let pad = sketch.from_score(sketch.Scope { part: "top", track: "lead", start: roll.PPQ, end: 2 * roll.PPQ }, notes)
+    let pencil = Pencil {}
+    let lane = sk_test_lane(1)
+    sk_bind_ink(mut pencil, lane, notes, pad)
+    sketch.pan(mut pad, roll.PPQ, 63)
+    // The written pitch is offscreen; the visible midpoint is at phase 3/4.
+    let point = sk_test_point(480.0, 215.0)
+    assert sk_press(mut pad, mut pencil, point, .Right, lane.ink) is .Locked
+    pad.boundary = "clip"
+    let _ = sk_press(mut pad, mut pencil, point, .Left, lane.ink)
+    let _ = sk_motion(mut pad, mut pencil, point, true, lane.ink)
+    assert pad.notes[0].midi == 66 && sk_contour(pencil, pad.notes[0]).is_none()
+}
+
+test "Sketch marquee selects a passing bend but not a jump across the same rows" {
+    let notes: Vec<roll.Note> = [roll.Note { pitch: 60 }]
+    let pad = sketch.from_score(sketch.Scope { part: "top", track: "lead", start: 0, end: roll.PPQ }, notes)
+    let pencil = Pencil {}
+    let lane = sk_test_lane(0)
+    sk_bind_ink(mut pencil, lane, notes, pad)
+    let box = SketchStroke { tool: .Box, from: sk_test_point(400.0, 85.0), to: sk_test_point(560.0, 85.0), view: pad.view }
+    sk_box_select(mut pad, box, pencil, lane.ink, false)
+    assert pad.notes[0].selected
+    lane.ink = [
+        session.ContourPoint { phase: 0.0, pitch: 60.0 }, session.ContourPoint { phase: 0.5, pitch: 60.0 },
+        session.ContourPoint { phase: 0.5, pitch: 68.0 }, session.ContourPoint { phase: 1.0, pitch: 68.0 }
+    ]
+    lane.events[0].ink_end = 4
+    sk_bind_ink(mut pencil, lane, notes, pad)
+    sk_box_select(mut pad, box, pencil, lane.ink, false)
+    assert !pad.notes[0].selected
+}
+
+test "Sketch keeps the middle bend of an unequal three-part tie on one editable note" {
+    let notes: Vec<roll.Note> = [
+        roll.Note { at: 3 * roll.PPQ, dur: roll.PPQ, pitch: 60 },
+        roll.Note { at: 0, dur: roll.PPQ, pitch: 60, tie: true },
+        roll.Note { at: roll.PPQ, dur: 2 * roll.PPQ, pitch: 60, tie: true }
+    ]
+    let pad = sketch.from_score(sketch.Scope { part: "top", track: "lead", start: 0, end: 4 * roll.PPQ }, notes)
+    let pencil = Pencil {}
+    let lane = sk_test_lane(2)
+    let e = lane.events[0]
+    lane.events.push(session.Hit { note: 1, ink_end: 0, ..e })
+    lane.events.push(session.Hit { note: 0, ink_end: 0, ..e })
+    sk_bind_ink(mut pencil, lane, notes, pad)
+    assert pad.notes.len() == 1 && pad.notes[0].end == 4 * roll.PPQ
+    let middle = sk_test_point(480.0, 85.0)
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, middle, 2 * roll.PPQ, 64, false) == .Some(0)
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, sk_test_point(480.0, 125.0), 2 * roll.PPQ, 60, false).is_none()
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, sk_test_point(720.0, 125.0), 3 * roll.PPQ, 60, false) == .Some(0)
+    assert sk_pick(pad.view, pad.notes, pencil, lane.ink, sk_test_point(780.0, 45.0), 3 * roll.PPQ + roll.PPQ / 4, 68, false).is_none()
+    let box = SketchStroke { tool: .Box, from: sk_test_point(440.0, 85.0), to: sk_test_point(520.0, 85.0), view: pad.view }
+    sk_box_select(mut pad, box, pencil, lane.ink, false)
+    assert pad.notes[0].selected
+    let .Attack(id) = sk_press(mut pad, mut pencil, middle, .Left, lane.ink) else { assert false; return }
+    assert id == pad.notes[0].id
+}

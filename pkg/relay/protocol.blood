@@ -1,0 +1,104 @@
+namespace relay
+
+// All native calls take borrowed buffers. Protocol, policy, time budgets and
+// ownership live here; there is no native dispatcher or command interpreter.
+pub shareable extern service Os {
+    fn root(path: [u8], mut root: [u8], mut key: [u64]) -> i32 = "bmz_relay_root"
+    fn now() -> u64 = "bmz_relay_now"
+    fn nonce() -> u64 = "bmz_relay_nonce"
+    fn pid(fd: i32) -> i32 = "bmz_relay_pid"
+    fn close(fd: i32) = "bmz_relay_close"
+    fn socket(key: [u8], kind: i32) -> i32 = "bmz_relay_socket"
+    fn accept(server: i32) -> i32 = "bmz_relay_accept"
+    fn send(fd: i32, data: [u8]) -> i32 = "bmz_relay_send"
+    fn read(fd: i32, mut data: [u8]) -> i32 = "bmz_relay_read"
+    fn poll(fds: [i32], mut ready: [u8], ms: i32) -> i32 = "bmz_relay_poll"
+    fn replaced() -> i32 = "bmz_relay_replaced"
+    fn watch(fd: i32, pid: i32) -> i32 = "bmz_relay_watch"
+    fn kill(handle: i32) = "bmz_relay_kill"
+    fn recover(fd: i32, desk: i32) -> i32 = "bmz_relay_recover"
+    fn detach(root: [u8], desk: i32) -> i32 = "bmz_relay_detach"
+    fn worker(admission: [u8]) -> i32 = "bmz_relay_worker"
+    fn spawn(args: [u8], payload: [u8], mut out: [i32]) -> i32 = "bmz_relay_spawn"
+    fn admit(fd: i32, admission: [u8], audio: i32, state: i32) -> i32 = "bmz_relay_admit"
+    fn sealed(data: [u8]) -> i32 = "bmz_relay_sealed"
+    fn read_state(mut data: [u8]) -> i32 = "bmz_relay_read_state"
+    fn scratch(limit: u64) -> i32 = "bmz_relay_scratch"
+    fn append_audio(samples: [f32]) -> i32 = "bmz_relay_append_audio"
+    fn seal_audio(fd: i32, limit: u64) -> u64 = "bmz_relay_seal_audio"
+    fn copy_audio(fd: i32, offset: u64, mut samples: [f32]) -> i32 = "bmz_relay_copy_audio"
+    fn drain(fd: i32, mut data: [u8]) -> i32 = "bmz_relay_drain"
+    fn reap(pid: i32) -> i32 = "bmz_relay_reap"
+}
+
+priv const VERSION: u64 = 1
+priv const ABSENT: i32 = -111
+priv const DISCONNECTED: str = "error[E0545] daemon.disconnected: project supervisor is not responding"
+priv const MISMATCH: str = "error[E0545] daemon.incompatible: protocol or build mismatch; use bmz daemon restart"
+priv const NO_SERVER: str = "error[E0540] daemon.absent: no supervisor is serving this project"
+priv const STALE: str = "fence.stale_lease_epoch: lease expired or belongs to another connection"
+
+priv struct Address { root: str = "", key: str = "" }
+
+priv fn address(path: str) -> Address needs { Os } {
+    let name = [0u8; 4096]
+    let key = [0u64; 3]
+    let n = Os.root(path, mut name, mut key)
+    if n < 1 { return Address {} }
+    let root = std.bytes.to_str(name[0..n.to_u64()]) ?? ""
+    Address { root: root.clone(), key: "bmz.${key[0]}.${key[1]}.${key[2]}" }
+}
+
+@derive(std.Json)
+pub struct Activity {
+    client_id: u64, pid: i32, label: str
+    edit_epoch: u64, transport_epoch: u64
+    worker_pid: i32, job: str, elapsed_ms: u64, deadline_ms: u64
+}
+
+@derive(std.Json)
+pub struct Status {
+    socket: str = "", root: str = "", pid: i32 = 0, running: bool = false, responding: bool = false
+    protocol: u64 = VERSION, build: str = "", other_build: bool = false, program_replaced: bool = false
+    clients: Vec<str> = [], jobs: u64 = 0, activity: Vec<Activity> = []
+    completed: u64 = 0, failed: u64 = 0, cancelled: u64 = 0, uptime_ms: u64 = 0
+}
+
+// Every packet is a complete, bounded JSON datagram. A client may only use
+// the id assigned to *this* connection. Admin requests never enroll clients.
+@derive(std.Json)
+priv struct Packet {
+    kind: str, protocol: u64 = VERSION, build: str = BUILD
+    client: u64 = 0, epoch: u64 = 0, label: str = "", worker: i32 = 0
+    force: bool = false, error: str = "", status: Option<Status> = .None
+}
+
+priv fn receive(fd: i32, mut buf: [u8]) -> Option<Packet> needs { Os } {
+    let n = Os.read(fd, mut buf)
+    if n <= 0 { return .None }
+    let text = std.bytes.to_str(buf[0..n.to_u64()]) ?? ""
+    try { .Some(std.json.decode<Packet>(text)?) } catch { _ => .None }
+}
+
+priv fn ready(fd: i32, ms: i32) -> bool needs { Os } {
+    let flags = [0u8; 1]
+    Os.poll([fd], mut flags, ms) != 0
+}
+
+priv fn request(fd: i32, move msg: Packet) -> Packet needs { Os } {
+    if Os.send(fd, std.json.encode(msg)) == 0 && ready(fd, 1500) {
+        let data = [0u8; 65536]
+        if receive(fd, mut data) is .Some(reply) { return reply }
+    }
+    Packet { kind: "error", error: DISCONNECTED }
+}
+
+priv fn limit(label: str) -> u64 {
+    match label {
+        "scan" => 30000,
+        "edit" | "format" => 120000,
+        // Two complete five-minute stereo renders instead of a single bounce.
+        "compare" => 3600000,
+        _ => 1800000
+    }
+}

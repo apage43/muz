@@ -1,0 +1,188 @@
+namespace patch
+
+priv fn exact(actual: Stereo, expected: Stereo) {
+    assert actual.left.to_bits() == expected.left.to_bits()
+    assert actual.right.to_bits() == expected.right.to_bits()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budgeted_frame(p: Program, mut s: State, input: Input) -> Stereo needs { Jit } {
+    process(p, mut s, p.params, input)
+}
+
+test "Air recompiles arbitrary body edits, preserves separate channels and shares automated tone" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let source = fixture()?
+        let p = air_program(source)?
+        let quiet = air_program(source.replace("22%", "0%"))?
+        let changed = air_program(source.replace("(1.0 + drive * 2.0)", "1.0"))?
+        let a = start(p, 48000, true)?
+        defer finish(mut a)
+        let b = fork(a)
+        defer finish(mut b)
+        let vm = start(p, 48000, false)?
+        let c = start(quiet, 48000, true)?
+        defer finish(mut c)
+        let d = start(changed, 48000, true)?
+        defer finish(mut d)
+        assert compiled(a) && compiled(d) && !compiled(vm)
+        assert latency(p) == 16
+        let cutoff = [0.22f64, 11500.0f64]
+        let brighter = start(p, 48000, false)?
+        let tail = 0.0f64
+        for n in 0..64 {
+            let value = if n == 0 { 0.5f64 } else { 0.0f64 }
+            let input = Input { left: value }
+            let l = budgeted_frame(p, mut a, input)
+            exact(budgeted_frame(p, mut vm, input), l)
+            let r = budgeted_frame(p, mut b, Input { right: value })
+            assert l.left == r.right && l.right == 0.0 && r.left == 0.0
+            let soft = budgeted_frame(quiet, mut c, input)
+            exact(budgeted_frame(changed, mut d, input), soft)
+            let bright = process(p, mut brighter, cutoff, input)
+            if n == latency(p) { assert bright.left > l.left && l.left > soft.left && soft.left > 0.0 }
+            if n > latency(p) { tail += l.left.abs() }
+        }
+        assert tail > 0.01 && same_state(vm, a)
+    }
+}
+
+test "checkpoint identity includes revision, instance scope, binding, sample rate and program body" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let source = fixture()?
+        let p = air_program(source)?
+        let saved = {
+            let s = start(p, 48000, true)?
+            defer finish(mut s)
+            let _ = process(p, mut s, [], Input { left: 0.8 })
+            checkpoint(p, s)
+        }
+        let destination = start(p, 48000, false)?
+        let other_rate = start(p, 44100, false)?
+        assert (try restore(p, mut other_rate, saved)).is_err()
+        for q in [fixture_program(source, "tape_warmth(tone = 8kHz)", ".", "Air", "r2")?,
+                  fixture_program(source, "tape_warmth(tone = 8kHz)", ".", "Reed", "r1")?,
+                  fixture_program(source, "", ".", "Air", "r1")?,
+                  air_program(source.replace("22%", "30%"))?] {
+            let state = start(q, 48000, false)?
+            assert (try restore(q, mut state, saved)).is_err()
+            assert frame(state) == 0
+            exact(process(q, mut state, [], Input {}), QUIET)
+        }
+        restore(p, mut destination, saved)?
+        assert frame(destination) == 1 && !compiled(destination)
+    }
+}
+
+priv fn drive_exchange(p: Program, rate: u64) needs { Jit } fails { roll.Error, std.Malformed } {
+    let reference = start(p, rate, false)?
+    let owner = start(p, rate, true)?
+    let native = fork(owner)
+    let exchanged = fork(owner)
+    finish(mut owner)
+    defer finish(mut native)
+    defer finish(mut exchanged)
+    let interpreted = start(p, rate, false)?
+    let params = p.params.clone()
+    let signal = Vec.filled<Input>(127, Input {})
+    let result = Vec.filled<Stereo>(127, QUIET)
+    let expected = Vec.filled<Stereo>(127, QUIET)
+    // A native span may keep local SSA temporaries off the register file.
+    // Check every materialized result plus independently require all graph
+    // outputs, callback operands and values crossing a native-span boundary.
+    let live = jit_stores(p)
+    assert live[p.left] && live[p.right]
+    let first = 0u64
+    for n in 0..p.code.len() {
+        let i = p.code[n]
+        let shared = jit_shared(i.op)
+        if shared { assert live[n] }
+        for j in 0..i.count {
+            if shared || i.op == .Output || i.args[j] < first { assert live[i.args[j]] }
+        }
+        if i.op == .DelayWrite { assert live[i.index] }
+        if shared { first = n + 1 }
+    }
+    let total = 0u64
+    let energy = 0.0f64
+    for n in [1u64, 2, 3, 4, 5, 6, 7, 31, 64, 4, 127, 13, 64, 127, 23, 127] {
+        if !params.is_empty() { params[0] = (total % 41).to_f64() / 50.0 + 0.1 }
+        for i in 0..n {
+            let t = total + i
+            let sec = t.to_f64() / rate.to_f64()
+            signal[i] = Input {
+                left: (t * 47 % 223).to_f64() / 95.0 - 1.0, right: (t * 13 % 151).to_f64() / 89.0 - 0.7,
+                freq: 330.0 + 2.0 * (t % 17).to_f64(), target_freq: 370.0, velocity: 0.8,
+                gate: t < 401, age: sec, beats: sec * 2.2, seconds: sec, bpm: 132.0,
+                expression: 0.43, tuning: -0.02, brightness: 0.38, pressure: if t < 76 { -1.0 } else { 0.62 },
+                voice: 3, trigger: t == 0,
+            }
+            signal[i].expr[1] = 0.19
+        }
+        if total == 0 {
+            held(mut reference, [-1.0, 0.012, 0.5])
+            held(mut native, [-1.0, 0.012, 0.5])
+        }
+        if total == 28 || total == 254 {
+            let a = checkpoint(p, reference)
+            let b = checkpoint(p, native)
+            if total == 254 {
+                silence(mut exchanged)
+                silence(mut interpreted)
+                assert !same_state(reference, exchanged) && !same_state(native, interpreted)
+            }
+            restore(p, mut exchanged, a)?
+            restore(p, mut interpreted, b)?
+            assert compiled(exchanged) && !compiled(interpreted)
+            assert same_state(reference, exchanged) && same_state(native, interpreted)
+        }
+        block(p, mut native, params, signal[0..n], mut result[0..n])
+        for i in 0..n {
+            expected[i] = budgeted_tick(p, mut reference, params, signal[i])
+            exact(result[i], expected[i])
+            energy += result[i].left.abs() + result[i].right.abs()
+        }
+        assert same_state(native, reference)
+        for k in 0..p.code.len() {
+            if live[k] { assert native.regs[k].to_bits() == reference.regs[k].to_bits() }
+        }
+        if total >= 28 {
+            block(p, mut interpreted, params, signal[0..n], mut result[0..n])
+            for i in 0..n { exact(result[i], expected[i]) }
+            block(p, mut exchanged, params, signal[0..n], mut result[0..n])
+            for i in 0..n { exact(result[i], expected[i]) }
+            assert same_state(exchanged, native) && same_state(interpreted, reference)
+        }
+        total += n
+    }
+    assert energy > 0.001 && frame(native) == total
+    silence(mut native)
+    let cold = start(p, rate, false)?
+    assert same_state(native, cold)
+    for n in 0..64 {
+        exact(budgeted_tick(p, mut native, params, signal[n]), budgeted_tick(p, mut cold, params, signal[n]))
+    }
+    assert same_state(native, cold)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budgeted_tick(p: Program, mut s: State, params: [f64], input: Input) -> Stereo needs { Jit } {
+    process(p, mut s, params, input)
+}
+
+test "native and VM exchange delay and FIR history on 1-7 frames, tiled and irregular blocks" {
+    provide { std.sys.Host, waves.Codec, Jit } {
+        let fx = r#"patch matrix(mix: Ratio = 27%) : Fx {
+            oversample(1)
+            node previous = delay.read(0.4ms, max_s = 2ms, interp = "allpass")
+            node diff = audio.in_l - audio.in_r
+            delay.write(previous, diff + previous * 0.3)
+            out stereo(tanh(previous * mix + audio.in_r), filter.one_pole_lp(diff, 8kHz))
+        }"#
+        for factor in [1u64, 2, 4] {
+            let program = fixture_program(fx.replace("oversample(1)", "oversample($factor)"), "matrix()", ".", "Echo", "r1")?
+            assert !program.graph.instrument
+            for rate in [44100u64, 48000] { drive_exchange(program, rate)? }
+        }
+    }
+}

@@ -1,0 +1,89 @@
+namespace desk
+
+test "reader reveals an exact occurrence, not another placement of the same part" {
+    let files = [
+        roll.Source { path: "helper.mz", text: "part lead", role: "import", active: false,
+            decls: [roll.Decl { kind: "part", name: "lead", start: 0, end: 9 }] },
+        roll.Source { path: "score.mz", text: "part lead 1\npart lead 2",
+            decls: [roll.Decl { kind: "part", name: "lead", start: 0, end: 11 },
+                roll.Decl { kind: "part", name: "lead", start: 12, end: 23 }] }
+    ]
+    let found = read_decl(files, "part", "lead", roll.Site { file: 1, start: 12, end: 18 })
+    assert found.file == 1 && files[1].text[found.start..found.end] == "part lead 2"
+    assert !read_valid(files, roll.Site { file: 1, start: 12, end: 24 })
+    assert !read_valid(files, roll.Site {})
+}
+
+test "reader file navigation stays within a source family across disconnected modules" {
+    let files = [
+        roll.Source { path: "embedded:packs/glass/keys.mz", text: "keys", role: "embedded_library" },
+        roll.Source { path: "/a/packs/local.mz", text: "local", role: "import" },
+        roll.Source { path: "embedded:std/kit.mz", text: "kit", role: "embedded_library" },
+        roll.Source { path: "/lib/packs/piano.mz", text: "piano", role: "library" },
+        roll.Source { path: "spine.mz", text: "score", role: "spine" }
+    ]
+    assert read_file(files, .Modules, 0).text == "local"
+    assert read_file(files, .Piece, 1).text == "score"
+    assert read_file(files, .Library, 0).text == "kit"
+    let next = read_adjacent(files, .Packs, 0, -1)
+    let doc = read_file(files, .Packs, next)
+    assert doc.number == 2 && doc.count == 2 && doc.text == "piano"
+    assert read_adjacent(files, .Packs, next, 1) == 0
+    assert read_file([], .Piece, 0).text.is_empty()
+}
+
+test "source viewport scrolls by line through CRLF and empty lines, not UTF-8 bytes" {
+    let text = "té\r\n\r\n三\nbass\nlast"
+    let size = ReadSize { rows: 3, cols: 16 }
+    let start = read_reveal(text, 7, size)
+    assert start.top == 5 && read_line(text, start.top) == 2
+    let finish = read_scroll(text, size, start, 99, 0)
+    assert text[finish.top..text.len()] == "三\nbass\nlast"
+    assert read_scroll(text, size, finish, -99, 0).top == 0
+    assert read_last("", size) == 0
+    assert read_last("x\n", size) == 0
+}
+
+test "source columns never cut a combining sequence, tab or wide key name" {
+    let line = "á\t琴G4"
+    assert read_cut(line, 1) == 3
+    assert read_cut(line, 4) == 3
+    assert read_cut(line, 6) == 4
+    assert line[read_cut(line, 7)..line.len()] == "G4"
+    let long = "\t01234567890123456789琴"
+    let size = ReadSize { rows: 3, cols: 16 }
+    let p = read_reveal(long, 21, size)
+    assert p.left > 0 && read_cut(long, p.left) < 21
+    assert read_scroll(long, size, p, 0, -100).left == 0
+}
+
+test "left clipping reaches the end when the last viewport starts inside a tab" {
+    let line = "\t0123456789abcd"
+    let size = ReadSize { rows: 1, cols: 16 }
+    let pos = read_scroll(line, size, ReadOffset {}, 0, 12)
+    let from = read_left(line, pos.left)
+    assert from == 1 && read_cut(line[from..line.len()], size.cols) + from == line.len()
+}
+
+test "source highlighting starts inside the owning musical declaration, not mid-pattern" {
+    let text = "tempo 120bpm\npart kit {\n  drums {\n    | kick: X . x . |\n  }\n}"
+    let part = text.find_from("part", 0) ?? 0
+    let row = text.find_from("    |", 0) ?? 0
+    let decls = [roll.Decl { kind: "tempo", start: 0, end: 12 },
+        roll.Decl { kind: "part", start: part, end: text.len() }]
+    let start = read_lex_start(decls, row, text.len())
+    assert start == part
+    let tokens = syntax.lex(text[start..text.len()])
+    let hit = text.find_from("X", row) ?? 0
+    let step = read_token_at(tokens, hit - start)
+    assert tokens[step].kind == "DrumStepLit"
+    assert read_token_at(tokens, tokens[step].end) == step + 1
+}
+
+test "path labels keep complete graphemes, extensions and directory breaks at small widths" {
+    assert read_tail("dir/音á.mz", 7) == "…音á.mz"
+    let path = "loops/鍵盤/long_score.mz"
+    let cut = browse_path_cut(path, 15)
+    assert path[0..cut] == "loops/鍵盤/"
+    assert path[cut..path.len()] == "long_score.mz"
+}

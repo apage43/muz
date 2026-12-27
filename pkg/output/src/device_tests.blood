@@ -1,0 +1,113 @@
+namespace output
+
+test "hardware held and pedaled notes never release other channels or Keys" {
+    let r = Router {}
+    assert route_midi(mut r, 0x903c64) && r.count == 1
+    assert r.events[0] == 60 * 128 + 101
+    assert route_midi(mut r, 0xb0407f)
+    assert route_midi(mut r, 0x803c00) && r.count == 0
+    assert route_midi(mut r, 0x913c40)
+    assert route_midi(mut r, 0xb04000) && r.count == 0
+    assert route_midi(mut r, 0x913c00) && r.count == 1
+    assert r.events[0] == 60 * 128 + 1
+    assert route_midi(mut r, 0x903d64)
+    assert route_midi(mut r, 0xb04040)
+    assert route_midi(mut r, 0x903d00) && r.count == 0
+    assert route_midi(mut r, 0x903d40)
+    assert route_midi(mut r, 0xb04000) && r.count == 0
+    assert route_midi(mut r, 0xb07b00) && r.count == 1
+    assert r.events[0] == 61 * 128 + 1
+    assert !route_midi(mut r, 0xe00050) && r.count == 0
+    assert !route_midi(mut r, 0xb00a41)
+    assert !route_midi(mut r, 0x90807f)
+
+    let voices = [LiveVoice {}; 384]
+    let mix = monitor_example(0.0)
+    let block = [0f32; 960]
+    for base in [0u64, 128, MIDI_BASE] {
+        assert key_event(mut voices, key_packet(1, base + 60, 100, false, mix))
+    }
+    assert mix_keys(mut voices, mut block)
+    assert key_event(mut voices, packet(1, (MIDI_BASE + 60) * 128, KEY))
+    assert mix_keys(mut voices, mut block)
+    assert voices[MIDI_BASE + 60].gate is .Idle
+    assert voices[60].gate is .Held && voices[188].gate is .Held
+    assert key_event(mut voices, packet(1, 60 * 128, KEY))
+    assert voices[188].gate is .Held
+}
+
+test "worker loss releases only MIDI captures already delivered, never queued attacks" {
+    provide { Linux } {
+        let p = Player {}
+        let event = [0u64; 24]
+        event[0] = WIRE; event[22] = 1 + 128 * 60 + 118; event[23] = 123
+        assert acknowledge(mut p, event) == 0
+        let .Some(first) = midi(mut p) else { assert false; return }
+        assert first.time_ns == 123 && first.pitch == 60 && first.velocity == 118
+        event[22] = 1 + 128 * 74 + 109
+        assert acknowledge(mut p, event) == 0
+        assert !disconnect(mut p, LOST)
+        let .Some(last) = midi(mut p) else { assert false; return }
+        assert last.pitch == 60 && last.velocity == 0
+        assert midi(mut p).is_none()
+        assert poll(mut p).stale
+        stop(mut p)
+        assert !poll(mut p).stale && midi(mut p).is_none()
+    }
+}
+
+test "consumption credits require actual song signal and reset across a pending switch" {
+    let p = Player { requested: 1 }
+    let t = Timeline { audible: true }
+    assert initial(mut t, [WIRE, 1, 0, AUDIBLE], 960)
+    let block = [0f32; 960]
+    signal(mut t, block)
+    block[0] = 0.2
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.left > 0.1 && !p.state.heard
+    block[0] = 0.0; block[481] = -0.25
+    signal(mut t, block)
+    assert mark(mut t, block)
+    accepted(mut t, 5000)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.heard
+    t.consumed += 1
+    assert acknowledge(mut p, report(t)) == 0 && p.state.heard
+    p.requested = 2
+    assert acknowledge(mut p, report(t)) == 0 && p.state.pending && !p.state.heard
+    let voices = [LiveVoice {}; 2]
+    assert update(mut t, mut voices, [WIRE, 2, 1, SWAP], 960)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.pending && p.state.blending
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.pending && !p.state.heard
+    assert p.state.blending
+    signal(mut t, block)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.blending && !p.state.heard
+    signal(mut t, block)
+    assert mark(mut t, block)
+    accepted(mut t, 9979)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.blending && !p.state.heard
+    t.consumed = t.queued
+    assert acknowledge(mut p, report(t)) == 0 && p.state.heard
+    p.silent = true
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.heard
+}
+
+test "silent configuration cannot keep or silently reopen an ALSA subscription" {
+    let p = idle()
+    let command = packet(1, 0, KEYS_SILENT)
+    assert configure(mut p, "pipewire", "24:0")
+    assert !select_device(p.device, mut command, true)
+    assert !configure(mut p, "null", "auto")
+    assert !select_device(p.device, mut command, false)
+    assert !configure(mut p, "alsa:null", "Synth")
+    assert !configure(mut p, "unknown", "")
+    assert !paced_sink(mut p, 0)
+    assert paced_sink(mut p, 512)
+    assert select_device(p.device, mut command, true) && !select_device(p.device, mut command, false)
+    assert command[4] == LOOPBACK && command[5] == 512 && command[6] == 0
+}

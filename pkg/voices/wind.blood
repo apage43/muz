@@ -1,0 +1,306 @@
+namespace voices
+
+/// One player, including the air column that outlives a change of fingering.
+/// The experimental waveguide uses the same host contract but a delay loop
+/// in place of the coupled bore. Neither instrument allocates on attack.
+pub struct WindVoice {
+    priv rate: f64
+    priv guide: bool
+    priv line: Vec<f32>
+    priv head: u64 = 0
+    priv written: u64 = 0
+    priv burst: u64 = 0
+    // A wind player's glide is in semitones, a string's in Hz.
+    priv position: f32 = 0.0
+    priv target: f32 = 0.0
+    priv glide: u64 = 0
+    priv tap: f32 = 0.0
+    priv output: f32 = 0.0
+    priv low: f32 = 0.0
+    priv active: bool = false
+    priv age: u64 = 0
+    priv quiet: u64 = 0
+    priv cursor: u64 = 0
+    priv pressure: f32 = -1.0
+    priv rng: u32 = 1
+    priv breath: f32 = 0.0
+    priv aperture: f32 = 0.0
+    priv lip: f32 = 0.0
+    priv phase: f32 = 0.0
+    priv depth: f32 = 0.0
+    priv key: f32 = 0.0
+    priv bend: f32 = 0.0
+    priv left: f32 = 0.0
+    priv right: f32 = 0.0
+    priv cutoff: f32 = 0.0
+    priv pole: f32 = 0.0
+    priv db: f32 = 0.0
+    priv gain: f32 = 1.0
+    priv bore: WindBore = WindBore {}
+}
+
+pub fn wind_new(id: str, rate: u64, values: [f64]) -> WindVoice {
+    let guide = id == "synth.waveguide"
+    assert values.len() == (if guide { 4 } else { 13 })
+    let size = if guide { 4096u64 } else { 1024u64 }
+    WindVoice { rate: rate.to_f64(), guide, line: Vec.filled(size, 0.0f32) }
+}
+
+pub fn wind_active(v: WindVoice) -> bool { v.active }
+
+/// All sound off discards the player and bore, unlike a normal release.
+/// History before the new write origin is unreadable, so retain the storage.
+pub fn wind_silence(mut v: WindVoice) {
+    let line = std.mem.take(mut v.line)
+    v = WindVoice { rate: v.rate, guide: v.guide, line: move line }
+}
+
+// Variation uses only the authored seed and information available at a
+// host note-on. A slur must not restart this stream, even on a new tone id.
+@overflow(wrap)
+priv fn wind_seed(pitch: f64, frame: u64, seed: u64) -> u32 {
+    let bits = pitch.to_bits()
+    let z = frame ^ (seed << 32) ^ ((bits << 29) | (bits >> 35)) ^ 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    ((z ^ (z >> 32)) & 0xffffffff).to_u32()
+}
+
+@overflow(wrap)
+priv fn wind_noise(mut v: WindVoice) -> f32 {
+    let n = v.rng
+    if v.guide { n = n * 1664525 + 1013904223 }
+    else {
+        n = n ^ (n << 13)
+        n = n ^ (n >> 17)
+        n = n ^ (n << 5)
+    }
+    v.rng = n
+    n.to_i32().to_f32() / 2147483648.0
+}
+
+// Noise starts at the delivered NoteOn, not the written onset: a held
+// note chased into a cold section is a new attack at the pre-roll origin.
+pub fn wind_on(mut v: WindVoice, tone: perform.Tone, plan: perform.Plan, values: [f64], frame: u64) {
+    let linked = tone.legato && v.active
+    if v.guide {
+        // Unlike the wind player, a string glides in Hz and does not
+        // consume tuning, expression, pressure or pitch-bend controls.
+        v.target = 440.0 * 2.0f32.pow((tone.pitch.to_f32() - 69.0) / 12.0)
+        if !linked {
+            v.rng = wind_seed(tone.pitch, frame, 0) | 1
+            v.written = 0
+            v.head = 0
+            v.tap = 0.0
+            v.output = 0.0
+            v.low = 0.0
+            v.burst = (v.rate.to_f32() / v.target).clamp(2.0, 4095.0).to_u64()
+        }
+    } else {
+        v.pressure = -1.0
+        // Normally the next entry; accommodate seeks and a subset of tones.
+        for j in 0..plan.winds.len() {
+            let i = (v.cursor + j) % plan.winds.len()
+            if plan.winds[i].tone == tone.id {
+                v.cursor = i + 1
+                linked = !plan.winds[i].tongue && v.active
+                v.pressure = plan.winds[i].pressure.to_f32()
+                break
+            }
+        }
+        let pitch = tone.pitch.clamp(0.0, 127.0).to_f32()
+        let movement = (pitch - v.target).abs()
+        if !v.active { v.key = 0.5 }
+        else if movement > 0.0 { v.key = (0.3 + 0.09 * movement).min(1.0) }
+        v.target = pitch
+        if !linked {
+            v.phase = 0.0
+            v.age = 0
+        }
+        if v.age == 0 {
+            // A reed/jet uses the player's f32 target pitch. Xorshift
+            // excludes only the all-zero state; unlike the LCG, even seeds
+            // select distinct, valid streams.
+            let seed = values[8].to_f32().round().to_u64()
+            v.rng = std.num.max(1u32, wind_seed(pitch.to_f64(), frame, seed))
+        }
+    }
+    v.glide = if linked { (tone.glide_s * v.rate).round().to_u64() } else { 0u64 }
+    if v.glide == 0 { v.position = v.target }
+    v.active = true
+    v.quiet = 0
+}
+
+// Read before advancing. Recompute the remaining slope at player precision
+// so a new slur can interrupt a long ramp without jumping to its old target.
+priv fn wind_position(mut v: WindVoice) -> f32 {
+    let current = v.position
+    if v.glide > 0 {
+        v.position += (v.target - current) / v.glide.to_f32()
+        v.glide -= 1
+        if v.glide == 0 { v.position = v.target }
+    }
+    current
+}
+
+// One period of noise launches all three exciters. A first-order allpass
+// implements the fractional part of the return trip without HF attenuation.
+priv fn wind_guide(mut v: WindVoice, p: [f64], g: Gesture, noise: f32, level: f32) -> f32 {
+    let drive = g.velocity.to_f32() * level
+    let force = 0.0f32
+    if v.burst > 0 {
+        v.burst -= 1
+        force = noise * drive
+    } else if g.gate {
+        match p[3].to_f32().round().to_u64() {
+            1 => {
+                let speed = 0.12 * drive - v.output
+                force = speed * (-3.0 * speed.abs()).exp() * 0.18
+            }
+            2 => force = 0.04 * (drive - v.output).tanh() + 0.012 * noise * drive
+            _ => {}
+        }
+    }
+    let hz = wind_position(mut v)
+    let delay = (v.rate.to_f32() / hz.max(1.0)).clamp(2.0, 4095.0)
+    let n = delay.to_u64()
+    let x = if v.written >= n { v.line[(v.head + 4096 - n) & 4095] } else { 0.0 }
+    let frac = delay - n.to_f32()
+    let y = if frac < 0.00001 { x } else { v.tap + (1.0 - frac) / (1.0 + frac) * (x - v.output) }
+    v.tap = x
+    v.output = y
+    v.low += (1.0 - p[2].to_f32().clamp(0.0, 0.999)) * (y - v.low)
+    let feedback = if g.gate { p[1].to_f32().clamp(-0.99999, 0.99999) } else { 0.7 }
+    v.line[v.head] = force + feedback * v.low
+    v.head = (v.head + 1) & 4095
+    v.written += 1
+    if !g.gate {
+        v.quiet += 1
+        if v.quiet.to_f64() >= v.rate { v.active = false }
+    }
+    y
+}
+
+priv fn wind_ease(x: f32) -> f32 {
+    let u = x.clamp(0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn wind_player(mut v: WindVoice, p: [f64], g: Gesture, noise: f32, bend: f64,
+                    level: f32, pan: f32, cc_breath: f32, cc_expression: f32) -> f32 {
+    let rate = v.rate.to_f32()
+    let elapsed = v.age.to_f32() / rate
+    let velocity = g.velocity.to_f32().clamp(0.0, 1.0)
+    let pressure = if g.pressure >= 0.0 { g.pressure.to_f32() } else if v.pressure >= 0.0 { v.pressure } else { velocity }
+    // Apply each controller at player precision before clamping the supply.
+    // A combined gain rounded in the host changes the nonlinear junction.
+    let target = if g.gate {
+        (pressure.min(1.0) * p[2].to_f32() * cc_breath * cc_expression * g.expression.to_f32().max(0.0)).clamp(0.0, 1.0)
+    } else { 0.0 }
+    let time = if !g.gate { 0.011f32 } else if elapsed < 0.045 { 0.005 + 0.012 * (1.0 - velocity) } else { 0.005 }
+    v.breath += (target - v.breath) / (1.0 + rate * time)
+    if target == 0.0 && v.breath < 0.0000001 { v.breath = 0.0 }
+
+    // Rearticulation briefly stops the air *after* the mouth reservoir.
+    // Only the tongue clock and vibrato phase restart, never the bore.
+    let cold = v.age == 0 && v.aperture == 0.0
+    let aperture = 1.0f32
+    let tongue = 0.0f32
+    if elapsed < 0.03 {
+        let strength = p[4].to_f32().clamp(0.0, 1.0)
+        let open = wind_ease((elapsed - 0.012 * strength) / (0.014 - 0.009 * velocity))
+        aperture -= (strength * (2.0 + velocity)).min(1.0) * (1.0 - open)
+        tongue = 4.0 * open * (1.0 - open) * strength * v.breath
+    }
+    v.aperture += (aperture - v.aperture) / (1.0 + 0.0005 * rate)
+    let vibrato = if g.vibrato >= 0.0 { g.vibrato.to_f32() } else { p[6].to_f32() / 60.0 }
+    let depth = 60.0 * vibrato.clamp(0.0, 1.0)
+    v.depth += (depth - v.depth) / (1.0 + 0.005 * rate)
+    let cents = v.depth * wind_ease((elapsed - 0.075) / 0.16) * (std.f32.TAU * v.phase).sin()
+    v.phase += p[7].to_f32().clamp(2.0, 9.0) / rate
+    if v.phase >= 1.0 { v.phase -= 1.0 }
+    // The shared acoustic host uses a negative colour for an unset CC74.
+    // Woodwind starts at a neutral embouchure, not the darkest setting.
+    let brightness = if g.brightness < 0.0 { 0.5f32 } else { g.brightness.to_f32().min(1.0) }
+    let lip = (p[3].to_f32() + 0.8 * (brightness - 0.5) + 0.0007 * cents).clamp(0.0, 1.0)
+    let wheel = bend.to_f32().clamp(-96.0, 96.0)
+    let left = (1.0 - pan).sqrt() * level
+    let right = (1.0 + pan).sqrt() * level
+    if cold {
+        v.lip = lip
+        v.bend = wheel
+        v.left = left
+        v.right = right
+    } else {
+        v.lip += (lip - v.lip) / (1.0 + 0.005 * rate)
+        v.bend += (wheel - v.bend) / (1.0 + 0.003 * rate)
+        v.left += (left - v.left) / (1.0 + 0.002 * rate)
+        v.right += (right - v.right) / (1.0 + 0.002 * rate)
+    }
+    let supply = (v.breath * v.aperture * (1.0 + 0.0012 * cents)).clamp(0.0, 1.0)
+    // The host already includes the bend in sounding pitch. Smooth only
+    // that component; never lag the glide or refinger for a wheel motion.
+    let midi = if v.glide > 0 { wind_position(mut v) } else { (g.pitch - bend).clamp(0.0, 127.0).to_f32() }
+    let pitch = midi + v.bend + 0.01 * cents
+    let hz = (440.0 * ((pitch - 69.0) / 12.0).exp2()).to_f64().clamp(20.0, 0.20 * v.rate)
+    let key = v.key * p[9].to_f32().clamp(0.0, 1.0) * noise * target
+    v.key -= v.key / (1.0 + 0.003 * rate)
+    if v.key < 0.000001 { v.key = 0.0 }
+    v.age += 1
+    let profile = p[1].to_f32().round().clamp(0.0, 4.0).to_u64()
+    let air = p[5].to_f32().clamp(0.0, 1.0)
+    let warmth = p[12].to_f32().clamp(0.0, 1.0)
+    let radiation = wind_bore(mut v, profile, hz, supply.to_f64(), tongue.to_f64(), key.to_f64(),
+        noise.to_f64(), air.to_f64(), p[11].to_f32().to_f64(), warmth.to_f64()).to_f32()
+    let cutoff = p[10].to_f32().clamp(20.0, 20000.0)
+    if v.cutoff != cutoff {
+        v.cutoff = cutoff
+        v.pole = -(-std.f32.TAU * cutoff / rate).expm1()
+    }
+    v.low += v.pole * (radiation - v.low)
+    if v.low.abs() < 1e-20 { v.low = 0.0 }
+    let sample = v.low
+    // Do not recycle muted notes, held notes with no breath, or a bore
+    // briefly crossing zero. A new attack can use the resonant tail.
+    if !g.gate && v.breath == 0.0 && radiation.abs().max(v.low.abs()) < 0.0000001 {
+        v.quiet += 1
+        if v.quiet.to_f32() >= 0.04 * rate {
+            v.active = false
+            v.bore = WindBore {}
+            v.aperture = 0.0
+            v.low = 0.0
+            v.head = 0
+            v.written = 0
+        }
+    } else { v.quiet = 0 }
+    sample
+}
+
+priv fn wind_protect(x: f32) -> f32 {
+    let excess = x.abs() - 0.875
+    if excess <= 0.0 { return x }
+    let knee = 0.875 + excess / (1.0 + 8.0 * excess)
+    if x < 0.0 { -knee } else { knee }
+}
+
+/// Bend is the tuning and wheel component of g.pitch. Level is the product
+/// of volume and level lanes, applied here rather than to the mixed voice.
+pub fn wind_tick(mut v: WindVoice, values: [f64], g: Gesture, bend: f64 = 0.0,
+                 level: f64 = 1.0, pan: f64 = 0.0, cc_breath: f64 = 1.0, cc_expression: f64 = 1.0) -> (f32, f32) {
+    if !v.active { return (0.0, 0.0) }
+    let db = values[0].to_f32()
+    if v.db != db {
+        v.db = db
+        v.gain = 10.0f32.pow(db.clamp(-160.0, 60.0) * 0.05)
+    }
+    let noise = wind_noise(mut v)
+    let volume = level.to_f32().max(0.0)
+    if v.guide {
+        let y = wind_guide(mut v, values, g, noise, volume) * v.gain
+        return (y, y)
+    }
+    let x = wind_player(mut v, values, g, noise, bend, volume, pan.to_f32().clamp(-1.0, 1.0),
+        cc_breath.to_f32().clamp(0.0, 1.0), cc_expression.to_f32().clamp(0.0, 1.0)) * v.gain
+    (wind_protect(x * v.left), wind_protect(x * v.right))
+}

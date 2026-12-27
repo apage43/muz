@@ -1,0 +1,288 @@
+namespace syntax
+
+/// An editor token indexes the original UTF-8 buffer, including all trivia.
+@derive(std.Json, Show, Eq)
+pub struct Token { kind: str, start: u64, end: u64 }
+
+// Distinctions not recoverable from token kinds alone. Rechecked on each
+// non-whitespace token after formatting; never part of the editor wire format.
+@derive(Copy, Eq)
+priv enum Role {
+    Plain, Binding, Label, Value, Index, Call, Unary, Binary, Record, Block,
+    Meter, Form, Header, Lyrics, Harmony, HarmonyBrace, Interpolation,
+    Music, Note, Suffix, SlurOpen, SlurClose, Bar, DrumBar, Lane,
+}
+
+priv struct Parser {
+    src: view str
+    file: u64
+    at: u64 = 0
+    last: u64 = 0
+    newline: bool = false
+    tokens: Vec<Token> = []
+    roles: Vec<Role> = []
+    decls: Vec<roll.Decl> = []
+    names: Set<str> = Set.new<str>()
+    issue: Option<roll.Error> = .None
+    depth: u64 = 0
+}
+
+priv fn byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn letter(c: u8) -> bool { c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+priv fn word(c: u8) -> bool { letter(c) || digit(c) }
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+priv fn word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while word(byte(s, i)) { i += 1 }
+    i
+}
+priv fn digits(s: str, start: u64, separators: bool) -> u64 {
+    let i = start
+    while digit(byte(s, i)) || (separators && byte(s, i) == '_') { i += 1 }
+    i
+}
+priv fn prefix(s: str, i: u64, text: str) -> bool {
+    if i + text.len() > s.len() { return false }
+    for j in 0..text.len() {
+        if s.byte(i + j) != text.byte(j) { return false }
+    }
+    true
+}
+priv fn diagnostic(p: Parser, start: u64, end: u64, code: str, message: str) -> roll.Error {
+    roll.Error { code: code.clone(), message: message.clone(), site: roll.Site { file: p.file, start, end } }
+}
+priv fn remember(mut p: Parser, move error: roll.Error) {
+    if p.issue.is_none() { p.issue = .Some(move error) }
+}
+priv fn problem(mut p: Parser, start: u64, end: u64, code: str, message: str) {
+    if p.issue.is_none() { p.issue = .Some(diagnostic(p, start, end, code, message)) }
+}
+priv fn emit(mut p: Parser, kind: str, end: u64, role: Role) {
+    p.tokens.push(Token { kind: kind.clone(), start: p.at, end })
+    p.roles.push(role)
+    p.at = end
+}
+
+priv fn comment_end(s: str, start: u64) -> (u64, bool) {
+    let i = start + 2
+    let depth = 1u64
+    while i < s.len() {
+        if prefix(s, i, "/*") { depth += 1; i += 2 }
+        else if prefix(s, i, "*/") {
+            i += 2
+            depth -= 1
+            if depth == 0 { return (i, true) }
+        } else { i += 1 }
+    }
+    (i, false)
+}
+
+priv fn trivia(mut p: Parser) {
+    p.newline = false
+    while p.at < p.src.len() {
+        let i = p.at
+        let c = p.src.byte(i)
+        if c == '\n' || prefix(p.src, i, "\r\n") {
+            p.newline = true
+            emit(mut p, "Newline", i + (if c == '\n' { 1u64 } else { 2u64 }), .Plain)
+        } else if space(c) {
+            let j = i + 1
+            while space(byte(p.src, j)) && byte(p.src, j) != '\n' && !prefix(p.src, j, "\r\n") { j += 1 }
+            emit(mut p, "Whitespace", j, .Plain)
+        } else if prefix(p.src, i, "//") {
+            let j = i + 2
+            while j < p.src.len() && p.src.byte(j) != '\n' && p.src.byte(j) != '\r' { j += 1 }
+            emit(mut p, "LineComment", j, .Plain)
+        } else if prefix(p.src, i, "/*") {
+            let (j, closed) = comment_end(p.src, i)
+            if !closed { problem(mut p, i, i + 2, "E0100", "Close the block comment with `*/`.") }
+            if p.src[i..j].contains("\n") { p.newline = true }
+            emit(mut p, "BlockComment", j, .Plain)
+        } else { break }
+    }
+}
+
+priv fn take(mut p: Parser, kind: str, end: u64, role: Role) {
+    emit(mut p, kind, end, role)
+    p.last = end
+    trivia(mut p)
+}
+
+priv fn keyword(w: str) -> str {
+    match w {
+        "piece" => "KwPiece", "use" => "KwUse", "as" => "KwAs", "asset" => "KwAsset",
+        "let" => "KwLet", "fn" => "KwFn", "pub" => "KwPub", "meter" => "KwMeter",
+        "tempo" => "KwTempo", "key" => "KwKey", "form" => "KwForm", "harmony" => "KwHarmony",
+        "patch" => "KwPatch", "node" => "KwNode", "out" => "KwOut", "part" => "KwPart",
+        "in" => "KwIn", "with" => "KwWith", "score" => "KwScore", "drums" => "KwDrums",
+        "lyrics" => "KwLyrics", "override" => "KwOverride", "bars" => "KwBars", "track" => "KwTrack",
+        "bus" => "KwBus", "automate" => "KwAutomate", "mute" => "KwMute", "check" => "KwCheck",
+        "pickup" => "KwPickup", "gate" => "KwGate", "ramp" => "KwRamp", "smooth" => "KwSmooth",
+        "linear" => "KwLinear", "true" => "KwTrue", "false" => "KwFalse", "if" => "KwIf",
+        "else" => "KwElse", "return" => "KwReturn", _ => "Ident",
+    }
+}
+priv fn reserved(w: str) -> bool {
+    w is "let" | "fn" | "if" | "else" | "return" | "true" | "false" | "node" | "in" | "with" | "as"
+}
+priv fn punctuation(text: str) -> str {
+    match text {
+        "..." => "DotDotDot", "->" => "Arrow", "=>" => "FatArrow", "~>" => "TildeArrow",
+        ".." => "DotDot", "#{" => "HashLBrace", "==" => "EqEq", "!=" => "NotEq",
+        "<=" => "LtEq", ">=" => "GtEq", "&&" => "AmpAmp", "||" => "PipePipe",
+        "{" => "LBrace", "}" => "RBrace", "[" => "LBracket", "]" => "RBracket",
+        "(" => "LParen", ")" => "RParen", "|" => "Pipe", "," => "Comma", ":" => "Colon",
+        ";" => "Semi", "." => "Dot", "=" => "Eq", "<" => "Lt", ">" => "Gt",
+        "+" => "Plus", "-" => "Minus", "*" => "Star", "/" => "Slash", "%" => "Percent",
+        "@" => "At", "#" => "Hash", "~" => "Tilde", "!" => "Bang", _ => "ErrorToken",
+    }
+}
+priv fn unit_end(s: str, i: u64) -> u64 {
+    if byte(s, i) == '%' {
+        let c = byte(s, i + 1)
+        if !word(c) && c != '(' { return i + 1 }
+    } else if letter(byte(s, i)) {
+        let j = word_end(s, i)
+        if s[i..j] is "ticks" | "beats" | "dBTP" | "LUFS" | "kHz" | "bpm" | "Hz" | "ms" | "dB" | "LU" | "st" | "s" | "c" { return j }
+    }
+    i
+}
+priv fn number(s: str, start: u64) -> (str, u64) {
+    let i = digits(s, start, true)
+    let decimal = false
+    if byte(s, i) == '.' && digit(byte(s, i + 1)) {
+        decimal = true
+        i = digits(s, i + 1, true)
+    }
+    if byte(s, i) == 'e' || byte(s, i) == 'E' {
+        let j = i + 1
+        if byte(s, j) == '+' || byte(s, j) == '-' { j += 1 }
+        if digit(byte(s, j)) {
+            decimal = true
+            i = digits(s, j, false)
+        }
+    }
+    if !decimal && byte(s, i) == '/' && digit(byte(s, i + 1)) {
+        let d = digits(s, i + 1, true)
+        let j = unit_end(s, d)
+        if j > d { return ("UnitLit", j) }
+    }
+    let j = unit_end(s, i)
+    if j > i { return ("UnitLit", j) }
+    if decimal { ("FloatLit", i) } else { ("IntLit", i) }
+}
+priv fn accidental_end(s: str, i: u64) -> u64 {
+    let c = byte(s, i)
+    if c != '#' && c != 'b' { return i }
+    if byte(s, i + 1) == c { i + 2 } else { i + 1 }
+}
+priv fn pitch_end(s: str, start: u64, score: bool) -> u64 {
+    let c = byte(s, start)
+    if !(c >= 'A' && c <= 'G') && !(score && c >= 'a' && c <= 'g') { return start }
+    let i = accidental_end(s, start + 1)
+    if score && byte(s, i) == '-' { i += 1 }
+    if !digit(byte(s, i)) || word(byte(s, i + 1)) { return start }
+    i + 1
+}
+priv fn string_end(s: str, start: u64, lyrics: bool) -> (u64, bool) {
+    let raw = byte(s, start) == 'r'
+    let triple = prefix(s, start, "\"\"\"")
+    let i = start + 1
+    let hashes = 0u64
+    if raw {
+        while byte(s, i) == '#' { hashes += 1; i += 1 }
+        if byte(s, i) != '"' { return (start, false) }
+        i += 1
+    } else if triple { i += 2 }
+    let line_end = s.len()
+    while i < s.len() {
+        let c = s.byte(i)
+        if !raw && !triple && (c == '\n' || c == '\r') && i < line_end {
+            if !lyrics { return (i, false) }
+            line_end = i
+        }
+        if !raw && c == '\\' && i + 1 < s.len() && (triple || (s.byte(i + 1) != '\n' && s.byte(i + 1) != '\r')) {
+            i += 2
+        } else if c == '"' && raw {
+            i += 1
+            let n = 0u64
+            while n < hashes && byte(s, i) == '#' { i += 1; n += 1 }
+            if n == hashes { return (i, true) }
+        } else if c == '"' && !triple { return (i + 1, true) }
+        else if triple && prefix(s, i, "\"\"\"") {
+            i += 3
+            if byte(s, i) == '"' { i += 1 }
+            if byte(s, i) == '"' { i += 1 }
+            return (i, true)
+        } else { i += 1 }
+    }
+    (line_end, false)
+}
+
+// Lookahead is non-consuming. The modal productions commit their own tokens
+// instead of splitting the output of the normal lexer after the fact.
+priv fn scan(s: str, i: u64) -> (str, u64) {
+    if i == s.len() { return ("", i) }
+    let c = s.byte(i)
+    if digit(c) { return number(s, i) }
+    if c == '"' || c == 'r' {
+        let (j, _) = string_end(s, i, false)
+        if j > i { return ("StringLit", j) }
+    }
+    if letter(c) {
+        let pitch = pitch_end(s, i, false)
+        if pitch > i { return ("PitchLit", pitch) }
+        let j = word_end(s, i)
+        return (keyword(s[i..j]), j)
+    }
+    if prefix(s, i, "...") { return ("DotDotDot", i + 3) }
+    if c < 128 && byte(s, i + 1) < 128 && i + 1 < s.len() {
+        let k = punctuation(s[i..i + 2])
+        if k != "ErrorToken" { return (move k, i + 2) }
+    }
+    let end = i + std.text.decode_char(s, i).len
+    (punctuation(s[i..end]), end)
+}
+priv fn peek(p: Parser) -> view str {
+    let (_, end) = scan(p.src, p.at)
+    p.src[p.at..end]
+}
+priv fn after(p: Parser) -> view str {
+    let (_, end) = scan(p.src, p.at)
+    let i = end
+    while byte(p.src, i) == ' ' || byte(p.src, i) == '\t' { i += 1 }
+    let (_, j) = scan(p.src, i)
+    p.src[i..j]
+}
+priv fn here(p: Parser, code: str, message: str) -> roll.Error {
+    let (_, end) = scan(p.src, p.at)
+    diagnostic(p, p.at, end, code, message)
+}
+priv fn bump(mut p: Parser, role: Role) {
+    let (kind, end) = scan(p.src, p.at)
+    if kind == "StringLit" {
+        let (j, closed) = string_end(p.src, p.at, role == .Lyrics)
+        if !closed { problem(mut p, p.at, j, "E0130", "Unterminated string literal; add the closing quote.") }
+        take(mut p, kind, j, role)
+    } else if end > p.at { take(mut p, kind, end, role) }
+}
+priv fn eat(mut p: Parser, text: str) -> bool {
+    if peek(p) != text { return false }
+    bump(mut p, .Plain)
+    true
+}
+priv fn expect(mut p: Parser, text: str) fails { roll.Error } {
+    if !eat(mut p, text) { fail here(p, "E0101", "Expected `$text`.") }
+}
+priv fn close(mut p: Parser, start: u64, text: str, role: Role) fails { roll.Error } {
+    if peek(p) != text {
+        let line = 1u64
+        for i in 0..start { if p.src.byte(i) == '\n' { line += 1 } }
+        let msg = "Unclosed delimiter from line $line; expected `$text`."
+        fail diagnostic(p, start, start + 1, "E0131", msg)
+    }
+    bump(mut p, role)
+}

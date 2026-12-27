@@ -1,0 +1,75 @@
+// Standard Library: Performance Pattern Helpers & Modifier Presets (`std/perform.mz`)
+// Pattern helpers (`scale_gate`, `shift_by`, `spread`, `voice_top`, `release_notes`)
+// and declarative `with` modifier preset builders for the built-in performance modifiers.
+
+// Scale note gate ratios by `factor` (> 0).
+fn scale_gate(pattern, factor = 0.85) = pattern.map_notes(fn(n) => {
+  gate: clamp(n.gate * factor, 0.05, 1.5)
+})
+
+// Displace note onsets using a user-supplied beat-offset function `offset_fn(at)`.
+fn shift_by(pattern, offset_fn) {
+  pattern.map_notes(fn(n) => {
+    { at: max(0beats, n.at + offset_fn(n.at)) }
+  })
+}
+
+// Stagger simultaneous chord tones bottom-to-top (`"up"`) or top-to-bottom (`"down"`).
+fn spread(pattern, step = 0.02beats, direction = "up") {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let chord_notes = sort_by(filter(all, fn(m) => m.at == n.at), fn(m) => m.pitch)
+    let size = len(chord_notes)
+    let rank = fold(range(size), 0, fn(acc, i) => if chord_notes[i].pitch == n.pitch { i } else { acc })
+    let order = if direction == "down" { size - 1 - rank } else { rank }
+    { at: n.at + step * order }
+  })
+}
+
+// Emphasize the top melodic voice of every chord by `amount` velocity.
+fn voice_top(pattern, amount = 0.1) {
+  let all = notes(pattern)
+  pattern.map_notes(fn(n) => {
+    let chord_notes = sort_by(filter(all, fn(m) => m.at == n.at), fn(m) => m.pitch)
+    let top_pitch = chord_notes[len(chord_notes) - 1].pitch
+    if n.pitch == top_pitch { { velocity: clamp(n.velocity + amount, 0.02, 1.0) } } else { {} }
+  })
+}
+
+// Generate an aligned release-noise pattern triggered at every note's sounding end
+// (for driving companion release-sample tracks).
+fn release_notes(pattern, dur = 0.15beats, vel_scale = 0.75) {
+  let rel_notes = map(notes(pattern), fn(n) => {
+    let end_at = n.at + n.dur * n.gate
+    merge(n, {
+      at: end_at,
+      dur: dur,
+      gate: 1.0,
+      velocity: clamp(n.velocity * vel_scale, 0.02, 1.0),
+      tag: "release"
+    })
+  })
+  from_notes(rel_notes, span(pattern) + dur)
+}
+
+// Declarative `with ...` modifier preset helpers (compatible with part `with` clauses).
+fn humanize_tight() = humanize(time = 3ms, vel = 4%)
+fn humanize_live() = humanize(time = 7ms, vel = 9%)
+fn pocket_groove(offset: Time = 7ms) = pocket(offset = offset)
+fn groove_swing(amount: Ratio = 54%, grid = 0.5beats, anchor = "bar", phase = 0beats) = swing(
+  amount,
+  grid = grid,
+  anchor = anchor,
+  phase = phase
+)
+fn swing_section(amount: Ratio = 56%, grid = 0.5beats, phase = 0beats) = swing(
+  amount,
+  grid = grid,
+  anchor = "section",
+  phase = phase
+)
+fn gate_pitched(length: Ratio = 92%) = gate(length, except = ["mute", "ghost"])
+fn strum_down(spread_t: Time = 6ms) = strum(down spread_t)
+fn strum_up(spread_t: Time = 7ms) = strum(up spread_t)
+fn legato_feel(length: Ratio = 96%) = gate(length)
+fn accent_meter(boost: Ratio = 112%) = accent_bar_start(boost - 100%)

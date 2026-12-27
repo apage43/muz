@@ -1,0 +1,180 @@
+namespace sound
+
+@derive(Copy)
+priv struct PlayedKey { tone: u64 = 0, lifted: u64 = std.u64.MAX }
+
+// keys.held(gap) is a history of physical presses, not a count of allocated
+// voices. Keep recently lifted keys even after a fast release or voice steal.
+priv fn key_lift(mut s: Player, tone: u64, frame: u64) {
+    for key in mut s.keys {
+        if key.tone == tone && key.lifted == std.u64.MAX { key.lifted = frame; return }
+    }
+}
+
+priv fn key_press(mut s: Player, tone: u64, frame: u64, mut kernel: patch.State) {
+    if s.keys.is_empty() { return }
+    let reuse = s.keys.len()
+    s.ages.clear()
+    for i in 0..s.keys.len() {
+        let key = s.keys[i]
+        if key.tone == 0 { continue }
+        if key.tone == tone { reuse = i; continue }
+        s.ages.push(if key.lifted == std.u64.MAX { -1.0 } else { (frame - key.lifted).to_f64() / s.rate.to_f64() })
+    }
+    if reuse == s.keys.len() {
+        reuse = s.key_cursor
+        s.key_cursor = (s.key_cursor + 1) % s.keys.len()
+    }
+    s.keys[reuse] = PlayedKey { tone }
+    patch.held(mut kernel, s.ages)
+}
+
+// The sounding list is kept in slot order, so the f32 reduction does not
+// depend on attack order. Its capacity is reserved when preparing the player.
+priv fn activate(mut s: Player, i: u64) {
+    if s.voices[i].active { return }
+    let n = s.sounding.len()
+    s.sounding.push(i)
+    while n > 0 && s.sounding[n - 1] > i {
+        s.sounding[n] = s.sounding[n - 1]
+        n -= 1
+    }
+    s.sounding[n] = i
+}
+
+priv fn retire(mut s: Player, i: u64) {
+    s.voices[i].active = false
+    if s.sounding.find_index({ slot => slot == i }) is .Some(j) { let _ = try s.sounding.remove(j) }
+}
+
+priv fn release_gate(mut s: Player, d: Device, i: u64, mut kernels: Vec<patch.State>) {
+    s.voices[i].gate = false
+    s.voices[i].pedal = false
+    if d.program is .Some(p) {
+        if !patch.release(p, mut kernels[s.programs[i]], s.voices[i].pitch.value, s.voices[i].velocity) { retire(mut s, i) }
+    } else if s.kind == .Basic { voices.basic_off(mut s.basic[i]) }
+}
+
+priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, mut kernels: Vec<patch.State>) needs { dsp.Math } {
+    let i = e.slot
+    let t = plan.tones[a.index]
+    let previous = s.voices[i].id
+    let linked = a.legato && s.voices[i].active && a.previous == previous
+    if s.kind == .Program {
+        patch.attack(mut kernels[s.programs[i]], !linked || a.retrigger)
+        if s.voices[i].gate && previous != t.id && s.held.find_index({ k => k.tone == previous }).is_none() {
+            key_lift(mut s, previous, e.frame)
+        }
+        if !linked || previous != t.id {
+            let kernel = s.programs[i]
+            key_press(mut s, t.id, e.frame, mut kernels[kernel])
+        }
+    }
+    let pitch = if s.kind == .Program { t.pitch.to_f32().to_f64() } else { t.pitch }
+    let v = Voice { id: t.id, at: e.frame, gate: true, active: true,
+        velocity: t.velocity.to_f32().to_f64(), pitch: Glide { value: pitch, to: pitch } }
+    if linked {
+        if s.kind == .Program {
+            v.pitch.value = s.voices[i].pitch.value
+            glide(mut v.pitch, pitch, a.frames)
+        }
+        if previous == t.id { v.expr = s.voices[i].expr }
+    }
+    if s.mono { v.expr = s.held[s.held.len() - 1].expr }
+    v.gains = voice_gains(v.expr)
+    activate(mut s, i)
+    s.voices[i] = v
+    match s.kind {
+        .Wind => voices.wind_on(mut s.wind[i], t, plan, s.bank.values, e.frame),
+        .String => voices.string_on(mut s.strings[0], t, plan, s.bank.values, e.frame, e.value),
+        .Basic => voices.basic_trigger(mut s.basic, i, t, e.frame, s.bank.values, a.frames),
+        _ => {},
+    }
+}
+
+priv fn controller(mut s: Player, d: Device, c: perform.Control, frame: u64, mut kernels: Vec<patch.State>) {
+    if c.kind != "cc" || s.kit_pad { return }
+    let value = c.value.to_f32().clamp(0.0, 1.0).to_f64()
+    match c.number {
+        1 => s.modulation = value,
+        2 => s.breath = value,
+        11 => s.cc = value,
+        74 => s.color = value,
+        64 => {
+            if s.kind != .Program { return }
+            s.sustain = value >= 0.5
+            if !s.sustain {
+                for i in 0..s.voices.len() {
+                    if s.voices[i].pedal { release_gate(mut s, d, i, mut kernels) }
+                }
+            }
+        }
+        120 | 123 => {
+            if s.kind != .Program && s.kind != .Wind { return }
+            s.held.clear()
+            if c.number == 120 && d.id == "synth.woodwind" {
+                s.bend = Glide {}
+                s.modulation = -1.0
+                s.breath = 1.0
+                s.cc = 1.0
+                s.color = -1.0
+            }
+            for key in mut s.keys { if key.lifted == std.u64.MAX { key.lifted = frame } }
+            for i in 0..s.voices.len() {
+                if s.kind == .Wind && c.number == 120 {
+                    voices.wind_silence(mut s.wind[i])
+                    s.voices[i].gate = false
+                    retire(mut s, i)
+                } else if s.voices[i].gate { release_gate(mut s, d, i, mut kernels) }
+            }
+        }
+        _ => {},
+    }
+}
+
+priv fn expression_event(mut s: Player, c: perform.Control, e: Event) {
+    if c.kind == "bend" { s.bend.value = c.value.to_f32().to_f64(); return }
+    let lane = e.lane
+    if lane >= 8 || !mono_expression(mut s, c, e) { return }
+    for i in s.sounding {
+        if s.kind == .String {
+            if c.tone != 0 && c.tone != s.voices[i].id { continue }
+        } else if !s.mono && i != c.voice { continue }
+        if s.kind == .Basic {
+            if lane == 0 && e.duration == 0 { voices.basic_volume(mut s.basic[i], e.value) }
+        } else if s.kind == .Program {
+            if e.duration != 0 { continue }
+            s.voices[i].expr[lane] = e.value
+            if lane == 0 || lane == 1 || lane == 4 { s.voices[i].gains = voice_gains(s.voices[i].expr) }
+        } else {
+            if !s.voices[i].expr[lane].is_finite() && (lane == 0 || lane == 2 || lane == 4) {
+                s.voices[i].lanes[lane].value = 1.0
+            }
+            glide(mut s.voices[i].lanes[lane], e.value, e.duration)
+            if s.kind == .String && e.duration != 0 {
+                let from = s.voices[i].lanes[lane].value.to_f32()
+                s.voices[i].lanes[lane].step = ((e.value.to_f32() - from) / e.duration.to_f32()).to_f64()
+            }
+            s.voices[i].expr[lane] = s.voices[i].lanes[lane].value
+        }
+    }
+}
+
+priv fn voice_event(mut s: Player, d: Device, plan: perform.Plan, e: Event, mut kernels: Vec<patch.State>) needs { dsp.Math } {
+    if e.order == 0 {
+        let id = plan.tones[e.index].id
+        key_lift(mut s, id, e.frame)
+        let .Some(a) = route_release(mut s, plan, e.index) else { return }
+        if a.legato { play_attack(mut s, plan, e, a, mut kernels); return }
+        let i = e.slot
+        if s.voices[i].id != id || !s.voices[i].gate { return }
+        if s.sustain { s.voices[i].pedal = true }
+        else { release_gate(mut s, d, i, mut kernels) }
+    } else if e.order == 1 { controller(mut s, d, plan.controls[e.index], e.frame, mut kernels) }
+    else if e.order == 2 {
+        for i in s.sounding { s.voices[i].choke = s.rate / 125 }
+    } else if e.order == 3 {
+        let a = route_attack(mut s, plan, e)
+        play_attack(mut s, plan, e, a, mut kernels)
+    } else { expression_event(mut s, plan.controls[e.index], e) }
+}

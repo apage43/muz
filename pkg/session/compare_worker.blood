@@ -1,0 +1,123 @@
+namespace session
+
+// The journal head and the installed graph's generation are distinct: staging
+// and append-only feedback advance the former without replacing the graph.
+@derive(std.Json)
+priv struct ComparisonInput {
+    mode: str, path: str, revision: str, installed: u64, generation: u64
+    trust: bool, unsaved: bool, change: str, staged: bool, section: u64
+    name: str = "", start: u64 = 0, end: u64 = 0
+    draft: Option<Draft> = .None, row: Option<RequestRecord> = .None
+    a: u64 = 0, b: u64 = 0, stamp: str = "", ask: Option<Request> = .None
+}
+
+@derive(std.Json)
+priv struct ComparisonReport {
+    token: str, frames: u64 = 0, start: u64 = 0, rms: f64 = 0.0
+    alignment: str = "", receipt: Option<Receipt> = .None, created: str = ""
+    source_a: ReviewSource = ReviewSource {}, source_b: ReviewSource = ReviewSource {}
+}
+
+priv fn comparison_input(s: Desk, mode: str) -> ComparisonInput needs { journal.Os } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("Open a score first") }
+    let generation = if s.unsaved { p.generation } else { recover(p.root)? }
+    let input = ComparisonInput { mode: mode.clone(), path: s.project.clone(), revision: s.revision.clone(),
+        generation, installed: p.generation, trust: s.trust, unsaved: s.unsaved, change: s.change.clone(),
+        staged: s.staged, section: s.section }
+    if s.section < s.sections.len() {
+        let part = s.sections[s.section]
+        input.name = part.name.clone(); input.start = part.start; input.end = part.end
+    }
+    if mode is "listen" | "lab" | "verify" {
+        if s.change.is_empty() || (!s.staged && s.writing.is_none()) || s.section >= s.sections.len() {
+            fail conflict("Stage a change to compare")
+        }
+        if s.writing is .Some(d) {
+            if mode != "lab" { fail conflict("Save or discard the pending score rewrite first") }
+            input.draft = .Some(d.clone())
+        }
+    }
+    input
+}
+
+// A request ID alone doesn't capture the order of imported candidates or
+// replacement of an external, unsealed recording. Stat only the chosen pair;
+// decoding and cryptographic verification always belong to the renderer.
+priv fn attachment_stamp(root: str, row: RequestRecord, a: u64, b: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if a == b || a >= row.candidates.len() || b >= row.candidates.len() { fail conflict("choose two distinct candidates") }
+    let left = review_source_stamp(root, row, a)
+    let right = review_source_stamp(root, row, b)
+    if left.is_empty() || right.is_empty() { fail conflict("Each candidate needs an audio attachment") }
+    "$left:$right"
+}
+
+priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.sys.Fs, journal.Os } fails { Error } {
+    if p.revision != input.revision || p.trust != input.trust { fail conflict("Score or execution permission changed · compare again") }
+    if !input.unsaved {
+        try { journal.check_base(p.root, input.generation, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
+    }
+    if input.row is .Some(row) {
+        if input.stamp != attachment_stamp(p.root, row, input.a, input.b)? { fail conflict("Listening files changed · reload the pair") }
+    }
+    if !(input.mode is "listen" | "lab" | "verify") { return }
+    if input.draft is .Some(d) && digest(std.json.encode(d)) == input.change { return }
+    for id in std.text.split_views(input.change, ",") {
+        if !pending(p.root, id)? { fail conflict("Pending edits changed · compare again") }
+        let change = load_change(p.root, id)?
+        if change.base != input.revision { fail conflict("Pending edits need rebasing") }
+        if input.draft is .Some(d) && change.target != d.target { fail conflict("Pending rewrite changed · compare again") }
+    }
+}
+
+priv fn render_comparison(p: Project, input: ComparisonInput) -> ListeningPair
+        needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    check_comparison_inputs(p, input)?
+    if input.mode == "pair" {
+        let .Some(row) = input.row else { fail conflict("Missing listening request") }
+        let records = feedback(p.root, false, true)?
+        let .Some(i) = records.inbox.requests.find_index({ q => q.ulid == row.ulid }) else { fail conflict("Listening request no longer available") }
+        if std.json.encode(records.inbox.requests[i]) != std.json.encode(row) { fail conflict("Listening request changed · refresh before comparing") }
+        return select_review_pair(p, row, input.a, input.b)?
+    }
+    if !(input.mode is "listen" | "lab") { fail conflict("Unknown comparison operation") }
+    pending_review_pair(p, input)?
+}
+
+// Never accept a command, edit lease or proof from a project file. Only the
+// private authenticated snapshot entry point can invoke this controller.
+priv fn comparison_worker(move p: Project, extra: str) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let input = try { std.json.decode<ComparisonInput>(extra)? } catch { _ => fail conflict("Invalid comparison snapshot") }
+    let report = ComparisonReport { token: digest(extra) }
+    std.sys.Stdio.eprintln("BMZ_PROGRESS 5")
+    if input.mode == "invite" {
+        let .Some(req) = input.ask else { fail conflict("Missing listening request") }
+        if input.unsaved || !(req.job is .Request) || req.path != input.path || req.expected != p.revision || req.trust != p.trust {
+            fail conflict("Invalid listening request snapshot")
+        }
+        check_comparison_inputs(p, input)?
+        // Use the captured journal generation for the guarded append. Opening
+        // another request, changing a slot or inspecting never reaches here.
+        p.generation = input.generation
+        let reply = create_request(mut p, req)?
+        report.created = created_request(reply)?
+    } else if input.mode == "verify" {
+        check_comparison_inputs(p, input)?
+        let next = resolve(p, input.change)?
+        authorize_review(mut next, p.trust)
+        let audio = render(next, input.name)?
+        report.receipt = .Some(evidence(next, audio, input.name, p.revision, input.change))
+        check_comparison_inputs(p, input)?
+    } else {
+        let pair = render_comparison(p, input)?
+        std.sys.Stdio.eprintln("BMZ_PROGRESS 85")
+        report.frames = pair.left.pcm.len() / 2; report.start = pair.left.start
+        report.alignment = move pair.alignment; report.rms = pair.rms
+        report.source_a = move pair.source_a; report.source_b = move pair.source_b
+        report.receipt = pair.receipt.take()
+        if !relay.write_audio(pair.left.pcm) || !relay.write_audio(pair.right.pcm) { fail conflict("Comparison audio transfer failed") }
+        check_comparison_inputs(p, input)?
+    }
+    std.sys.Stdio.eprintln("BMZ_PROGRESS 100")
+    Reply { text: "", json: std.json.encode(report) }
+}

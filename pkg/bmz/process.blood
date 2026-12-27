@@ -1,0 +1,46 @@
+namespace bmz
+
+// Preserve argv as OS bytes, including values the shell has already quoted.
+// Never fall back to PATH or interpret the project's arguments as commands.
+priv fn launch_desk(move raw: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let dir = std.path.parent(exe) ?? ""
+    if dir.is_empty() { fail std.sys.IoError { kind: .Invalid, path: exe } }
+    let desk = std.path.join(dir, "bmz-desk")
+    raw[0] = std.bytes.Bytes.from_vec(std.bytes.of_str(desk))
+    let command = std.sys.RawCommand.new(move raw)
+    let status = std.sys.run_raw_inherit(command, stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true)?
+    match status {
+        .Code(code) => code,
+        .Signal(number) => 128 + number,
+        .Unknown => 4
+    }
+}
+
+priv fn output(message: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(message)?
+        if !message.ends_with("\n") { std.sys.Stdio.write_out_no_sigpipe("\n")? }
+        0
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bmz: cannot write stdout: $kind")
+            4
+        }
+    }
+}
+
+priv fn diagnostic(json: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    if code == 0 {
+        if json { return output("{\"message\":${std.json.encode(message)}}") }
+        return output(message)
+    }
+    if json {
+        let status = output("{\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}")
+        if status != 0 { return status }
+    } else {
+        std.sys.Stdio.eprintln("bmz: ${message.trim()}")
+    }
+    code
+}

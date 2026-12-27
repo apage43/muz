@@ -1,0 +1,171 @@
+namespace session
+
+pub struct Error { message: str, code: u8 = 4, detail: str = "", path: str = "" }
+@derive(std.Json)
+pub struct Reply { text: str, json: str, exit: u8 = 0 }
+
+@derive(Copy, std.Json)
+pub enum Job { Stage, Render, Stems, Check, Apply, Changes, Note, Request, Requests, Answer, Eval, Trace, Migrate, Vocals }
+
+@derive(std.Json)
+pub struct Request {
+    job: Job
+    action: str = ""
+    id: str = ""
+    index: u64 = 65535
+    automatic: bool = false
+    ack_bus: bool = false
+    ack_buses: Vec<str> = []
+    review_id: str = ""
+    target: str = ""
+    part: str = ""
+    body: str = ""
+    pick: str = ""
+    recommend: str = ""
+    attached: Vec<str> = []
+    unverified: bool = false
+    changes: Vec<str> = []
+    history: bool = false
+    operation: str = ""
+    expected: str = ""
+    into: str = ""
+    plan: bool = false
+    inventory: bool = false
+    resources: str = ""
+    trust: bool = false
+    fallback: bool = false
+    fresh_vocals: bool = false
+    track: str = ""
+    warm: bool = false
+    backend: str = ""
+    daemon: str = "auto"
+    path: str = "."
+    expr: str = ""
+    node: str = ""
+    param: str = ""
+    before: f64 = 0.0
+    after: f64 = 0.0
+    linked: bool = false
+    summary: str = ""
+    section: str = ""
+    change: str = ""
+    receipt: bool = false
+    output: str = ""
+    reviewed: str = ""
+    audio: bool = false
+    blind: bool = false
+    prompt: str = ""
+    candidates: Vec<str> = []
+    event: u64 = 0
+    rate: u64 = 48000
+    depth: u64 = 32
+    block: u64 = 256
+    tail: Option<f64> = .None
+    only: Vec<str> = []
+    buses: bool = false
+    format: str = "both"
+    preview: bool = false
+    fresh: bool = false
+    profile: bool = false
+    interpreted: bool = false
+    baseline: str = ""
+    save_baseline: str = ""
+    references: Vec<str> = []
+    span_start: u64 = 0
+    span_end: u64 = 0
+}
+
+priv const RATE: u64 = 48000
+priv const MAX_TEXT: u64 = 4194304
+
+// The generation serializes publications. The revision identifies the source
+// a listener heard; adding another draft does not invalidate it.
+priv struct Project {
+    root: str
+    file: str
+    generation: u64
+    source: str
+    revision: str
+    music: score.Score
+    rig: sound.Plan = sound.Plan {}
+    checks: gate.Report
+    engine: str = ""
+    members: Option<Vec<str>> = .None
+    siblings: Vec<book.Sibling> = []
+    operation: journal.Operation = journal.Operation {}
+    voices: Vec<ChoirVoice> = []
+    trust: bool = false
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    let what = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid file or size"
+        .Other { code } => "OS error $code"
+        .UnexpectedEof => "unexpected end of file"
+        .NotEmpty => "not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .WouldBlock => "would block"
+    }
+    Error { message: "${e.path}: $what" }
+}
+
+priv fn invalid(e: roll.Error) -> Error {
+    let detail = std.json.encode(e)
+    Error { message: "${e.code} · file ${e.site.file} bytes ${e.site.start}..${e.site.end}: ${e.message}", code: 3, detail, path: e.path.clone() }
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TEXT)?
+        bytes.to_str()?
+    } catch {
+        std.Malformed { at } => fail Error { message: "$path: invalid UTF-8 at byte $at" }
+        e => fail io_error(e)
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e) }
+}
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+
+priv fn track(music: score.Score, id: str) -> u64 fails { Error } {
+    for i in 0..music.routing.tracks.len() {
+        if music.routing.tracks[i].id == id { return i }
+    }
+    fail Error { message: "unknown track '$id'", code: 3 }
+}
+
+priv fn line_at(source: str, at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..at { if source.byte(i) == 10u8 { line += 1 } }
+    line
+}
+
+priv fn section(music: score.Score, name: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..music.env.clock.sections.len() {
+        if music.env.clock.sections[i].id == name { return i }
+        if music.env.clock.sections[i].name == name {
+            if found.is_some() { fail Error { message: "ambiguous occurrence '$name' · give an occurrence number (for example $name#2)", code: 3 } }
+            found = .Some(i)
+        }
+    }
+    if found is .Some(i) { return i }
+    fail Error { message: "unknown occurrence '$name'", code: 3 }
+}
+
+priv fn bounds(music: score.Score, name: str) -> (u64, u64) needs { dsp.Math } fails { Error } {
+    let clock = music.env.clock
+    if name.is_empty() { return (0u64, conductor.frame(clock, clock.end, RATE)) }
+    let occ = clock.sections[section(music, name)?]
+    (conductor.frame(clock, occ.start, RATE), conductor.frame(clock, occ.end, RATE))
+}

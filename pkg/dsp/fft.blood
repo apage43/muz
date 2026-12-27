@@ -1,0 +1,106 @@
+namespace dsp
+
+@derive(Copy)
+pub struct Complex32 { re: f32 = 0.0, im: f32 = 0.0 }
+
+pub fn complex_product(a: Complex32, b: Complex32) -> Complex32 {
+    Complex32 { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+/// Prepare once outside the audio path. Smaller power-of-two transforms
+/// reuse the same phases by changing the table stride.
+pub fn fft_roots(n: u64) -> Vec<Complex32> needs { Math } {
+    assert n > 0 && (n & (n - 1)) == 0
+    let roots = Vec.with_capacity<Complex32>(n)
+    let unit = -std.f64.TAU / n.to_f64()
+    for k in 0..n {
+        let angle = unit * k.to_f64()
+        roots.push(Complex32 { re: Math.cos64(angle).to_f32(), im: Math.sin64(angle).to_f32() })
+    }
+    roots
+}
+
+// Advance a bit-reversed counter in [0,n).
+priv fn next_column(index: u64, n: u64) -> u64 {
+    let j = index
+    let bit = n / 2
+    while (j & bit) != 0 {
+        j = j ^ bit
+        bit /= 2
+    }
+    j ^ bit
+}
+
+// Each layer transforms all groups of n with `stride` independent lanes.
+// The first pass leaves columns in bit-reversed order. Increasing the
+// stride after applying the phase replaces a scratch transpose.
+priv fn fft_layer(mut bins: [Complex32], n: u64, stride: u64, roots: [Complex32], inverse: bool) needs { Math } {
+    let span = n * stride
+    if n == 2 {
+        let base = 0u64
+        while base < bins.len() {
+            for i in base..base + stride {
+                let a = bins[i]
+                let b = bins[i + stride]
+                bins[i] = Complex32 { re: a.re + b.re, im: a.im + b.im }
+                bins[i + stride] = Complex32 { re: a.re - b.re, im: a.im - b.im }
+            }
+            base += span
+        }
+        return
+    }
+    // Preserve the short-bank butterflies before building larger radix-8
+    // chains. Their rounding is audible downstream of a threshold or EQ.
+    let rows = if n == 4 { 2u64 } else if n <= 32 || n == 1024 { 4u64 }
+               else if n == 512 { 16u64 } else { 8u64 }
+    let cols = n / rows
+    fft_layer(mut bins, rows, stride, roots, inverse)
+    let table_stride = roots.len() / n
+    let column = 0u64
+    for j in 1..cols {
+        column = next_column(column, cols)
+        for r in 1..rows {
+            let k = column * r
+            let quarter = n <= 32 && 4 * k == n
+            let diagonal = n <= 32 && (8 * k == n || 8 * k == 3 * n)
+            let w = roots[k * table_stride]
+            if inverse { w.im = -w.im }
+            let base = (j * rows + r) * stride
+            while base < bins.len() {
+                for i in base..base + stride {
+                    let z = bins[i]
+                    if quarter || diagonal {
+                        let a = if inverse { Complex32 { re: -z.im, im: z.re } } else { Complex32 { re: z.im, im: -z.re } }
+                        if quarter { bins[i] = a }
+                        else {
+                            let b = if 8 * k == n { z } else { Complex32 { re: -z.re, im: -z.im } }
+                            bins[i] = Complex32 { re: (a.re + b.re) * 0.7071067811865476, im: (a.im + b.im) * 0.7071067811865476 }
+                        }
+                    } else {
+                        // Round the imaginary product before the fused addition.
+                        bins[i] = Complex32 { re: Math.fma(z.re, w.re, -z.im * w.im), im: Math.fma(z.re, w.im, z.im * w.re) }
+                    }
+                }
+                base += span
+            }
+        }
+    }
+    fft_layer(mut bins, cols, stride * rows, roots, inverse)
+}
+
+/// In-place, unnormalized in either direction. No scratch allocation.
+pub fn fft(mut bins: [Complex32], roots: [Complex32], inverse: bool) needs { Math } {
+    let n = bins.len()
+    if n < 2 { return }
+    assert (n & (n - 1)) == 0 && n <= roots.len()
+    let j = 0u64
+    for k in 1..n {
+        j = next_column(j, n)
+        if k < j {
+            let t = bins[k]
+            bins[k] = bins[j]
+            bins[j] = t
+        }
+    }
+    fft_layer(mut bins, n, 1, roots, inverse)
+}

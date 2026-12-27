@@ -1,0 +1,566 @@
+// Standard Library: Bowed & Plucked Strings + Wooden Plate Body IRs (`std/strings.mz`)
+// NOTE: `synth.string_instrument` and its persistent bowed/plucked string wrappers here
+// are worth trying, especially for articulations that are awkward with samples
+// (continuous glides, bow changes, scoped vibrato, measured tremolo, harmonics).
+// Audition them in context and keep sampled strings (`packs/sonatina.mz`,
+// `packs/vsco2.mz`) as an option.
+// EXPERIMENTAL: `concert_harp` is a separate plucked-string model and remains
+// experimental; prefer sampled libraries for finished harp parts.
+// The body IR, sympathy IR, scoring-stage, and keyswitch-free articulation helpers are
+// general-purpose utilities.
+//
+// Persistent 4-string (5-string bass) physically modeled bowed & plucked orchestral
+// strings (`synth.string_instrument`), declarative player profiles, keyswitch-free
+// articulation helpers, optional external SFZ keyswitch adapter, calibrated wooden
+// plate soundboard IRs (`plate_body_ir`), sympathetic halos (`modal_ir`), and
+// scoring-stage 2D seating (`fx.stage`).
+
+// --- Declarative Family Tables & Player Profiles --------------------------------------
+
+let tunings = {
+  violin: [G3, D4, A4, E5],
+  viola: [C3, G3, D4, A4],
+  cello: [C2, G2, D3, A3],
+  contrabass: [E1, A1, D2, G2],
+  contrabass_ext: [C1, E1, A1, D2, G2]
+}
+
+// Standard bridge mute masses in grams (`con sordino` defaults per family).
+let mute_masses = {
+  violin: 1.8,
+  viola: 3.2,
+  cello: 10.0,
+  contrabass: 15.0
+}
+
+// Nominal family vibrato defaults (cents, Hz) and rosin calibration scale.
+let _family_defaults = {
+  violin: { vib_cents: 24.0, vib_hz: 5.6, rosin: 1.0 },
+  viola: { vib_cents: 20.0, vib_hz: 5.2, rosin: 1.0 },
+  cello: { vib_cents: 24.0, vib_hz: 4.9, rosin: 1.0 },
+  contrabass: { vib_cents: 12.0, vib_hz: 4.2, rosin: 1.05 }
+}
+
+// Plain declarative player profiles (no runtime callbacks; consumed by device wrappers
+// and `plan_string_performance`).
+let profiles = {
+  solo_lyric: {
+    id: "solo_lyric",
+    dynamic: 0.64,
+    color: 0.52,
+    contact: 0.46,
+    rosin: 1.0,
+    vibrato_depth_scale: 1.15,
+    vibrato_rate_scale: 1.00,
+    ensemble_spread: 0.0,
+    ensemble_detune: 0.0,
+    ensemble_timing_ms: 0.0
+  },
+  solo_virtuoso: {
+    id: "solo_virtuoso",
+    dynamic: 0.68,
+    color: 0.56,
+    contact: 0.56,
+    rosin: 1.05,
+    vibrato_depth_scale: 0.92,
+    vibrato_rate_scale: 1.05,
+    ensemble_spread: 0.0,
+    ensemble_detune: 0.0,
+    ensemble_timing_ms: 0.0
+  },
+  baroque_gut: {
+    id: "baroque_gut",
+    dynamic: 0.56,
+    color: 0.38,
+    contact: 0.42,
+    rosin: 1.15,
+    vibrato_depth_scale: 0.28,
+    vibrato_rate_scale: 0.88,
+    ensemble_spread: 0.35,
+    ensemble_detune: 3.5,
+    ensemble_timing_ms: 8.0
+  },
+  section_symphonic: {
+    id: "section_symphonic",
+    dynamic: 0.62,
+    color: 0.50,
+    contact: 0.48,
+    rosin: 0.95,
+    vibrato_depth_scale: 0.85,
+    vibrato_rate_scale: 0.96,
+    ensemble_spread: 0.56,
+    ensemble_detune: 6.0,
+    ensemble_timing_ms: 13.0
+  },
+  chamber_intimate: {
+    id: "chamber_intimate",
+    dynamic: 0.60,
+    color: 0.48,
+    contact: 0.48,
+    rosin: 1.0,
+    vibrato_depth_scale: 0.95,
+    vibrato_rate_scale: 0.98,
+    ensemble_spread: 0.42,
+    ensemble_detune: 3.8,
+    ensemble_timing_ms: 7.5
+  }
+}
+
+fn _norm_family(family) = if family == "bass" { "contrabass" } else { family }
+
+fn _string_device(
+  family = "violin",
+  players = 1,
+  profile = profiles.solo_lyric,
+  tier = "standard",
+  body_variant = 0,
+  mute_grams = 0.0,
+  rosin = null,
+  seed = 1
+) {
+  let fam = _norm_family(family)
+  let fd = _family_defaults[fam]
+  let use_rosin = if rosin == null { (fd.rosin + profile.rosin) * 0.5 } else { rosin }
+  synth.string_instrument({
+    family: fam,
+    body_variant: clamp(round(body_variant), 0, 7),
+    tier: tier,
+    players: clamp(round(players), 1, 16),
+    seed: clamp(seed, 0, 10000),
+    dynamic: profile.dynamic,
+    color: profile.color,
+    contact: profile.contact,
+    rosin: clamp(use_rosin, 0.0, 2.0),
+    vibrato_depth: clamp(fd.vib_cents * profile.vibrato_depth_scale, 0.0, 60.0),
+    vibrato_rate: clamp(fd.vib_hz * profile.vibrato_rate_scale, 2.0, 9.0),
+    mute_grams: clamp(mute_grams, 0.0, 15.0),
+    reflex_assist: 0.0,
+    ensemble_spread: profile.ensemble_spread,
+    ensemble_detune: profile.ensemble_detune,
+    ensemble_timing_ms: profile.ensemble_timing_ms,
+    glide_ms: 0.0
+  })
+}
+
+// --- Solo Physically Modeled String Instruments (`players = 1`) -----------------------
+
+fn solo_violin(
+  profile = profiles.solo_lyric,
+  tier = "standard",
+  mute_grams = 0.0,
+  rosin = null,
+  body_variant = 0,
+  seed = 1
+) = _string_device("violin", 1, profile, tier, body_variant, mute_grams, rosin, seed)
+
+fn solo_viola(
+  profile = profiles.solo_lyric,
+  tier = "standard",
+  mute_grams = 0.0,
+  rosin = null,
+  body_variant = 0,
+  seed = 12
+) = _string_device("viola", 1, profile, tier, body_variant, mute_grams, rosin, seed)
+
+fn solo_cello(
+  profile = profiles.solo_lyric,
+  tier = "standard",
+  mute_grams = 0.0,
+  rosin = null,
+  body_variant = 0,
+  seed = 21
+) = _string_device("cello", 1, profile, tier, body_variant, mute_grams, rosin, seed)
+
+fn solo_bass(
+  profile = profiles.solo_lyric,
+  tier = "standard",
+  mute_grams = 0.0,
+  rosin = null,
+  body_variant = 0,
+  seed = 31
+) = _string_device("contrabass", 1, profile, tier, body_variant, mute_grams, rosin, seed)
+
+// Canonical short aliases for soloists.
+fn violin(profile = profiles.solo_lyric, tier = "standard", mute_grams = 0.0, seed = 1) =
+  solo_violin(profile, tier, mute_grams, null, 0, seed)
+fn viola(profile = profiles.solo_lyric, tier = "standard", mute_grams = 0.0, seed = 12) =
+  solo_viola(profile, tier, mute_grams, null, 0, seed)
+fn cello(profile = profiles.solo_lyric, tier = "standard", mute_grams = 0.0, seed = 21) =
+  solo_cello(profile, tier, mute_grams, null, 0, seed)
+fn contrabass(profile = profiles.solo_lyric, tier = "standard", mute_grams = 0.0, seed = 31) =
+  solo_bass(profile, tier, mute_grams, null, 0, seed)
+
+// --- Orchestral & Chamber String Sections (`1..16` Physical Players per Bank) ---------
+// Full symphonic tutti defaults: 16 + 14 + 12 + 10 + 8 = 60 independent physical players.
+
+fn violins_1(
+  players = 16,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 101
+) = _string_device("violin", players, profile, tier, 0, mute_grams, null, seed)
+
+fn violins_2(
+  players = 14,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 202
+) = _string_device("violin", players, profile, tier, 1, mute_grams, null, seed)
+
+fn violas(
+  players = 12,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 303
+) = _string_device("viola", players, profile, tier, 0, mute_grams, null, seed)
+
+fn cellos(
+  players = 10,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 404
+) = _string_device("cello", players, profile, tier, 0, mute_grams, null, seed)
+
+fn basses(
+  players = 8,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 505
+) = _string_device("contrabass", players, profile, tier, 0, mute_grams, null, seed)
+
+fn chamber_ensemble(
+  family = "violin",
+  players = 4,
+  profile = profiles.chamber_intimate,
+  tier = "standard",
+  mute_grams = 0.0,
+  seed = 101
+) = _string_device(family, players, profile, tier, 0, mute_grams, null, seed)
+
+fn pizzicato_strings(
+  family = "violin",
+  players = 8,
+  profile = profiles.section_symphonic,
+  tier = "standard",
+  seed = 201
+) = _string_device(family, players, profile, tier, 0, 0.0, null, seed)
+
+// --- Keyswitch-Free String Articulation Helpers ---------------------------------------
+// All helpers append typed articulation tokens non-destructively without emitting `ks:`.
+
+fn _add_art(existing, tok) {
+  if existing == null || existing == "" {
+    tok
+  } else {
+    let parts = existing.split("+")
+    if any(parts, fn(p) => p == tok) { existing } else { format("{}+{}", existing, tok) }
+  }
+}
+
+fn bow_swell(pattern, peak = 0.95, peak_at = 0.60, start = 0.22, end = 0.26) = pattern.express({
+  pressure: [[0.0, clamp(start, 0.05, 1.0)], [clamp(peak_at, 0.15, 0.85), clamp(peak, 0.05, 1.0)], [1.0, clamp(end, 0.05, 1.0)]],
+  expression: [[0.0, clamp(start, 0.05, 1.0)], [clamp(peak_at, 0.15, 0.85), clamp(peak, 0.05, 1.0)], [1.0, clamp(end, 0.05, 1.0)]]
+})
+
+fn legato(pattern) = pattern.map_notes(fn(n) => {
+  slur: true,
+  gate: 1.0,
+  articulation: _add_art(n.articulation, "legato")
+})
+
+fn detache(pattern, gate_ratio = 0.90) = pattern.gate(clamp(gate_ratio, 0.25, 1.0)).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "detache")
+})
+
+fn martele(pattern, bite = 0.88) = pattern.gate(0.76).express({
+  pressure: [[0.0, clamp(bite, 0.4, 1.0)], [0.22, 0.62], [1.0, 0.35]]
+}).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "martele")
+})
+
+fn marcato(pattern, bite = 0.94) = pattern.gate(0.84).express({
+  expression: clamp(bite, 0.4, 1.0)
+}).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "marcato")
+})
+
+fn spiccato(pattern, gate_ratio = 0.42) = pattern.gate(clamp(gate_ratio, 0.15, 0.75)).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "spiccato")
+})
+
+fn sautille(pattern, gate_ratio = 0.48) = pattern.gate(clamp(gate_ratio, 0.20, 0.78)).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "sautille")
+})
+
+fn ricochet(pattern, bounces = 3) {
+  let tok = format("ricochet({})", clamp(round(bounces), 2, 8))
+  pattern.gate(0.45).map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
+}
+
+fn tremolo(pattern, subdiv = 0) {
+  let tok = if subdiv > 0 { format("tremolo({})", clamp(round(subdiv), 4, 64)) } else { "tremolo" }
+  pattern.gate(0.98).map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
+}
+
+fn col_legno(pattern, mode = "battuto") {
+  let is_tratto = mode == "tratto" || mode == "clt"
+  let tok = if is_tratto { "clt" } else { "clb" }
+  let g = if is_tratto { 0.90 } else { 0.38 }
+  pattern.gate(g).map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
+}
+
+fn pizz(pattern, gate_ratio = 0.92) = pattern.gate(clamp(gate_ratio, 0.20, 1.0)).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "pizz")
+})
+
+fn snap_pizz(pattern) = pattern.gate(0.45).map_notes(fn(n) => {
+  velocity: clamp(n.velocity * 1.15, 0.1, 1.0),
+  articulation: _add_art(n.articulation, "snap")
+})
+
+fn sul_ponticello(pattern, contact = 0.90) = pattern.express({
+  brightness: clamp(contact, 0.72, 1.0)
+}).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "pont")
+})
+
+fn sul_tasto(pattern, contact = 0.14) = pattern.express({
+  brightness: clamp(contact, 0.0, 0.30)
+}).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "tasto")
+})
+
+fn flautando(pattern) = pattern.express({
+  brightness: 0.22,
+  pressure: 0.28
+}).map_notes(fn(n) => {
+  articulation: _add_art(n.articulation, "flautando")
+})
+
+fn harmonic(pattern, partial_or_interval = 0, artificial = false) {
+  let tok = if artificial {
+    format("harm(artificial,{})", clamp(round(partial_or_interval), 3, 7))
+  } else {
+    if partial_or_interval > 0 {
+      format("harm({})", clamp(round(partial_or_interval), 2, 6))
+    } else {
+      "harm"
+    }
+  }
+  pattern.map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
+}
+
+fn con_sordino(pattern, mute_grams = 0.0) {
+  let tok = if mute_grams > 0.0 { format("sordino({})", mute_grams) } else { "sordino" }
+  pattern.map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
+}
+
+// --- Optional Explicit External SFZ / Sample-Library Keyswitch Adapter ----------------
+
+let default_ks_map = {
+  legato: 24,
+  spiccato: 25,
+  sautille: 25,
+  marcato: 26,
+  martele: 26,
+  tremolo: 27,
+  pizz: 28,
+  snap: 28,
+  detache: 29
+}
+
+// Explicitly attach MIDI keyswitch notes for external SFZ/CLAP string libraries.
+fn with_keyswitches(pattern, ks_map = default_ks_map) = pattern.map_notes(fn(n) => {
+  let raw = if n.articulation == null { "" } else { n.articulation }
+  let toks = if raw == "" { [] } else { raw.split("+") }
+  let hit = find(toks, fn(t) => has(ks_map, t))
+  if hit == null { {} } else { { ks: ks_map[hit] } }
+})
+
+// --- Scoring-Stage 2D Seating & Acoustic Helpers (`fx.stage`) -------------------------
+
+let stage_seats = {
+  solo_violin: { x: -0.22, y: 0.10 },
+  solo_viola: { x: 0.08, y: 0.12 },
+  solo_cello: { x: 0.24, y: 0.12 },
+  solo_bass: { x: 0.42, y: 0.24 },
+  quartet_vln1: { x: -0.46, y: 0.14 },
+  quartet_vln2: { x: -0.16, y: 0.20 },
+  quartet_vla: { x: 0.18, y: 0.20 },
+  quartet_vc: { x: 0.46, y: 0.16 },
+  violins_1: { x: -0.74, y: 0.22 },
+  violins_2: { x: -0.34, y: 0.40 },
+  violins_2_antiphonal: { x: 0.56, y: 0.28 },
+  violas: { x: 0.22, y: 0.44 },
+  cellos: { x: 0.66, y: 0.24 },
+  basses: { x: 0.78, y: 0.76 }
+}
+
+fn scoring_stage(
+  seat = "violins_1",
+  spot_mix = 0.42,
+  tree_mix = 0.64,
+  outrigger_mix = 0.38,
+  early_mix = 0.36,
+  hall_mix = 0.0,
+  room_size = 1.0,
+  damping = 0.44,
+  width = 1.0,
+  gain_db = 0dB
+) {
+  let pos = stage_seats[seat]
+  fx("fx.stage", {
+    stage_x: pos.x,
+    stage_y: pos.y,
+    room_size: room_size,
+    spot_mix: spot_mix,
+    tree_mix: tree_mix,
+    outrigger_mix: outrigger_mix,
+    early_mix: early_mix,
+    hall_mix: hall_mix,
+    damping: damping,
+    width: width,
+    gain_db: gain_db
+  })
+}
+
+fn scoring_hall(
+  rt60_s = 2.65,
+  room_size = 1.18,
+  damping = 0.44,
+  early_mix = 0.16,
+  width = 1.10,
+  gain_db = 0dB
+) = fx("fx.stage", {
+  stage_x: 0.0,
+  stage_y: 0.45,
+  room_size: room_size,
+  spot_mix: 0.0,
+  tree_mix: 0.0,
+  outrigger_mix: 0.0,
+  early_mix: early_mix,
+  hall_mix: 1.0,
+  rt60_s: rt60_s,
+  damping: damping,
+  width: width,
+  gain_db: gain_db
+})
+
+// --- Calibrated Wooden Plate Soundboard & Sympathy IR Effects -------------------------
+// Retained for plucked instruments, external dry sources, and sound design.
+
+let body_configs = {
+  cello: {
+    low_modes: [[98.0, 0.085, 0.36, 0.0], [142.0, -0.080, 0.25, 0.0], [195.0, 0.090, 0.20, 0.0]],
+    f_lo: 240.0, f_hi: 11000.0, density: 0.030,
+    eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
+    direct_ratio: [[100.0, 0.08], [300.0, 0.20], [700.0, 0.45], [1500.0, 1.0], [3000.0, 1.8], [6000.0, 3.0]],
+    taps: 12288, seed: 1
+  },
+  viola: {
+    low_modes: [[224.0, 0.090, 0.15, 0.0], [368.0, -0.080, 0.103, 0.0], [442.0, 0.090, 0.080, 0.0]],
+    f_lo: 480.0, f_hi: 11500.0, density: 0.018,
+    eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
+    direct_ratio: [[100.0, 0.12], [300.0, 0.34], [700.0, 0.80], [1500.0, 1.6], [3000.0, 2.8], [6000.0, 4.5]],
+    taps: 4096, seed: 12
+  },
+  violin: {
+    low_modes: [[275.0, 0.095, 0.144, 0.0], [462.0, -0.085, 0.162, 0.0], [535.0, 0.100, 0.156, 0.0]],
+    f_lo: 580.0, f_hi: 12000.0, density: 0.024,
+    eta_curve: [[125.0, 0.048], [250.0, 0.044], [500.0, 0.036], [1000.0, 0.028], [2000.0, 0.022], [4000.0, 0.020], [8000.0, 0.022]],
+    direct_ratio: [[100.0, 0.08], [300.0, 0.20], [700.0, 0.45], [1500.0, 1.0], [3000.0, 1.8], [6000.0, 3.0]],
+    taps: 4096, seed: 2
+  },
+  bass: {
+    low_modes: [[64.7, 0.095, 0.45, 0.0], [105.7, 0.080, 0.28, 0.0], [185.0, 0.080, 0.16, 0.0]],
+    f_lo: 120.0, f_hi: 8000.0, density: 0.085,
+    eta_curve: [[80.0, 0.052], [160.0, 0.048], [320.0, 0.042], [1000.0, 0.034], [2500.0, 0.028], [6000.0, 0.028]],
+    direct_ratio: [[100.0, 0.22], [300.0, 0.75], [700.0, 1.8], [1500.0, 4.0], [3000.0, 8.5], [6000.0, 16.0]],
+    taps: 10240, seed: 4
+  },
+  steel_guitar: {
+    low_modes: [[100.0, 0.090, 0.308, 0.0], [198.0, -0.095, 0.178, 0.0], [405.0, 0.080, 0.076, 0.0]],
+    f_lo: 430.0, f_hi: 12000.0, density: 0.055,
+    eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
+    direct_ratio: [[100.0, 0.14], [300.0, 0.45], [700.0, 1.3], [1500.0, 3.2], [3000.0, 7.5], [6000.0, 16.0]],
+    taps: 4096, seed: 2
+  },
+  nylon_guitar: {
+    low_modes: [[96.0, 0.095, 0.321, 0.0], [192.0, -0.100, 0.183, 0.0], [390.0, 0.085, 0.079, 0.0]],
+    f_lo: 420.0, f_hi: 11500.0, density: 0.055,
+    eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
+    direct_ratio: [[100.0, 0.12], [300.0, 0.40], [700.0, 1.1], [1500.0, 2.8], [3000.0, 6.5], [6000.0, 14.0]],
+    taps: 4096, seed: 1
+  },
+  harp: {
+    low_modes: [[112.0, 0.080, 0.216, 0.0], [215.0, -0.085, 0.133, 0.0], [340.0, 0.085, 0.084, 0.0]],
+    f_lo: 370.0, f_hi: 11500.0, density: 0.028,
+    eta_curve: [[125.0, 0.054], [250.0, 0.050], [500.0, 0.042], [1000.0, 0.034], [2000.0, 0.028], [4000.0, 0.026], [8000.0, 0.026]],
+    direct_ratio: [[100.0, 0.14], [300.0, 0.45], [700.0, 1.3], [1500.0, 3.2], [3000.0, 7.5], [6000.0, 16.0]],
+    taps: 4096, seed: 1
+  }
+}
+
+fn body_ir(name = "cello", taps = 0) {
+  let key = if name == "guitar" { "steel_guitar" } else { name }
+  let base = body_configs[key]
+  let cfg = if taps > 0 { merge(base, { taps: taps }) } else { base }
+  plate_body_ir(cfg)
+}
+
+fn body(name = "cello", mix = 1.0, gain_db = 0dB, taps = 0) = [
+  convolution(body_ir(name, taps), mix = mix, gain_db = gain_db)
+]
+
+fn cello_body(mix = 1.0, gain_db = 0dB) = body("cello", mix, gain_db)
+fn violin_body(mix = 1.0, gain_db = 0dB) = body("violin", mix, gain_db)
+fn viola_body(mix = 1.0, gain_db = 0dB) = body("viola", mix, gain_db)
+fn bass_body(mix = 1.0, gain_db = 0dB) = body("bass", mix, gain_db)
+fn guitar_body(mix = 1.0, gain_db = 0dB) = body("steel_guitar", mix, gain_db)
+fn nylon_guitar_body(mix = 1.0, gain_db = 0dB) = body("nylon_guitar", mix, gain_db)
+fn steel_guitar_body(mix = 1.0, gain_db = 0dB) = body("steel_guitar", mix, gain_db)
+fn harp_body(mix = 1.0, gain_db = 0dB) = body("harp", mix, gain_db)
+
+fn sympathy_ir(open_midis, partials = 6, t60_base = 4.2, stiffness_b = 0.00014, rolloff = 1.25, taps = 96000) {
+  let modes = flatten(map(open_midis, fn(m) => {
+    let f0 = midi_to_hz(m)
+    let pitch_t60 = t60_base * pow(220Hz / max(f0, 32Hz), 0.35)
+    map(range(1, partials + 1), fn(k) => {
+      let fk = f0 * k * sqrt(1.0 + stiffness_b * k * k)
+      let t60 = max(0.25, pitch_t60 / pow(k, 0.72))
+      let amp = 1.0 / pow(k, rolloff)
+      [fk, amp, t60, 0.0]
+    })
+  }))
+  modal_ir(modes, taps = taps, direct = 0.0)
+}
+
+fn sympathy(open_midis, mix = 0.035, gain_db = 0dB) = [
+  convolution(sympathy_ir(open_midis), mix = clamp(mix, 0.0, 1.0), gain_db = gain_db)
+]
+
+fn violin_sympathy(mix = 0.035) = sympathy([55, 62, 69, 76], mix)
+fn viola_sympathy(mix = 0.035) = sympathy([48, 55, 62, 69], mix)
+fn cello_sympathy(mix = 0.038) = sympathy([36, 43, 50, 57], mix)
+fn guitar_sympathy(mix = 0.032) = sympathy([40, 45, 50, 55, 59, 64], mix)
+fn harp_sympathy(mix = 0.045) = sympathy([36, 40, 43, 48, 52, 55, 60, 64, 67, 72, 76, 79], mix)
+
+// EXPERIMENTAL (independent plucked-string qualification track).
+patch concert_harp(damping: Ratio = 22%, brilliance: Freq = 4.6kHz) : Instrument {
+  node n_src = noise.white()
+  node n_env = env.adsr(1ms, 7ms, 0%, 6ms)
+  node exc = filter.svf_lp(n_src * n_env, 4.8kHz, q = 0.75)
+  node str_l = waveguide.string(exc, note.freq * detune(-1.5c), 99.4%, damping)
+  node str_r = waveguide.string(exc, note.freq * detune(+1.5c), 99.4%, damping)
+  node disp_l = filter.allpass1(str_l, 2.6kHz)
+  node disp_r = filter.allpass1(str_r, 2.9kHz)
+  node out_l = filter.svf_lp(str_l * 0.72 + disp_l * 0.28, brilliance, q = 0.72)
+  node out_r = filter.svf_lp(str_r * 0.72 + disp_r * 0.28, brilliance, q = 0.72)
+  node env = env.adsr(2ms, 620ms, 45%, 1.4s)
+  out stereo(tanh(out_l * 1.25) * env * note.velocity, tanh(out_r * 1.25) * env * note.velocity)
+}

@@ -1,0 +1,328 @@
+namespace syntax
+
+priv fn literal(mut p: Parser) fails { roll.Error } {
+    if scan(p.src, p.at).0 != "StringLit" { fail here(p, "E0101", "Expected a quoted path.") }
+    bump(mut p, .Value)
+}
+priv fn section(mut p: Parser) -> str fails { roll.Error } {
+    let i = p.at
+    if pitch_end(p.src, i, false) == i + 3 && byte(p.src, i + 1) == '#' {
+        take(mut p, "Ident", i + 1, .Binding)
+        bump(mut p, .Plain)
+        count(mut p)?
+        return p.src[i..i + 1].clone()
+    }
+    let id = name(mut p, true)?
+    if eat(mut p, "#") { count(mut p)? }
+    id
+}
+priv fn meter(mut p: Parser) fails { roll.Error } {
+    let at = p.at
+    let beats = count(mut p)?
+    if beats > 255 { problem(mut p, at, p.last, "E0138", "A meter numerator cannot exceed 255.") }
+    if peek(p) != "/" { fail here(p, "E0101", "Expected a meter like `4/4`.") }
+    bump(mut p, .Meter)
+    let start = p.at
+    let n = count(mut p)?
+    if n > 128 || (n > 0 && (n & (n - 1)) != 0) { problem(mut p, start, p.last, "E0103", "Use a positive power of two for the meter denominator.") }
+}
+priv fn key(mut p: Parser) fails { roll.Error } {
+    let c = byte(p.src, p.at)
+    if !(c >= 'a' && c <= 'g') && !(c >= 'A' && c <= 'G') { fail here(p, "E0105", "Expected a key root such as C, Bb or F#.") }
+    let end = accidental_end(p.src, p.at + 1)
+    take(mut p, "Ident", end, .Plain)
+    if !(peek(p).lower() is "major" | "maj" | "ionian" | "minor" | "min" | "aeolian" | "dorian" | "phrygian" | "lydian" | "mixolydian" | "locrian") {
+        fail here(p, "E0105", "Expected a key mode such as major, minor or dorian.")
+    }
+    bump(mut p, .Plain)
+}
+priv fn bpm(mut p: Parser) fails { roll.Error } {
+    let (k, _) = scan(p.src, p.at)
+    if !(k is "IntLit" | "FloatLit") && !(k == "UnitLit" && peek(p).ends_with("bpm")) { fail here(p, "E0104", "Expected a tempo such as `120bpm`.") }
+    bump(mut p, .Value)
+}
+priv fn tempo(mut p: Parser) fails { roll.Error } {
+    if eat(mut p, "ramp") {
+        expect(mut p, "(")?
+        bpm(mut p)?
+        expect(mut p, "->")?
+        bpm(mut p)?
+        if eat(mut p, ",") {
+            if eat(mut p, "curve") { expect(mut p, "=")? }
+            let start = p.at
+            let law = ""
+            if scan(p.src, p.at).0 == "StringLit" { law = unquote(peek(p)); bump(mut p, .Plain) }
+            else {
+                law = name(mut p, false)?
+                while eat(mut p, "-") { law.push("_"); law.push(name(mut p, false)?) }
+            }
+            if !(law.lower() is "linear" | "lin" | "exp" | "exponential" | "ease_in" | "easein" | "in" | "ease_out" | "easeout" | "out" | "ease_in_out" | "easeinout" | "smooth" | "ease" | "log" | "logarithmic") {
+                problem(mut p, start, p.last, "E0104", "Unknown tempo ramp law.")
+            }
+        }
+        expect(mut p, ")")?
+    } else if scan(p.src, p.at).0 is "IntLit" | "FloatLit" | "UnitLit" { bpm(mut p)? }
+    else { expr(mut p, true, 1)? }
+}
+priv fn clock(mut p: Parser, kind: str) fails { roll.Error } {
+    while true {
+        if kind == "meter" { meter(mut p)? }
+        else if kind == "tempo" { tempo(mut p)? }
+        else { key(mut p)? }
+        if !eat(mut p, ",") { break }
+        section(mut p)?
+        if kind == "meter" {
+            if eat(mut p, "[") {
+                if peek(p) is "bar" | "bars" { bump(mut p, .Plain) }
+                count(mut p)?
+                if peek(p) == ".." { fail here(p, "E0139", "Use `[bar N]`, not a range, for a meter change.") }
+                expect(mut p, "]")?
+            } else if eat(mut p, "@") { expr(mut p, true, 6)? }
+        }
+        expect(mut p, ":")?
+    }
+}
+priv fn form(mut p: Parser) fails { roll.Error } {
+    while true {
+        name(mut p, true)?
+        if peek(p) != ":" { fail here(p, "E0101", "Expected `section:bars` in form.") }
+        bump(mut p, .Form)
+        count(mut p)?
+        if !eat(mut p, ",") && (p.newline || after(p) != ":") { break }
+    }
+}
+priv fn bars(mut p: Parser, replacement: bool) fails { roll.Error } {
+    if !eat(mut p, "[") { return }
+    let incoming = replacement && peek(p) == "incoming"
+    if !incoming {
+        eat(mut p, "bars")
+        count(mut p)?
+        expect(mut p, "..")?
+        count(mut p)?
+        if replacement { incoming = eat(mut p, ",") }
+    }
+    if incoming {
+        expect(mut p, "incoming")?
+        expect(mut p, "=")?
+        if !(peek(p) is "clip" | "ring") { fail here(p, "E0144", "Use `incoming = ring` or `incoming = clip`.") }
+        bump(mut p, .Plain)
+    }
+    expect(mut p, "]")?
+}
+priv fn boundary(mut p: Parser) fails { roll.Error } {
+    if !eat(mut p, "[") { return }
+    while peek(p) != "]" {
+        if eat(mut p, "spill") { if eat(mut p, "=") { expr(mut p, false, 1)? } }
+        else if eat(mut p, "pickup") { expect(mut p, "=")?; expr(mut p, false, 1)? }
+        else { fail here(p, "E0144", "Expected `spill` or `pickup = duration`.") }
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, "]")?
+}
+priv fn modifiers(mut p: Parser) fails { roll.Error } {
+    expr(mut p, true, 1)?
+    while eat(mut p, ",") { expr(mut p, true, 1)? }
+}
+priv fn lyrics(mut p: Parser) fails { roll.Error } {
+    bump(mut p, .Lyrics)
+    let (k, _) = scan(p.src, p.at)
+    if k == "StringLit" && !string_end(p.src, p.at, false).1 { bump(mut p, .Lyrics) }
+    else { expr(mut p, true, 1)? }
+}
+priv fn voicing_pitch(mut p: Parser) fails { roll.Error } {
+    if !(scan(p.src, p.at).0 is "IntLit" | "FloatLit" | "PitchLit") { fail here(p, "E0104", "Expected a pitch literal or MIDI number.") }
+    bump(mut p, .Value)
+}
+priv fn voicing(mut p: Parser) fails { roll.Error } {
+    let window = peek(p) is "window" | "range" | "fold"
+    if !window && !(peek(p) is "closest" | "voice_lead" | "voicelead") { fail here(p, "E0109", "Expected `window` or `closest` voicing.") }
+    bump(mut p, .Plain)
+    expect(mut p, "(")?
+    voicing_pitch(mut p)?
+    if window { expect(mut p, ",")?; voicing_pitch(mut p)? }
+    else if eat(mut p, ",") {
+        voicing_pitch(mut p)?
+        if eat(mut p, ",") || eat(mut p, "..") { voicing_pitch(mut p)? }
+    }
+    expect(mut p, ")")?
+}
+priv fn part_body(mut p: Parser) fails { roll.Error } {
+    let start = p.at
+    if peek(p) != "{" { fail here(p, "E0101", "Expected a part body or `= pattern`.") }
+    bump(mut p, .Block)
+    let seen = Set.new<str>()
+    while p.at < p.src.len() && peek(p) != "}" {
+        let clause = peek(p).to_owned()
+        if clause != "with" && !seen.insert(clause.clone()) { fail here(p, "E0136", "Duplicate clause in part body.") }
+        if clause == "score" || clause == "drums" { music(mut p, clause == "drums")? }
+        else if clause == "lyrics" { lyrics(mut p)? }
+        else if eat(mut p, "meter") { meter(mut p)? }
+        else if eat(mut p, "harmony") { harmony(mut p)? }
+        else if eat(mut p, "with") { modifiers(mut p)? }
+        else if eat(mut p, "voicing") { voicing(mut p)? }
+        else if column_declaration(p) { break }
+        else if p.newline && precedence(clause) > 0 { fail leading(p) }
+        else { fail here(p, "E0109", "Expected score, drums, lyrics, with, meter, harmony or voicing.") }
+    }
+    close(mut p, start, "}", .Block)?
+}
+priv fn vocal(mut p: Parser) fails { roll.Error } {
+    if peek(p) != "(" { return }
+    bump(mut p, .Call)
+    let voice = false
+    let mode = false
+    while peek(p) != ")" {
+        let slot = "voice"
+        if after(p) == "=" { slot = name(mut p, false)?; bump(mut p, .Plain) }
+        if slot == "voice" && !voice && scan(p.src, p.at).0 == "StringLit" { voice = true }
+        else if slot == "mode" && !mode && peek(p) is "Melody" | "Spoken" | "Rap" | "Choir" { mode = true }
+        else { fail here(p, "E0137", "Vocal takes one quoted voice and an optional mode (Melody, Rap, Spoken or Choir).") }
+        bump(mut p, .Plain)
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ")")?
+}
+priv fn part(mut p: Parser) fails { roll.Error } {
+    if eat(mut p, "in") { section(mut p)? }
+    boundary(mut p)?
+    if peek(p) == ":" {
+        bump(mut p, .Header)
+        if eat(mut p, "Vocal") { vocal(mut p)? }
+        else if peek(p) is "Poly" | "Mono" | "PolyLegato" | "MonoLegato" | "Drums" { bump(mut p, .Plain) }
+        else { fail here(p, "E0108", "Unknown part kind; use Poly, Mono, PolyLegato, MonoLegato, Drums or Vocal.") }
+        boundary(mut p)?
+    }
+    if eat(mut p, "=") {
+        expr(mut p, true, 1)?
+        if peek(p) == "lyrics" { lyrics(mut p)? }
+    } else if eat(mut p, "with") { modifiers(mut p)? }
+    else { part_body(mut p)? }
+}
+priv fn path_name(mut p: Parser) -> str fails { roll.Error } {
+    let root = name(mut p, false)?
+    while eat(mut p, ".") { name(mut p, false)? }
+    root
+}
+priv fn routing(mut p: Parser, track: bool) fails { roll.Error } {
+    expect(mut p, "=")?
+    if track || !(peek(p) is "->" | "@") { expr(mut p, true, 8)? }
+    let stages = 0u64
+    let last_is_name = false
+    while eat(mut p, "->") {
+        let (k, end) = scan(p.src, p.at)
+        expr(mut p, true, 8)?
+        last_is_name = is_name(k) && p.last == end
+        stages += 1
+    }
+    if track && (stages == 0 || !last_is_name) { fail here(p, "E0113", "A track needs a device followed by `-> bus_name`.") }
+    if eat(mut p, "@") { expr(mut p, true, 6)? }
+    while true {
+        if !eat(mut p, ",") && !eat(mut p, "with") && p.newline { break }
+        if !(peek(p) is "pan" | "sends") || after(p) != "=" { break }
+        bump(mut p, .Plain)
+        bump(mut p, .Plain)
+        expr(mut p, true, 1)?
+    }
+}
+priv fn check_clause(mut p: Parser) -> str fails { roll.Error } {
+    if is_name(scan(p.src, p.at).0) && after(p) == ":" {
+        let target = name(mut p, false)?
+        bump(mut p, .Plain)
+        while true {
+            name(mut p, false)?
+            if peek(p) == "(" { arguments(mut p, true)? }
+            if !eat(mut p, ",") { break }
+        }
+        return target
+    }
+    expr(mut p, true, 1)?
+    if eat(mut p, ",") { expr(mut p, true, 1)? }
+    ""
+}
+priv fn opening(kind: str) -> bool {
+    kind is "piece" | "use" | "asset" | "let" | "fn" | "patch" | "pickup" | "tail" | "meter" | "tempo" | "key" | "form" | "harmony" | "part" | "override" | "track" | "bus" | "automate" | "mute" | "check" | "gate" | "pub"
+}
+
+// A lost closing delimiter must not turn later declarations into music, or
+// make a broken sibling disappear from syntax-only discovery.
+priv fn column_declaration(p: Parser) -> bool {
+    if p.at == 0 || byte(p.src, p.at - 1) != '\n' || !opening(peek(p)) { return false }
+    let c = byte(after(p), 0)
+    word(c) || c == '"'
+}
+priv fn declaration(mut p: Parser) fails { roll.Error } {
+    let start = p.at
+    let kind = peek(p).to_owned()
+    if kind == "gate" { fail here(p, "E0120", "Write `check target: ...` instead of `gate target: ...`.") }
+    if kind == "pub" { fail here(p, "E0371", "Remove `pub`; every top-level declaration is visible to importers.") }
+    if !opening(kind) {
+        if p.newline && precedence(kind) > 0 { fail leading(p) }
+        fail unexpected(p, "E0102")
+    }
+    bump(mut p, .Plain)
+    let id = ""
+    if kind == "piece" { id = name(mut p, true)? }
+    else if kind == "use" {
+        literal(mut p)?
+        if eat(mut p, "as") { id = name(mut p, true)? }
+    } else if kind == "asset" {
+        id = name(mut p, true)?
+        expect(mut p, "=")?
+        literal(mut p)?
+    } else if kind == "let" {
+        id = typed_name(mut p)?
+        expect(mut p, "=")?
+        expr(mut p, true, 1)?
+    } else if kind == "fn" || kind == "patch" {
+        id = name(mut p, true)?
+        params(mut p, false)?
+        if kind == "patch" {
+            if peek(p) == ":" {
+                bump(mut p, .Header)
+                if !(peek(p) is "Instrument" | "Fx" | "FX") { fail here(p, "E0107", "Expected patch kind `Instrument` or `Fx`.") }
+                bump(mut p, .Plain)
+            }
+            brace(mut p, true)?
+        } else {
+            if eat(mut p, ":") || eat(mut p, "->") { name(mut p, false)? }
+            if eat(mut p, "=") { expr(mut p, true, 1)? } else { brace(mut p, false)? }
+        }
+    } else if kind is "meter" | "tempo" | "key" { clock(mut p, kind)? }
+    else if kind is "pickup" | "tail" { expr(mut p, true, 1)? }
+    else if kind == "form" { form(mut p)? }
+    else if kind == "harmony" { id = section(mut p)?; harmony(mut p)? }
+    else if kind == "part" { id = name(mut p, true)?; part(mut p)? }
+    else if kind == "override" {
+        section(mut p)?
+        expect(mut p, "/")?
+        id = name(mut p, true)?
+        bars(mut p, true)?
+        part_body(mut p)?
+    } else if kind == "track" || kind == "bus" {
+        id = name(mut p, true)?
+        routing(mut p, kind == "track")?
+    } else if kind == "automate" {
+        id = path_name(mut p)?
+        if eat(mut p, "in") { section(mut p)? }
+        bars(mut p, false)?
+        if eat(mut p, "=") { expr(mut p, true, 1)? }
+        else {
+            expect(mut p, ":")?
+            expr(mut p, true, 6)?
+            expect(mut p, "->")?
+            expr(mut p, true, 6)?
+            if peek(p) is "linear" | "smooth" || (!p.newline && peek(p) is "step" | "smooth_step") { bump(mut p, .Plain) }
+        }
+    } else if kind == "mute" {
+        if eat(mut p, "[") {
+            while peek(p) != "]" { path_name(mut p)?; if !eat(mut p, ",") { break } }
+            expect(mut p, "]")?
+        } else { path_name(mut p)? }
+        if !eat(mut p, "during") && !eat(mut p, "in") { expect(mut p, "=")? }
+        expr(mut p, true, 1)?
+    } else { id = check_clause(mut p)? }
+    if p.at == p.last && p.at < p.src.len() && opening(peek(p)) {
+        fail here(p, "E0102", "Separate declarations with whitespace or a semicolon.")
+    }
+    p.decls.push(roll.Decl { kind: move kind, name: move id, start, end: p.last })
+}

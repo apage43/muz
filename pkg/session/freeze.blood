@@ -1,0 +1,183 @@
+namespace session
+
+/// A strip may lie inside several cuts. Release the outermost one first,
+/// then ask again before editing. Its own fader, pan, mute and solo are live.
+pub fn captured(s: Desk, strip: u64, fader: bool) -> Option<u64> {
+    if strip >= s.strips.len() { return .None }
+    let t = s.strips[strip]
+    if !t.captured.is_empty() { return s.strips.find_index({ other => other.id == t.captured }) }
+    if t.frozen && !fader { return .Some(strip) }
+    .None
+}
+
+priv fn freeze_flags(mut strips: Vec<StripView>, cuts: [sound.Cut], g: FreezeGraph) {
+    for t in mut strips { t.frozen = false; t.captured = "" }
+    // A downstream cut has a higher topological index than any of its
+    // dependencies. Pick one deterministic owner even for shared inputs.
+    let owners = Vec.filled<u64>(g.nodes.len(), 0)
+    for cut in cuts {
+        let .Some(target) = g.index.lookup(cut.id) else { continue }
+        let scope = freeze_scope(g, target)
+        for t in mut strips {
+            if t.id == cut.id { t.frozen = true; continue }
+            let .Some(i) = g.index.lookup(t.id) else { continue }
+            if scope[i] && owners[i] < target {
+                owners[i] = target
+                t.captured = cut.id.clone()
+            }
+        }
+    }
+}
+
+priv fn freeze_slot(p: Project, id: str) -> str {
+    let token = digest("${p.file.len()}:${p.file}:$id")
+    "$token.cut"
+}
+
+priv fn freeze_options(move opts: sound.Options, g: FreezeGraph, target: u64, scope: [bool], id: str) -> sound.Options {
+    opts.pre = true
+    opts.outputs = [id.clone()]
+    opts.muted.retain { name => name != id && scope[g.index.lookup(name) ?? target] }
+    opts.changes.retain { c => freeze_control(g, scope, target, c.path) }
+    // Soloing the cut includes its entire ordinary input tree. A solo outside
+    // that tree must not bake silence into it; detectors are pulled by the
+    // renderer and do not establish a solo path to this output.
+    if opts.only.contains(id) { opts.only.clear() }
+    else if !opts.only.is_empty() {
+        let signals = freeze_walk(g, target, false)
+        opts.only.retain { name => signals[g.index.lookup(name) ?? target] }
+    }
+    opts
+}
+
+priv fn freeze_key(p: Project, opts: sound.Options) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("bmz-freeze-v2:stereo-f32-le:${opts.rate}:${opts.block}:${opts.interpreted}:")
+    hash.update("${p.root.len()}:${p.root}:${p.file.len()}:${p.file}:")
+    hash.update("${p.revision}:${p.engine.len()}:${p.engine}:")
+    // A freeze owns its captured singing take. Warming/replacing a phrase
+    // must not make this cut silently revert to a different performance.
+    for d in p.rig.devices {
+        if d.definition || d.id == "vocal.synth" { continue }
+        cache_field(mut hash, d.path)
+        cache_field(mut hash, d.digest)
+        if d.unavailable is .Some(e) { cache_field(mut hash, e.code); cache_field(mut hash, e.message) }
+    }
+    hash.update("${opts.outputs[0].len()}:${opts.outputs[0]}")
+    hash.update(std.json.encode(opts.changes))
+    hash.update(std.json.encode(opts.muted))
+    hash.update(std.json.encode(opts.only))
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn freeze_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
+    s.cuts.clear()
+    let .Some(p) = s.saved else { return }
+    let g = freeze_graph(p.music.routing)
+    for t in mut s.strips {
+        t.frozen = false
+        t.captured = ""
+        let .Some(target) = g.index.lookup(t.id) else { t.freeze_reason = "No audio route"; continue }
+        t.freeze_reason = freeze_reason(g, p.music.routing.order, target, freeze_scope(g, target))
+    }
+    if s.unsaved || s.revision != p.revision { return }
+    let dir = try { freeze_folder(p.root, false)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => { s.status = "Cannot open the project freeze store safely · strips remain live"; return }
+    }
+    defer std.sys.Fs.close_quiet(move dir)
+    let left = FREEZE_LIMIT
+    let rejected = 0u64
+    let cuts: Vec<sound.Cut> = []
+    for t in s.strips {
+        if !t.freeze_reason.is_empty() { continue }
+        let .Some(target) = g.index.lookup(t.id) else { continue }
+        let slot = freeze_slot(p, t.id)
+        if !(std.sys.Fs.exists("${freeze_anchor(dir)}/$slot") ?? true) { continue }
+        let opts = freeze_options(live_options(s), g, target, freeze_scope(g, target), t.id)
+        let audio = try { freeze_read(dir, slot, freeze_key(p, opts), left)? } catch {
+            _ => { rejected += 1; continue }
+        }
+        if move audio is .Some(item) {
+            left -= item.pcm.len() * 4 + FREEZE_OVERHEAD
+            cuts.push(sound.Cut { id: t.id.clone(), digest: move item.digest, pcm: move item.pcm })
+        }
+    }
+    cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    freeze_flags(mut s.strips, cuts, g)
+    s.cuts = move cuts
+    if rejected > 0 { s.status = "Ignored $rejected stale or damaged freeze(s) · affected strips remain live" }
+}
+
+priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> Vec<f32>
+        needs { patch.Jit, host.Worker } fails { Error } {
+    // Always rebuild from the prepared source, including on refreeze: never
+    // feed the previous take back into itself or borrow a preview checkpoint.
+    // A quiet pre-fader tail may still be audible through a downstream boost
+    // or alongside a longer ringing strip. Only the final mix may trim it.
+    if opts.tail.is_none() { opts.tail = .Some(p.music.env.clock.tail) }
+    let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, [])? } catch { e => fail invalid(e) }
+    defer sound.close(mut engine)
+    let pcm = Vec.with_capacity<f32>(std.num.min(engine.end, capacity / 2) * 2)
+    while !engine.done {
+        let n = try { sound.step(p.music, p.rig, mut engine, [])? } catch { e => fail invalid(e) }
+        if n == 0 { continue }
+        let block = engine.signals[0].pcm
+        if block.len() > capacity - pcm.len() { fail conflict("Project freeze store is full (2 GiB) · unfreeze another strip") }
+        if block.any({ x => !x.is_finite() }) { fail conflict("Non-finite audio · freeze not saved") }
+        pcm.append_copy(block)
+    }
+    if engine.profiles.any({ d => d.lost != 0 }) { fail conflict("Processor events were lost · freeze not saved") }
+    if pcm.is_empty() { fail conflict("Empty cut · no audio frames to freeze") }
+    if pcm.len() / 2 != engine.end { fail conflict("Incomplete audio · freeze not saved") }
+    pcm
+}
+
+priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if strip >= s.strips.len() { fail conflict("Choose a strip to freeze") }
+    let .Some(p) = s.saved else { fail conflict("Open a score before freezing") }
+    if s.unsaved || s.revision != p.revision { fail conflict("Save or reopen this score before freezing") }
+    let t = s.strips[strip]
+    if !t.captured.is_empty() { fail conflict("Unfreeze ${t.captured} before editing ${t.id}") }
+    if !t.freeze_reason.is_empty() { fail conflict(t.freeze_reason) }
+    let id = t.id.clone()
+    let release = t.frozen && !redo
+    let g = freeze_graph(p.music.routing)
+    let .Some(target) = g.index.lookup(id) else { fail conflict("No audio route for $id") }
+    let slot = freeze_slot(p, id)
+    try {
+        let dir = freeze_folder(p.root, !release)?
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+        if release {
+            freeze_remove(dir, slot)?
+            s.cuts.retain { c => c.id != id }
+            s.status = "Unfrozen · $id is live"
+        } else {
+            let scope = freeze_scope(g, target)
+            let opts = freeze_options(live_options(s), g, target, scope, id)
+            let key = freeze_key(p, opts)
+            let pcm = freeze_capture(p, move opts, freeze_space(dir, slot)?)?
+            let checksum = freeze_store(dir, slot, key, pcm)?
+            let cut = sound.Cut { id: id.clone(), digest: move checksum, pcm: move pcm }
+            if s.cuts.find_index({ c => c.id == id }) is .Some(i) { s.cuts[i] = move cut }
+            else {
+                s.cuts.push(move cut)
+                s.cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
+            }
+            s.status = "Frozen · $id · level, pan, mute and solo remain live"
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } if release => {
+            s.cuts.retain { c => c.id != id }
+            s.status = "Unfrozen · $id is live"
+        },
+        std.sys.IoError { kind, path } => {
+            let error = io_error(std.sys.IoError { kind, path })
+            fail conflict("Cannot update the project freeze for $id · ${error.message}")
+        },
+        _ => ?
+    }
+    freeze_flags(mut s.strips, s.cuts, g)
+}

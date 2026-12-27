@@ -1,0 +1,15 @@
+namespace samples
+
+/// Inspect the original stream without resampling. The mapping lets metadata
+/// queries skip over even very large data chunks without reading the audio.
+pub fn read(path: str, mono: bool) -> roll.Audio needs { std.sys.Fs, waves.Codec } fails { roll.Error } {
+    try {
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer file.close()?
+        waves.inspect(path, file.view_of(), mono)?
+    } catch {
+        std.sys.IoError { .. } => fail roll.problem(0, 0, "audio", "$path: cannot read audio file"),
+        std.os.Errno { .. } => fail roll.problem(0, 0, "audio", "$path: cannot release audio mapping"),
+        _ => ?,
+    }
+}

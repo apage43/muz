@@ -1,0 +1,192 @@
+namespace patch
+
+// syntax has already classified tokens, validated the declaration and limited
+// nesting. Index matched delimiters once, so expanding a map never re-lexes it.
+@derive(Copy, Eq)
+priv struct Span { a: u64 = 0, b: u64 = 0 }
+priv struct Word {
+    text: str
+    kind: str
+    site: roll.Site
+    next: u64
+    newline: bool
+}
+priv struct Module {
+    words: Vec<Word> = []
+    helpers: Map<str, Span> = Map.new<str, Span>()
+    tables: Set<str> = Set.new<str>()
+    table_args: Set<str> = Set.new<str>()
+}
+
+priv fn span(a: u64, b: u64) -> Span { Span { a, b } }
+priv fn word(m: Module, n: u64) -> view str {
+    if n >= m.words.len() { return "" }
+    m.words[n].text
+}
+priv fn location(m: Module, x: Span) -> roll.Site {
+    let site = m.words[std.num.min(x.a, m.words.len() - 1)].site
+    if x.b > x.a { site.end = m.words[x.b - 1].site.end }
+    site
+}
+priv fn issue(m: Module, x: Span, code: str, detail: str) -> roll.Error {
+    muse.problem(location(m, x), code, detail)
+}
+priv fn inside(m: Module, open: u64) -> Span { span(open + 1, m.words[open].next - 1) }
+priv fn ungroup(m: Module, x: Span) -> Span {
+    let y = x
+    while y.a < y.b && word(m, y.a) == "(" && m.words[y.a].next == y.b { y = inside(m, y.a) }
+    y
+}
+
+priv fn index_decl(mut m: Module, env: muse.Env, site: roll.Site) -> Span fails { roll.Error } {
+    let start = m.words.len()
+    let text = env.sources[site.file].text[site.start..site.end].clone()
+    let stack = Vec.new<u64>()
+    let newline = false
+    for t in syntax.lex(text) {
+        let s = text[t.start..t.end]
+        if t.kind is "Whitespace" | "LineComment" | "BlockComment" | "Newline" {
+            if s.contains("\n") { newline = true }
+            continue
+        }
+        let n = m.words.len()
+        let here = roll.Site { file: site.file, start: site.start + t.start, end: site.start + t.end }
+        if s is "(" | "[" | "{" | "#{" { stack.push(n) }
+        if s is ")" | "]" | "}" {
+            if stack.is_empty() { fail muse.problem(here, "E0114", "unexpected closing delimiter") }
+            let top = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            m.words[top].next = n + 1
+        }
+        m.words.push(Word { text: s.clone(), kind: t.kind.clone(), site: here, next: n + 1, newline })
+        newline = false
+    }
+    if !stack.is_empty() { fail muse.problem(site, "E0114", "unterminated patch expression") }
+    span(start, m.words.len())
+}
+
+priv fn precedence(s: str) -> u64 {
+    match s { "||" => 1, "&&" => 2, "+" | "-" => 3, "*" | "/" => 4, _ => 0 }
+}
+
+// Top-level slices only. A line break after an operator continues its RHS;
+// a newline before a sign starts another statement, as in syntax.expr.
+priv fn split(m: Module, x: Span, statements: bool) -> Vec<Span> {
+    let out = Vec.new<Span>()
+    let a = x.a
+    let i = a
+    while i < x.b {
+        let s = word(m, i)
+        if (statements && s == ";") || (!statements && s == ",") {
+            if a < i { out.push(span(a, i)) }
+            a = i + 1
+        } else if statements && i > a && m.words[i].newline && s != "." {
+            let prev = word(m, i - 1)
+            if precedence(prev) == 0 && !(prev is "=" | "." | "!" | "out" | "let" | "node" | "=>" | ":") {
+                out.push(span(a, i))
+                a = i
+            }
+        }
+        i = m.words[i].next
+    }
+    if a < x.b { out.push(span(a, x.b)) }
+    move out
+}
+
+priv fn path_end(m: Module, x: Span) -> u64 {
+    let i = x.a + 1
+    while i + 1 < x.b && word(m, i) == "." { i += 2 }
+    i
+}
+priv fn dotted(m: Module, x: Span) -> str {
+    let s = word(m, x.a).to_owned()
+    for i in x.a + 1..x.b { s.push(word(m, i)) }
+    move s
+}
+priv fn call_name(m: Module, x: Span) -> str {
+    let i = path_end(m, x)
+    if i >= x.b || word(m, i) != "(" || m.words[i].next != x.b { return "" }
+    dotted(m, span(x.a, i))
+}
+priv fn arguments(m: Module, x: Span) -> Vec<Span> { split(m, inside(m, path_end(m, x)), false) }
+priv fn named(m: Module, x: Span) -> bool { x.a + 1 < x.b && word(m, x.a + 1) == "=" }
+
+// A table let may be a general score-language computation, not a signal
+// helper. Determine the table bindings from their use, before lowering lets.
+priv fn table_names(mut m: Module, x: Span) {
+    for i in x.a..x.b {
+        if m.words[i].kind == "Ident" && (i == x.a || word(m, i - 1) != ".") && word(m, i + 1) != "(" {
+            m.table_args.insert(m.words[i].text.clone())
+        }
+    }
+}
+
+priv fn table_uses(mut m: Module, body: Span) {
+    for i in body.a..body.b {
+        if !(word(m, i) is "shape" | "wavetable" | "zone_reader" | "mseg") || word(m, i + 1) != "(" { continue }
+        let args = split(m, inside(m, i + 1), false)
+        let pos = 0u64
+        for arg in args {
+            let key = named(m, arg)
+            let table = if key { word(m, arg.a) is "frames" | "points" | "attack" | "release" | "zones" }
+            else if word(m, i) == "mseg" { pos < 2 }
+            else if word(m, i) == "shape" { pos == 1 } else { pos == 0 }
+            let value = ungroup(m, if key { span(arg.a + 2, arg.b) } else { arg })
+            if table && value.b == value.a + 1 { m.tables.insert(m.words[value.a].text.clone()) }
+            if table && call_name(m, value) != "" { table_names(mut m, value) }
+            if !key { pos += 1 }
+        }
+    }
+}
+
+// Work backwards through table aliases and arguments of table builders. A
+// scalar let is still lowered normally, so it can also feed a live signal.
+priv fn table_sources(mut m: Module, body: Span) {
+    let lines = split(m, body, true)
+    let n = lines.len()
+    while n > 0 {
+        n -= 1
+        let line = lines[n]
+        if word(m, line.a) != "let" { continue }
+        let name = m.words[line.a + 1].text.clone()
+        let rhs = ungroup(m, span(line.a + (if word(m, line.a + 2) == ":" { 5u64 } else { 3u64 }), line.b))
+        let call = call_name(m, rhs)
+        if m.table_args.contains(name) && (word(m, rhs.a) == "[" || (call != "" && schema(call).is_none()) || (path_end(m, rhs) == rhs.b && rhs.b > rhs.a + 1)) {
+            m.tables.insert(name.clone())
+        }
+        if !m.tables.contains(name) { continue }
+        if rhs.a + 1 == rhs.b && m.words[rhs.a].kind == "Ident" { m.tables.insert(m.words[rhs.a].text.clone()) }
+        if call != "" { table_names(mut m, rhs) }
+    }
+}
+
+priv fn module(env: muse.Env, site: roll.Site) -> (Module, Span) fails { roll.Error } {
+    let m = Module {}
+    let patch = index_decl(mut m, env, site)?
+    if patch.b < 6 || word(m, 0) != "patch" || word(m, 2) != "(" || word(m, patch.b - 1) != "}" {
+        fail muse.problem(site, "E0114", "expected a complete patch declaration")
+    }
+    let body = if word(m, m.words[2].next) == ":" || word(m, m.words[2].next) == "->" { m.words[2].next + 2 } else { m.words[2].next }
+    if word(m, body) != "{" { fail muse.problem(site, "E0114", "expected a patch body") }
+    let block = inside(m, body)
+    table_uses(mut m, block)
+    table_sources(mut m, block)
+    // Only materialize local helpers reachable from an actual call. Imported
+    // functions remain available to the score evaluator for computed tables.
+    let pending = Set.new<str>()
+    let scan = 0u64
+    loop {
+        while scan + 1 < m.words.len() {
+            if word(m, scan + 1) == "(" { pending.insert(m.words[scan].text.clone()) }
+            scan += 1
+        }
+        let before = m.words.len()
+        for d in env.sources[site.file].decls {
+            if d.kind != "fn" || !pending.contains(d.name) || m.helpers.contains(d.name) { continue }
+            let x = index_decl(mut m, env, roll.Site { file: site.file, start: d.start, end: d.end })?
+            m.helpers.insert(d.name.clone(), x)
+        }
+        if m.words.len() == before { break }
+    }
+    (move m, block)
+}

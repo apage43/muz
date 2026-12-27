@@ -1,0 +1,363 @@
+namespace muse
+
+/// Nodes are appended in postorder. Handles remain valid when another probe
+/// grows the arena; function bodies and notation splices are compiled once.
+priv struct Expr {
+    kind: str
+    site: roll.Site
+    text: str = ""
+    ty: str = ""
+    inferred: str = ""
+    arg_start: u64 = 0
+    n: f64 = 0.0
+    slot: u64 = 0
+    children: Vec<u64> = []
+    labels: Vec<str> = []
+    captures: Vec<str> = []
+    source: str = ""
+}
+
+priv struct Word { kind: str, start: u64, end: u64, newline: bool }
+priv struct Reader {
+    src: view str
+    file: u64
+    probe: bool = false
+    words: Vec<Word> = []
+    at: u64 = 0
+    stop: u64 = 0
+    depth: u64 = 0
+    nodes: Vec<Expr> = []
+}
+
+priv fn tokenize(mut r: Reader, move tokens: Vec<syntax.Token>, base: u64) {
+    let newline = false
+    for t in move tokens {
+        if t.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" {
+            if t.kind == "Newline" || (t.kind == "BlockComment" && r.src[base + t.start..base + t.end].contains("\n")) { newline = true }
+        } else {
+            r.words.push(Word { kind: move t.kind, start: t.start + base, end: t.end + base, newline })
+            newline = false
+        }
+    }
+    r.stop = r.words.len()
+}
+
+priv fn token(r: Reader, at: u64) -> view str {
+    if at >= r.stop { return "" }
+    r.src[r.words[at].start..r.words[at].end]
+}
+priv fn peek(r: Reader) -> view str { token(r, r.at) }
+priv fn newline(r: Reader) -> bool { r.at < r.stop && r.words[r.at].newline }
+priv fn here(r: Reader) -> roll.Site {
+    if r.at < r.stop { return roll.Site { file: r.file, start: r.words[r.at].start, end: r.words[r.at].end } }
+    let end = if r.stop > 0 { r.words[r.stop - 1].end } else { r.src.len() }
+    roll.Site { file: r.file, start: end, end }
+}
+priv fn eat(mut r: Reader, s: str) -> bool {
+    if peek(r) != s { return false }
+    r.at += 1
+    true
+}
+priv fn expect(mut r: Reader, s: str) fails { roll.Error } {
+    if !eat(mut r, s) { fail problem(here(r), "E0114", "expected `$s`, found `${peek(r)}`") }
+}
+priv fn label(mut r: Reader) -> str fails { roll.Error } {
+    if r.at < r.stop {
+        let kind = r.words[r.at].kind
+        if kind is "Ident" | "PitchLit" || kind.starts_with("Kw") {
+            let name = peek(r).to_owned()
+            r.at += 1
+            return move name
+        }
+    }
+    fail problem(here(r), "E0101", "expected a name")
+}
+priv fn annotation_name(mut r: Reader) -> str fails { roll.Error } {
+    let site = here(r)
+    let ty = label(mut r)?
+    if type_key(ty) == "unknown" { fail problem(site, "E0250", "unknown type `$ty`") }
+    move ty
+}
+priv fn append(mut r: Reader, move node: Expr) -> u64 {
+    let i = r.nodes.len()
+    node.site.end = r.words[r.at - 1].end
+    if r.probe && (node.kind == "fn" || node.kind == "notation") { node.source = r.src.to_owned() }
+    r.nodes.push(move node)
+    i
+}
+
+priv fn literal_number(raw: str, site: roll.Site) -> Expr fails { roll.Error } {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '%' || (raw.byte(end - 1) >= 'A' && raw.byte(end - 1) <= 'z')) { end -= 1 }
+    let suffix = raw[end..].clone()
+    let body = raw[..end].clone().replace("_", "")
+    let slash = body.find("/") ?? body.len()
+    let n = std.num.parse_f64(body[..slash]) ?? fail problem(site, "E0114", "invalid number `$raw`")
+    if slash < body.len() {
+        let d = std.num.parse_f64(body[slash + 1..]) ?? fail problem(site, "E0138", "invalid denominator")
+        if d == 0.0 { fail problem(site, "E0334", "zero denominator in `$raw`") }
+        n = n / d
+    }
+    let unit = match suffix {
+        "kHz" => { n = n * 1000.0; "Hz" }, "ms" => { n = n * 0.001; "s" },
+        "c" => { n = n * 0.01; "st" }, "%" => { n = n * 0.01; "ratio" },
+        "ticks" => { n = n / roll.PPQ.to_f64(); "beats" },
+        "dBTP" | "LUFS" | "LU" => "dB",
+        _ => suffix.clone(),
+    }
+    if !n.is_finite() { fail problem(site, "E0335", "number `$raw` is not finite") }
+    Expr { kind: "num", site, text: move suffix, ty: move unit, n }
+}
+
+priv fn priority(s: str) -> u64 {
+    match s {
+        "@" => 1, ".." | "->" => 2, "||" => 3, "&&" => 4,
+        "<" | "<=" | ">" | ">=" | "==" | "!=" => 5,
+        "+" | "-" => 6, "*" | "/" | "%" => 7, _ => 0,
+    }
+}
+
+priv fn argument_symbol(name: str, key: str, i: u64, word: str) -> bool {
+    if key == "voice_mode" { return word is "Poly" | "Mono" | "MonoLegato" | "PolyLegato" }
+    if name == "strum" && key is "" | "direction" | "dir" { return word is "up" | "down" }
+    if name == "curve" && (key == "interp" || (key == "" && i == 1)) { return word is "linear" | "smooth" | "step" }
+    false
+}
+
+priv fn arguments(mut r: Reader, base: u64) -> u64 fails { roll.Error } {
+    let node = Expr { kind: "call", site: r.nodes[base].site, children: [base] }
+    while r.at < r.stop && peek(r) != ")" {
+        let key = ""
+        let start = here(r).start
+        if token(r, r.at + 1) == "=" { key = label(mut r)?; r.at += 1 }
+        let child = expression(mut r, 1, false)?
+        r.nodes[child].arg_start = start
+        let direction = key == "" && r.nodes[child].kind == "name" && r.nodes[child].text is "up" | "down"
+        if r.nodes[child].kind == "name" && argument_symbol(r.nodes[base].text, key, node.labels.len(), r.nodes[child].text) {
+            r.nodes[child].kind = "str"
+        }
+        node.children.push(child)
+        node.labels.push(move key)
+        if !eat(mut r, ",") && !direction { break }
+    }
+    expect(mut r, ")")?
+    append(mut r, move node)
+}
+
+priv fn parse_collection(mut r: Reader, site: roll.Site, close: str) -> u64 fails { roll.Error } {
+    let rec = close == "}"
+    let node = Expr { kind: if rec { "record" } else { "list" }, site }
+    let comma = false
+    while r.at < r.stop && peek(r) != close {
+        let spread = eat(mut r, "...")
+        let key = ""
+        if rec && !spread {
+            if r.at < r.stop && (r.words[r.at].kind is "IntLit" | "FloatLit") {
+                fail problem(here(r), "E0134", "quote numeric record keys")
+            }
+            if r.at < r.stop && r.words[r.at].kind == "StringLit" {
+                key = syntax.unquote(peek(r).to_owned())
+                r.at += 1
+            } else { key = label(mut r)? }
+            expect(mut r, ":")?
+        }
+        let child = expression(mut r, 1, false)?
+        if rec && r.nodes[child].kind == "name" && argument_symbol("", key, 0, r.nodes[child].text) { r.nodes[child].kind = "str" }
+        if spread {
+            let spread_site = r.nodes[child].site
+            let mark = append(mut r, Expr { kind: "spread", site: spread_site, children: [child] })
+            node.children.push(mark)
+        } else { node.children.push(child) }
+        node.labels.push(move key)
+        if !eat(mut r, ",") { break }
+        comma = true
+    }
+    expect(mut r, close)?
+    if close == ")" && !comma && node.children.len() == 1 { return node.children[0] }
+    append(mut r, move node)
+}
+
+priv fn binding_node(mut r: Reader, site: roll.Site, parameter: bool) -> u64 fails { roll.Error } {
+    let name = label(mut r)?
+    let ty = if eat(mut r, ":") { annotation_name(mut r)? } else { "" }
+    let node = Expr { kind: if parameter { "param" } else { "let" }, site, text: move name, ty: move ty }
+    if eat(mut r, "=") { node.children.push(expression(mut r, 1, !parameter)?) }
+    else if !parameter { fail problem(here(r), "E0114", "expected a value after `=`") }
+    append(mut r, move node)
+}
+
+priv fn braced(mut r: Reader, site: roll.Site, body: bool) -> u64 fails { roll.Error } {
+    if peek(r) == "..." || token(r, r.at + 1) == ":" || (!body && peek(r) == "}") {
+        return parse_collection(mut r, site, "}")?
+    }
+    let node = Expr { kind: "block", site }
+    while r.at < r.stop && peek(r) != "}" {
+        let start = here(r)
+        if peek(r) == "node" { fail problem(start, "E0220", "`node` statements are only valid in a patch") }
+        if eat(mut r, "let") {
+            node.children.push(binding_node(mut r, start, false)?)
+        } else if eat(mut r, "return") {
+            let ret = Expr { kind: "return", site: start }
+            if peek(r) != ";" && peek(r) != "}" { ret.children.push(expression(mut r, 1, true)?) }
+            node.children.push(append(mut r, move ret))
+        } else {
+            if peek(r) == "out" && !(token(r, r.at + 1) is "" | "}" | ";" | "." | "(" | "[") && priority(token(r, r.at + 1)) == 0 { r.at += 1 }
+            node.children.push(expression(mut r, 1, true)?)
+        }
+        if !eat(mut r, ";") && peek(r) != "}" && !newline(r) { fail problem(here(r), "E0142", "separate statements by a newline or `;`") }
+    }
+    expect(mut r, "}")?
+    append(mut r, move node)
+}
+
+priv fn function_node(mut r: Reader, site: roll.Site, name: str, opener: str, patch: bool, statement: bool) -> u64 fails { roll.Error } {
+    let node = Expr { kind: if patch { "patch" } else { "fn" }, site, text: name.clone() }
+    if opener != "||" {
+        let close = if opener == "|" { "|" } else { ")" }
+        while r.at < r.stop && peek(r) != close {
+            let start = here(r)
+            let id = binding_node(mut r, start, true)?
+            if node.labels.contains(r.nodes[id].text) { fail problem(start, "E0367", "duplicate parameter `${r.nodes[id].text}`") }
+            node.labels.push(r.nodes[id].text.clone())
+            node.children.push(id)
+            if !eat(mut r, ",") { break }
+        }
+        expect(mut r, close)?
+    }
+    if name != "" && (eat(mut r, ":") || eat(mut r, "->")) { node.ty = annotation_name(mut r)? }
+    if patch {
+        if node.ty == "" { node.ty = "Instrument" }
+        if !(node.ty is "Instrument" | "Fx") { fail problem(site, "E0350", "a patch is an Instrument or Fx") }
+        // The signal graph belongs to the patch verifier. Its signature and
+        // defaults, unlike node expressions, run in the score environment.
+        r.at = r.stop
+    } else if name == "" || eat(mut r, "=") {
+        if name == "" && opener == "(" { eat(mut r, "=>") }
+        node.children.push(expression(mut r, 1, statement)?)
+    } else {
+        let brace = here(r)
+        expect(mut r, "{")?
+        node.children.push(braced(mut r, brace, true)?)
+    }
+    append(mut r, move node)
+}
+
+priv fn note_inputs(r: Reader, span: roll.Site) -> Vec<notate.Input> fails { roll.Error } {
+    let source = r.src[span.start..span.end].clone()
+    let inputs = try { notate.inputs(source, roll.Site { file: span.file, end: source.len() })? } catch {
+        roll.Error { code, message, site, related, .. } => fail roll.Error {
+            code, message, related,
+            site: roll.Site { file: span.file, start: span.start + site.start, end: span.start + site.end },
+        },
+    }
+    for input in mut inputs { input.site.start += span.start; input.site.end += span.start }
+    move inputs
+}
+
+priv fn notation_node(mut r: Reader, site: roll.Site) -> u64 fails { roll.Error } {
+    let depth: u64 = 1
+    let end = r.at
+    while end < r.stop && depth > 0 {
+        let word = token(r, end)
+        if word is "{" | "#{" { depth += 1 }
+        if word == "}" { depth -= 1 }
+        end += 1
+    }
+    if depth != 0 { fail problem(site, "E0114", "unterminated notation block") }
+    let span = roll.Site { file: site.file, start: site.start, end: r.words[end - 1].end }
+    let node = Expr { kind: "notation", site: span }
+    for input in note_inputs(r, span)? {
+        while r.at < end && r.words[r.at].start < input.site.start { r.at += 1 }
+        let outer = r.stop
+        r.stop = r.at
+        while r.stop < end && r.words[r.stop].end <= input.site.end { r.stop += 1 }
+        let value = expression(mut r, 1, false)?
+        if r.at != r.stop { fail problem(here(r), "E0114", "unexpected token in notation expression") }
+        r.nodes[value].site = input.site
+        node.children.push(value)
+        node.labels.push(input.kind.clone())
+        r.stop = outer
+    }
+    r.at = end
+    append(mut r, move node)
+}
+
+priv fn primary(mut r: Reader, statement: bool) -> u64 fails { roll.Error } {
+    let site = here(r)
+    if r.at >= r.stop { fail problem(site, "E0114", "expected an expression") }
+    let kind = r.words[r.at].kind.clone()
+    let word = peek(r).to_owned()
+    r.at += 1
+    if kind is "IntLit" | "FloatLit" | "UnitLit" { return append(mut r, literal_number(word, site)?) }
+    if kind == "StringLit" { return append(mut r, Expr { kind: "str", text: syntax.unquote(word), site }) }
+    if word is "+" | "-" | "!" {
+        let operand = expression(mut r, 8, statement)?
+        return append(mut r, Expr { kind: "unary", text: move word, site, children: [operand] })
+    }
+    if word == "(" { return parse_collection(mut r, site, ")")? }
+    if word == "[" { return parse_collection(mut r, site, "]")? }
+    if word == "{" { return braced(mut r, site, false)? }
+    if word == "if" {
+        let node = Expr { kind: "if", site }
+        node.children.push(expression(mut r, 1, statement)?)
+        node.children.push(expression(mut r, 9, statement)?)
+        if eat(mut r, "else") { node.children.push(expression(mut r, 9, statement)?) }
+        return append(mut r, move node)
+    }
+    if word == "fn" { expect(mut r, "(")?; return function_node(mut r, site, "", "(", false, statement)? }
+    if word is "|" | "||" { return function_node(mut r, site, "", word, false, statement)? }
+    if (word is "score" | "drums") && eat(mut r, "{") { return notation_node(mut r, site)? }
+    if kind == "Ident" || kind == "PitchLit" || kind.starts_with("Kw") {
+        return append(mut r, Expr { kind: "name", text: move word, site })
+    }
+    fail problem(site, "E0114", "expected an expression, found `$word`")
+}
+
+priv fn expression(mut r: Reader, floor: u64, statement: bool) -> u64 fails { roll.Error } {
+    if r.depth >= 128 { fail problem(here(r), "E0140", "expression nests too deeply") }
+    r.depth += 1
+    defer r.depth -= 1
+    let base = primary(mut r, statement)?
+    let chain: u64 = 0
+    while r.at < r.stop && floor <= 8 {
+        let site = r.nodes[base].site
+        if eat(mut r, ".") {
+            let key = label(mut r)?
+            base = append(mut r, Expr { kind: "field", site, text: move key, children: [base] })
+        } else if !newline(r) && eat(mut r, "(") {
+            base = arguments(mut r, base)?
+        } else if !newline(r) && eat(mut r, "[") {
+            let index = expression(mut r, 1, false)?
+            expect(mut r, "]")?
+            base = append(mut r, Expr { kind: "index", site, children: [base, index] })
+        } else {
+            let prec = priority(peek(r))
+            if prec < floor || (statement && newline(r) && peek(r) != "->") { break }
+            let op = peek(r).to_owned()
+            r.at += 1
+            let rhs = expression(mut r, prec + 1, statement)?
+            base = append(mut r, Expr { kind: "binary", site, text: move op, children: [base, rhs] })
+        }
+        chain += 1
+        if chain > 1000 { fail problem(site, "E0150", "split the expression into shorter chains") }
+    }
+    base
+}
+
+priv fn parse_decl(mut r: Reader, d: roll.Decl) -> u64 fails { roll.Error } {
+    while r.at < r.words.len() && r.words[r.at].start < d.start { r.at += 1 }
+    r.stop = r.at
+    while r.stop < r.words.len() && r.words[r.stop].end <= d.end { r.stop += 1 }
+    let site = here(r)
+    expect(mut r, d.kind)?
+    let root = if d.kind == "let" || d.kind == "asset" {
+        binding_node(mut r, site, false)?
+    } else {
+        let name = label(mut r)?
+        expect(mut r, "(")?
+        function_node(mut r, site, name, "(", d.kind == "patch", true)?
+    }
+    eat(mut r, ";")
+    if r.at != r.stop { fail problem(here(r), "E0114", "unexpected `${peek(r)}` after declaration") }
+    root
+}

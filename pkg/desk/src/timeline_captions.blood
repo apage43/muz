@@ -1,0 +1,130 @@
+namespace desk
+
+priv fn tl_annotation(n: roll.Note) -> view str from { n } {
+    if !n.articulation.is_empty() { return n.articulation }
+    if !n.tags.is_empty() { return n.tags[0] }
+    if !n.style.is_empty() { return n.style }
+    if n.flam { return "flam" }
+    if n.grace { return "grace" }
+    if n.ks >= 0 { return "keyswitch" }
+    if !n.cc.is_empty() { return "CC" }
+    if n.glide_s > 0.0 { return "glide" }
+    if n.slur { return "slur" }
+    if n.tie { return "tie" }
+    for a in n.express {
+        if !(a.name is "volume" | "tuning" | "brightness") { return a.name }
+    }
+    ""
+}
+
+priv fn tl_caption_width<M>(mut v: ui.View<M>, text: str) -> f32 {
+    v.measure_text(text, ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, tabular_digits: true }) + 5.0
+}
+
+priv fn tl_annotations<M>(mut v: ui.View<M>, s: Studio, c: Camera, track: u64, window: TimelineRange, w: f32, y: f32) {
+    let next = 0.0f32
+    let previous = std.u64.MAX
+    for j in window.start..window.end {
+        let e = s.live.tracks[track].events[j]
+        if e.generated || e.end <= c.left { continue }
+        let x = frame_x(c, w, e.start)
+        if x < next || w - x < 12.0 { continue }
+        let n = s.live.notes[track][e.note]
+        let mark = tl_annotation(n)
+        let selected = track == c.track && j == c.event
+        if mark.is_empty() { previous = std.u64.MAX; continue }
+        if !selected && previous != std.u64.MAX && tl_annotation(s.live.notes[track][previous]) == mark { continue }
+        previous = e.note
+        let width = std.f32.min(w - x, tl_caption_width(mut v, mark))
+        tl_at(mut v, "mark", j, mark, x, y, width, if selected { LIME } else { DIM })
+        next = x + width + 4.0
+    }
+}
+
+// The session's phrases contain the performed (or aligned) syllables. In
+// written-only parts a single phrase may span the song, so seek within it
+// as well. Keep the preceding sustained word when panning into its vowel.
+priv fn tl_first_word(words: [session.ChoirWord], frame: u64) -> u64 {
+    let lo = 0u64
+    let hi = words.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if words[mid].start < frame { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && words[lo - 1].end > frame { lo - 1 } else { lo }
+}
+
+priv fn tl_caption_row(ends: [f32; 3], rows: u64, x: f32) -> Option<u64> {
+    for row in 0..rows { if x >= ends[row] { return .Some(row) } }
+    .None
+}
+
+priv fn tl_phrase<M>(mut v: ui.View<M>, words: [session.ChoirWord], c: Camera, selected: u64,
+        w: f32, y: f32, rows: u64, base: u64, mut ends: [f32; 3]) {
+    let i = tl_first_word(words, c.left)
+    while i < words.len() && words[i].start < c.left + c.span {
+        let x = frame_x(c, w, words[i].start)
+        if w - x < 12.0 { break }
+        let .Some(row) = tl_caption_row(ends, rows, x) else { i += 1; continue }
+        let width = tl_caption_width(mut v, words[i].text)
+        let next = i + 1
+        let active = words[i].event == selected
+        // Keep separate onsets at reading zoom. When they collide, group
+        // the breath in reading order rather than dropping every other word.
+        if next < words.len() && frame_x(c, w, words[next].start) < x + width + 3.0 {
+            while next < words.len() && next - i < 8 && words[next].start < c.left + c.span &&
+                    words[next].start <= words[next - 1].end + 14400 {
+                if words[next].event == selected { active = true }
+                next += 1
+            }
+        }
+        let color = if active { LIME } else { INK }
+        let top = y + row.to_f32() * 18.0
+        if next == i + 1 {
+            tl_at(mut v, "word", base + i, words[i].text, x, top, std.f32.min(w - x, width), color)
+        } else {
+            let text = words[i].text.clone()
+            for k in i + 1..next { text.push(" "); text.push(words[k].text) }
+            width = tl_caption_width(mut v, text)
+            tl_at(mut v, "breath", base + i, text, x, top, std.f32.min(w - x, width), color)
+        }
+        ends[row] = x + width + 3.0
+        i = next
+    }
+}
+
+priv fn tl_lyrics<M>(mut v: ui.View<M>, s: Studio, c: Camera, track: u64, window: TimelineRange,
+        w: f32, y: f32, rows: u64) {
+    let ends = [0.0f32; 3]
+    let selected = if c.track == track { c.event } else { std.u64.MAX }
+    for voice in s.live.voices {
+        if voice.track != track || voice.phrases.is_empty() { continue }
+        let parts = voice.phrases
+        let lo = 0u64
+        let hi = parts.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if parts[mid].start < c.left { lo = mid + 1 } else { hi = mid }
+        }
+        let base = 0u64
+        for j in lo.saturating_sub(1)..parts.len() {
+            if parts[j].start >= c.left + c.span { break }
+            if parts[j].end <= c.left { continue }
+            tl_phrase(mut v, parts[j].words, c, selected, w, y, rows, base, mut ends)
+            base += parts[j].words.len()
+        }
+        return
+    }
+    // A written lyric can still exist without a resolved singer or syllable.
+    for j in window.start..window.end {
+        let e = s.live.tracks[track].events[j]
+        if e.generated || e.end <= c.left { continue }
+        let word = s.live.notes[track][e.note].lyric
+        if word.is_empty() { continue }
+        let x = frame_x(c, w, e.start)
+        let .Some(row) = tl_caption_row(ends, rows, x) else { continue }
+        let width = std.f32.min(w - x, tl_caption_width(mut v, word))
+        tl_at(mut v, "word", j, word, x, y + 18.0 * row.to_f32(), width, if j == selected { LIME } else { INK })
+        ends[row] = x + width + 3.0
+    }
+}

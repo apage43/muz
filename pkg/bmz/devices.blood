@@ -1,0 +1,267 @@
+namespace bmz
+
+@derive(cli.Command)
+priv enum DeviceArgs {
+    /// List built-in IDs, categories, channel layouts and parameter names.
+    List {
+        @cli.Command(value_name: "PLUGIN", help: "Scan one trusted CLAP file or VST3 bundle instead of native devices") scan: Option<str>
+        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
+        @cli.Command(conflicts: "no_daemon") daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Inspect a built-in ID or a trusted CLAP/VST3 alias, file or bundle.
+    Inspect {
+        @cli.Command(positional: true, value_name: "ID") id: str
+        @cli.Command(long: "class", value_name: "ID") class_id: Option<str>
+        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
+        @cli.Command(conflicts: "no_daemon") daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+    /// Capture plugin state, optionally loading a state or preset before re-saving.
+    State {
+        @cli.Command(positional: true, value_name: "PLUGIN") id: str
+        @cli.Command(long: "class", value_name: "ID", help: "Select a CLAP plugin ID or VST3 class ID") class_id: Option<str>
+        @cli.Command(value_name: "FILE", help: "Load after the alias's defaults and parameters") load: Option<str>
+        @cli.Command(long: "out", short: "o", value_name: "FILE", help: "Save raw state, .vstpreset or .clap-preset") dest: str
+        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
+        @cli.Command(conflicts: "no_daemon") daemon: bool
+        no_daemon: bool
+        json: bool
+    }
+}
+
+priv fn audio_inputs(d: device.Spec) -> u64 {
+    if d.category is "Instrument" | "VocalSynth" { 0 } else { 2 }
+}
+
+priv fn device_json(mut w: std.json.Writer, d: device.Spec) {
+    w.begin_object()
+    w.field_str("kind", "builtin")
+    w.field_str("type_id", d.id)
+    w.field_str("category", d.category)
+    w.field("aliases", d.aliases)
+    w.field_u64("audio_in_channels", audio_inputs(d))
+    w.field_u64("audio_out_channels", 2)
+    w.field_u64("sidechain_in_channels", d.sidechain)
+    w.key("params")
+    w.begin_array()
+    for p in d.params {
+        w.begin_object()
+        w.field_u64("index", p.index)
+        w.field_str("id", p.id)
+        w.field_f64("default_value", p.default_value)
+        w.field_str("unit", p.unit)
+        w.field_str("scale", p.scale)
+        w.field_f64("min", p.min)
+        w.field_f64("max", p.max)
+        w.field_str("labels", p.labels)
+        w.field_bool("percent", p.percent)
+        w.field_bool("synced", p.synced)
+        w.field_bool("automatable", p.automatable)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn device_table() -> str {
+    let text = "built-in devices (${device.CATALOGUE.len()}):\n| Device | Category | I/O | Params |\n| --- | --- | --- | --- |\n"
+    for d in device.CATALOGUE {
+        text.push("| ${d.id} | ${d.category} | ${audio_inputs(d)}/2")
+        if d.sidechain > 0 { text.push("+sc${d.sidechain}") }
+        text.push(" | ")
+        for p in d.params {
+            if p.index != 0 { text.push(", ") }
+            text.push(p.id)
+        }
+        text.push(" |\n")
+    }
+    text
+}
+
+priv fn device_details(d: device.Spec) -> str {
+    let text = "device: ${d.id} (builtin, ${d.category}, in=${audio_inputs(d)}, out=2, sidechain=${d.sidechain})\n"
+    if !d.aliases.is_empty() { text.push("aliases: ${std.text.join(d.aliases, ", ")}\n") }
+    for p in d.params {
+        text.push("  ${p.index}  ${p.id}: ${p.default_value}${p.unit} (${p.scale}, ${p.min}..${p.max}${p.unit}")
+        if p.percent { text.push(", accepts %") }
+        if p.synced { text.push(", tempo sync") }
+        if !p.labels.is_empty() { text.push(", ${p.labels}") }
+        if p.automatable { text.push(", automatable)\n") } else { text.push(", fixed)\n") }
+    }
+    text
+}
+
+priv fn device_mode(daemon: bool, no_daemon: bool) -> str {
+    if daemon { "required" } else if no_daemon { "forbidden" } else { "auto" }
+}
+
+priv fn external_report(r: plugs.Resolved, d: plugs.Descriptor, json: bool) -> str {
+    if !json {
+        let text = "plugin: ${r.reference} (${r.format}, ${r.path}, ${d.params.len()} param(s))\n"
+        text.push("${d.name} · ${d.vendor} ${d.version} · ${d.id}\n")
+        text.push("buses: in=${d.inputs}, out=${d.outputs}, sidechain=${d.sidechains}; latency=${d.latency}, tail=${d.tail}\n")
+        for p in d.ports {
+            let direction = if p.input { "input" } else { "output" }
+            let role = if p.main { "main" } else { "aux" }
+            text.push("  $direction $role: ${p.name} (${p.channels} channels)\n")
+        }
+        if d.params.is_empty() { text.push("params: (none)"); return text }
+        text.push("| Key | ID | Name | Module | Min | Max | Default | Stepped | Value |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+        for p in d.params {
+            text.push("| p${p.id} | ${p.id} | ${p.name} | ${p.module} | ${p.min} | ${p.max} | ${p.r#default} | ${p.is_stepped} | ${p.value} |\n")
+        }
+        return text
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "external_plugin")
+    w.field_str("reference", r.reference)
+    w.field_str("path", r.path)
+    w.field_str("format", r.format)
+    w.field_str("plugin_id", d.id)
+    w.field_str("name", d.name)
+    w.field_str("vendor", d.vendor)
+    w.field_str("version", d.version)
+    w.field_bool("instrument", d.instrument)
+    w.field_bool("editor", d.editor)
+    w.field_bool("offline", d.offline)
+    w.field_bool("note_input", d.note_input)
+    w.field_bool("note_expression", d.note_expression)
+    w.field_bool("midi", d.midi)
+    w.field_u64("inputs", d.inputs)
+    w.field_u64("outputs", d.outputs)
+    w.field_u64("sidechains", d.sidechains)
+    w.field_u64("latency", d.latency)
+    w.field_u64("tail", d.tail)
+    w.field("ports", d.ports)
+    w.key("params")
+    w.begin_array()
+    for p in d.params {
+        w.begin_object()
+        w.field_str("key", "p${p.id}")
+        w.field_u64("id", p.id)
+        w.field_str("name", p.name)
+        w.field_str("module", p.module)
+        w.field_f64("min", p.min)
+        w.field_f64("max", p.max)
+        w.field_f64("default", p.r#default)
+        w.field_f64("value", p.value)
+        w.field_bool("is_stepped", p.is_stepped)
+        w.field_bool("writable", p.writable)
+        w.field_bool("automatable", p.automatable)
+        w.field_bool("per_voice", p.per_voice)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn scan_report(info: str, json: bool) -> str fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(info)
+    let text = ""
+    while rows.next_elem()? is .Some(row) {
+        let id = row.field("id")?.as_str()?
+        let name = row.field("name")?.as_str()?
+        if !json { text.push("$id  $name\n") }
+    }
+    if json { info.clone() } else { text }
+}
+
+priv fn restore(mut s: host.Session, path: str, format: str, id: str) needs { std.sys.Fs, host.Worker } fails { plugs.Error } {
+    let bytes = plugs.load(path, format, id)?
+    if !host.load(mut s, bytes) { fail plugs.Error { message: "plugin refused state '$path': ${s.error}" } }
+}
+
+priv fn probe(r: plugs.Resolved, scan: bool, load: str, dest: str, json: bool) -> str
+        needs { std.sys.Fs, host.Worker } fails { plugs.Error } {
+    let s = host.session()
+    defer host.close(mut s)
+    if scan {
+        if !host.scan_as(mut s, r.path, r.format) { fail plugs.Error { message: s.error.clone() } }
+        return try { scan_report(s.info, json)? } catch {
+            std.json.Bad { .. } => fail plugs.Error { message: "invalid plugin scan response" }
+        }
+    }
+    if !host.open_as(mut s, r.path, r.format, r.plugin_id, [], 48000, true) { fail plugs.Error { message: s.error.clone() } }
+    let d = plugs.describe(s.info)?
+    if r.default_state_path != "" { restore(mut s, r.default_state_path, r.format, d.id)? }
+    for p in r.params {
+        if !host.set(mut s, p.key, p.value) { fail plugs.Error { message: "cannot set '${p.key}': ${s.error}" } }
+    }
+    if dest.is_empty() {
+        if r.default_state_path != "" || !r.params.is_empty() { d = plugs.describe(s.info)? }
+        return external_report(r, d, json)
+    }
+    if load != "" { restore(mut s, load, r.format, d.id)? }
+    if !host.capture(mut s) { fail plugs.Error { message: "plugin failed to save state: ${s.error}" } }
+    host.close(mut s)
+    if !s.error.is_empty() { fail plugs.Error { message: "plugin failed to close: ${s.error}" } }
+    plugs.save(dest, r.format, d.id, s.state, true)?
+    let n = s.state.len()
+    if !json {
+        let name = if r.format == "Clap" { "CLAP" } else { "VST3" }
+        return "wrote $n-byte $name state of `${r.reference}` (${r.path}) to $dest"
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "plugin_state")
+    w.field_str("reference", r.reference)
+    w.field_str("plugin_id", d.id)
+    w.field_str("format", r.format)
+    w.field_str("out", dest)
+    w.field_u64("state_bytes", n)
+    w.end_object()
+    w.finish()
+}
+
+priv fn external(id: str, class_id: Option<str>, scan: bool, load: str, dest: str, json: bool, mode: str, trust: bool) -> u8
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Worker, relay.Os } fails { cli.Usage } {
+    if !trust { fail cli.refuse("external plugin '$id' requires --trust-external; see 'bmz devices list' for built-ins") }
+    if supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
+    try {
+        let r = plugs.resolve(".", id)?
+        if class_id is .Some(key) {
+            if key.is_empty() { fail cli.refuse("--class requires a plugin ID") }
+            r.plugin_id = key.clone()
+        }
+        output(probe(r, scan, load, dest, json)?)
+    } catch {
+        plugs.Error { message } => fail cli.refuse("external plugin '$id': $message"),
+        _ => ?
+    }
+}
+
+priv fn devices_command(action: DeviceArgs) -> u8
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Worker, relay.Os } fails { cli.Usage } {
+    let w = std.json.Writer.new()
+    match action {
+        .List { json, scan, daemon, no_daemon, trust } => {
+            let mode = device_mode(daemon, no_daemon)
+            if scan is .Some(id) { return external(id, .None, true, "", "", json, mode, trust)? }
+            if daemon && supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
+            if !json { return output(device_table()) }
+            w.begin_array()
+            for d in device.CATALOGUE { device_json(mut w, d) }
+            w.end_array()
+        },
+        .Inspect { id, class_id, json, daemon, no_daemon, trust } => {
+            let mode = device_mode(daemon, no_daemon)
+            let .Some(i) = device.index(id) else { return external(id, class_id, false, "", "", json, mode, trust)? }
+            if class_id.is_some() { fail cli.refuse("--class applies to external plugins only") }
+            if daemon && supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
+            if !json { return output(device_details(device.CATALOGUE[i])) }
+            device_json(mut w, device.CATALOGUE[i])
+        },
+        .State { id, class_id, load, dest, json, daemon, no_daemon, trust } => {
+            if device.index(id).is_some() { fail cli.refuse("'$id' is a built-in device; write its settings in the .mz source") }
+            if dest.is_empty() { fail cli.refuse("--out requires a state file") }
+            if load is .Some(path) && path.is_empty() { fail cli.refuse("--load requires a state file") }
+            return external(id, class_id, false, load ?? "", dest, json, device_mode(daemon, no_daemon), trust)?
+        }
+    }
+    output(w.finish())
+}

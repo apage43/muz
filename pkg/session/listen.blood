@@ -1,0 +1,326 @@
+namespace session
+
+@derive(std.Json)
+priv struct Candidate { name: str, label: str, receipt: Option<Receipt> }
+@derive(std.Json)
+priv struct ListeningKey { version: u64 = 1, prompt: str, order: Vec<Candidate> }
+@derive(std.Json)
+priv struct SealedKey { version: u64 = 2, prompt: str, order: Vec<Candidate>, record: RequestRecord }
+@derive(std.Json)
+priv struct Invitation { request: str, ulid: str, prompt: str, files: Vec<str>, section: str, rms: f64, aligned: bool }
+
+priv fn choice_index(r: RequestRecord, id: str) -> u64 fails { Error } {
+    let result: Option<u64> = .None
+    for i in 0..r.candidates.len() {
+        if r.candidates[i].id != id { continue }
+        if result.is_some() { fail conflict("ambiguous candidate ID") }
+        result = .Some(i)
+    }
+    result ?? fail review_error("unknown candidate")
+}
+
+priv fn request_options(req: Request) -> Vec<RequestCandidate> fails { Error } {
+    let out: Vec<RequestCandidate> = []
+    let explicit = false
+    let declined = false
+    for spec in req.candidates {
+        let fields = std.text.split_views(spec, ":")
+        if fields.len() < 2 || fields.len() > 4 { fail review_error("candidate format: ID:label[:path][:recommended|false]") }
+        let id = fields[0].trim().clone()
+        let label = fields[1].trim().clone()
+        if id.is_empty() || label.is_empty() || out.any({ c => c.id == id }) {
+            fail review_error("each candidate needs a unique ID and a label")
+        }
+        let path: Option<str> = if fields.len() >= 3 && !fields[2].trim().is_empty() { .Some(fields[2].to_owned()) } else { .None }
+        let recommended = id == req.recommend
+        if fields.len() == 4 {
+            if fields[3] is "recommended" | "rec" | "true" | "1" { recommended = true }
+            else if fields[3] is "false" | "0" {
+                if recommended { fail review_error("conflicting recommendation for '$id'") }
+                if out.is_empty() { declined = true }
+            } else { fail review_error("use recommended or false after the audio path") }
+        }
+        if recommended && explicit { fail review_error("only one candidate can be recommended") }
+        explicit = explicit || recommended
+        out.push(RequestCandidate { id, label, audio_path: path, recommended: recommended && !req.blind })
+    }
+    if !req.recommend.is_empty() && !out.any({ c => c.id == req.recommend }) { fail review_error("unknown recommended candidate") }
+    if !req.blind && !explicit && !declined && out.len() > 1 { out[0].recommended = true }
+    out
+}
+
+priv fn request_path(root: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(root, path) }
+}
+
+// Verify the actual file and independently reproduce its receipts. A pair of
+// equally long WAVs (or two hand-written sidecars) proves no such alignment.
+priv fn checked_take(p: Project, path: str) -> (Receipt, Audio) needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let receipt = verified_receipt("$path.receipt.json")?
+    if p.revision != receipt.base { fail conflict("candidate has a different base: $path") }
+    let audio = if receipt.change.is_empty() {
+        let a = render(p, receipt.section)?
+        let r = evidence(p, a, receipt.section, p.revision, "")
+        if !matches_review(move r, receipt) { fail conflict("saved receipt mismatch: $path") }
+        a
+    } else {
+        let staged = resolve(p, receipt.change)?
+        authorize_review(mut staged, p.trust)
+        let a = render(staged, receipt.section)?
+        let r = evidence(staged, a, receipt.section, p.revision, receipt.change)
+        if !matches_review(move r, receipt) { fail conflict("staged receipt mismatch: $path") }
+        a
+    }
+    (receipt, audio)
+}
+
+priv fn same_review_timeline(a: Receipt, b: Receipt) -> bool {
+    a.base == b.base && a.section == b.section && a.start == b.start && a.end == b.end &&
+        a.sample_rate == b.sample_rate && a.identity.timeline_sha256 == b.identity.timeline_sha256
+}
+
+priv fn match_level(mut a: Audio, mut b: Audio) -> f64 fails { Error } {
+    if a.pcm.len() != b.pcm.len() { fail conflict("candidate durations differ after resampling") }
+    let rms = a.rms.min(b.rms)
+    if rms <= 0.0 || !rms.is_finite() { fail conflict("cannot level match a silent candidate") }
+    trim(mut a, rms)
+    trim(mut b, rms)
+    rms
+}
+
+priv fn draw_side() -> bool needs { std.sys.Random } fails { Error } {
+    try { std.rand.below(2)? == 1 } catch {
+        std.os.Errno { code } => fail Error { message: "cannot randomize order: OS error $code" }
+    }
+}
+
+// The invitation contains listening files only. Its private answer key is a
+// review record, never a write token. Only apply accepts a render receipt.
+priv fn invitation(p: Project, move r: RequestRecord) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    let pair: Vec<Candidate> = []
+    let audio: Vec<Audio> = []
+    for i in 0..r.candidates.len() {
+        let c = r.candidates[i]
+        let .Some(path) = c.audio_path else { fail review_error("expected two listening files") }
+        let take = if r.unverified { load_review_take(p, r, i)? } else {
+            let (proof, audio) = checked_take(p, request_path(p.root, path))?
+            ReviewTake { audio, proof: .Some(move proof) }
+        }
+        pair.push(Candidate { name: c.id.clone(), label: c.label.clone(), receipt: move take.proof })
+        audio.push(move take.audio)
+    }
+    r.candidates.clear()
+    let section_name = ""
+    if pair[0].receipt is .Some(x) && pair[1].receipt is .Some(y) {
+        if x.pcm_blake3 == y.pcm_blake3 { fail conflict("give two candidates with different audio") }
+        if !same_review_timeline(x, y) { fail conflict("both candidates must cover the same interval") }
+        section_name = x.section.clone()
+    } else if audio[0].pcm == audio[1].pcm { fail conflict("give two candidates with different audio") }
+    let b = audio.pop() ?? fail conflict("missing second candidate")
+    let rms = match_level(mut audio[0], mut b)?
+    audio.push(move b)
+    if draw_side()? { pair.swap(0, 1); audio.swap(0, 1) }
+    if r.section is .Some(name) && name != section_name { fail conflict("request section differs from the listening files") }
+    r.section = present(section_name)
+    let copies: Vec<Vec<u8>> = []
+    for a in move audio {
+        let bytes = wav(a)
+        r.matched_sha256.push(std.enc.hex_32(std.crypto.sha256(bytes)))
+        copies.push(std.bytes.Bytes.into_vec(move bytes))
+    }
+    let key = SealedKey { prompt: r.prompt.clone(), order: pair, record: move r }
+    let data = std.json.encode(key)
+    let id = digest(data)
+    let dir = ".bmz/listen-$id"
+    let edits: Vec<journal.Edit> = [journal.create("$dir.json", data)]
+    let files: Vec<str> = []
+    for bytes in move copies {
+        let path = "$dir-${files.len() + 1}.wav"
+        files.push(std.path.join(p.root, path))
+        edits.push(journal.Edit { path, before: .None, after: move bytes })
+    }
+    let aligned = !key.record.unverified
+    let invite = Invitation { request: id.clone(), ulid: id.clone(), prompt: move key.prompt, files, section: section_name, rms, aligned }
+    let alignment = if aligned { "Aligned · verified receipts" } else { "Unverified alignment · duration only" }
+    let reply = Reply { text: "${invite.prompt}\n1  ${invite.files[0]}\n2  ${invite.files[1]}\nRequest $id · $alignment", json: std.json.encode(invite) }
+    publish_reply(p, "request:$id", mut edits, .None, move reply)?
+}
+
+priv fn invited_request(id: str, data: str) -> RequestRecord fails { Error } {
+    if digest(data) != id { fail conflict("modified listening key $id") }
+    let (r, pair) = match try std.json.decode<SealedKey>(data) {
+        .Ok(key) => {
+            if key.version != 2 || key.record.matched_sha256.len() != 2 { fail conflict("invalid listening key $id") }
+            (move key.record, move key.order)
+        }
+        .Err(_) => {
+            let key = try { std.json.decode<ListeningKey>(data)? } catch { _ => fail conflict("invalid listening key $id") }
+            if key.version != 1 || key.order.len() != 2 { fail conflict("invalid listening key $id") }
+            // Version one did not seal the anonymous WAVs. Keep the decision
+            // readable without asserting that its copies still match.
+            let .Some(proof) = key.order[0].receipt else { fail conflict("missing original listening receipt") }
+            let row = RequestRecord { base_revision: proof.base.clone(), target_file: "",
+                section: present(proof.section), prompt: move key.prompt, blind: true, candidates: [] }
+            (move row, move key.order)
+        }
+    }
+    if pair.len() != 2 || !r.candidates.is_empty() || !r.blind { fail conflict("invalid listening pair $id") }
+    if !r.unverified && !r.matched_sha256.is_empty() {
+        let .Some(a) = pair[0].receipt else { fail conflict("missing first receipt in $id") }
+        let .Some(b) = pair[1].receipt else { fail conflict("missing second receipt in $id") }
+        if !a.reviewable || !b.reviewable || a.preview || b.preview || a.base != r.base_revision ||
+                a.sample_rate != RATE || !same_review_timeline(a, b) {
+            fail conflict("invalid alignment evidence in $id")
+        }
+    }
+    r.ulid = id.clone()
+    for c in move pair {
+        let path = ".bmz/listen-$id-${r.candidates.len() + 1}.wav"
+        r.candidates.push(RequestCandidate { id: move c.name, label: move c.label, audio_path: .Some(path) })
+    }
+    r
+}
+
+// A blind listener sees only the one-based positions of the immutable
+// invitation. In particular a private ID can itself be a different number.
+// Resolve it once, before hiding the request, never from a sorted Desk list.
+priv fn public_pick(r: RequestRecord, pick: Option<str>) -> Option<str> {
+    let .Some(id) = pick else { return .None }
+    if !r.blind { return .Some(id.clone()) }
+    let index: Option<u64> = try choice_index(r, id)
+    if index is .Some(i) { return .Some("${i + 1}") }
+    .None
+}
+
+priv fn private_pick(r: RequestRecord, pick: str, from_desk: bool) -> Option<str> fails { Error } {
+    if pick.is_empty() { return .None }
+    if !r.blind || from_desk {
+        let _ = choice_index(r, pick)?
+        return .Some(pick.clone())
+    }
+    let number = try { std.num.parse_u64(pick)? } catch { _ => fail review_error("use a blind candidate number") }
+    if number == 0 || number > r.candidates.len() || pick != "$number" { fail review_error("unknown blind candidate number") }
+    let id = r.candidates[number - 1].id
+    let _ = choice_index(r, id)?
+    .Some(id.clone())
+}
+
+priv fn public_answers(requests: [RequestRecord], mut answers: Vec<AnswerRecord>) {
+    let owner = Map.new<str, u64>()
+    for i in 0..requests.len() { owner.insert(requests[i].ulid.clone(), i) }
+    for j in 0..answers.len() {
+        if answers[j].chosen_candidate_id.is_none() { continue }
+        // An orphaned imported answer has no proof that its ID is public.
+        let choice: Option<str> = if owner.lookup(answers[j].request_ulid) is .Some(i) {
+            public_pick(requests[i], answers[j].chosen_candidate_id)
+        } else { .None }
+        answers[j].chosen_candidate_id = move choice
+    }
+}
+
+priv fn hide_preference(mut r: RequestRecord) {
+    if !r.blind { return }
+    r.matched_sha256.clear()
+    for i in 0..r.candidates.len() {
+        r.candidates[i].id = "${i + 1}"
+        r.candidates[i].label = "Candidate ${i + 1}"
+        r.candidates[i].audio_path = .None
+        r.candidates[i].recommended = false
+    }
+}
+
+priv fn create_request(mut p: Project, req: Request) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if req.prompt.trim().is_empty() { fail review_error("a listening request needs a prompt") }
+    if req.candidates.len() == 1 || (req.candidates.is_empty() && req.blind) { fail review_error("give at least two candidates for a comparison") }
+    let anchor = anchor(p, req)?
+    let r = RequestRecord { base_revision: move anchor.base_revision, target_file: move anchor.target_file, sequence: anchor.sequence,
+        section: move anchor.section, part_id: move anchor.part_id, span: move anchor.span, attached_changes: move anchor.attached_changes,
+        blind: req.blind, prompt: req.prompt.clone(), candidates: request_options(req)?, unverified: req.unverified }
+    if req.blind && r.candidates.len() == 2 && r.candidates[0].audio_path.is_some() && r.candidates[1].audio_path.is_some() {
+        if !req.unverified {
+            prepare_audio(mut p, sound.Options {})?
+            authorize_review(mut p, req.trust)
+        }
+        return invitation(p, move r)?
+    }
+    r.ulid = digest(std.json.encode(r))
+    let edits: Vec<journal.Edit> = [journal.create(".bmz/request-${r.ulid}.json", std.json.encode(r))]
+    hide_preference(mut r)
+    let reply = Reply { text: "Recorded request ${r.ulid} (${r.candidates.len()} candidates): ${r.prompt}", json: std.json.encode(r) }
+    publish_reply(p, "request:${r.ulid}", mut edits, .None, move reply)?
+}
+
+priv fn list_feedback(root: str, notes: bool) -> Reply needs { std.sys.Fs, journal.Os } fails { Error } {
+    let f = feedback(root, notes, !notes)?
+    if notes {
+        let out = "Notes (${f.notes.len()})"
+        for n in f.notes {
+            out.push("\n[${n.ulid}] ${n.base_revision} · ${n.target_file} · ${n.section ?? "-"} · ${n.part_id ?? "-"}")
+            if n.span is .Some(t) { out.push(" · ${t.start}:${t.end} ${t.unit}") }
+            if !n.attached_changes.is_empty() { out.push(" · changes ${std.text.join(n.attached_changes, ", ")}") }
+            out.push(": ${n.body}")
+        }
+        return Reply { text: out, json: std.json.encode(f.notes) }
+    }
+    let out = "Requests (${f.inbox.requests.len()})"
+    public_answers(f.inbox.requests, mut f.inbox.answers)
+    for r in mut f.inbox.requests { hide_preference(mut r) }
+    let answers = Map.new<str, Vec<u64>>()
+    for i in 0..f.inbox.answers.len() { answers.push_entry(f.inbox.answers[i].request_ulid.clone(), i) }
+    for r in f.inbox.requests {
+        out.push("\n[${r.ulid}] ${r.base_revision} · ${r.prompt}")
+        for c in r.candidates {
+            out.push("\n  ${c.id} · ${c.label}")
+            if c.recommended { out.push(" · recommended") }
+            if c.audio_path is .Some(path) { out.push(" · $path") }
+        }
+        if answers.get_view(r.ulid) is .Some(indices) {
+            for i in 0..indices.len() {
+                let a = f.inbox.answers[indices[i]]
+                out.push("\n  [${a.ulid}] ${a.chosen_candidate_id ?? "comment"} · ${a.comment ?? ""}")
+            }
+        }
+    }
+    Reply { text: out, json: std.json.encode(f.inbox) }
+}
+
+// Operation receipts created before blind ordinals may contain private
+// candidate IDs. Never guess whether a numeric choice has been translated:
+// use the original decision to project it, even when the score is broken.
+priv fn feedback_replay(req: Request, move reply: Reply) -> Reply needs { std.sys.Fs, journal.Os } fails { Error } {
+    if req.job is .Request && req.blind {
+        if (try std.json.decode<RequestRecord>(reply.json)) is .Ok(r) {
+            hide_preference(mut r)
+            reply.json = std.json.encode(r)
+        }
+    } else if req.job is .Answer && !req.pick.is_empty() {
+        let a = try { std.json.decode<AnswerRecord>(reply.json)? } catch { _ => fail conflict("invalid answer receipt") }
+        let f = feedback(project_root(req.path)?, false, true)?
+        let .Some(i) = f.inbox.answers.find_index({ row => row.ulid == a.ulid && row.request_ulid == req.id }) else {
+            fail conflict("missing answer record for this operation")
+        }
+        public_answers(f.inbox.requests, mut f.inbox.answers)
+        reply.json = std.json.encode(f.inbox.answers[i])
+    }
+    reply
+}
+
+pub fn request(req: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    submit_feedback(req, false)?
+}
+
+priv fn submit_feedback(req: Request, from_desk: bool) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    if req.job is .Requests || (req.job is .Note && req.body.is_empty() && req.action != "add") {
+        // History remains accessible when the current score cannot compile.
+        return list_feedback(project_root(req.path)?, req.job is .Note)?
+    }
+    if replay_before_load(req)? is .Some(prior) { return feedback_replay(req, move prior)? }
+    let p = read_project(req.path, .None)?
+    if begin_request(mut p, req)? is .Some(prior) { return feedback_replay(req, move prior)? }
+    if req.job is .Note { return save_note(p, req)? }
+    if req.job is .Answer { return save_answer(p, req, from_desk)? }
+    create_request(mut p, req)?
+}

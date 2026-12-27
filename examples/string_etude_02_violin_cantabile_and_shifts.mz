@@ -1,0 +1,74 @@
+// Benchmark Étude 2: Solo Violin — Cantabile, Shifts & Continuous Color
+// Exercises expressive legato and continuous parameter trajectories:
+//   1. Single-bow slurs with crisp finger substitutions (< 8 ms transition integrity)
+//   2. Silent & audible required-string shifts and expressive `~>@glide(...)` portamento
+//   3. Delayed FM-to-AM vibrato entry and *messa di voce* (`pp -> ff -> pp`)
+//   4. Continuous *sul tasto -> ordinario -> sul ponticello* `.lane("contact", ...)` sweep
+//   5. *Con sordino* (1.8 g bridge mute mass) reprise and *senza sordino* harmonic close
+
+piece etude_02_violin_cantabile_and_shifts
+
+use "std/strings.mz" as strings
+
+tail 2.5s
+meter 3/4
+tempo 64bpm
+key G minor
+form cantabile_slurs:4 shifts_and_portamento:4 messa_di_voce:4 color_sweep:4 con_sordino_reprise:4
+
+part vln in cantabile_slurs : Poly {
+  score {
+    | (g4:q@down@mp a4:q bb4:q) |
+    | (c5:e@up@mf d5:e c5:e bb4:e a4:q) |
+    | (bb4:q@down@mf g4:q d5:q) |
+    | (c5:h@up@mp a4:q@p) |
+  }
+}
+
+part vln in shifts_and_portamento : Poly {
+  score {
+    | g3:q@down@sul_g@mp d4~>a4:h@glide(110ms)@sul_g@mf |
+    | (bb4:q@up@sul_g@f a4:q@sul_g g4:q@sul_g) |
+    | a4:q@down@sul_a@mf bb4~>g5:h@glide(135ms)@sul_a@f |
+    | (f5:q@up@sul_a@mf eb5:q@sul_a d5:q@sul_a@mp) |
+  }
+}
+
+let messa_pat = score {
+  | a4~:h.@down@pp@<@non_vib |
+  | a4~:h.@up@ff@molto_vib@> |
+  | a4:h.@down@pp@non_vib |
+  | g4:h.@up@p@vib |
+}
+  .lane("dynamic", curve([[0beats, 0.14], [4.5beats, 0.96], [9beats, 0.14], [12beats, 0.34]], "smooth"))
+  .lane("vibrato_depth", curve([[0beats, 0c], [2beats, 0c], [4.5beats, 34c], [8.5beats, 0c], [10.5beats, 20c]], "smooth"))
+
+part vln in messa_di_voce : Poly = messa_pat
+
+let sweep_pat = score {
+  | d5~:h.@down@tasto@p |
+  | d5~:h.@up@ord@mf |
+  | d5~:h.@down@pont@mp |
+  | d5:h.@up@tasto@pp |
+}
+  .lane("contact", curve([[0beats, 0.10], [4beats, 0.50], [8beats, 0.94], [12beats, 0.14]], "smooth"))
+
+part vln in color_sweep : Poly = sweep_pat
+
+part vln in con_sordino_reprise : Poly {
+  score {
+    | (g4:q@down@sordino@p a4:q bb4:q) |
+    | (c5:e@up@mp d5:e c5:e bb4:e a4:q) |
+    | (bb4:q@down@p d5:q a4:q@pp) |
+    | g4:h.@up@senza_sordino@harm(2)@pp |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 1.85, room_size = 0.92)] -> master @ -14dB
+
+track vln_trk = vln -> strings.solo_violin(profile = strings.profiles.solo_lyric, tier = "standard")
+  -> [strings.scoring_stage("solo_violin", spot_mix = 0.65, tree_mix = 0.35, early_mix = 0.28)]
+  -> master @ -2.0dB, sends = { hall: -10dB }
+
+check vln_trk: range(G3..G5)
+check master: true_peak(< -1.0dBTP)

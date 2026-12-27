@@ -1,0 +1,132 @@
+namespace gate
+
+priv fn sampler(move rows: Vec<muse.Value>) -> muse.Value {
+    let d = muse.Value { kind: "device", text: "sampler.zones" }
+    muse.put(mut d, "zones", muse.list(move rows))
+    d
+}
+
+priv fn sample_row(path: str) -> muse.Value {
+    let v = muse.record()
+    muse.put(mut v, "path", muse.string(path))
+    muse.put(mut v, "key", muse.num(60.0))
+    v
+}
+
+test "zone coverage distinguishes an attack from a glide, and ignores timeline zones" {
+    provide { dsp.Math } {
+        let line = perform_notes([roll.Note { pitch: 60 }, roll.Note { at: roll.PPQ, pitch: 65 }])?
+        let z = sample_row("soft.wav")
+        muse.put(mut z, "vel", muse.list([muse.num(0.0), muse.num(94.0)]))
+        let timeline = sample_row("pad.wav")
+        muse.put(mut timeline, "song_seconds", muse.num(0.0))
+        let zones = table(sampler([move z, move timeline]))
+        let r = Finding {}
+        line.tones[1].legato = true
+        coverage(mut r, zones, line.tones)
+        assert r.value == 1.0 && r.notes[0].pitch_midi == 60.0
+        line.tones[0].velocity = 94.0 / 127.0
+        let ok = Finding {}
+        coverage(mut ok, zones, line.tones)
+        assert ok.value == 0.0
+    }
+}
+
+test "gliding playback conserves the original recording and integrates the pitch ramp" {
+    let state = Playback { root: 60.0, available: 2.0, pitch: 60.0 }
+    consume(mut state, 60.0, 0.5, 0.0)
+    consume(mut state, 72.0, 1.0, 1.0)
+    assert (state.used - 1.9426950408889634).abs() < 1.0e-10
+    consume(mut state, 72.0, 0.05, 0.0)
+    assert state.used > state.available
+}
+
+priv fn short_wave() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); b.push_u32_le(2036); b.push_str("WAVEfmt ")
+    b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(1)
+    b.push_u32_le(8000); b.push_u32_le(8000); b.push_u16_le(1); b.push_u16_le(8)
+    b.push_str("data"); b.push_u32_le(2000)
+    for _ in 0..2000 { b.push_byte(128) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "sample lengths use WAV and FLAC timing, trim, stretch, one shots and missing files" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-length")?
+        defer dir.close()?
+        std.sys.Fs.write(dir.join("quarter.WAV")?, short_wave())?
+        let flac = std.bytes.Bytes.new()
+        flac.push_str("fLaC"); flac.push_u32_be(0x80000022)
+        flac.push_u16_be(2000); flac.push_u16_be(2000)
+        for _ in 0..6 { flac.push_byte(0) }
+        flac.push_u64_be((8000u64 << 44) | (15u64 << 36) | 2000u64)
+        for _ in 0..16 { flac.push_byte(0) }
+        std.sys.Fs.write(dir.join("quarter.flac")?, std.bytes.Bytes.into_vec(move flac))?
+        let p = perform_notes([roll.Note {}])?
+        let cache = Map.new<str, f64>()
+        for file in ["quarter.WAV", "quarter.flac"] {
+            let row = sample_row(file)
+            muse.put(mut row, "stretch", muse.num(2.0))
+            let r = Finding {}
+            overrun(mut r, dir.path(), [zone(row)], p.tones, mut cache)
+            assert r.value == 0.0 && r.reason.is_empty()
+            muse.put(mut row, "offset_s", muse.num(0.01))
+            overrun(mut r, dir.path(), [zone(row)], p.tones, mut cache)
+            assert r.value == 1.0 && r.notes[0].pitch_midi == 60.0
+        }
+        let missing = sample_row(dir.join("none.wav")?)
+        let m = Finding {}
+        muse.put(mut missing, "one_shot", muse.boolean(true))
+        overrun(mut m, dir.path(), [zone(missing)], p.tones, mut cache)
+        assert m.reason.is_empty()
+        muse.put(mut missing, "one_shot", muse.boolean(false))
+        overrun(mut m, dir.path(), [zone(missing)], p.tones, mut cache)
+        assert m.reason == "SampleUnreadable"
+    }
+}
+
+test "SFZ include coverage reads the region map; missing includes stay unverified" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-sfz")?
+        defer dir.close()?
+        let path = dir.join("main.sfz")?
+        std.sys.write_text(path, "#include \"keys.sfz\"\n")?
+        let instrument = muse.Value { kind: "device", text: "sampler.sfz" }
+        muse.put(mut instrument, "path", muse.string(path))
+        let plan = perform_notes([roll.Note {}])?
+        let route = wire.Routing { tracks: [track("lead", move instrument)] }
+        let rule = Rule { name: "zone_coverage", target: "lead", site: roll.Site {} }
+        let report = Report {}
+        let warnings: Vec<roll.Error> = []
+        let profiles = surveys(mut warnings, dir.path(), route, [plan.clone()], [])
+        add(mut report, [], sampler_rule(rule, route, 0, profiles))
+        assert warnings.len() == 1 && warnings[0].code == "W0350"
+        assert report.unverified && report.readings[0].status == "Unverified" && report.readings[0].reason == "SfzUnreadable"
+        std.sys.write_text(dir.join("keys.sfz")?, "<region> key=60 lovel=95 hivel=95 sample=missing.wav\n")?
+        warnings.clear()
+        let known = surveys(mut warnings, dir.path(), route, [move plan], [])
+        let result = sampler_rule(rule, route, 0, known)
+        assert warnings.is_empty()
+        assert result.severity == "Pass" && result.reason.is_empty()
+    }
+}
+
+test "a part's layered players report uncovered notes once each and at the right instrument" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment("check voice: zone_coverage")?
+        let route = wire.Routing { tracks: [track("kit_a", sampler([sample_row("a.wav")])), track("kit_b", sampler([sample_row("b.wav")]))] }
+        let plans = [perform_notes([roll.Note {}])?, perform_notes([roll.Note { pitch: 61, ks: 27 }])?]
+        let report = inspect(mut env, "", route, [perform_notes([roll.Note {}])?], plans)?
+        assert report.failed && report.readings.len() == 1
+        assert report.readings[0].value == 1.0 && report.readings[0].notes[0].pitch_midi == 61.0
+        include_warnings(mut report, env.sources, env.warnings)
+        assert report.warnings.len() == 2
+        assert report.warnings[0].code == "W0352" && report.warnings[0].message.contains("keyswitch 27")
+        assert report.warnings[1].code == "W0353" && report.warnings[1].message.contains("kit_b.instrument")
+        let bytes = std.bytes.of_str(json(report))
+        let row = std.json.Cursor.new(bytes).index(2)?
+        assert row.field("status")?.as_str()? == "Warned" && row.field("gate_id")?.as_str()? == "compile.W0353"
+        assert human(report).contains("warning[W0353]")
+    }
+}

@@ -1,0 +1,97 @@
+namespace bmz
+
+test "fmt preflights every source, checks without recovery, and publishes one sorted recursive batch" {
+    provide { std.sys.Host, journal.Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let first = "$root/a.mz"
+        let last = "$root/parts/z.mz"
+        let original = "/* café */ let  C4=42 // keep this\n"
+        std.sys.Fs.make_dir_all("$root/parts")?
+        std.sys.Fs.make_dir_all("$root/.private")?
+        std.sys.Fs.make_dir_all("$root/target")?
+        std.sys.Fs.write(first, std.bytes.of_str(original))?
+        std.sys.Fs.write(last, b"let unfinished = (")?
+        std.sys.Fs.write("$root/.private/broken.mz", b"let =")?
+        std.sys.Fs.write("$root/target/broken.mz", b"let =")?
+        std.sys.Fs.write("$root/README", b"not source")?
+        assert format_command([root.clone()], false)? == 3
+        assert std.sys.Fs.read_text(first)? == original
+        assert !std.sys.Fs.exists("$root/.bmz")?
+        std.sys.Fs.write(last, b"let  tempo1=120bpm")?
+        let paths = [last.clone(), "$root/parts", "$root/./a.mz", root.clone()]
+        let check = fmt_plan(paths, true)?
+        assert check.count == 2 && check.changed == [first.clone(), last.clone()]
+        assert format_command(paths, true)? == 1
+        assert std.sys.Fs.read_text(first)? == original
+        assert !std.sys.Fs.exists("$root/.bmz")?
+        assert format_command(paths, false)? == 0
+        let text = std.sys.Fs.read_text(first)?
+        assert text.contains("/* café */") && text.contains("// keep this") && text.contains("C4 = 42")
+        assert std.sys.Fs.read_text(last)?.contains("tempo1 = 120bpm")
+        assert format_command(paths, true)? == 0
+        assert format_command(paths, false)? == 0
+        assert journal.recover(root)? == 1
+        assert !std.sys.Fs.exists("$root/parts/.bmz")?
+    }
+}
+
+test "fmt keeps missing paths, invalid text and obsolete source formats distinct" {
+    provide { std.sys.Host, journal.Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let missing = try { format_command(["$root/absent.mz"], false)? } catch {
+            cli.Usage { code, .. } => code
+        }
+        assert missing == 2
+        std.sys.Fs.write("$root/old.muz", b"let a=1")?
+        assert format_command(["$root/old.muz"], false)? == 3
+        std.sys.Fs.write("$root/bad.mz", [97u8, 255u8])?
+        assert format_command([root.clone()], true)? == 4
+        assert !std.sys.Fs.exists("$root/.bmz")?
+    }
+}
+
+test "fmt stale editor bytes prevent replacement of the entire project" {
+    provide { std.sys.Host, journal.Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.write("$root/a.mz", b"let a=1")?
+        std.sys.Fs.write("$root/b.mz", b"let b=2")?
+        let plan = fmt_plan([root.clone()], false)?
+        std.sys.Fs.write("$root/b.mz", b"let b=3 // edited elsewhere")?
+        let result = try fmt_publish(mut plan)
+        assert result is .Err(e) && e.status == 4
+        assert std.sys.Fs.read_text("$root/a.mz")? == "let a=1"
+        assert std.sys.Fs.read_text("$root/b.mz")? == "let b=3 // edited elsewhere"
+        assert journal.recover(root)? == 0
+    }
+}
+
+test "fmt refuses links including ancestors and never descends into a directory loop" {
+    provide { std.sys.Host, journal.Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/inside")?
+        std.sys.Fs.write("$root/outside.mz", b"let a=1")?
+        std.sys.Fs.symlink("..", "$root/inside/loop")?
+        assert fmt_plan(["$root/inside"], true)?.count == 0
+        assert format_command(["$root/inside/loop/outside.mz"], false)? == 4
+        assert format_command(["$root/inside/loop/"], false)? == 4
+        std.sys.Fs.symlink("../outside.mz", "$root/inside/alias.mz")?
+        assert format_command(["$root/inside"], false)? == 4
+        assert format_command(["$root/inside/alias.mz"], false)? == 4
+        assert std.sys.Fs.read_text("$root/outside.mz")? == "let a=1"
+        assert !std.sys.Fs.exists("$root/.bmz")?
+    }
+}
+
+test "syntax input rejects malformed UTF-8 with the failing byte offset rather than replacing it" {
+    let bytes: Vec<u8> = [65, 195, 169, 255]
+    let result = try syntax_text("<stdin>", std.bytes.Bytes.from_vec(move bytes))
+    assert result is .Err(e) && e.status == 4 && e.message.contains("<stdin>") && e.message.contains("byte 3")
+}

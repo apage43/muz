@@ -1,0 +1,112 @@
+namespace voices
+
+priv fn str_arm_test_player() -> PlayerInstrument needs { dsp.Math } {
+    str_player_new(PlayerConfig { family: 0, tier: 0, sample_rate: 48000,
+        instrument_seed: 0, player_seed: 17, low_extension: false })
+}
+
+test "the playable force wedge narrows near the bridge and follows bow speed" {
+    let m = PlayabilityMap { impedance: 0.67, fundamental_hz: 146.83, mu_static: 0.8,
+        mu_dynamic: 0.3, round_trip_loss: 0.01 }
+    let wide = str_arm_max_force(m, 0.1, 0.2) / str_arm_min_force(m, 0.1, 0.2)
+    let narrow = str_arm_max_force(m, 0.03, 0.2) / str_arm_min_force(m, 0.03, 0.2)
+    assert wide > narrow && narrow > 1.0
+    assert (str_arm_max_force(m, 0.1, -0.4) / str_arm_max_force(m, 0.1, 0.2) - 2.0).abs() < 1e-12
+    let slow = str_arm_attack_acceleration(m, 0.1, 1.0, 4.0)
+    let fast = str_arm_attack_acceleration(m, 0.1, 1.0, 1.0)
+    assert slow > 0.0 && (fast / slow - 16.0).abs() < 1e-12
+}
+
+test "changing tuning mid-portamento preserves the moving finger and harmonic node" {
+    provide { dsp.Math } {
+        let hand = Hand { stop_from: 0.9, stop_ratio: 0.65, pressure_target: 1.0, pressure: 1.0,
+            glide_left: 500, glide_len: 1000, tune_from: 1.0, tune_ratio: 0.9, tune_left: 150, tune_len: 300,
+            node_share: 0.5, node_now: 0.503, mode_share: 0.5 }
+        let before = str_hand_ratio_now(hand)
+        let next = ResolvedPose { ratio: 0.68, touch: 0.497, node_share: 0.5, mode_share: 0.5 }
+        str_arm_retune_hand(mut hand, next, 240)
+        assert (str_hand_ratio_now(hand) - before).abs() < 1e-12
+        assert (str_hand_target_ratio(hand) - next.ratio).abs() < 1e-12
+        assert hand.node_now == 0.503 && hand.node_goal == next.touch
+        assert (str_arm_shift(hand, 48000.0) - 1.0).abs() < 1e-12
+        // A new finger motion absorbs the live tuning offset. A short slur
+        // also taps the string, but does not lighten and widen the bow.
+        str_arm_slide_hand(mut hand, ResolvedPose { ratio: 0.75 }, true, 0, 48000.0, 0.6)
+        assert (str_hand_ratio_now(hand) - before).abs() < 1e-12
+        assert hand.tap_left > 0 && hand.tap_peak > 0.0 && hand.tune_left == 0
+        hand.glide_left /= 2
+        assert str_arm_shift(hand, 48000.0) == 0.0
+    }
+}
+
+test "a second turn before zero cancels the brake without reversing or landing again" {
+    provide { dsp.Math } {
+        let v = str_arm_test_player()
+        let .Some(pose) = str_player_resolve(v, 0, 57.0, 0.0, 0.0, 1.0, false) else { assert false; return }
+        str_player_set_next_bow(mut v, true)
+        str_player_bow_pose(mut v, pose)
+        let steps = 4800u64 / v.interval
+        for _ in 0..steps { str_player_perform(mut v) }
+        let initial = v.performer.speed
+        str_player_turn_bow_to(mut v, false)
+        str_player_perform(mut v)
+        assert v.performer.speed > 0.0 && v.performer.speed < initial
+        let point = v.performer.bow_point
+        str_player_turn_bow_to(mut v, true)
+        for _ in 0..steps {
+            str_player_perform(mut v)
+            assert v.performer.speed > 0.0
+        }
+        assert v.performer.bow_point > point
+        str_player_turn_bow_to(mut v, false)
+        for _ in 0..steps { str_player_perform(mut v) }
+        assert v.performer.speed < 0.0 && v.performer.force > 0.0
+    }
+}
+
+test "a shared bow uses one physical point and follows the remaining tuned stop" {
+    provide { dsp.Math } {
+        let v = str_arm_test_player()
+        let .Some(first) = str_player_resolve(v, 0, 57.0, 0.0, 0.0, 1.0, false) else { assert false; return }
+        let .Some(other) = str_player_resolve(v, 1, 66.0, 0.0, 0.0, 1.0, false) else { assert false; return }
+        let .Some(tuned) = str_player_resolve(v, 1, 66.0, 0.2, 0.0, 1.0, false) else { assert false; return }
+        str_player_bow_pose(mut v, first)
+        str_player_join_pose(mut v, other)
+        str_player_retune_pose(mut v, tuned, 96)
+        let (speed, beta) = str_player_bow_goal(v)
+        let a = str_arm_motion(v, 48000.0, speed, beta)
+        let .Some(c) = a.secondary else { assert false; return }
+        let distance = a.primary.beta * first.ratio * v.calibration.strings[0].length_m
+        assert (distance - c.beta * tuned.ratio * v.calibration.strings[1].length_m).abs() < 1e-12
+        assert a.share > 0.0 && a.share < 1.0
+        str_player_perform(mut v)
+        let physical = v.performer.beta * v.calibration.strings[0].length_m
+        let motion = v.performer.speed
+        str_player_leave_pose(mut v, 0)
+        assert (v.performer.beta * v.calibration.strings[1].length_m - physical).abs() < 1e-12
+        assert v.performer.speed == motion && v.performer.note_hz == tuned.hz
+        assert (v.performer.note_ratio - tuned.ratio).abs() < 1e-12
+        assert !str_player_bow_is_shared(v) && v.performer.primary_share == 1.0
+    }
+}
+
+test "left-hand snap pizzicato pulls toward the fingerboard without stealing the moving bow" {
+    provide { dsp.Math } {
+        let v = str_arm_test_player()
+        v.performer.humanize = 0.0
+        let .Some(bowed) = str_player_resolve(v, 0, 57.0, 0.0, 0.0, 1.0, false) else { assert false; return }
+        let .Some(plucked) = str_player_resolve(v, 1, 64.0, 0.0, 0.0, 1.0, false) else { assert false; return }
+        str_player_bow_pose(mut v, bowed)
+        str_player_perform(mut v)
+        let speed = v.performer.speed
+        str_player_pluck_pose(mut v, plucked, false, 0.7)
+        let ordinary = v.hands[1].pluck_peak
+        assert ordinary[0] > ordinary[1] && v.hands[1].snap_left == 0
+        str_player_pluck_pose(mut v, plucked, true, 0.7)
+        let snap = v.hands[1].pluck_peak
+        assert snap[1] > snap[0] && v.hands[1].snap_left > str_player_pull_ticks(v)
+        let ratio = (snap[0] * snap[0] + snap[1] * snap[1]) / (ordinary[0] * ordinary[0] + ordinary[1] * ordinary[1])
+        assert (ratio.sqrt() - 2.2).abs() < 1e-12
+        assert v.performer.note_string == bowed.string && speed > 0.0 && v.performer.speed == speed
+    }
+}

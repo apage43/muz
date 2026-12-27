@@ -1,0 +1,53 @@
+namespace session
+
+// Never attribute a shared bus or master movement to one of its inputs.
+// Index canonical paths once, including expanded pad routes under their kit.
+priv fn route_lanes(routing: wire.Routing, mut auxiliary: Vec<roll.Lane>) -> Vec<Vec<roll.Lane>> {
+    if routing.automation.is_empty() { return [] }
+    let owners = Map.new<str, u64>()
+    for i in 0..routing.tracks.len() {
+        let track = routing.tracks[i]
+        owners.insert(track.id.clone(), i)
+        for pad in track.pads { owners.insert(pad.id.clone(), i) }
+    }
+    let tracks = Vec.filled<Vec<roll.Lane>>(routing.tracks.len(), [])
+    for a in routing.automation {
+        let i = for part in std.text.split_views(a.name, ".") { break owners.get(part) ?? tracks.len() } else { tracks.len() }
+        if i < tracks.len() { tracks[i].push(a.clone()) }
+        else { auxiliary.push(a.clone()) }
+    }
+    tracks
+}
+
+priv fn midi_curve_title(number: u64) -> str {
+    match number {
+        1 => "CC1 modulation", 7 => "CC7 volume", 10 => "CC10 pan", 11 => "CC11 expression",
+        64 => "CC64 sustain", 66 => "CC66 sostenuto", 67 => "CC67 soft", 128 => "Pitch bend",
+        _ => "CC$number"
+    }
+}
+
+// The performer has already sorted and timed pedals, written controls and
+// generated wheel samples. These are the *wire* gestures, independent of
+// the continuous note ribbons; do not add them back to those ribbons.
+priv fn performance_lanes(mut lanes: Vec<roll.Lane>, clock: conductor.Clock, plan: perform.Plan) needs { dsp.Math } {
+    let index = [std.u64.MAX; 129]
+    for c in plan.controls {
+        if !(c.kind is "cc" | "bend") { continue }
+        let wheel = c.kind == "bend"
+        let slot = if wheel { 128u64 } else { c.number.to_u64() }
+        let at = conductor.tick(clock, c.at)
+        let value = if wheel { c.value } else if c.value > 1.0 { std.f64.min(1.0, c.value / 127.0) } else { std.f64.max(0.0, c.value) }
+        if index[slot] == std.u64.MAX {
+            index[slot] = lanes.len()
+            let lane = roll.Lane { name: midi_curve_title(slot), shape: "step", site: c.site, unit: if wheel { "st" } else { "" } }
+            if at > 0 { lane.points.push(roll.Point { at: 0, value: 0.0 }) }
+            lanes.push(move lane)
+        }
+        let i = index[slot]
+        let n = lanes[i].points.len()
+        // Multiple gestures at the same instant settle in dispatch order.
+        if n > 0 && lanes[i].points[n - 1].at == at { lanes[i].points[n - 1].value = value }
+        else { lanes[i].points.push(roll.Point { at, value }) }
+    }
+}

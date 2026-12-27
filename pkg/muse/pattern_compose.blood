@@ -1,0 +1,226 @@
+namespace muse
+
+// A time interval cannot distinguish two simultaneous layers. Remap scopes
+// while composing: a modifier on one layer must not reach its siblings.
+priv fn pat_layer(mut out: roll.Pattern, src: roll.Pattern, offset: u64, inherited: [u64], reserved: u64, group_base: u64, site: roll.Site) fails { roll.Error } {
+    let scopes = Map.new<u64, u64>()
+    for item in src.modifiers {
+        let m = item.clone()
+        if !scopes.contains(m.scope) { scopes.insert(m.scope, reserved + out.modifiers.len() + 1) }
+        m.scope = scopes.get(m.scope) ?? 0
+        out.modifiers.push(move m)
+    }
+    for original in src.notes {
+        let n = original.clone()
+        n.at = pat_add(n.at, offset, site)?
+        n.group = std.u64.wrapping_add(group_base, n.group)
+        for s in mut n.scopes { s = scopes.get(s) ?? s }
+        if scopes.lookup(0) is .Some(id) { n.scopes.push(id) }
+        for s in inherited { n.scopes.push(s) }
+        out.notes.push(move n)
+    }
+}
+
+priv fn pat_compose(mut env: Env, seq: bool, a: PatternArgs) -> roll.Pattern fails { roll.Error } {
+    let out = roll.Pattern {}
+    let count = a.args.len()
+    let from_list = count == 1 && a.args[0].value.kind == "list"
+    if from_list { count = a.args[0].value.items.len() }
+    let aligned = true
+    let cost: u64 = 0
+    for j in 0..count {
+        let v = if from_list { a.args[0].value.items[j] } else { a.args[j].value }
+        if v.kind != "pattern" { fail problem(a.site, "E0327", "expected a pattern, got ${v.kind}") }
+        let base = if seq { pat_fresh(mut env) } else { 0u64 }
+        let src = env.patterns[v.id]
+        cost += pat_events(src)
+        pat_budget(cost, a.site)?
+        let offset = if seq { out.span } else { 0u64 }
+        // Stacking preserves the producing voicing, including across
+        // transformed copies of one phrase. Only sequencing adds a base.
+        pat_layer(mut out, src, offset, [], 0, base, a.site)?
+        for item in src.controls {
+            let c = item.clone()
+            c.at = pat_add(c.at, offset, a.site)?
+            out.controls.push(move c)
+        }
+        for item in src.lanes {
+            let lane = item.clone()
+            for point in mut lane.points { point.at = pat_add(point.at, offset, a.site)? }
+            out.lanes.push(move lane)
+        }
+        out.warnings.append_cloned(src.warnings)
+        // A combined value owns one grid only if every input still fits
+        // its notation. An individually shifted pattern keeps its source.
+        if src.bars.is_empty() || src.detached || (!seq && src.drums) { aligned = false }
+        if aligned {
+            if j == 0 { out.drums = src.drums }
+            if out.drums != src.drums { aligned = false }
+            else if seq || j == 0 {
+                for at in src.bars { out.bars.push(pat_add(at, offset, a.site)?) }
+                out.music.append_cloned(src.music)
+            } else if out.span != src.span || out.bars != src.bars { aligned = false }
+            else {
+                for k in 0..src.music.len() { out.music[k] = std.num.max(out.music[k], src.music[k]) }
+            }
+        }
+        out.span = std.num.max(out.span, pat_add(src.span, offset, a.site)?)
+    }
+    if !aligned { pat_forget_bars(mut out) }
+    if !seq { pat_sort(mut out) }
+    out
+}
+
+priv fn pat_map(mut env: Env, id: u64, name: str, f: Value, site: roll.Site) -> roll.Pattern needs { dsp.Math } fails { roll.Error } {
+    let src = env.patterns[id]
+    let out = roll.Pattern { span: src.span, controls: src.controls.clone(), lanes: src.lanes.clone(), warnings: src.warnings.clone() }
+    let reserved = src.modifiers.len()
+    let count = src.notes.len()
+    let unmoved = true
+    for i in 0..count {
+        let r = pat_record(env.patterns[id].notes[i])?
+        let result = invoke(mut env, f, [move r], site)?
+        let note = env.patterns[id].notes[i]
+        if name == "filter_notes" {
+            if pat_bool(result, "filter_notes predicate", site)? { out.notes.push(note.clone()) }
+        } else if result.kind == "record" {
+            let n = note.clone()
+            let _ = pat_patch(mut n, result, .None, site)?
+            if n.at != note.at { unmoved = false }
+            out.notes.push(move n)
+        } else if result.kind == "null" { continue }
+        else if name == "flat_map_notes" && result.kind == "list" {
+            pat_budget(out.notes.len() + result.items.len(), site)?
+            for record in result.items {
+                let n = note.clone()
+                let _ = pat_patch(mut n, record, .None, site)?
+                if n.at != note.at { unmoved = false }
+                out.notes.push(move n)
+            }
+        } else if name == "flat_map_notes" && result.kind == "pattern" {
+            unmoved = false
+            let sub = env.patterns[result.id]
+            pat_budget(out.notes.len() + sub.notes.len(), site)?
+            pat_layer(mut out, sub, 0, note.scopes, reserved, 0, site)?
+        } else { fail problem(site, "E0327", "`$name` callback returned ${result.kind}, expected a note record or null") }
+    }
+    let original = env.patterns[id]
+    out.modifiers.append_cloned(original.modifiers)
+    for n in out.notes { out.span = std.num.max(out.span, pat_add(n.at, n.dur, site)?) }
+    if !original.bars.is_empty() {
+        out.bars = original.bars.clone()
+        out.music = original.music.clone()
+        out.drums = original.drums
+        out.detached = original.detached || out.span != original.span
+        if original.drums {
+            out.detached = out.detached || pat_drums_changed(original, out)
+        } else if !unmoved && !out.detached {
+            let onsets = Set.new<u64>()
+            for note in original.notes { let _ = onsets.insert(note.at) }
+            for note in out.notes {
+                if !onsets.contains(note.at) { out.detached = true; break }
+            }
+        }
+    }
+    out
+}
+
+priv fn pat_drums_changed(before: roll.Pattern, after: roll.Pattern) -> bool {
+    if before.notes.len() != after.notes.len() { return true }
+    for i in 0..before.notes.len() {
+        let a = before.notes[i]
+        let b = after.notes[i]
+        if a.at != b.at || a.dur != b.dur || a.pitch != b.pitch || a.detune != b.detune || a.group != b.group ||
+            a.tags != b.tags || a.velocity.to_f32() != b.velocity.to_f32() || a.gate.to_f32() != b.gate.to_f32() || a.lyric != b.lyric ||
+            a.articulation != b.articulation || a.tie != b.tie || a.slur != b.slur || a.glide_s != b.glide_s ||
+            a.meta != b.meta || a.bend != b.bend || a.has_bend != b.has_bend || a.ks != b.ks || a.style != b.style || a.prompt != b.prompt ||
+            a.control != b.control || a.has_seed != b.has_seed || a.seed != b.seed || a.has_take != b.has_take ||
+            a.take != b.take || a.express.len() != b.express.len() || a.cc.len() != b.cc.len() { return true }
+        for j in 0..a.express.len() {
+            if a.express[j].name != b.express[j].name || a.express[j].value != b.express[j].value ||
+                a.express[j].list != b.express[j].list { return true }
+        }
+        for j in 0..a.cc.len() {
+            if a.cc[j].number != b.cc[j].number || a.cc[j].value != b.cc[j].value { return true }
+        }
+    }
+    false
+}
+
+priv fn pat_fold(pitch: f64, target: f64, low: f64, high: f64) -> f64 {
+    let octaves = ((target - pitch) / 12.0).round()
+    let first = ((low - pitch) / 12.0).ceil()
+    let last = ((high - pitch) / 12.0).floor()
+    if low >= 0.0 && high >= 0.0 && first > last { octaves = (((low + high) * 0.5 - pitch) / 12.0).round() }
+    else {
+        if low >= 0.0 { octaves = octaves.max(first) }
+        if high >= 0.0 { octaves = octaves.min(last) }
+    }
+    pitch + 12.0 * octaves
+}
+
+priv fn pat_voicing(mut p: roll.Pattern, closest: bool, a: PatternArgs) fails { roll.Error } {
+    let pos: u64 = if closest { 1 } else { 0 }
+    let center = if closest && a.get(0).kind != "null" { pat_midi(a.get(0), a.site)? } else { 60.0 }
+    let low = if a.get(pos).kind == "null" { -1.0 } else { pat_midi(a.get(pos), a.site)? }
+    let high = if a.get(pos + 1).kind == "null" { -1.0 } else { pat_midi(a.get(pos + 1), a.site)? }
+    if high >= 0.0 && high < low { let tmp = low; low = high; high = tmp }
+    let order = Vec.with_capacity<u64>(p.notes.len())
+    for i in 0..p.notes.len() { order.push(i) }
+    if closest { order.sort_by { i, j => p.notes[i].at.cmp(p.notes[j].at) } }
+    let target = center
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    let onset: u64 = 0
+    for i in order {
+        if onset != p.notes[i].at {
+            if count > 0.0 { target = sum / count }
+            sum = 0.0
+            count = 0.0
+            onset = p.notes[i].at
+        }
+        if p.notes[i].is_degree {
+            p.notes[i].voicing = if closest { "closest" } else { "window" }
+            p.notes[i].center = center
+            p.notes[i].low = low
+            p.notes[i].high = high
+        } else {
+            let pitch = p.notes[i].pitch.to_f64() + p.notes[i].detune
+            let folded = pat_fold(pitch, if closest { target } else { pitch }, low, high)
+            pat_pitch(mut p.notes[i], folded, a.site)?
+            sum += folded
+            count += 1.0
+        }
+    }
+}
+
+priv fn pat_end(n: roll.Note) -> u64 {
+    n.at + std.num.max(1u64, (n.dur.to_f64() * n.gate.to_f32().to_f64()).round().to_u64())
+}
+
+priv fn pat_clear(p: roll.Pattern, start: u64, end: u64) -> bool {
+    for n in p.notes { if n.at < end && pat_end(n) > start { return false } }
+    true
+}
+
+priv fn pat_disjoint(a: roll.Pattern, b: roll.Pattern) -> bool {
+    if a.notes.is_empty() || b.notes.is_empty() { return true }
+    // Map callbacks need not return notes in onset order. Sweep sorted indices,
+    // not deep copies of the expression and metadata attached to each note.
+    let left = Vec.with_capacity<u64>(a.notes.len())
+    let right = Vec.with_capacity<u64>(b.notes.len())
+    for i in 0..a.notes.len() { left.push(i) }
+    for j in 0..b.notes.len() { right.push(j) }
+    left.sort_by { i, j => a.notes[i].at.cmp(a.notes[j].at) }
+    right.sort_by { i, j => b.notes[i].at.cmp(b.notes[j].at) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        let x = a.notes[left[i]]
+        let y = b.notes[right[j]]
+        if pat_end(x) <= y.at { i += 1 }
+        else if pat_end(y) <= x.at { j += 1 }
+        else { return false }
+    }
+    true
+}

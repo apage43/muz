@@ -1,0 +1,113 @@
+namespace sound
+
+priv fn row(mut w: std.json.Writer, e: Event, opts: Options, tag: str) {
+    w.begin_array()
+    w.u64(e.frame)
+    w.u64((e.frame - opts.first) % opts.block)
+    w.begin_object()
+    w.key(tag)
+    w.begin_object()
+}
+
+priv fn end_row(mut w: std.json.Writer) {
+    w.end_object()
+    w.end_object()
+    w.end_array()
+}
+
+priv fn write_note(mut w: std.json.Writer, t: perform.Tone, e: Event, opts: Options, resume: Glide) {
+    let link = t.legato && !e.chased
+    row(mut w, e, opts, if link { "NoteGlide" } else { "NoteOn" })
+    w.field_u64("voice_slot", t.voice)
+    w.field_u64("voicing_id", t.group)
+    w.field_u64("tone_id", t.id)
+    if link {
+        w.field_u64("predecessor_tone_id", t.tie_from)
+        w.field_f64("target_pitch_midi", t.pitch)
+        w.field_u64("glide_frames", std.num.min(4294967295u64, sample_at(t.glide_s, opts.rate)))
+    } else { w.field_f64("pitch_midi", resume.value) }
+    w.field_f64("velocity", t.velocity.to_f32().to_f64())
+    end_row(mut w)
+    if resume.left == 0 { return }
+    row(mut w, e, opts, "NoteGlide")
+    w.field_u64("voice_slot", t.voice)
+    w.field_u64("voicing_id", t.group)
+    w.field_u64("tone_id", t.id)
+    w.field_u64("predecessor_tone_id", t.id)
+    w.field_f64("target_pitch_midi", t.pitch)
+    w.field_u64("glide_frames", resume.left)
+    w.field_f64("velocity", t.velocity.to_f32().to_f64())
+    end_row(mut w)
+}
+
+priv fn write_event(mut w: std.json.Writer, e: Event, plan: perform.Plan, opts: Options, resume: bool) {
+    if e.order == 3 {
+        let t = plan.tones[e.index]
+        let pitch = if e.chased && t.legato && resume { attack_pitch(plan, e.index, e.frame, opts.rate) }
+                    else { Glide { value: t.pitch } }
+        write_note(mut w, t, e, opts, pitch)
+        return
+    }
+    if e.order == 0 {
+        let t = plan.tones[e.index]
+        row(mut w, e, opts, "NoteOff")
+        w.field_u64("voice_slot", t.voice)
+        w.field_u64("tone_id", t.id)
+        w.field_f64("release_velocity", 0.0)
+    } else if e.order is 5 | 6 {
+        row(mut w, e, opts, if e.order == 5 { "ParamSet" } else { "ParamLinearRamp" })
+        w.field_u64("param", e.lane)
+        write_target(mut w, e)
+    } else if e.order == 7 {
+        let note = plan.strings[e.index]
+        row(mut w, e, opts, "StringTechniqueSet")
+        w.field_u64("tone_id", note.tone)
+        w.key("technique")
+        if e.value == 0.0 { perform.technique_json(mut w, note) }
+        else {
+            let at_seek = note.clone()
+            at_seek.bow_dir = if e.value > 0.0 { "up" } else { "down" }
+            perform.technique_json(mut w, at_seek)
+        }
+    } else {
+        let c = plan.controls[e.index]
+        if c.kind == "ks" {
+            row(mut w, e, opts, "Keyswitch")
+            w.field_u64("key", c.number.to_u64())
+        } else if c.kind == "cc" {
+            row(mut w, e, opts, "ControlChange")
+            w.field_u64("cc", c.number.to_u64())
+            w.field_f64("value", e.value)
+        } else if c.kind == "bend" {
+            row(mut w, e, opts, "PitchBend")
+            w.field_f64("semitones", e.value)
+        } else if e.order == 8 {
+            row(mut w, e, opts, "StringBowTurn")
+            w.field_u64("tone_id", c.tone)
+            w.field_str("direction", if c.value > 0.0 { "Up" } else { "Down" })
+        } else if !plan.strings.is_empty() {
+            row(mut w, e, opts, "StringLaneRamp")
+            w.key("target")
+            w.begin_object()
+            w.field_u64(if c.kind == "string" { "Tone" } else { "ToneExpression" }, c.tone)
+            w.end_object()
+            w.field_u64("param", e.lane)
+            w.field_f64("value", e.value)
+            w.field_u64("duration_frames", e.duration)
+        } else {
+            row(mut w, e, opts, if e.duration == 0 { "VoiceExpression" } else { "VoiceExpressionRamp" })
+            w.field_u64("voice_slot", c.voice)
+            w.field_u64("param", e.lane)
+            write_target(mut w, e)
+        }
+    }
+    end_row(mut w)
+}
+
+priv fn write_target(mut w: std.json.Writer, e: Event) {
+    if e.duration == 0 { w.field_f64("value", e.value) }
+    else {
+        w.field_f64("target", e.value)
+        w.field_u64("duration_frames", e.duration)
+    }
+}

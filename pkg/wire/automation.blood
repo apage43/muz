@@ -1,0 +1,251 @@
+namespace wire
+
+@derive(Copy)
+priv struct Window { start: u64, end: u64 }
+priv struct Schedule {
+    target: str
+    target_site: roll.Site
+    windows: Vec<Window>
+    first: roll.Site
+    last: roll.Site = roll.Site {}
+    shape: str = ""
+}
+
+priv fn path_text(w: Words, start: u64, end: u64) -> str {
+    let result = ""
+    for i in start..end { result.push(token(w, i)) }
+    result
+}
+
+priv fn window(clock: conductor.Clock, first: u64, bars: u64, a: u64, b: u64, at: roll.Site) -> Window fails { roll.Error } {
+    if a == 0 || b <= a || b - 1 > bars { fail issue(at, "E0344", "Invalid [bars $a..$b] in a $bars-bar span.") }
+    Window { start: clock.bars[first + a - 1].start, end: clock.bars[first + b - 2].end }
+}
+
+priv fn schedule_line(env: muse.Env, site: roll.Site) -> Schedule fails { roll.Error } {
+    let w = words(env, site)
+    let n = w.marks.len()
+    let i = 2u64
+    while token(w, i) == "." { i += 2 }
+    let target = path_text(w, 1, i)
+    let target_site = span(w, 1, i)
+    let section = ""
+    let scope_site = site
+    if token(w, i) == "in" {
+        let start = i + 1
+        i += 2
+        if token(w, i) == "#" { i += 2 }
+        section = path_text(w, start, i)
+        scope_site = span(w, start, i)
+    }
+    let a = 0u64
+    let b = 0u64
+    let bars = token(w, i) == "["
+    let number = if token(w, i + 1) == "bars" { i + 2 } else { i + 1 }
+    let bars_site = span(w, i, number + 4)
+    if bars {
+        if token(w, number + 1) != ".." || token(w, number + 3) != "]" {
+            fail issue(bars_site, "E0344", "Expected `[bars a..b]`.")
+        }
+        a = std.text.parse_u64(token(w, number)) ?? 0
+        b = std.text.parse_u64(token(w, number + 2)) ?? 0
+        i = number + 4
+    }
+    let windows = Vec.new<Window>()
+    if section.is_empty() {
+        if bars {
+            let first = if env.clock.pickup == 0 { 0u64 } else { 1u64 }
+            windows.push(window(env.clock, first, env.clock.bars.len() - first, a, b, bars_site)?)
+        } else { windows.push(Window { start: 0, end: env.clock.end }) }
+    } else {
+        for s in env.clock.sections {
+            if s.name != section && s.id != section && "${s.name}#${s.occurrence}" != section { continue }
+            if bars { windows.push(window(env.clock, s.first, s.bars, a, b, bars_site)?) }
+            else { windows.push(Window { start: s.start, end: s.end }) }
+        }
+        if windows.is_empty() { fail issue(scope_site, "E0343", "Unknown automation section `$section`.") }
+    }
+    if token(w, i) == "=" { return Schedule { target, target_site, windows, first: span(w, i + 1, n) } }
+    let arrow = stop(w, i + 1, n, "->", false)
+    if token(w, i) != ":" || arrow >= n || arrow + 1 >= n { fail issue(site, "E0338", "Expected two ramp endpoints or `= curve(...)`.") }
+    let end = n
+    let shape = "linear"
+    if n > arrow + 2 && (token(w, n - 1) is "linear" | "smooth" | "step" | "smooth_step") && token(w, n - 2) != "." {
+        end -= 1
+        shape = token(w, end).to_owned()
+    }
+    Schedule { target, target_site, windows, first: span(w, i + 1, arrow), last: span(w, arrow + 1, end), shape }
+}
+
+priv fn beat_offset(v: muse.Value, site: roll.Site, code: str) -> i64 fails { roll.Error } {
+    if v.kind != "num" || (v.dim != "beats" && v.dim != "") || !v.n.is_finite() || v.n.abs() > 9.0e12 {
+        fail issue(site, code, "Expected a position in beats.")
+    }
+    (v.n * roll.PPQ.to_f64()).round().to_i64()
+}
+
+priv fn automate(mut env: muse.Env, c: Catalog, site: roll.Site, mut r: Routing) needs { dsp.Math } fails { roll.Error } {
+    let spec = schedule_line(env, site)?
+    let t = if choose(c, spec.target, spec.target_site, mut r.warnings)? is .Some(hit) { hit }
+    else {
+        let root = std.text.split(spec.target, ".")[0].clone()
+        if !assumed_route(env, root) {
+            let available = Vec.new<str>()
+            for port in c.ports {
+                if port.owner != root { continue }
+                available.push(port.path.clone())
+                if port.nested { available.push("$root.${port.id}") }
+            }
+            if available.is_empty() { available.append_cloned(c.routes) }
+            fail issue(spec.target_site, "E0305", "Unknown automation target `${spec.target}`. Available: ${std.text.join(available, ", ")}.")
+        }
+        Target { path: spec.target.clone(), schema: "assumed", key: "" }
+    }
+    let bpm = conductor.bpm(env.clock, 0)
+    let first = muse.eval(mut env, spec.first)?
+    if !spec.shape.is_empty() {
+        let last = muse.eval(mut env, spec.last)?
+        let a = endpoint(t, first, bpm, spec.first)?
+        let b = endpoint(t, last, bpm, spec.last)?
+        if t.schema != "assumed" {
+            for win in spec.windows {
+                r.automation.push(roll.Lane { name: t.path.clone(), shape: spec.shape.clone(), unit: t.unit.clone(), site,
+                    points: [roll.Point { at: win.start, value: a }, roll.Point { at: win.end, value: b }] })
+            }
+        }
+        return
+    }
+    if first.kind != "curve" { fail issue(spec.first, "E0338", "Automation with `=` requires a curve, not `${first.kind}`.") }
+    if first.items.is_empty() { fail issue(spec.first, "E0339", "An automation curve needs at least one breakpoint.") }
+    let points = Vec.with_capacity<OffsetPoint>(first.items.len())
+    let previous = std.i64.MIN
+    for pair in first.items {
+        let at = beat_offset(pair.items[0], spec.first, "E0346")?
+        if at < previous { fail issue(spec.first, "E0354", "Automation breakpoints must not run backwards.") }
+        previous = at
+        points.push(OffsetPoint { at, value: endpoint(t, pair.items[1], bpm, spec.first)? })
+    }
+    if t.schema == "assumed" { return }
+    // Breakpoints are relative to each occurrence, not clipped at the last
+    // bar: the clock continues at its final tempo throughout the export tail.
+    for win in spec.windows {
+        let lane = roll.Lane { name: t.path.clone(), shape: first.text.clone(), unit: t.unit.clone(), site }
+        for p in points {
+            let at = if p.at < 0 { win.start.saturating_sub((-p.at).to_u64()) } else { win.start + p.at.to_u64() }
+            lane.points.push(roll.Point { at, value: p.value })
+        }
+        r.automation.push(move lane)
+    }
+}
+
+priv struct OffsetPoint { at: i64, value: f64 }
+
+priv fn authored(env: muse.Env, lane: roll.Lane) -> bool {
+    if lane.site.start == lane.site.end { return false }
+    if declaration(env, lane.site) is .Some(d) { return d.kind == "automate" }
+    false
+}
+
+// Authored segments schedule independent events, ordered by start and then
+// declaration. Only part lanes require exclusive ownership of a parameter.
+priv fn order_automation(env: muse.Env, mut lanes: Vec<roll.Lane>) fails { roll.Error } {
+    // Keep emission order even when the same site contributes several
+    // occurrences, or named plugin parameters share an unresolved slot.
+    for i in 0..lanes.len() { lanes[i].declaration = i }
+    lanes.sort_by { a, b =>
+        if a.name != b.name { std.text.cmp(a.name, b.name) }
+        else if a.points[0].at != b.points[0].at { a.points[0].at.cmp(b.points[0].at) }
+        else { a.declaration.cmp(b.declaration) }
+    }
+    // A short authored segment can be completely nested inside a longer
+    // one. Check against the furthest endpoint, not just the previous start.
+    let longest = 0u64
+    for i in 1..lanes.len() {
+        let a = lanes[longest]
+        let b = lanes[i]
+        if a.name == b.name && overlap(a, b) && !(authored(env, a) && authored(env, b)) {
+            let error = issue(b.site, "E0557", "Two automation lanes for `${b.name}` overlap or start at the same tick.")
+            error.related.push(a.site)
+            fail error
+        }
+        if a.name != b.name || b.points[b.points.len() - 1].at >= a.points[a.points.len() - 1].at { longest = i }
+    }
+}
+
+/// Duration in seconds of a backwards read by `beats` at score tick `at`.
+/// Before tick zero, use the first tempo. After the form, conductor.seconds
+/// continues at the final tempo. Interpolate fractional delay ticks rather
+/// than quantizing a continuously modulated read head to the score grid.
+pub fn interval(clock: conductor.Clock, at: u64, beats: f64) -> f64 needs { dsp.Math } {
+    if beats <= 0.0 { return 0.0 }
+    let back = beats * roll.PPQ.to_f64()
+    let now = conductor.seconds(clock, at)
+    if back >= at.to_f64() {
+        return now + (back - at.to_f64()) / roll.PPQ.to_f64() * 60.0 / conductor.bpm(clock, 0)
+    }
+    let ticks = back.to_u64()
+    let end = at - ticks
+    let frac = back - ticks.to_f64()
+    let past = conductor.seconds(clock, end)
+    if frac == 0.0 { return now - past }
+    now - past + (past - conductor.seconds(clock, end - 1)) * frac
+}
+
+priv fn overlap(a: roll.Lane, b: roll.Lane) -> bool {
+    let x = a.points[0].at
+    let y = b.points[0].at
+    x == y || (x < b.points[b.points.len() - 1].at && y < a.points[a.points.len() - 1].at)
+}
+
+priv fn route_lane(source: roll.Lane, tr: Track, c: Catalog, bpm: f64, mut lanes: Vec<roll.Lane>) fails { roll.Error } {
+    let matched = 0u64
+    let previous = c.ports.len()
+    let prefix = if tr.expanded { "${tr.id}." } else { "" }
+    for i in 0..c.ports.len() {
+        let p = c.ports[i]
+        if p.nested || (p.kind != "instrument" && p.kind != "fx") { continue }
+        if tr.expanded {
+            if !p.owner.starts_with(prefix) { continue }
+        } else if p.owner != tr.id { continue }
+        let .Some(t) = parameter(p, source.name, true) else { continue }
+        // Each expanded pad plays a distinct synthetic part. A matching
+        // parameter on one pad cannot satisfy another pad's lane.
+        if previous == c.ports.len() || c.ports[previous].owner != p.owner { matched += 1 }
+        previous = i
+        let points = Vec.with_capacity<roll.Point>(source.points.len())
+        for point in source.points {
+            let value = endpoint(t, muse.qty(point.value, source.unit), bpm, tr.site)?
+            points.push(roll.Point { at: point.at, value })
+        }
+        lanes.push(roll.Lane { site: source.site, name: move t.path, shape: source.shape.clone(), unit: move t.unit, points: move points })
+    }
+    if matched == 0 || (tr.expanded && matched != tr.pads.len()) {
+        fail issue(tr.site, "E0556", "Every route playing `${tr.part}` needs an instrument or insert with a `${source.name}` parameter.")
+    }
+}
+
+priv fn part_lanes(env: muse.Env, c: Catalog, mut r: Routing) fails { roll.Error } {
+    let bpm = conductor.bpm(env.clock, 0)
+    for tr in r.tracks {
+        let .Some(part) = env.parts.get_view(tr.part) else { continue }
+        let lanes = env.patterns[part.id].lanes
+        if lanes.is_empty() { continue }
+        let order = Vec.new<u64>()
+        for i in 0..lanes.len() { if !lanes[i].points.is_empty() { order.push(i) } }
+        order.sort_by { a, b =>
+            if lanes[a].name != lanes[b].name { std.text.cmp(lanes[a].name, lanes[b].name) }
+            else { lanes[a].points[0].at.cmp(lanes[b].points[0].at) }
+        }
+        for i in 0..order.len() {
+            let lane = lanes[order[i]]
+            let until = std.u64.MAX
+            if i + 1 < order.len() && lanes[order[i + 1]].name == lane.name {
+                until = lanes[order[i + 1]].points[0].at
+                if until == lane.points[0].at { fail issue(tr.site, "E0557", "Two `${lane.name}` lanes in `${tr.part}` start together.") }
+            }
+            if until < lane.points[lane.points.len() - 1].at {
+                route_lane(muse.pat_cut_lane(lane, 0, until), tr, c, bpm, mut r.automation)?
+            } else { route_lane(lane, tr, c, bpm, mut r.automation)? }
+        }
+    }
+}

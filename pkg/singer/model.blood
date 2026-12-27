@@ -1,0 +1,102 @@
+namespace singer
+
+pub struct Error { message: str, cancelled: bool = false }
+
+pub struct Policy {
+    backend: str = ""
+    trust: bool = false
+    fresh: bool = false
+    preview: bool = false
+    fallback: bool = false
+    expected: str = ""
+    report: bool = false
+}
+
+pub struct Audio {
+    loaded: Inventory = Inventory {}
+    input_key: str = ""
+    pcm: Vec<f32> = []
+    key: str = ""
+    disclosure: str = ""
+    realization: str = "formant"
+    fallback: bool = false
+    phrases: u64 = 0
+    hits: u64 = 0
+    aligned: u64 = 0
+    progress: u64 = 0
+    stored: u64 = 0
+    cache_failed: bool = false
+}
+
+@derive(std.Json)
+pub struct AlignedNote {
+    note: u64, start_us: u64, end_us: u64, phones: Vec<str>, syllables: Vec<u64>, selection: str, default_vowel: bool
+}
+
+@derive(std.Json)
+priv struct Alignment {
+    model_sha256: Option<str>, prompt_sha256: Option<str>, control: str, fallback: Option<str>, notes: Vec<AlignedNote>
+}
+
+@derive(std.Json)
+pub struct ScoreNote { tone_id: u64, onset_s: f64, release_s: f64, phones: Vec<str>, slur: bool }
+
+@derive(std.Json)
+pub struct PhraseInfo {
+    backend_sha256: str = "", prompt_available: Option<bool> = .None
+    start_s: f64, end_s: f64, group: u64, notes: u64, sample_rate: u64 = 48000
+    digest: str, status: str, cached: bool = false, aligned: bool = false
+    model_sha256: Option<str> = .None, prompt_sha256: Option<str> = .None
+    control: Option<str> = .None, fallback: Option<str> = .None
+    phones: Vec<str> = [], tone_ids: Vec<u64> = [], score: Vec<ScoreNote> = [], alignment: Vec<AlignedNote> = []
+}
+
+@derive(std.Json)
+pub struct Inventory {
+    input_key: str = ""
+    fingerprint_inputs: u64 = 0
+    backend_sha256: str = ""
+    backend: str = "builtin", origin: str = "unconfigured", status: str = "builtin", pinned: bool = false
+    executable_available: bool = false, prompt_available: Option<bool> = .None
+    dependencies: Vec<str> = [], phrases: Vec<PhraseInfo> = []
+}
+
+priv struct Backend {
+    name: str = "builtin", origin: str = "unconfigured", command: Vec<str> = [], pins: Vec<str> = []
+    identity: str = "builtin-formant-2", timeout_ms: u64 = 900000, available: bool = true
+    config: str = ""
+}
+
+priv struct Candidate { path: str, origin: str, profiles_only: bool, doc: std.json.Value }
+
+@derive(std.Json)
+priv struct Profile {
+    voice_id: str, prompt_wav: Option<str> = .None, prompt_text: Option<str> = .None
+    control_mode: Option<str> = .None, cfg: Option<f64> = .None, steps: Option<u64> = .None
+    seed: Option<u64> = .None, phrase_gap_s: Option<f64> = .None, depends: Vec<str> = []
+    options: std.json.Value = .Null, prompt_meta: Option<str> = .None
+}
+
+// The first request is the original single-phrase wire shape. Batch notes
+// use the model's convenience fields, not an alternate source of timing.
+@derive(std.Json)
+priv struct Segment {
+    onset_s: f64, release_s: f64, pitch_midi: f64, velocity: f64, lyric: str, slur: bool
+    phones: Vec<str>, glide_from_midi: Option<f64> = .None, glide_s: f64 = 0.0
+    vibrato_rate_hz: f64 = 5.4, vibrato_depth_cents: f64 = 28.0, vibrato_delay_s: f64 = 0.2
+    scoop_cents: f64 = 0.0, fall_cents: f64 = 0.0, take: Option<u64> = .None
+}
+
+priv struct Group { profile: Profile, notes: Vec<Segment> = [], ids: Vec<u64> = [], identity: str = "" }
+priv struct Phrase {
+    group: u64, start: i64, frames: u64, notes: Vec<Segment>, ids: Vec<u64>, selections: Vec<str>
+    digest: str = "", preview_key: str = "", request_digest: str = ""
+}
+priv struct Song { frames: u64, groups: Vec<Group> = [], phrases: Vec<Phrase> = [] }
+priv struct Take { pcm: Vec<f32>, alignment: Option<Alignment> = .None, silent: bool = false }
+priv struct Cache { dir: str, budget: u64 }
+
+priv fn hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+priv fn problem(move message: str) -> Error { Error { message } }
+priv fn fail_config() -> Error { problem("invalid singer configuration; check vocals.json / voices.json") }
+priv fn optional(value: str) -> Option<str> { if value.trim().is_empty() { .None } else { .Some(value.trim()) } }

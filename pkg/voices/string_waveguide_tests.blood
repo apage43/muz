@@ -1,0 +1,221 @@
+namespace voices
+
+test "overlapping hair sites inject exactly their midpoint work" {
+    let positions: [[f64; 3]; 3] = [[8.25, 8.25, 8.25], [8.25, 8.75, 9.25], [8.25, 10.5, 14.75]]
+    let shares: [f64; 3] = [0.2, 0.3, 0.5]
+    for row in 0..3 {
+        let places = [Pair {}; 3]
+        let cache = PlacedPair {}
+        for i in 0..3 { places[i] = str_placed_linear(mut cache, positions[row][i]) }
+        let norm = str_wave_ribbon_norm(places, shares, 3)
+        let line = str_line_new(32)
+        let initial = str_placed_linear(mut cache, 8.7)
+        str_line_inject_pair(mut line, initial, 0.4)
+        let z = 0.7f64
+        for force in [-0.9f64, 0.7] {
+            let before = str_line_square_sum(line)
+            let free = 0.0f64
+            let after = 0.0f64
+            for i in 0..3 { free += shares[i] * str_line_read_pair(line, places[i]) }
+            for i in 0..3 { str_line_inject_pair(mut line, places[i], shares[i] * force / (2.0 * z)) }
+            for i in 0..3 { after += shares[i] * str_line_read_pair(line, places[i]) }
+            let midpoint = 0.5 * (free + after)
+            assert (midpoint - free - norm * force / (2.0 * z)).abs() < 1e-15
+            let delta = z * (str_line_square_sum(line) - before)
+            assert (delta - force * midpoint).abs() < 1e-14
+        }
+    }
+}
+
+test "moving rigid stops preserve reflection position without adding energy" {
+    provide { dsp.Math } {
+        for points in [4u64, 6] {
+            let table = str_stencil_map(points)
+            let line = str_line_new(64)
+            let p = PlacedPair {}
+            str_line_inject_pair(mut line, str_placed_linear(mut p, 20.3), 1.0)
+            let before = str_line_square_sum(line)
+            let initial = before
+            let radiated = 0.0f64
+            for i in 0..4000 {
+                let at = 48.0 + 3.0 * (i.to_f64() * 0.01).sin()
+                let st = str_stencil_at(table, at)
+                if i % 100 == 0 {
+                    let r = str_stencil_reflection(st, 0.01, Complex64 { re: 1.0 })
+                    let from = -sc_arg(sc_scale(r, -1.0)) / 0.02
+                    assert (from - at).abs() < 0.002 && sc_abs(r) <= 1.0 + 1e-12
+                }
+                let v = str_line_read(line, st)
+                str_line_inject(mut line, st, -v / st.norm)
+                let arriving = str_line_arriving(line)
+                // Advance absorbs the unresolved wave at the open far end.
+                let escaping = str_line_take_toward_nut(mut line, line.cells - 1)
+                radiated += escaping * escaping
+                str_line_advance(mut line, -arriving)
+                let now = str_line_square_sum(line)
+                assert now <= before * (1.0 + 1e-12)
+                assert (now + radiated - initial).abs() < 1e-12
+                before = now
+            }
+            // Independent direct-shift delay lines, Lagrange products and
+            // low-frequency phase inversion. Four taps leak more high end.
+            let reflected = if points == 4 { 0.425146265766816 } else { 0.546078476765476 }
+            assert (before - reflected).abs() < 1e-12
+        }
+    }
+}
+
+priv fn str_wave_test_mode(s: PhysicalString, cells: f64, pressure: f64, guess: f64) -> f64 needs { dsp.Math } {
+    let theta = guess
+    let reflection = Complex64 { re: -1.0 }
+    let a = str_wave_dispersion_for(s, cells / s.nut_cells)
+    for _ in 0..24 {
+        let gain = str_wave_loop_gain(s, cells, pressure, theta, reflection)
+        let lag = str_wave_dispersion_lag(a, s.sections, theta)
+        theta += sc_arg(gain) / (2.0 * cells + lag / theta + 1.0)
+    }
+    theta
+}
+
+// Excite once, reflect at a rigid bridge and measure the selected partial
+// and the unwanted fundamental after the initial transient has decayed.
+priv fn str_wave_test_ring(mut s: PhysicalString, drive: StringDrive, theta: [f64; 2]) -> [f64; 2] needs { dsp.Math } {
+    str_wave_clear(mut s)
+    let count = (0.18 / s.dt).to_u64()
+    let sums = [Complex64 {}; 2]
+    let phase = [Complex64 { re: 1.0 }; 2]
+    let step: [Complex64; 2] = [sc_polar(1.0, theta[0]), sc_polar(1.0, theta[1])]
+    let friction = str_friction_rosin(0.8, 0.3)
+    let diagnostics = Diagnostics {}
+    let d = drive
+    for i in 0..count {
+        d.pluck_force[0] = if i == 0 { 0.1 } else { 0.0 }
+        let arriving = str_wave_excite(mut s, d, .ElastoPlastic, friction, mut diagnostics)
+        str_wave_advance(mut s, [-arriving[0], -arriving[1]])
+        if i >= count / 2 {
+            let window = 0.5 - 0.5 * (STRING_TAU * (i - count / 2).to_f64() / (count - count / 2).to_f64()).cos()
+            for k in 0..2 { sums[k] = sc_add(sums[k], sc_scale(phase[k], window * arriving[0])) }
+        }
+        for k in 0..2 { phase[k] = sc_mul(phase[k], step[k]) }
+    }
+    [sc_abs(sums[0]), sc_abs(sums[1])]
+}
+
+test "natural and stopped harmonic touches reject the fundamental but keep the node" {
+    provide { dsp.Math } {
+        for tier in 0..2u64 {
+            let cal = str_calibration(2, tier, 0, false)
+            let spec = cal.strings[2]
+            let rate = 48000.0 * str_oversampling(tier).to_f64()
+            let s = str_wave_new(spec, tier, rate, 0.011, 1)
+            for stopped in [false, true] {
+                let alpha = if stopped { 0.87f64 } else { 1.0f64 }
+                let cells = alpha * s.nut_cells
+                let pressure = if stopped { 1.0f64 } else { 0.0f64 }
+                let order = if stopped { 4.0f64 } else { 2.0f64 }
+                let share = if stopped { 0.75f64 } else { 0.5f64 }
+                let desired = str_wave_test_mode(s, cells, pressure, STRING_TAU * spec.f0_hz * order / (rate * alpha))
+                let unwanted = str_wave_test_mode(s, cells, pressure, STRING_TAU * spec.f0_hz / (rate * alpha))
+                let node = str_wave_touch_node(s, cells, desired, Complex64 { re: -1.0 }, share)
+                let d = StringDrive { stop_cells: cells, finger_pressure: pressure, dispersion: str_wave_dispersion_for(s, alpha), pluck_cells: 0.173 * cells }
+                let untouched = str_wave_test_ring(mut s, d, [desired, unwanted])
+                d.touch_cells = node
+                let touched = str_wave_test_ring(mut s, d, [desired, unwanted])
+                d.touch_cells = node + cells / 12.0
+                let away = str_wave_test_ring(mut s, d, [desired, unwanted])
+                assert touched[0] > 0.8 * untouched[0] && touched[1] < 0.1 * untouched[1]
+                assert away[0] < 0.5 * touched[0]
+            }
+        }
+    }
+}
+
+test "bow lift releases the contact without erasing ringing torsion or rewinding the hair" {
+    provide { dsp.Math } {
+        let friction = str_friction_rosin(0.8, 0.3)
+        for tier in [0u64, 2] {
+            let cal = str_calibration(2, tier, 0, false)
+            let s = str_wave_new(cal.strings[2], tier, 48000.0 * str_oversampling(tier).to_f64(), 0.011, 1)
+            let d = StringDrive { stop_cells: 6.25, finger_pressure: 1.0, bow_cells: 20.0 + 2.0 * s.site_spacing,
+                bow_velocity: 0.4, site_force: [1.0, 0.0, 0.0] }
+            if tier == 2 { d.site_force = [0.2, 0.3, 0.5] }
+            let diagnostics = Diagnostics {}
+            for i in 0..16 {
+                d.bow_velocity = if i < 8 { 0.4 } else { -0.1 }
+                let arriving = str_wave_excite(mut s, d, .ElastoPlastic, friction, mut diagnostics)
+                str_wave_advance(mut s, [-arriving[0], -arriving[1]])
+            }
+            let (bowed, slips) = str_wave_take_slip_counts(mut s)
+            assert bowed == 16 && slips <= bowed && str_wave_stored_energy(s) > 0.0
+            let before = str_wave_stored_energy(s)
+            let released = str_wave_excite(mut s, StringDrive {}, .ElastoPlastic, friction, mut diagnostics)
+            str_wave_advance(mut s, [-released[0], -released[1]])
+            assert s.state.bristle == 0.0 && s.state.bowed == 0
+            assert str_wave_is_free(s) == (tier == 0)
+            assert str_wave_stored_energy(s) <= before * (1.0 + 1e-12)
+            assert !str_wave_any_non_finite(s) && str_wave_seems_finite(s)
+            let slide = s.state.slide_m
+            str_wave_clear(mut s)
+            assert str_wave_stored_energy(s) == 0.0 && s.state.slide_m == slide
+            str_wave_reset(mut s)
+            assert s.state.slide_m == 0.0
+        }
+    }
+}
+
+test "four-channel decimation passes high audio, rejects folds and clears a partial pair" {
+    provide { dsp.Math } {
+        for factor in [2u64, 4, 8] {
+            let d = str_decimator_new(factor)
+            let rate = 48000.0 * factor.to_f64()
+            let power = [0.0f64; 4]
+            for i in 0..factor * 2400 {
+                let phase = STRING_TAU * i.to_f64() / rate
+                let x: [f64; 4] = [(19000.0 * phase).sin(), (28000.0 * phase).sin(), (1000.0 * phase).sin(), ((rate / 2.0 - 3000.0) * phase).sin()]
+                let result = str_decimator_push(mut d, x)
+                assert result.is_some() == ((i + 1) % factor == 0)
+                if result is .Some(y) && i >= factor * 1200 {
+                    for ch in 0..4 { power[ch] += y[ch] * y[ch] }
+                }
+            }
+            // 1200 output samples contain an integer number of all four cycles.
+            for ch in [0u64, 2] { assert (10.0 * (power[ch] / 600.0).log10()).abs() < 0.01 }
+            for ch in [1u64, 3] { assert power[ch] / 600.0 < 1e-8 }
+            let _ = str_decimator_push(mut d, [1.0; 4])
+            str_decimator_clear(mut d)
+            for i in 0..factor {
+                let result = str_decimator_push(mut d, [0.0; 4])
+                assert result.is_some() == (i + 1 == factor)
+                if result is .Some(y) { for ch in 0..4 { assert y[ch] == 0.0 } }
+            }
+        }
+    }
+}
+
+test "snap pluck stores spring energy passively and raises tension as motion reaches the bridge" {
+    provide { dsp.Math } {
+        let cal = str_calibration(2, 1, 0, false)
+        let s = str_wave_new(cal.strings[2], 1, 192000.0, 0.011, 1)
+        let d = StringDrive { pluck_cells: 20.25, pluck_force: [0.0, -0.45], fingerboard_gap_m: 1e-8,
+            dispersion: str_wave_dispersion_for(s, 1.0) }
+        let friction = str_friction_rosin(0.8, 0.3)
+        let diagnostics = Diagnostics {}
+        let before = 0.0f64
+        for i in 0..64 {
+            if i == 1 { d.pluck_force = [0.0; 2] }
+            if i == 2 { d.fingerboard_gap_m = 0.0 }
+            let arriving = str_wave_excite(mut s, d, .ElastoPlastic, friction, mut diagnostics)
+            let leaving: [f64; 2] = [-arriving[0], -arriving[1]]
+            str_wave_advance(mut s, leaving)
+            str_wave_weigh(mut s, arriving, leaving, s.nut_cells, 1.0)
+            let energy = str_wave_stored_energy(s)
+            if i == 0 { assert s.state.collide_x < -d.fingerboard_gap_m && energy > 0.0 }
+            else { assert energy <= before * (1.0 + 1e-12) }
+            if i == 1 { assert s.state.collide_psi > 0.0 }
+            if i == 2 { assert str_wave_is_free(s) }
+            before = energy
+        }
+        str_wave_retension(mut s, d)
+        assert s.state.shorten > 0.0 && s.state.shorten < 1.0
+    }
+}

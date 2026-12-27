@@ -1,0 +1,90 @@
+namespace voices
+
+@derive(Copy)
+priv enum BasicDrum { Kick, Snare, Metal, OpenHat, Clap, Tom }
+
+@derive(Copy)
+priv struct BasicHit {
+    active: bool = false
+    drum: BasicDrum = .Tom
+    age: u64 = 0
+    velocity: f32 = 0.0
+    base: f32 = 0.0
+    decay: f32 = 0.0
+    phase: f32 = 0.0
+    metal: f32 = 0.0
+    rng: u32 = 1
+    last_noise: f32 = 0.0
+}
+
+// Use the timeline frame where the host delivered the attack, not a score
+// ID, the slot number, or a recomputed onset (which differs on chase).
+@overflow(wrap)
+priv fn basic_seed(pitch: f64, frame: u64, note: u64) -> u32 {
+    let bits = pitch.to_bits()
+    let z = frame ^ ((bits << 29) | (bits >> 35)) ^ 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    (((z ^ (z >> 32) ^ note) & 0xffffffff) | 1).to_u32()
+}
+
+@overflow(wrap)
+priv fn basic_noise(mut state: u32) -> f32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    // Interpret as signed before narrowing to f32, not after.
+    let signed = if state < 0x80000000 { state.to_f32() } else { -(0x100000000u64 - state.to_u64()).to_f32() }
+    signed / 2147483648.0
+}
+
+priv fn basic_hit(t: perform.Tone, frame: u64) -> BasicHit needs { dsp.Math } {
+    let key = t.pitch.round().max(0.0).to_u64()
+    let (drum, base, decay) = match key {
+        35 | 36 => (BasicDrum.Kick, 48.0f32, 8.0f32)
+        38 | 40 => (BasicDrum.Snare, 175.0f32, 14.0f32)
+        42 => (BasicDrum.Metal, 3800.0f32, 55.0f32)
+        46 => (BasicDrum.OpenHat, 3800.0f32, 8.0f32)
+        49 => (BasicDrum.Metal, 2700.0f32, 3.5f32)
+        39 => (BasicDrum.Clap, 700.0f32, 17.0f32)
+        _ => (BasicDrum.Tom, 75.0 * dsp.Math.pow(2.0, (key.to_f32() - 41.0) / 12.0), 9.0f32)
+    }
+    let velocity = t.velocity.to_f32()
+    BasicHit { active: velocity > 0.0, drum, velocity, base, decay, rng: basic_seed(t.pitch, frame, key) }
+}
+
+priv fn basic_drum(mut h: BasicHit, rate: f32) -> f32 needs { dsp.Math } {
+    if !h.active { return 0.0 }
+    let t = h.age.to_f32() / rate
+    h.age += 1
+    if t * h.decay > 12.0 { h.active = false }
+    let noise = basic_noise(mut h.rng)
+    let bright = (noise - h.last_noise) * 0.5
+    h.last_noise = noise
+    let wave = 0.0f32
+    if h.drum is .Clap {
+        wave = bright * (if t < 0.032 { 0.35 + 0.65 * dsp.Math.exp(-220.0 * t.rem_euclid(0.011)) } else { 0.55 })
+    } else {
+        let hz = h.base + match h.drum {
+            .Kick => 120.0 * dsp.Math.exp(-t * 42.0)
+            .Snare => 60.0 * dsp.Math.exp(-t * 30.0)
+            .Tom => 48.0 * dsp.Math.exp(-t * 25.0)
+            _ => 0.0
+        }
+        h.phase += (hz / rate).min(0.45)
+        if h.phase >= 1.0 { h.phase -= 1.0 }
+        let body = dsp.Math.sin(std.f32.TAU * h.phase)
+        wave = match h.drum {
+            .Kick => body + 0.45 * bright * dsp.Math.exp(-t * 500.0)
+            .Snare => 0.5 * body * dsp.Math.exp(-t * 18.0) + 0.85 * bright
+            .Metal | .OpenHat => {
+                h.metal += (hz * 1.414 / rate).min(0.47)
+                if h.metal >= 1.0 { h.metal -= 1.0 }
+                0.85 * bright + 0.15 * body * dsp.Math.sin(std.f32.TAU * h.metal)
+            }
+            _ => body + 0.18 * bright * dsp.Math.exp(-t * 150.0)
+        }
+    }
+    wave * h.velocity * dsp.Math.exp(-t * h.decay)
+}

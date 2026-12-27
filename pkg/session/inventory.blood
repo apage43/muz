@@ -1,0 +1,147 @@
+namespace session
+
+priv const INVENTORY_NOTICE: str = "Names and phonemes can still identify a piece. No plugins or singers were launched."
+
+// Keep the topology's public node number, not the render plan's dense index.
+// In particular, an unnamed insert can inherit its full bundle path as an ID.
+priv fn inventory_owner(mut w: std.json.Writer, p: Project, d: sound.Device, node: u64) {
+    let owner = p.rig.routes[d.strip]
+    w.field_u64("node", node)
+    w.field_str("device", if d.instrument { "${owner.id}.instrument" } else { "${owner.id}.insert-$node" })
+    w.field("site", d.site)
+    if owner.kind == "pad" {
+        w.field_u64("note", owner.note)
+        w.field_u64("choke_group", owner.choke)
+    }
+}
+
+priv fn inventory_tracks(mut w: std.json.Writer, m: score.Score) {
+    w.key("tracks")
+    w.begin_array()
+    for i in 0..m.routing.tracks.len() {
+        let track = m.routing.tracks[i]
+        let plan = m.tracks[i]
+        w.begin_object()
+        w.field_str("track", track.id)
+        w.field_str("part", track.part)
+        w.field_u64("tones", plan.tones.len())
+        if !plan.tones.is_empty() {
+            let start = plan.tones[0].onset
+            let end = plan.tones[0].release
+            for tone in plan.tones { start = start.min(tone.onset); end = end.max(tone.release) }
+            w.field_f64("start_s", start)
+            w.field_f64("end_s", end)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn inventory_sources(mut w: std.json.Writer, mut media: InventoryMedia, p: Project)
+        needs { std.sys.Fs, std.sys.Env, waves.Codec } {
+    let m = p.music
+    w.key("sources")
+    w.begin_array()
+    for i in 0..m.env.sources.len() {
+        let f = m.env.sources[i]
+        w.begin_object()
+        w.field_u64("source", i)
+        w.field_str("role", f.role)
+        w.field_str("status", "readable")
+        w.field_str("sha256", std.enc.hex_32(std.crypto.sha256(f.text)))
+        w.field("imported_by", m.imported_by[i])
+        w.end_object()
+    }
+    w.end_array()
+    // Analysis expressions can read a recording even if no sampler plays it.
+    w.key("recordings")
+    w.begin_array()
+    for a in m.env.audio {
+        let id = inventory_sample(mut media, book.recording(p.root, a.path))
+        w.begin_object()
+        inventory_reference(mut w, media, id)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn inventory_instruments(mut w: std.json.Writer, mut text: std.text.Builder, mut media: InventoryMedia,
+        p: Project, nodes: Map<str, u64>) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let scratch = muse.Env {}
+    w.key("instruments")
+    w.begin_array()
+    for d in p.rig.devices {
+        if d.definition { continue }
+        if d.graph is .Some(g) {
+            if g.nodes.find_index({ n => n.op == "zone_reader" }).is_none() { continue }
+        } else if d.id == "fx.convolution" {
+            let .Some(ir) = inventory_field(d.call, ["path", "ir"]) else { continue }
+            if ir.kind != "str" { continue }
+        } else if d.id == "sampler.clean_strat" {
+            if !muse.has_field(d.call, "path") { continue }
+        } else if !(d.id is "sampler.sfz" | "sampler.dir" | "sampler.zones") { continue }
+        let .Some(node) = nodes.lookup(d.path) else { fail Error { message: "Missing inventory node", code: 3 } }
+        w.begin_object()
+        inventory_owner(mut w, p, d, node)
+        text.push_line("instrument $node · ${p.rig.routes[d.strip].id}")
+        w.key("inputs")
+        w.begin_array()
+        if d.graph.is_some() {
+            // Fixed expressions use a mutable evaluation cache. Keep a single
+            // scratch environment only for scores which actually read zones.
+            if scratch.sources.is_empty() { scratch = p.music.env.clone() }
+            let lists = try { patch.zone_inputs(mut scratch, d.origin, d.call, d.path, p.revision)? }
+                catch { roll.Error { .. } => fail Error { message: "Cannot resolve patch recording inputs", code: 3 } }
+            for list in lists { for z in list.items { inventory_zone(mut w, mut media, p.root, z) } }
+        } else if d.id == "fx.convolution" { inventory_ir(mut w, mut media, p.root, d.call) }
+        else if d.id == "sampler.zones" {
+            if inventory_field(d.call, ["zones"]) is .Some(zones) {
+                for z in zones.items { inventory_zone(mut w, mut media, p.root, z) }
+            }
+        } else { inventory_program(mut w, mut text, mut media, p.root, d.call) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// This projection is an allow-list. Never serialize a project error, call,
+// configuration or worker request: even innocuous labels may contain paths.
+priv fn inventory(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+    let w = std.json.Writer.new()
+    let text = std.text.Builder.new()
+    let media = InventoryMedia {}
+    let nodes = Map.new<str, u64>()
+    for i in 0..p.music.routing.ports.len() { nodes.insert(p.music.routing.ports[i].address.clone(), i) }
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("notice", INVENTORY_NOTICE)
+    w.field_u64("sample_rate", req.rate)
+    text.push_line("Playback resources · ${p.music.env.sources.len()} sources · ${p.music.routing.tracks.len()} tracks")
+    inventory_sources(mut w, mut media, p)
+    inventory_tracks(mut w, p.music)
+    inventory_instruments(mut w, mut text, mut media, p, nodes)?
+    w.field("samples", media.samples)
+    for i in 0..media.samples.len() {
+        let s = media.samples[i]
+        if !s.reason.is_empty() { text.push_line("sample $i: ${s.status} · ${s.reason}") }
+        else { text.push_line("sample $i: ${s.status} · ${s.frames} frames at ${s.sample_rate} Hz") }
+    }
+    w.key("plugins")
+    w.begin_array()
+    for d in p.rig.devices {
+        if d.definition || d.graph.is_some() || !(d.id is "plugin" | "clap" | "vst3") { continue }
+        let .Some(node) = nodes.lookup(d.path) else { fail Error { message: "Missing plugin inventory node", code: 3 } }
+        inventory_plugin(mut w, mut text, p, d, node)
+    }
+    w.end_array()
+    w.key("vocals")
+    w.begin_array()
+    for d in p.rig.devices {
+        if !d.definition && d.id == "vocal.synth" { inventory_singer(mut w, mut text, p, d) }
+    }
+    w.end_array()
+    w.end_object()
+    text.push_str(INVENTORY_NOTICE)
+    Reply { text: text.finish(), json: w.finish() }
+}
