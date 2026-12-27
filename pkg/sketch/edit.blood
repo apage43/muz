@@ -57,6 +57,9 @@ priv fn commit(mut s: Sketch, move action: Edit) -> bool {
 
 priv fn previous(mut s: Sketch) -> bool {
     let action = s.history.pop() ?? return false
+    // Selection changes are not history items. A later Tab or marquee must
+    // not add unrelated attacks to the selection restored by this edit.
+    clear(mut s)
     revert(mut s.notes, action)
     s.future.push(move action)
     s.dirty = !s.history.is_empty()
@@ -65,6 +68,7 @@ priv fn previous(mut s: Sketch) -> bool {
 
 priv fn following(mut s: Sketch) -> bool {
     let action = s.future.pop() ?? return false
+    clear(mut s)
     apply(mut s.notes, action)
     s.history.push(move action)
     s.dirty = true

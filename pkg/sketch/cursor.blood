@@ -1,0 +1,105 @@
+namespace sketch
+
+/// The edit cursor belongs to the passage, not to the transport or the mouse.
+/// An id of zero marks a free insertion point rather than a selected attack.
+@derive(Copy, Eq, Show)
+pub struct Cursor { tick: u64, midi: u64, id: u64 = 0 }
+
+pub fn anchor(s: Sketch) -> Option<Note> {
+    let id = if s.cursor is .Some(c) { c.id } else { 0u64 }
+    let first: Option<Note> = .None
+    for n in s.notes {
+        if !n.selected || n.held { continue }
+        if id == 0 || n.id == id { return .Some(n) }
+        if first.is_none() { first = .Some(n) }
+    }
+    first
+}
+
+pub fn position(s: Sketch) -> Cursor {
+    if anchor(s) is .Some(n) { return Cursor { tick: n.start, midi: n.midi, id: n.id } }
+    if s.cursor is .Some(c) { return Cursor { id: 0, ..c } }
+    Cursor { tick: s.view.start, midi: (s.view.low + s.view.high) / 2 }
+}
+
+// Reveal the active edge when resizing a long note. Keep both ends in view
+// when they fit, and never change the user's zoom to follow a selection.
+pub fn follow(mut s: Sketch, edge: bool) {
+    let c = position(s)
+    s.cursor = .Some(c)
+    let v = s.view
+    let span = v.end - v.start
+    let left = v.start
+    let low = v.low
+    if c.tick < v.start || c.tick >= v.end { left = c.tick.saturating_sub(span / 4) }
+    if edge && anchor(s) is .Some(n) && n.end > left.saturating_add(span) { left = n.end - span }
+    if c.midi < v.low || c.midi > v.high { low = c.midi.saturating_sub((v.high - v.low) / 2) }
+    if left != v.start || low != v.low { pan(mut s, left, low) }
+}
+
+priv fn precedes(a: Note, b: Note) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    if a.midi != b.midi { return a.midi < b.midi }
+    a.id < b.id
+}
+
+// Ties, imports and moved notes need not be in time order. Scan without
+// sorting the editable rows: undo uses their indices, and overlap uses z order.
+pub fn traverse(mut s: Sketch, forward: bool) -> bool {
+    let current = anchor(s)
+    let best: Option<Note> = .None
+    let wrapped = true
+    for n in s.notes {
+        if n.held { continue }
+        let wrap = if current is .Some(a) {
+            if forward { !precedes(a, n) } else { !precedes(n, a) }
+        } else if s.cursor is .Some(c) {
+            if forward { n.start < c.tick } else { n.start > c.tick }
+        } else { false }
+        if best is .Some(b) {
+            if wrap && !wrapped { continue }
+            if wrap == wrapped && precedes(b, n) == forward { continue }
+        }
+        best = .Some(n)
+        wrapped = wrap
+    }
+    let .Some(note) = best else { return false }
+    select(mut s, note.id, false)
+    follow(mut s, false)
+    true
+}
+
+// Head motion uses the scope grid, length motion uses the attack as origin.
+// From an off-grid attack take the first line in the requested direction,
+// never the closest line on the wrong side. Free motion retains the offset.
+priv fn advance(at: u64, origin: u64, grid: u64, right: bool) -> u64 {
+    let step = if grid == 0 { roll.PPQ / 96 } else { grid }
+    let remainder = if grid == 0 { 0u64 } else { (at - origin) % grid }
+    if right { at.saturating_add(step - remainder) }
+    else { std.num.max(origin, at.saturating_sub(if remainder == 0 { step } else { remainder })) }
+}
+
+/// Arrows move the selection, or the insertion point when nothing is selected.
+/// Use the same displacement, bounds and single-gesture history as a drag.
+pub fn nudge(mut s: Sketch, time: i64, pitch_delta: i64, edge: bool, free: bool) -> bool {
+    let grid = if free { 0u64 } else { s.grid }
+    if edge {
+        let .Some(n) = anchor(s) else { return false }
+        if n.end > s.scope.end { return false }
+        let end = advance(n.end, n.start, grid, time > 0)
+        if !resize(mut s, n.id, end, free) { return false }
+    } else {
+        let c = position(s)
+        let at = if time == 0 { c.tick } else { advance(c.tick, s.scope.start, grid, time > 0) }
+        let midi = std.num.clamp(c.midi.to_i64() + pitch_delta, 0, 127).to_u64()
+        if c.id != 0 {
+            // Pure transposition must not quantize a loose capture's onset.
+            if !drag(mut s, c.id, at, midi, free || time == 0) { return false }
+        } else {
+            let tick = if at < s.scope.end { at } else if grid == 0 { s.scope.end - 1 } else { c.tick }
+            s.cursor = .Some(Cursor { tick, midi })
+        }
+    }
+    follow(mut s, edge)
+    true
+}

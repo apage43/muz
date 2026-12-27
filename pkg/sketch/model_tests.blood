@@ -120,3 +120,55 @@ test "stack order cannot hide a tie across a rest or extend one through a fresh 
         if n.midi == 60 { assert n.end == 1920000 } else { assert n.end == 2880000 }
     }
 }
+
+test "cursor traverses out-of-order chords, skips holds and wraps without sorting the draft" {
+    let s = open(two_bars(), [
+        Note { start: 4 * roll.PPQ, end: 5 * roll.PPQ, midi: 100 },
+        Note { start: 0, end: roll.PPQ, midi: 65 },
+        Note { start: 0, end: roll.PPQ, midi: 62, held: true },
+        Note { start: 0, end: roll.PPQ, midi: 60 },
+        Note { start: 0, end: roll.PPQ, midi: 65 }
+    ])
+    s.view = View { start: 0, end: roll.PPQ, low: 48, high: 72 }
+    assert traverse(mut s, true) && s.notes[3].selected
+    assert traverse(mut s, true) && s.notes[1].selected && !s.notes[3].selected
+    assert traverse(mut s, true) && s.notes[4].selected
+    assert traverse(mut s, true) && s.notes[0].selected
+    assert s.view.start <= 4 * roll.PPQ && s.view.end > 4 * roll.PPQ && s.view.high >= 100
+    assert traverse(mut s, true) && s.notes[3].selected
+    assert traverse(mut s, false) && s.notes[0].selected
+    assert !s.dirty && !s.notes[2].selected && s.view.end - s.view.start == roll.PPQ
+}
+
+test "keyboard edits share drag bounds and scope-relative triplets without retiming a transpose" {
+    let s = open(Scope { part: "reed", start: 72, end: 72 + roll.PPQ }, [
+        Note { start: 100072, end: 400072, midi: 60 },
+        Note { start: 100084, end: 400084, midi: 64 },
+        Note { start: 72, end: 400072, midi: 63, held: true }
+    ])
+    s.grid = grid("1/8T")
+    assert traverse(mut s, true)
+    select_all(mut s)
+    assert nudge(mut s, 0, 1, false, false) && s.notes[0].start == 100072 && s.notes[1].midi == 65
+    let preview = drag_preview(s, 1, 320072, 61, false)
+    assert nudge(mut s, 1, 0, false, false) && s.notes[0] == preview[0] && s.notes[1] == preview[1]
+    assert nudge(mut s, 1, 0, true, false) && s.notes[0].end == 640072 && s.notes[1].end == 620084
+    assert nudge(mut s, 1, 0, false, true) && s.notes[0].start == 330072 && s.notes[1].start == 330084
+    assert nudge(mut s, -1, 0, true, true) && s.notes[0].end == 640072
+    assert nudge(mut s, 1, 0, false, false) && s.notes[0].start == 640072
+    assert nudge(mut s, 1, 0, false, false) && s.notes[0].end == s.scope.end
+    assert !nudge(mut s, 1, 0, false, false)
+    assert s.notes[2].start == 72 && s.notes[2].midi == 63 && !s.notes[2].selected
+    assert erase(mut s) && s.notes.len() == 1 && s.notes[0].held
+    assert undo(mut s) && s.notes[0].end == s.scope.end
+    assert redo(mut s) && !traverse(mut s, true)
+}
+
+test "undo after traversal does not silently add the other note to a deletion" {
+    let s = open(two_bars(), [Note { start: 0, end: roll.PPQ, midi: 64 },
+        Note { start: roll.PPQ, end: 2 * roll.PPQ, midi: 67 }])
+    assert traverse(mut s, true) && nudge(mut s, 0, -1, false, false)
+    assert traverse(mut s, true) && s.notes[1].selected
+    assert undo(mut s) && s.notes[0].selected && !s.notes[1].selected
+    assert erase(mut s) && s.notes.len() == 1 && s.notes[0].midi == 67
+}

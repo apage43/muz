@@ -49,6 +49,7 @@ pub struct Guide {
 pub struct Sketch {
     scope: Scope
     view: View
+    cursor: Option<Cursor> = .None
     notes: Vec<Note> = []
     incoming: Vec<Note> = []
     // Original continuation rows in written order, keyed by their editable
