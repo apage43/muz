@@ -39,3 +39,31 @@ test "SMF grades half-grid offsets against elapsed time, and keeps a zero veloci
         assert report.issues.len() == 1
     }
 }
+
+test "MIDI import rejects a stale clock, part set or newly occupied output before publication" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-midi-create")?
+        defer tmp.close_quiet()
+        let spine = tmp.join("spine.mz")?
+        let source = "piece example\nmeter 4/4\ntempo 120bpm\nform a:1\n"
+        std.sys.write_text(spine, source)?
+        let p = read_project(tmp.path(), .None)?
+        let output = tmp.join("copy.mz")?
+        let part = "part copy in a : Poly = note(C4)\n"
+        let base = import_base(p)?
+        defer journal.Os.close(base.fd)
+        std.sys.write_text(spine, source.replace("120bpm", "60bpm"))?
+        assert (try import_create(base, "copy.mz", part)).is_err()
+        assert !exists(output)? && recover(tmp.path())? == p.generation
+        std.sys.write_text(spine, source)?
+        std.sys.write_text(tmp.join("other.mz")?, "part other = note(C3)\n")?
+        assert (try import_create(base, "copy.mz", part)).is_err()
+        assert !exists(output)? && recover(tmp.path())? == p.generation
+        let fresh = read_project(tmp.path(), .None)?
+        let other = import_base(fresh)?
+        defer journal.Os.close(other.fd)
+        std.sys.write_text(output, "// another editor won the race\n")?
+        assert (try import_create(other, "copy.mz", part)).is_err()
+        assert text(output)? == "// another editor won the race\n" && recover(tmp.path())? == fresh.generation
+    }
+}

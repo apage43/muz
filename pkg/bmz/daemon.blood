@@ -107,6 +107,22 @@ priv fn supervise(req: session.Request, json: bool) -> Option<u8>
     supervise_job(req.path, req.daemon, label, edit, json)
 }
 
+// A transcription to stdout is inspection. A file import keeps its edit
+// lease through compilation and the guarded create, just like format.
+priv fn supervise_import(file: str, piece: str, opt: session.MidiImport, output: str, json: bool) -> u8
+        needs { session.Rendering, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, relay.Os, waves.Codec }
+        fails { session.Error } {
+    let client = relay.client()
+    defer relay.close(mut client)
+    if !output.is_empty() || opt.daemon == "required" {
+        let label = if output.is_empty() { "inspect" } else { "edit" }
+        let error = relay.connect(mut client, piece, opt.daemon, label)
+        if error.is_empty() && !output.is_empty() { error = relay.acquire(mut client, false) }
+        if !error.is_empty() { return diagnostic(json, 4, error) }
+    }
+    emit_reply(session.import_midi(file, piece, opt, output, json, mut client)?, json)
+}
+
 priv fn release_formats(mut clients: Vec<relay.Client>) needs { relay.Os } {
     for client in mut clients { relay.close(mut client) }
 }

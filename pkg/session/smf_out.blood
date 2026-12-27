@@ -76,43 +76,50 @@ priv fn smf_tempo(mut out: std.bytes.Bytes, mut track: SmfTrack, at: u64, micros
     out.push_u24_be(track.tempo)
 }
 
+priv fn smf_meter(mut out: std.bytes.Bytes, mut track: SmfTrack, c: conductor.Clock, index: u64, id: str,
+                  mut report: Fidelity) needs { dsp.Math } {
+    let bar = c.bars[index]
+    if index > 0 && bar.num == c.bars[index - 1].num && bar.den == c.bars[index - 1].den { return }
+    let unit = bar.den
+    let power = 0u8
+    while unit > 1 && unit % 2 == 0 { unit /= 2; power += 1 }
+    if unit != 1 || bar.num > 255 {
+        x_record(mut report, "transport.meter_unrepresentable", id, "Dropped")
+        return
+    }
+    let at = smf_place(c, bar.start, conductor.seconds(c, bar.start), id, mut report)
+    smf_delta(mut out, mut track, at)
+    out.push_u24_be(0xff5804)
+    out.push_byte(bar.num.to_u8())
+    out.push_byte(power)
+    out.push_u16_be(0x1808)
+}
+
 priv fn smf_conductor(mut out: std.bytes.Bytes, m: score.Score, mut report: Fidelity) needs { dsp.Math } fails { Error } {
     let c = m.env.clock
     let track = smf_begin(mut out, m.piece)?
-    let num = 0u64
-    let den = 0u64
     let next = 0u64
     for s in c.sections {
         let start = smf_place(c, s.start, conductor.seconds(c, s.start), s.id, mut report)
-        let bar = c.bars[s.first]
-        if bar.num != num || bar.den != den {
-            num = bar.num
-            den = bar.den
-            let unit = den
-            let power = 0u8
-            while unit > 1 && unit % 2 == 0 { unit /= 2; power += 1 }
-            if unit != 1 || num > 255 {
-                x_record(mut report, "transport.meter_unrepresentable", s.id, "Dropped")
-            } else {
-                smf_delta(mut out, mut track, start)
-                out.push_u24_be(0xff5804)
-                out.push_byte(num.to_u8())
-                out.push_byte(power)
-                out.push_u16_be(0x1808)
-            }
-        }
         let first = next
         while next < c.tempo.len() && c.tempo[next].start < s.end { next += 1 }
         let t = c.tempo[first]
-        if next == first + 1 && t.bpm == t.last && t.step_at_end.is_none() && t.line.is_none() {
-            smf_tempo(mut out, mut track, start, 60000000.0 / t.bpm, s.id, mut report)
-        } else {
-            // A ramp becomes quarter-note steps with the same elapsed time,
-            // including the final partial beat of an odd-length section.
-            x_record(mut report, "transport.tempo_ramp", s.id, "Approximated")
-            let left = s.start
-            let time = conductor.seconds(c, left)
-            while left < s.end {
+        let ramp = next != first + 1 || t.bpm != t.last || t.step_at_end.is_some() || t.line.is_some()
+        if ramp { x_record(mut report, "transport.tempo_ramp", s.id, "Approximated") }
+        // Merge barlines with tempo steps in tick order. A meter change
+        // may fall between two steps, or coincide with the next one.
+        let bar = s.first
+        let left = s.start
+        let time = if ramp { conductor.seconds(c, left) } else { 0.0f64 }
+        while left < s.end || bar < s.first + s.bars {
+            if bar < s.first + s.bars && c.bars[bar].start <= left {
+                smf_meter(mut out, mut track, c, bar, s.id, mut report)
+                bar += 1
+            } else if !ramp {
+                smf_tempo(mut out, mut track, start, 60000000.0 / t.bpm, s.id, mut report)
+                left = s.end
+            } else {
+                // Preserve elapsed time, including a final partial beat.
                 let right = std.num.min(left + roll.PPQ, s.end)
                 let end = conductor.seconds(c, right)
                 let quarters = (right - left).to_f64() / roll.PPQ.to_f64()

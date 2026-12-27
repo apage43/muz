@@ -9,6 +9,7 @@ from math import isclose, isfinite
 from pathlib import Path
 import re
 import runpy
+import socket
 import struct
 import subprocess
 import sys
@@ -307,6 +308,48 @@ def exports(cli):
     assert channels == [*range(9), *range(10, 16), 0], channels
 
 
+def meters(cli):
+    score = SPINE.replace('4/4', '4/4, a [bar 2]: 3/4').replace('a:1', 'a:2')
+    score += ('part phrase = note(C4, 1beats, gate = 1.0).shift(4beats)\n'
+              'track lead = phrase -> synth.studio() -> master\n')
+    dest = cli.root / 'meter.mid'
+
+    def signatures(events):
+        return [(t / SMF, v[0], 1 << v[1]) for t, op, k, v in events if (op, k) == (255, 88)]
+
+    cli.score(score)
+    export(cli, dest, '--strict')
+    expected = [(0, 4, 4), (4, 3, 4)]
+    assert signatures(midi_tracks(dest)['target']) == expected
+    project = dest.with_suffix('.dawproject')
+    export(cli, project, '--strict')
+    with ZipFile(project) as z:
+        root = ET.fromstring(z.read('project.xml'))
+        assert [(float(p.get('time')), int(p.get('numerator')), int(p.get('denominator')))
+                for p in root.iter('TimeSignaturePoint')] == expected
+
+    args = ('import', 'midi', dest, '--part', 'copy', '--piece', 'song.mz', '--json')
+    imported = json.loads(run(cli, *args).stdout)
+    assert not any('meter' in line for line in imported['diagnostics']), imported
+    cli.score(score + imported['source'])
+    note, = cli.run('eval')['performed']['copy']['tones']
+    assert (note['pitch_midi'], note['onset_s'], note['release_s']) == (60, 2, 2.5), note
+    cli.score(score.replace(', a [bar 2]: 3/4', ''))
+    warnings = json.loads(run(cli, *args).stdout)['diagnostics']
+    assert [line for line in warnings if 'meter' in line] == [
+        "the file's meter at 4beats (3/4) differs from the piece's; the notes follow the piece's bars"], warnings
+
+    # Signature changes between and on tempo steps must never move the
+    # conductor backwards, lose a step, or perturb the next bar's position.
+    cli.score(score.replace('4/4, a [bar 2]: 3/4', '7/8, a [bar 2]: 5/8, a [bar 3]: 2/4')
+              .replace('a:2', 'a:3').replace('120bpm', 'ramp(120bpm -> 90bpm)'))
+    issues, _ = export(cli, dest)
+    assert ('transport.tempo_ramp', 'a#1', 'Approximated') in issues, issues
+    events = midi_tracks(dest)['target']
+    assert signatures(events) == [(0, 7, 8), (3.5, 5, 8), (6, 2, 4)], events
+    assert [t for t, op, k, _ in events if (op, k) == (255, 81)] == [i * SMF for i in range(8)], events
+
+
 def external(cli):
     # A structural export may read a preset but must not need the plug-in installed.
     (cli.root / 'plugins.json').write_text(json.dumps({'guest': {'path': 'A&B.clap', 'class': 'org.example.voice', 'state': 'voice.raw'}}))
@@ -475,10 +518,65 @@ def imports(cli):
     take('--readable', str(PPQ), status=None)
 
 
+def publication(cli):
+    piece = cli.root / 'publish'
+    piece.mkdir()
+    spine = piece / 'spine.mz'
+    spine.write_text(SPINE)
+    source = cli.root / 'one.mid'
+    source.write_bytes(smf(track((0, '90 3c 7f'), (SMF, '80 3c 00'))))
+    args = ('import', 'midi', source, '--part', 'copy', '--piece', piece)
+    dest = piece / 'copy.mz'
+    preview = run(cli, *args).stdout
+    assert 'part copy' in preview and list(piece.iterdir()) == [spine]
+    assert 'daemon.absent' in run(cli, *args, '--daemon', '-o', dest, status=4).stderr
+    run(cli, *args, '--daemon', '--no-daemon', '-o', dest, status=2)
+    alias = cli.root / 'redirect'
+    alias.symlink_to(piece, target_is_directory=True)
+    run(cli, *args, '-o', alias / dest.name, status=4)
+    assert not dest.exists()
+    server = json.loads(run(cli, 'daemon', 'restart', piece, '--json').stdout)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as actor:
+            actor.settimeout(2)
+            actor.connect('\0' + server['socket'][1:])
+
+            def send(kind, label, client=0, epoch=0):
+                message = dict(kind=kind, protocol=server['protocol'], build=server['build'], client=client,
+                               epoch=epoch, label=label, worker=0, force=False, error='', status=None)
+                actor.sendall(json.dumps(message).encode())
+                response = json.loads(actor.recv(65536))
+                assert response['kind'] == kind, response
+                return response
+
+            owner = send('hello', 'editor')['client']
+            epoch = send('acquire', 'edit', owner)['epoch']
+            assert run(cli, *args, '--daemon').stdout == preview
+            for flags in ((), ('--daemon',)):
+                assert 'active_lease' in run(cli, *args, *flags, '-o', dest, status=4).stderr
+            assert 'daemon.active' in run(cli, *args, '--no-daemon', '-o', dest, status=4).stderr
+            # A different --piece cannot be used to write behind this editor's back.
+            cli.score(SPINE)
+            assert 'active_lease' in run(cli, *args[:-1], 'song.mz', '-o', dest, status=4).stderr
+            assert list(piece.iterdir()) == [spine] and spine.read_text() == SPINE
+            send('release', 'edit', owner, epoch)
+            send('acquire', 'transport', owner)
+            run(cli, *args, '--daemon', '-o', dest)
+        assert dest.read_text().rstrip() == preview.rstrip() and spine.read_text() == SPINE
+        assert (piece / '.bmz/journal/revision').read_text() == '1'
+        assert json.loads(run(cli, 'eval', piece, '--json').stdout)['performed']['copy']['tones'][0]['pitch_midi'] == 60
+        run(cli, *args[:4], 'different', '--piece', piece, '-o', dest, status=4)
+        assert dest.read_text().rstrip() == preview.rstrip()
+    finally:
+        run(cli, 'daemon', 'stop', piece, '--force')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-interchange-') as directory:
         cli = record['Cli'](Path(directory), Path(sys.argv[1]).resolve(strict=True))
         exports(cli)
+        meters(cli)
         external(cli)
         imports(cli)
+        publication(cli)
     print('interchange: DAWProject, SMF, fidelity, safe publication and MIDI import passed')

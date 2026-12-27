@@ -18,7 +18,7 @@ priv fn in_conductor(c: conductor.Clock, mut changes: Vec<InChange>, mut issues:
         let first = tempo
         while tempo < c.tempo.len() && c.tempo[tempo].start < sec.end { tempo += 1 }
         let t = c.tempo[first]
-        let piece = if tempo == first + 1 && t.bpm == t.last && t.step_at_end.is_none() { t.bpm } else { 0.0f64 }
+        let piece = if tempo == first + 1 && t.bpm == t.last && t.step_at_end.is_none() && t.line.is_none() { t.bpm } else { 0.0f64 }
         for i in sec.first..sec.first + sec.bars {
             let bar = c.bars[i]
             let at = bar.start
@@ -107,8 +107,10 @@ priv fn in_voices(notes: [InNote], mut independent: Vec<InNote>) -> Vec<Vec<InGr
 
 priv fn in_write(mut out: str, c: conductor.Clock, sec: conductor.Section, name: str, voices: [Vec<InGroup>],
                  independent: [InNote], gate: u64) fails { Error } {
-    let scope = sketch.Scope { part: name.clone(), occurrence: sec.id.clone(), start: sec.start, end: sec.end, bars: [sec.start] }
-    for i in sec.first..sec.first + sec.bars { scope.bars.push(c.bars[i].end) }
+    // This is a complete new declaration, not an override on the existing
+    // timeline. Keep its own bar boundaries, including in-section meters.
+    let scope = sketch.Scope { part: name.clone(), occurrence: sec.id.clone(), start: 0, end: sec.end - sec.start, bars: [0], direct: true }
+    for i in sec.first..sec.first + sec.bars { scope.bars.push(c.bars[i].end - sec.start) }
     let pad = sketch.open(scope, [])
     let stack = voices.len() > 1 || !independent.is_empty()
     let indent = if stack { "  " } else { "" }
@@ -119,7 +121,7 @@ priv fn in_write(mut out: str, c: conductor.Clock, sec: conductor.Section, name:
         pad.notes.clear()
         for group in voices[i] {
             for key in group.keys {
-                pad.notes.push(sketch.Note { start: group.at, end: group.end, midi: key, velocity: group.level.to_f64() / 100.0 })
+                pad.notes.push(sketch.Note { start: group.at - sec.start, end: group.end - sec.start, midi: key, velocity: group.level.to_f64() / 100.0 })
             }
         }
         let bars = try { sketch.render_bars(pad, 0)? } catch {

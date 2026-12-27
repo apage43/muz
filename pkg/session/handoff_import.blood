@@ -7,6 +7,7 @@ pub struct MidiImport {
     track: Option<u64> = .None
     channel: Option<u64> = .None
     readable: Option<u64> = .None
+    daemon: str = "auto"
 }
 
 @derive(std.Json)
@@ -21,26 +22,122 @@ priv struct MidiPart {
     timing: Vec<MidiEdge> = []
 }
 
-// Check the proposed part in the actual target, not against a synthetic
-// clock. In particular this binds repeated form sections, pickups and scopes.
+// Bind a separate module as the loader will, without inheriting imports
+// local to the entry file. Generated parts need only the target's spine.
 priv fn x_recompile(p: Project, name: str, source: str) -> score.Score needs { dsp.Math } fails { Error } {
     let i = p.music.entry
     let files = p.music.env.sources.clone()
-    files[i].text.push("\n")
-    files[i].text.push(source)
-    files[i].decls = try { syntax.declarations(files[i].text, i)? } catch { e => fail error_at(files, e) }
+    let index = files.len()
+    let decls = try { syntax.declarations(source, index)? } catch { e => fail invalid(e) }
+    let spine = files.find_index({ f => f.role == "spine" }) ?? std.u64.MAX
+    files.push(roll.Source { path: std.path.join(p.root, "$name.mz"), role: "directory_member", spine, text: source.clone(), decls })
     let music = try { score.compile(move files, i, p.music.isolated, p.music.env.audio.clone(), .None)? }
         catch { e => fail conflict("written part `$name` does not compile: ${e.code} ${e.message}") }
     if !music.env.parts.contains(name) { fail conflict("written part `$name` did not bind in the target piece") }
     music
 }
 
-pub fn import_midi(file: str, piece: str, opt: MidiImport, output: str, json: bool) -> Reply
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, waves.Codec } fails { Error } {
+priv struct ImportBase {
+    fd: i32
+    anchor: str
+    generation: u64
+    guards: journal.Guards
+}
+
+priv fn import_check(base: ImportBase) needs { journal.Os } fails { Error } {
+    try { journal.check_base(base.anchor, base.generation, base.guards)? }
+    catch { e => fail conflict("${e.path}: ${e.reason}") }
+}
+
+// Keep the directory inode, not its lock, across the MIDI read and compile.
+priv fn import_base(p: Project) -> ImportBase needs { journal.Os } fails { Error } {
+    let fd = journal.Os.directory(-100, p.root)
+    if fd < 0 { fail conflict("Cannot open project without aliases (errno ${-fd})") }
+    errdefer journal.Os.close(fd)
+    let base = ImportBase { fd, anchor: "/proc/self/fd/$fd/.", generation: p.generation, guards: guards(p) }
+    import_check(base)?
+    move base
+}
+
+priv fn import_create(base: ImportBase, name: str, source: str) needs { journal.Os } fails { Error } {
+    let op = "import-midi:${base.generation}:${digest(name)}"
+    try {
+        let _ = journal.publish_guarded(base.anchor, op, base.generation, [journal.create(name, source)], base.guards, journal.Operation {})?
+    } catch { e => fail conflict("${e.path}: ${e.reason}") }
+}
+
+// Check the original spelling, including components before `..`. Create
+// missing parents only after transcription and never follow a directory link.
+priv fn import_directory(path: str) -> i32 needs { journal.Os } fails { Error } {
+    let fd = journal.Os.directory(-100, path)
+    if fd == -2 {
+        let parent = std.path.parent(path) ?? fail conflict("Missing output directory: $path")
+        let name = std.path.file_name(path) ?? fail conflict("Missing output directory: $path")
+        let dir = import_directory(parent)?
+        defer journal.Os.close(dir)
+        let rc = journal.Os.mkdir(dir, name, 0)
+        if rc < 0 { fail conflict("Cannot create $path (errno ${-rc})") }
+        fd = journal.Os.directory(dir, name)
+    }
+    if fd < 0 { fail conflict("Cannot open output directory $path without aliases (errno ${-fd})") }
+    fd
+}
+
+priv fn import_write(p: Project, base: ImportBase, piece: str, output: str, mode: str, source: str, mut editor: relay.Client)
+        needs { std.sys.Fs, relay.Os, journal.Os } fails { Error } {
+    let name = std.path.file_name(output) ?? ""
+    if name.is_empty() || name == "." || name == ".." || output.ends_with("/") { fail conflict("Expected a new part filename") }
+    let target = try { std.sys.Fs.resolve(piece)? } catch { e => fail io_error(e) }
+    if (target != p.root && target != p.music.env.sources[p.music.entry].path) || journal.Os.same_dir(-100, p.root, base.fd) != 1 {
+        fail conflict("The selected project moved during import")
+    }
+    let error = relay.acquire(mut editor, false)
+    if !error.is_empty() { fail conflict(error) }
+    let parent = std.path.parent(output) ?? ""
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error(e) }
+    let dir = import_directory(std.path.join(cwd, parent))?
+    defer journal.Os.close(dir)
+    let root = try { std.sys.Fs.read_link("/proc/self/fd/$dir")? } catch { e => fail io_error(e) }
+    let path = std.path.join(root, name)
+    if exists(path)? { fail conflict("output file `$output` already exists") }
+    if root == p.root {
+        if journal.Os.same_dir(dir, ".", base.fd) != 1 { fail conflict("The output directory changed during import") }
+        import_create(base, name, source)?
+        return
+    }
+
+    // A detached copy can be destined for another editor's project. Hold
+    // both leases, but do not create a project store in an export directory.
+    let destination = relay.client()
+    defer relay.close(mut destination)
+    let policy = if mode == "forbidden" { "forbidden" } else { "auto" }
+    error = relay.connect(mut destination, root, policy, "edit")
+    if error.is_empty() { error = relay.acquire(mut destination, false) }
+    if !error.is_empty() { fail conflict(error) }
+    if destination.root != root || journal.Os.same_dir(-100, root, dir) != 1 { fail conflict("The output directory moved during import") }
+    if std.path.is_under_in(.Posix, path, p.root) {
+        import_create(base, relative(p.root, path), source)?
+        return
+    }
+    import_check(base)?
+    // A detached export needs just one durable, exclusive link from the
+    // anonymous stage. Never rename over a concurrent save or symlink.
+    let rc = journal.Os.stage(dir, name, source, "")
+    if rc < 0 { fail conflict("Cannot create new part `$output` (errno ${-rc})") }
+}
+
+pub fn import_midi(file: str, piece: str, opt: MidiImport, output: str, json: bool, mut editor: relay.Client) -> Reply
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, relay.Os, waves.Codec } fails { Error } {
     let p = read_project(piece, .None)?
+    let base: Option<ImportBase> = .None
+    if !output.is_empty() {
+        if editor.edit == 0 || editor.root != p.root { fail conflict("No edit lease for this project") }
+        base = .Some(import_base(p)?)
+    }
+    defer { if base is .Some(b) { journal.Os.close(b.fd) } }
     let data = try { std.sys.Fs.read(file)? } catch { e => fail io_error(e) }
     let part = x_import(p, data, opt)?
-    if !output.is_empty() { write_new(output, part.source)? }
+    if base is .Some(b) { import_write(p, b, piece, output, opt.daemon, part.source, mut editor)? }
     if json { return Reply { text: "", json: std.json.encode(part) } }
     for note in part.diagnostics { std.sys.Stdio.eprintln("note: $note") }
     for edge in part.timing {
