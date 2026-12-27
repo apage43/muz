@@ -29,6 +29,7 @@ priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, journal.Os, patch.Jit, waves.Codec, relay.Os, host.Worker, singer.Worker } {
+        session.enable_patch_cache()
         let raw = std.os.args_bytes()
         let json = wants_json(raw) || (raw.len() == 1 && std.bytes.eq(raw[0], "__snapshot"))
         try {

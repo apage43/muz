@@ -4,6 +4,7 @@ namespace patch
 pub bundle Jit = { NativeCode, dsp.Math }
 
 pub shareable extern service NativeCode {
+    fn enable_cache(build: [u8], trace: u64) = "bmz_patch_enable_cache"
     fn audio_begin() -> u64 = "bmz_patch_audio_begin"
     fn audio_end(changed: u64) = "bmz_patch_audio_end"
     fn compile(ir: [u8], mut token: [u64], mut error: [u8]) -> u64 = "bmz_patch_compile"

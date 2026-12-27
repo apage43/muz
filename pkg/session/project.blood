@@ -1,5 +1,12 @@
 namespace session
 
+// Grant persistent object reuse only in the standalone application hosts.
+// The native store opens lazily when a patch actually needs compiling.
+pub fn enable_patch_cache() needs { std.sys.Env, std.sys.Fs, patch.Jit } {
+    let mode = std.sys.Env.var("BMZ_JIT_CACHE") ?? "1"
+    if mode is "1" | "trace" { patch.NativeCode.enable_cache(sound.BUILD, if mode == "trace" { 1 } else { 0 }) }
+}
+
 priv fn relative(root: str, path: str) -> str {
     if path.starts_with("embedded:") { return path.clone() }
     std.path.relative(root, path)

@@ -59,6 +59,7 @@ test-sound: load
 	$(BC) --frozen test pkg/voices pkg/fx pkg/waves pkg/sampling pkg/sound
 
 test-record: headless
+	python3 tools/check-jit.py "$(BUILD)/bmz"
 	python3 tools/check-kernels.py "$(BUILD)/bmz"
 	python3 tools/check-record.py "$(BUILD)/bmz"
 	python3 tools/check-acoustic.py "$(BUILD)/bmz"

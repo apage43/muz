@@ -135,6 +135,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
+        session.enable_patch_cache()
         if args.engine {
             let profile = std.sys.Env.var("BMZ_PROFILE") ?? (std.sys.Env.var("MZ_PROFILE") ?? "")
             let result = try { session.check_engine(if args.path.is_empty() { "." } else { args.path }, profile, args.period)? }

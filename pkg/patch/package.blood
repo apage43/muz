@@ -17,7 +17,7 @@ Package {
         symbols: ["bmz_patch_*"]
         linux: Link {
             c_sources: ["native/compile.c"]
-            libs: ["LLVM", "m"]
+            libs: ["LLVM", "m", "crypto", "dl"]
             ld_flags: ["-pthread"]
         }
     }

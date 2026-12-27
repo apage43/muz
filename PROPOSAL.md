@@ -8,7 +8,7 @@ My recommendation is **Blood for the implementation, `.mz` for the music, Linux 
 
 ### Write a piece
 
-Linux x86-64: `make` builds the CLI and isolated CLAP/VST3 host; `make studio` adds native Desk and its playback worker. The first build fetches pinned Blood 0.0.23 dependencies, CLAP headers and Steinberg VST3 interfaces. Use Clang/Clang++, Make, Python 3, curl, tar and unzip, plus LLVM with C headers and shared library, X11 and WavPack development files. Desk needs a graphical session and GPU driver. `make check` also uses GNU binutils and LLVM tools. Nothing is installed system-wide.
+Linux x86-64: `make` builds the CLI and isolated CLAP/VST3 host; `make studio` adds native Desk and its playback worker. The first build fetches pinned Blood 0.0.23 dependencies, CLAP headers and Steinberg VST3 interfaces. Use Clang/Clang++, Make, Python 3, curl, tar and unzip, plus LLVM with C headers and shared library, OpenSSL 3, X11 and WavPack development files. Desk needs a graphical session and GPU driver. `make check` also uses GNU binutils and LLVM tools. Nothing is installed system-wide.
 
 ```sh
 make studio
@@ -91,6 +91,8 @@ Playback defaults to PulseAudio. Choose `BMZ_OUTPUT=pipewire` or `BMZ_OUTPUT=als
 
 To check playback without opening a window or audio device, run `BMZ_PROFILE=play bmz desk . --check-engine --period 480 --json` (or `512`). This starts ordinary Play and observes three seconds or natural EOF, whichever comes first. The report separates project startup, graph setup, first consumed frame and first nonzero signal. The PCM hashes compare the submitted, unpadded samples against a fresh offline graph. Set `BMZ_SEEK_AT` to an absolute frame inside the score to test a seek instead; its reference uses the same four-second pre-roll, not an exact replay from the beginning. `BMZ_PROFILE=seek` stresses looping, including the return to the loop head.
 
+Desk and the CLI reuse compiled patch code across launches. This does not reuse audio, notes, knob values or instrument state. A changed patch body that generates different code recompiles independently of its neighbors. Set `BMZ_JIT_CACHE=trace` for per-module hits and compiles on stderr, or `BMZ_JIT_CACHE=0` to disable disk reuse. The private object cache lives in `$XDG_CACHE_HOME/bmz/jit` (default `~/.cache/bmz/jit`); its authentication key lives separately under `$XDG_STATE_HOME/bmz` (default `~/.local/state/bmz`). Removing the cached objects forces a rebuild. Missing, unsafe or unusable storage does not prevent playback.
+
 ### Finish a record
 
 **8 Record** offers Auto, Live and Bounce. **J** records the loop, **W** the whole piece, **X** cancels. Select a take with **Up/Down**, **K** to play that recording, **F** to re-render it. Changing a fader does not replace a historical take. **U** updates a stale mix, **L** switches to live playback. Recordings and their original receipts live under the user cache in `bmz/bounces`; unsaved pieces keep recordings in memory.
@@ -105,7 +107,7 @@ bmz check . --audio --save-baseline measurements.json
 bmz check . --audio --baseline measurements.json --json
 ```
 
-`render --only` changes the mix; `stems --only` captures outputs without changing what feeds a shared processor. WAV defaults to 48 kHz stereo float; `--bit-depth 16` or `24` writes integer PCM. WavPack stems preserve float samples. Exact ranges (`--frames START:END`, end exclusive) and sections use verified cached audio or replay the necessary prefix. `--fresh` bypasses cached reads; `--interpreted` selects the reference patch engine. `--preview` auditions either a section or a frame range from a cold start about one second earlier, rounded down to the preceding 256-frame boundary. Held notes reattack and earlier tails may be missing. Never use it for listening approval or acoustic checks.
+`render --only` changes the mix; `stems --only` captures outputs without changing what feeds a shared processor. WAV defaults to 48 kHz stereo float; `--bit-depth 16` or `24` writes integer PCM. WavPack stems preserve float samples. Exact ranges (`--frames START:END`, end exclusive) and sections use verified cached audio or replay the necessary prefix. `--fresh` bypasses cached audio, not compiled code; `--interpreted` selects the reference patch engine. `--preview` auditions either a section or a frame range from a cold start about one second earlier, rounded down to the preceding 256-frame boundary. Held notes reattack and earlier tails may be missing. Never use it for listening approval or acoustic checks.
 
 ### Work together
 
