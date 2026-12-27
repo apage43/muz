@@ -1,0 +1,79 @@
+namespace desk
+
+test "kit prefixes keep distinct sections before percussion is collected" {
+    assert tl_hint("t_drm_cym_l") == .Cymbal
+    assert tl_hint("kit_shaker") == .Percussion
+    assert tl_hint("t_drm_snare") == .Drum
+    assert tl_hint("humming") == .Voice
+    assert !tl_percussive(tl_hint("bassoon"))
+}
+
+test "bus, percussion and pinned membership combine without editing the score or routing" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-layout")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let text = r#"piece folders
+form a:1
+part line = note(C4)
+track fiddle = line -> synth.studio() -> master
+track kick = line -> synth.studio() -> close
+track guitar = line -> synth.studio() -> close
+track cello = line -> synth.studio() -> master
+track cymbals = line -> synth.studio() -> far
+track handclaps = line -> synth.studio() -> master
+bus close = [] -> master
+bus far = [] -> master
+"#
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable && s.timeline.groups.len() == 5
+        let first = s.timeline.lanes[1].group
+        assert s.timeline.groups[first].members.len() == 2 && s.timeline.groups[first].bus != std.u64.MAX
+        s.timeline.layout_path = tmp.join("groups.json")?
+        tl_group_action(mut s, .Percussion)
+        let drums = s.timeline.lanes[1].group
+        assert s.timeline.groups[drums].name == "Percussion" && s.timeline.groups[drums].members.len() == 3
+        assert s.timeline.lanes[2].group != drums && s.timeline.lanes[4].group == drums && s.timeline.lanes[5].group == drums
+        assert s.timeline.groups[drums].bus == std.u64.MAX && s.timeline.groups[s.timeline.lanes[2].group].bus == std.u64.MAX
+        select_strip(mut s, 1)
+        assert tl_neighbor(s, 1) == 4
+        timeline_action(mut s, .Fold(drums))
+        assert tl_neighbor(s, 1) == 2
+        tl_group_action(mut s, .Reveal(4))
+        assert s.live.selected == 4 && !s.timeline.groups[drums].folded
+        tl_group_action(mut s, .Loose)
+        tl_group_action(mut s, .By(.Type))
+        assert s.timeline.lanes[0].group == s.timeline.lanes[3].group
+        assert s.timeline.lanes[4].group != s.timeline.lanes[5].group
+        s.timeline.group_text = "  Front row  "
+        tl_group_action(mut s, .Assign)
+        select_strip(mut s, 0)
+        let destination = s.timeline.lanes[4].group
+        tl_group_action(mut s, .Existing(destination))
+        tl_group_action(mut s, .By(.None))
+        assert s.timeline.groups[0].name == "Front row" && s.timeline.groups[0].members.len() == 2
+        assert s.timeline.lanes[5].group == s.timeline.lanes[1].group
+        timeline_action(mut s, .FoldAll(false))
+        let settings = std.json.decode<TrackLayout>(std.sys.Fs.read_text(s.timeline.layout_path)?)?
+        assert settings.percussion && settings.mode == .None && settings.folded.contains("Front row")
+        assert settings.overrides.get("fiddle")? == "Front row" && settings.overrides.get("cymbals")? == "Front row"
+        assert s.live.tracks[0].output == "master" && s.live.tracks[4].output == "far"
+        assert !s.live.staged && !s.live.requested && s.client.edit == 0 && s.client.transport == 0
+        assert std.sys.Fs.read_text(path)? == text
+        tl_group_action(mut s, .Switch { group: 0, solo: false })
+        assert s.live.tracks[0].mute && s.live.tracks[4].mute && !s.live.tracks[1].mute
+        tl_group_action(mut s, .Switch { group: 0, solo: false })
+        tl_group_action(mut s, .Auto)
+        assert s.timeline.lanes[0].group != s.timeline.lanes[4].group
+        tl_group_action(mut s, .Reset)
+        tl_group_action(mut s, .Percussion)
+        assert s.timeline.groups.len() == 6 && !s.live.tracks[4].mute
+        for i in 0..s.live.tracks.len() { assert s.timeline.order[i] == i }
+        tl_group_action(mut s, .Editor)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+    }
+}

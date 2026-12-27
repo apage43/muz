@@ -3,13 +3,12 @@ namespace desk
 @derive(Copy)
 priv struct TimelineLane {
     group: u64
+    family: TrackFamily = .Unknown
     row: u64 = 0
     height: f32 = 0.0
     vocal: bool = false
     control: u64 = 0
 }
-
-priv struct TimelineGroup { members: Vec<u64> = [], folded: bool = false }
 
 priv struct Timeline {
     projection: u64 = 0
@@ -22,6 +21,12 @@ priv struct Timeline {
     details: bool = false
     first_note: u64 = std.u64.MAX
     resize_origin: f32 = 0.0
+    layout: TrackLayout = TrackLayout {}
+    layout_owner: str = ""
+    layout_path: str = ""
+    edit_groups: bool = false
+    group_text: str = ""
+    group_page: u64 = 0
     groups: Vec<TimelineGroup> = []
     lanes: Vec<TimelineLane> = []
     plots: Vec<TimelinePlots> = []
@@ -47,6 +52,7 @@ priv enum TimelineAction {
     Listen
     Fold { group: u64 }
     FoldAll { expand: bool }
+    Group { action: GroupAction }
     Details
     Control { track: u64 }
     Auxiliary
@@ -58,9 +64,6 @@ priv enum TimelineAction {
 // Index once per projection. Grouping does not reorder session tracks (which
 // are addressed by the source, mix and playback views as well).
 priv fn timeline_bind(mut s: Studio) {
-    s.timeline.projection = std.sync.next_unique_id()
-    let group = Map.new<str, u64>()
-    s.timeline.groups.clear()
     s.timeline.lanes.clear()
     s.timeline.plots.clear()
     s.timeline.auxiliary.clear()
@@ -71,18 +74,12 @@ priv fn timeline_bind(mut s: Studio) {
     for i in 0..s.live.tracks.len() {
         let events = s.live.tracks[i].events
         if !events.is_empty() { s.timeline.first_note = std.num.min(s.timeline.first_note, events[0].start) }
-        let bus = s.live.tracks[i].output
-        let index = group.get(bus) ?? s.timeline.groups.len()
-        if index == s.timeline.groups.len() {
-            group.insert(bus.clone(), index)
-            s.timeline.groups.push(TimelineGroup {})
-        }
-        s.timeline.groups[index].members.push(i)
         let plots = tl_plots(s.live.tracks[i], s.live.notes[i])
-        s.timeline.lanes.push(TimelineLane { group: index, vocal: plots.vocal })
+        let family = tl_family(s.live.tracks[i], plots.vocal)
+        s.timeline.lanes.push(TimelineLane { group: 0, family, vocal: plots.vocal })
         s.timeline.plots.push(move plots)
     }
-    tl_reorder(mut s.timeline)
+    tl_group_tracks(mut s.timeline, s.live)
 }
 
 priv fn tl_grouped(t: Timeline) -> bool { t.lanes.len() > t.groups.len() }
@@ -174,17 +171,19 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
         .Follow => { s.timeline.camera = c; s.timeline.follow = !s.timeline.follow }
         .Snap => s.timeline.snap = !s.timeline.snap
         .Listen => s.timeline.listen = !s.timeline.listen
+        .Group(cmd) => tl_group_action(mut s, cmd)
         .Fold(group) => {
-            s.timeline.groups[group].folded = !s.timeline.groups[group].folded
+            let folded = !s.timeline.groups[group].folded
+            tl_fold(mut s.timeline, group, folded)
             tl_reorder(mut s.timeline)
+            tl_save_layout(mut s)
         }
         .FoldAll(expand) => {
             let rows = if expand { s.timeline.lanes.len() } else { s.timeline.groups.len() }
             if s.timeline.order.len() == rows { return }
-            for group in mut s.timeline.groups {
-                if group.members.len() > 1 { group.folded = !expand }
-            }
+            for i in 0..s.timeline.groups.len() { tl_fold(mut s.timeline, i, !expand) }
             tl_reorder(mut s.timeline)
+            tl_save_layout(mut s)
         }
         .Details => s.timeline.details = !s.timeline.details
         .Control(track) => {
@@ -236,11 +235,17 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('d'), m, .Timeline(.Details))
     v.key(.Char('e'), m, .Timeline(.Control(i)))
     if s.timeline.details && s.timeline.auxiliary.len() > 1 { v.key(.Char('e'), shift, .Timeline(.Auxiliary)) }
+    v.key(.Char('G'), shift, .Timeline(.Group(.Editor)))
     if tl_grouped(s.timeline) { fold_keys(mut v, .Timeline) }
     if s.timeline.groups[lane.group].members.len() > 1 { v.key(.Char('g'), m, .Timeline(.Fold(lane.group))) }
     v.key(.Char('h'), m, .Timeline(.Listen))
-    v.key(.Char('m'), m, .Act(.Mute(i)))
-    v.key(.Char('j'), m, .Act(.Solo(i)))
+    if s.timeline.groups[lane.group].folded {
+        v.key(.Char('m'), m, .Timeline(.Group(.Switch { group: lane.group, solo: false })))
+        v.key(.Char('j'), m, .Timeline(.Group(.Switch { group: lane.group, solo: true })))
+    } else {
+        v.key(.Char('m'), m, .Act(.Mute(i)))
+        v.key(.Char('j'), m, .Act(.Solo(i)))
+    }
     v.key(.Up, shift, .Timeline(.Resize { track: i, height: h + 16.0 }))
     v.key(.Down, shift, .Timeline(.Resize { track: i, height: h - 16.0 }))
     let bus = s.live.tracks[i].bus

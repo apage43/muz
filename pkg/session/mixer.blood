@@ -332,9 +332,23 @@ pub fn knob(mut s: Desk, d: u64, k: u64, value: f64) needs { patch.Jit, host.Wor
 }
 
 pub fn switch_strip(mut s: Desk, i: u64, solo: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
-    require_open(s, i, true)?
-    if solo { s.strips[i].solo = !s.strips[i].solo } else { s.strips[i].mute = !s.strips[i].mute }
-    if i < s.tracks.len() { s.tracks[i].mute = s.strips[i].mute; s.tracks[i].solo = s.strips[i].solo }
+    switch_group(mut s, [i], solo)?
+}
+
+/// Toggle all members as one live change. Check every frozen boundary before
+/// changing any member; a mixed selection first becomes fully muted/soloed.
+pub fn switch_group(mut s: Desk, members: [u64], solo: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    if members.is_empty() { return }
+    let all = true
+    for i in members {
+        require_open(s, i, true)?
+        let active = if solo { s.strips[i].solo } else { s.strips[i].mute }
+        if !active { all = false }
+    }
+    for i in members {
+        if solo { s.strips[i].solo = !all } else { s.strips[i].mute = !all }
+        if i < s.tracks.len() { s.tracks[i].mute = s.strips[i].mute; s.tracks[i].solo = s.strips[i].solo }
+    }
     mix_changed(mut s, false)?
 }
 

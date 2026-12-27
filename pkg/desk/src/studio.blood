@@ -37,6 +37,7 @@ priv enum Msg {
     Browse { action: BrowseAction }
     BrowseText { field: BrowseField, value: str }
     Timeline { action: TimelineAction }
+    GroupText { value: str }
     Read { action: ReadAction }
     Annotate { value: str }
     Save
@@ -258,6 +259,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             read_action(mut s, action)
         }
         .Timeline(action) => timeline_action(mut s, action)
+        .GroupText(value) => s.timeline.group_text = move value
         .Annotate(value) => s.annotation = move value
         .Save => request_save(mut s)
         .Unstage => edit_proposal(mut s)
@@ -316,6 +318,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     else if s.page == .Control { v.key(.Escape, m, .Approve(.Cancel)) }
     else if s.page == .Source && s.link.is_some() { v.key(.Escape, m, .Return) }
     else if s.page == .Record { v.key(.Escape, m, .View(.Mix)) }
+    else if s.page == .Arrange && s.timeline.edit_groups { v.key(.Escape, m, .Timeline(.Group(.Editor))) }
     else if s.page == .Arrange { v.key(.Escape, m, .Quit) }
     else { v.key(.Escape, m, .View(if live.playable { Page.Arrange } else { Page.Library })) }
     v.key(.Char('o'), ctrl, .Browse(.Open))
@@ -350,8 +353,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('['), m, section_step(live, -1))
     v.key(.Char(']'), m, section_step(live, 1))
     if s.page == .Source { return }
-    v.key(.Up, m, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))
-    v.key(.Down, m, .Act(.Select(offset(live.selected, 1, live.tracks.len()))))
+    v.key(.Up, m, .Act(.Select(tl_neighbor(s, -1))))
+    v.key(.Down, m, .Act(.Select(tl_neighbor(s, 1))))
     if s.page == .Sketch { sketch_keys(mut v, s); return }
     if s.page == .Arrange { timeline_keys(mut v, s) }
     v.key(.Left, m, .Event(-1))

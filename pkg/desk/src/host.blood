@@ -11,6 +11,7 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     let _ = session.configure(mut live, sink, args.midi, args.daemon)
     if !args.change.is_empty() && live.playable { session.resume(mut live, args.change) }
     let app = studio(move live, args.patch || args.scene == "patch")
+    tl_open_layout(mut app)
     app.primary = move primary
     app.roots = move roots
     app.library = catalog.browse(move index)
@@ -74,6 +75,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
     let events = Vec.filled<ui.engine.HostEvent>(1, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
         if exchange(mut app, inbox, outbox) { scene.invalidate() }
+        tl_open_layout(mut app)
         if wiring {
             let requested = app.live.requested
             try { session.poll_setup(mut app.live, setup, results, mut wiring)? } catch { e => app.live.status = e.message.clone() }

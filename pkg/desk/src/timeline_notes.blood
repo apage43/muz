@@ -18,6 +18,14 @@ priv fn tl_window(events: [session.Hit], c: Camera) -> TimelineRange {
     TimelineRange { start: first, end: lo }
 }
 
+priv fn tl_scroll(s: Studio, c: Camera, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Wheel { dy, .. } = e.kind else { return .Pass }
+    if dy == 0.0 { return .Pass }
+    if e.mods.ctrl || e.mods.cmd { return .Send(.Timeline(.Zoom { inward: dy < 0.0, pivot: tl_pixel(c, e.rect.w, e.x) })) }
+    if e.mods.shift { return .Send(.Timeline(.Pan(dy > 0.0))) }
+    .Send(.Act(.Select(tl_neighbor(s, if dy > 0.0 { 1 } else { -1 }))))
+}
+
 priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, m: LaneInk, move e: ui.InputEvent) -> ui.Reply<Msg> {
     let w = e.rect.w
     match e.kind {
@@ -28,12 +36,7 @@ priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, 
             }
             .Send(.Timeline(.Seek(tl_pixel(c, w, e.x))))
         }
-        .Wheel { dy, .. } if dy != 0.0 => {
-            if e.mods.ctrl || e.mods.cmd { .Send(.Timeline(.Zoom { inward: dy < 0.0, pivot: tl_pixel(c, w, e.x) })) }
-            else if e.mods.shift { .Send(.Timeline(.Pan(dy > 0.0))) }
-            else { .Send(.Act(.Select(offset(c.track, if dy > 0.0 { 1 } else { -1 }, s.live.tracks.len())))) }
-        }
-        _ => .Pass
+        _ => tl_scroll(s, c, e)
     }
 }
 

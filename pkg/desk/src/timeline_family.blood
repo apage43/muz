@@ -1,0 +1,95 @@
+namespace desk
+
+// These are arrangement hints, not changes to the performed instrument or
+// the MIDI drum channel. Compute them once when the score projection binds.
+@derive(Copy, Eq)
+priv enum TrackFamily { Unknown, Drum, Cymbal, Percussion, Voice, Bass, Guitar, Strings, Winds, Brass, Keys, Synth, Effects, Sample }
+
+priv fn tl_percussive(f: TrackFamily) -> bool { f is .Drum | .Cymbal | .Percussion }
+
+priv fn tl_family_name(f: TrackFamily) -> str {
+    match f {
+        .Drum => "Drums", .Cymbal => "Cymbals", .Percussion => "Hand percussion",
+        .Voice => "Vocals", .Bass => "Bass", .Guitar => "Guitars", .Strings => "Strings",
+        .Winds => "Woodwinds", .Brass => "Brass", .Keys => "Keys", .Synth => "Synths",
+        .Effects => "Effects", .Sample => "Samplers", .Unknown => "Other instruments"
+    }
+}
+
+priv fn tl_hint(name: str) -> TrackFamily {
+    let text = std.text.ascii_lower_str(name)
+    let family = TrackFamily.Unknown
+    let i = 0u64
+    while i < text.len() {
+        if !std.text.is_ascii_alnum(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
+        let token = text[start..i]
+        let next: TrackFamily = match token {
+            "drum" | "drums" | "drm" | "kit" | "kick" | "bd" | "bassdrum" | "snare" | "sd" | "tom" | "toms"
+            | "rim" | "rimshot" | "sidestick" | "break" | "breaks" | "breakbeat" | "808" | "909" => .Drum,
+            "hat" | "hats" | "hihat" | "hihats" | "hh" | "chh" | "ohh" | "cymbal" | "cymbals" | "cym" | "crash"
+            | "ride" | "splash" | "china" | "overhead" | "overheads" | "oh" | "tops" => .Cymbal,
+            "perc" | "percussion" | "clap" | "claps" | "handclap" | "handclaps" | "shaker" | "tamb" | "tambourine"
+            | "cowbell" | "conga" | "congas" | "tumba" | "bongo" | "bongos" | "maracas" | "cajon" | "timbales" => .Percussion,
+            "top" if text.contains("loop") || text.contains("snare") || text.contains("drum") || text.contains("hat") || text.contains("perc") => .Cymbal,
+            "vox" | "vocal" | "vocals" | "choir" | "singer" | "voice" | "hum" | "hums" | "hummed" | "humming" => .Voice,
+            "bass" | "sub" | "contrabass" | "808bass" => .Bass,
+            "gtr" | "guitar" | "guitars" | "strat" | "banjo" | "mandolin" | "steel" => .Guitar,
+            "string" | "strings" | "violin" | "violins" | "fiddle" | "viola" | "cello" | "harp" => .Strings,
+            "woodwind" | "woodwinds" | "flute" | "oboe" | "bassoon" | "clarinet" | "sax" | "saxophone" => .Winds,
+            "brass" | "horn" | "horns" | "trombone" | "tuba" | "trumpet" => .Brass,
+            "keys" | "piano" | "rhodes" | "organ" | "harpsichord" | "keyboard" => .Keys,
+            "synth" | "pad" | "lead" | "arp" | "reese" | "pluck" | "chord" | "chords" | "stab" | "stabs" => .Synth,
+            "fx" | "sfx" | "riser" | "sweep" | "impact" | "noise" => .Effects,
+            _ => .Unknown
+        }
+        // A kit prefix is common even on cymbal and percussion stems.
+        if next is .Cymbal | .Percussion { return next }
+        if family == .Unknown || next == .Drum { family = next }
+    }
+    family
+}
+
+// Upper median <= half a beat iff strictly more than half are short. Count
+// attacks (not chord tones) and distinct GM keys without sorting or allocating.
+priv fn tl_short_hits(events: [session.Hit]) -> bool {
+    if events.len() < 8 { return false }
+    let keys = [false; 47]
+    let distinct = 0u64
+    let attacks = 0u64
+    let short = 0u64
+    let at = std.u64.MAX
+    for e in events {
+        if e.generated { continue }
+        if e.key < 35 || e.key > 81 { return false }
+        let key = (e.key - 35).to_u64()
+        if !keys[key] { keys[key] = true; distinct += 1; if distinct > 8 { return false } }
+        if at == e.at { continue }
+        at = e.at
+        attacks += 1
+        if e.dur <= roll.PPQ / 2 { short += 1 }
+    }
+    attacks >= 8 && short > attacks / 2
+}
+
+priv fn tl_family(t: session.Lane, vocal: bool) -> TrackFamily {
+    let name = tl_hint(t.name)
+    if tl_percussive(name) { return name }
+    let part = tl_hint(t.part)
+    if tl_percussive(part) { return part }
+    let id = std.text.ascii_lower_str(t.instrument)
+    if t.percussion || id.contains("drum") || id.contains("kit") || id.contains("808") || id.contains("909") { return .Drum }
+    if id.contains("perc") { return .Percussion }
+    let bus = tl_hint(t.output)
+    if tl_percussive(bus) { return bus }
+    if vocal || id == "vocal.synth" { return .Voice }
+    if name != .Unknown { return name }
+    if part != .Unknown { return part }
+    if bus != .Unknown { return bus }
+    if tl_short_hits(t.events) { return .Drum }
+    let tail = std.text.strip_prefix(id, "synth.") ?? id.clone()
+    let hint = tl_hint(tail)
+    if hint != .Unknown { return hint }
+    if id.starts_with("sampler.") { .Sample } else if id.starts_with("synth.") { .Synth } else { .Unknown }
+}

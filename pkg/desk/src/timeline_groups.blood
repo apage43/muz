@@ -1,0 +1,173 @@
+namespace desk
+
+@derive(Copy, Eq, std.Json)
+priv enum GroupBy { None, Bus, Type }
+
+@derive(std.Json)
+priv struct TrackLayout {
+    mode: GroupBy = .Bus
+    percussion: bool = false
+    // A missing key follows the rule. An empty name explicitly stays loose.
+    overrides: Map<str, str> = Map.new<str, str>()
+    folded: Vec<str> = []
+}
+
+priv struct TimelineGroup {
+    name: str = ""
+    members: Vec<u64> = []
+    bus: u64 = std.u64.MAX
+    folded: bool = false
+}
+
+@derive(Copy)
+priv enum GroupAction {
+    By { mode: GroupBy }, Percussion, Editor, Assign, Existing { group: u64 }, Loose, Auto, Reset,
+    More { start: u64 }, Reveal { track: u64 }, Switch { group: u64, solo: bool }
+}
+
+priv fn tl_group_name(prefs: TrackLayout, lane: session.Lane, kind: TrackFamily) -> str {
+    if prefs.overrides.get_cloned(lane.name) is .Some(name) { return move name }
+    if prefs.percussion && tl_percussive(kind) { return "Percussion" }
+    match prefs.mode {
+        .None => "",
+        .Bus => if lane.output == "master" { "" } else { lane.output.clone() },
+        .Type => tl_family_name(kind)
+    }
+}
+
+// Preserve first appearance and member order. Empty names never share a row.
+// Only a complete, unmodified bus group can operate the real bus strip. A
+// virtual or split group must never mute a track which isn't in that folder.
+priv fn tl_group_tracks(mut t: Timeline, live: session.Desk) {
+    let groups = Map.new<str, u64>()
+    let counts = Map.new<str, u64>()
+    t.groups.clear()
+    for i in 0..live.tracks.len() {
+        let lane = live.tracks[i]
+        let name = tl_group_name(t.layout, lane, t.lanes[i].family)
+        let count = counts.get(lane.output) ?? 0u64
+        counts.insert(lane.output.clone(), count + 1)
+        let index = groups.get(name) ?? t.groups.len()
+        if index == t.groups.len() {
+            if !name.is_empty() { groups.insert(name.clone(), index) }
+            t.groups.push(TimelineGroup { name: move name })
+        }
+        t.groups[index].members.push(i)
+        t.lanes[i].group = index
+    }
+    for group in mut t.groups {
+        if group.members.len() > 1 { group.folded = t.layout.folded.contains(group.name) }
+    }
+    if t.layout.mode == .Bus {
+        for i in live.tracks.len()..live.strips.len() {
+            let strip = live.strips[i]
+            if strip.kind != "bus" || strip.id == "master" { continue }
+            let group = groups.get(strip.id) ?? continue
+            let members = t.groups[group].members
+            if members.len() == (counts.get(strip.id) ?? 0u64) && !members.any({ j => live.tracks[j].output != strip.id }) {
+                t.groups[group].bus = i
+            }
+        }
+    }
+    t.drag = .None
+    t.group_page = 0
+    t.projection = std.sync.next_unique_id()
+    tl_reorder(mut t)
+}
+
+priv fn tl_neighbor(s: Studio, delta: i64) -> u64 {
+    let i = s.live.selected
+    if s.live.tracks.is_empty() { return i }
+    if s.page != .Arrange { return offset(i, delta, s.live.tracks.len()) }
+    let row = s.timeline.lanes[i].row
+    tl_track(s.timeline, i, offset(row, delta, s.timeline.order.len()))
+}
+
+priv fn tl_layout_path(project: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !root.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? return ""
+        if !home.starts_with("/") { return "" }
+        root = "$home/.local/state"
+    }
+    let path = std.sys.Fs.resolve(project) ?? project.clone()
+    let id = std.enc.hex_32(std.crypto.sha256(path))
+    "$root/bmz/arrange/$id.json"
+}
+
+priv fn tl_open_layout(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    if !s.live.playable || s.live.unsaved || s.live.project == s.timeline.layout_owner { return }
+    s.timeline.layout_owner = s.live.project.clone()
+    s.timeline.layout_path = tl_layout_path(s.live.project)
+    s.timeline.layout = TrackLayout {}
+    if !s.timeline.layout_path.is_empty() {
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(s.timeline.layout_path, 1048576)?
+            s.timeline.layout = std.json.decode_bytes<TrackLayout>(bytes)?
+        } catch {
+            std.json.Bad { .. } => s.live.status = "Couldn't read saved track groups · using bus layout"
+            std.sys.IoError { .. } => {}
+        }
+    }
+    tl_group_tracks(mut s.timeline, s.live)
+}
+
+priv fn tl_save_layout(mut s: Studio) needs { std.sys.Fs } {
+    let path = s.timeline.layout_path
+    if path.is_empty() || s.live.unsaved { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? return)?
+        std.sys.Fs.write_atomic(path, std.json.encode(s.timeline.layout))?
+    } catch { _ => s.live.status = "Track groups changed for this session only · couldn't save $path" }
+}
+
+priv fn tl_fold(mut t: Timeline, i: u64, folded: bool) {
+    if t.groups[i].members.len() < 2 || t.groups[i].folded == folded { return }
+    let name = t.groups[i].name
+    t.groups[i].folded = folded
+    if folded { t.layout.folded.push(name.clone()) }
+    else { t.layout.folded.retain({ item => item != name }) }
+}
+
+priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, output.Linux, session.Rendering } {
+    let track = s.live.selected
+    if track >= s.live.tracks.len() { return }
+    let key = s.live.tracks[track].name
+    match action {
+        .Editor => { s.timeline.edit_groups = !s.timeline.edit_groups; s.timeline.group_page = 0; return }
+        .More(start) => { s.timeline.group_page = start; return }
+        .By(mode) => s.timeline.layout.mode = mode
+        .Percussion => s.timeline.layout.percussion = !s.timeline.layout.percussion
+        .Auto => { let _ = s.timeline.layout.overrides.remove(key) }
+        .Loose => s.timeline.layout.overrides.insert(key.clone(), "")
+        .Assign | .Existing(_) => {
+            let name = if action is .Existing(i) { s.timeline.groups[i].name.clone() } else { s.timeline.group_text.trim() }
+            if name.is_empty() || name.len() > 96 || name.contains("\n") || name.contains("\r") {
+                s.live.status = "Use a single group name of 1–96 bytes"
+                return
+            }
+            s.timeline.layout.overrides.insert(key.clone(), name.clone())
+            s.timeline.layout.folded.retain({ item => item != name })
+            s.timeline.group_text = ""
+        }
+        .Reset => { s.timeline.layout.overrides.clear(); s.timeline.group_text = "" }
+        .Reveal(i) => {
+            let index = s.timeline.lanes[i].group
+            tl_fold(mut s.timeline, index, false)
+            tl_reorder(mut s.timeline)
+            select_strip(mut s, i)
+            tl_save_layout(mut s)
+            return
+        }
+        .Switch { group, solo } => {
+            let g = s.timeline.groups[group]
+            try {
+                if g.bus != std.u64.MAX { session.switch_strip(mut s.live, g.bus, solo)? }
+                else { session.switch_group(mut s.live, g.members, solo)? }
+            } catch { e => s.live.status = e.message.clone() }
+            return
+        }
+    }
+    tl_group_tracks(mut s.timeline, s.live)
+    tl_save_layout(mut s)
+}
