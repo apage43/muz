@@ -98,6 +98,24 @@ test "compound chord grammar keeps interval classes and slash bass distinct" {
     }
 }
 
+test "short major quality leaves elevenths and thirteenths to the extension parser" {
+    provide { dsp.Math } {
+        let c = read_clock("form a:4\nharmony a = | CM11 CM13/G | DbM11/Ab DbM13(#11)/F | Cmaj11 CMaj13 | CM7 CM9 |\n")?
+        let eleventh: Vec<i64> = [0, 4, 7, 10, 14, 17]
+        let thirteenth: Vec<i64> = [0, 4, 7, 10, 14, 17, 21]
+        let altered: Vec<i64> = [0, 4, 7, 10, 14, 17, 21, 18]
+        assert c.harmony[0].intervals == eleventh
+        assert c.harmony[1].intervals == thirteenth && c.harmony[1].bass == 7
+        assert c.harmony[2].intervals == eleventh && c.harmony[2].bass == 8
+        assert c.harmony[3].intervals == altered && c.harmony[3].bass == 5
+        for i in 0u64..8 {
+            let chord = c.harmony[i]
+            let seventh = if i < 4 { 10i64 } else { 11i64 }
+            assert degree(c, "", chord.start, 7, 0, 4, chord.site)? == 60 + chord.root + seventh
+        }
+    }
+}
+
 test "degree fallback follows section keys and local silence masks the section" {
     provide { dsp.Math } {
         let c = read_clock(r#"key C major, b: E minor

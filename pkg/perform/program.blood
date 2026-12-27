@@ -66,6 +66,8 @@ priv fn verify(m: roll.Modifier) fails { roll.Error } {
             if a.name == "load" { let _ = field_unit(a.text, m.site)? }
         } else if a.name == "save" || a.name == "get" {
             if n < 0.0 || n >= 64.0 { fail issue(m.site, "E0550", "performance register limit exceeded") }
+        } else if a.name == "unbind" {
+            if n < 0.0 || n > 64.0 { fail issue(m.site, "E0550", "invalid performance frame size") }
         } else if a.name == "jump" || a.name == "false" || a.name == "or" || a.name == "and" {
             if n <= i.to_f64() || n > m.args.len().to_f64() { fail issue(m.site, "E0516", "invalid forward branch") }
         }
@@ -102,6 +104,11 @@ priv fn run(out: Plan, indices: Vec<u64>, row: u64, m: roll.Modifier, clock: con
                 if slot != bound { fail issue(m.site, "E0516", "invalid performance local") }
                 locals[slot] = stack[sp]
                 bound += 1
+                continue
+            },
+            "unbind" => {
+                if a.value.to_u64() > bound { fail issue(m.site, "E0516", "invalid performance frame") }
+                bound = a.value.to_u64()
                 continue
             },
             "require" | "load" => {

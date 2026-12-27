@@ -61,6 +61,92 @@ priv fn pat_modifier(v: Value) -> roll.Modifier fails { roll.Error } {
     m
 }
 
+// A pattern may be constructed while its module is still being evaluated.
+// Force referenced globals through the usual lazy evaluator, not by invoking
+// helper bodies on sample notes. Walk linked slots so aliases and imports
+// keep the defining module, and recursive references terminate here.
+priv fn modifier_roots(v: Value, mut pending: Vec<u64>) {
+    if v.kind == "fn" {
+        pending.push(v.id)
+        for item in v.items { if item.kind == "fn" { modifier_roots(item, mut pending) } }
+    } else if v.kind == "list" {
+        for item in v.items { modifier_roots(item, mut pending) }
+    } else if v.kind == "modifier" && (v.text == "only" || v.text == "exempt") {
+        modifier_roots(v.items[0], mut pending)
+    }
+}
+
+priv fn prepare_modifier(mut env: Env, v: Value, site: roll.Site) needs { dsp.Math } fails { roll.Error } {
+    let pending = Vec.new<u64>()
+    modifier_roots(v, mut pending)
+    if pending.is_empty() { return }
+    let seen = Set.new<u64>()
+    let at = 0u64
+    while at < pending.len() {
+        let id = pending[at]
+        at += 1
+        if !seen.insert(id) { continue }
+        if seen.len() > 16384 { fail problem(site, "E0550", "performance function is too large") }
+        if env.nodes[id].kind == "global" {
+            let slot = env.nodes[id].slot
+            if !env.globals[slot].ready { force(mut env, slot, env.nodes[id].site)? }
+            if env.globals[slot].value.kind == "fn" { modifier_roots(env.globals[slot].value, mut pending) }
+        } else {
+            for child in env.nodes[id].children { pending.push(child) }
+        }
+    }
+}
+
+priv fn modifier_capture(env: Env, mut f: perform.Function, key: str, value: Value, site: roll.Site,
+                         mut path: Vec<u64>, mut remaining: u64) fails { roll.Error } {
+    for arg in f.captures { if arg.name == key { return } }
+    for helper in f.helpers { if helper.name == key { return } }
+    if value.kind == "fn" && env.nodes[value.id].kind == "fn" {
+        f.helpers.push(modifier_function(env, value, key, site, mut path, mut remaining)?)
+    } else if numeric(value) || value.kind == "bool" {
+        let unit = if value.kind == "num" { value.dim.clone() } else { value.kind.clone() }
+        f.captures.push(roll.Arg { name: key.clone(), value: value.n, unit: move unit })
+    } else { fail problem(site, "E0552", "unsupported performance capture `$key`") }
+}
+
+priv fn modifier_globals(env: Env, node: Expr, mut f: perform.Function, site: roll.Site,
+                         mut path: Vec<u64>, mut remaining: u64) fails { roll.Error } {
+    if node.kind == "global" {
+        let g = env.globals[node.slot]
+        let key = if node.children.is_empty() { g.name.clone() } else { "${env.nodes[node.children[0]].text}.${g.name}" }
+        if g.ready { modifier_capture(env, mut f, key, g.value, site, mut path, mut remaining)? }
+        else if env.nodes[g.root].kind == "fn" {
+            modifier_capture(env, mut f, key, Value { kind: "fn", id: g.root }, site, mut path, mut remaining)?
+        } else { fail problem(site, "E0552", "unresolved performance capture `$key`") }
+        return
+    }
+    if node.kind == "let" && node.ty != "" { f.annotations.insert(node.ty.clone(), type_key(node.ty)) }
+    if node.kind == "builtin" && (node.text is "warn" | "fail" | "audio_info" | "audio_onsets") {
+        fail problem(site, "E0552", "`${node.text}` is not a pure performance operation")
+    }
+    for child in node.children { modifier_globals(env, env.nodes[child], mut f, site, mut path, mut remaining)? }
+}
+
+priv fn modifier_function(env: Env, v: Value, name: str, site: roll.Site,
+                          mut path: Vec<u64>, mut remaining: u64) -> perform.Function fails { roll.Error } {
+    if path.contains(v.id) || path.len() >= 32 { fail problem(site, "E0552", "recursive or excessively nested performance helper `$name`") }
+    path.push(v.id)
+    defer path.truncate(path.len() - 1)
+    let node = env.nodes[v.id]
+    let src = if node.source != "" { node.source } else { env.sources[node.site.file].text }
+    let f = perform.function(name, src[node.site.start..node.site.end], site)?
+    if f.words.len() > remaining { fail problem(site, "E0550", "performance function is too large") }
+    remaining -= f.words.len()
+    f.result = type_key(node.ty)
+    for i in 0..node.labels.len() {
+        let param = env.nodes[node.children[i]]
+        f.params.push(perform.Parameter { name: param.text.clone(), unit: type_key(param.ty) })
+    }
+    for i in 0..v.keys.len() { modifier_capture(env, mut f, v.keys[i], v.items[i], site, mut path, mut remaining)? }
+    modifier_globals(env, node, mut f, site, mut path, mut remaining)?
+    move f
+}
+
 priv fn pat_collect_modifiers(env: Env, v: Value, site: roll.Site, mut out: Vec<roll.Modifier>) fails { roll.Error } {
     if v.kind == "list" {
         for item in v.items { pat_collect_modifiers(env, item, site, mut out)? }
@@ -87,11 +173,12 @@ pub fn modifiers(env: Env, v: Value, site: roll.Site) -> Vec<roll.Modifier> fail
     out
 }
 
-priv fn pat_make_modifier(env: Env, name: str, a: PatternArgs, signature: Signature) -> Value fails { roll.Error } {
+priv fn pat_make_modifier(mut env: Env, name: str, a: PatternArgs, signature: Signature) -> Value needs { dsp.Math } fails { roll.Error } {
     let v = Value { kind: "modifier", text: name.clone(), site: a.site }
     if name == "exempt" || name == "only" {
         v.keys = ["modifier", "classes"]
         v.items = [a.get(0).to_owned(), a.get(1).to_owned()]
+        prepare_modifier(mut env, v.items[0], a.site)?
     } else {
         let params = std.text.split_whitespace(signature.params)
         for i in 0..a.args.len() {

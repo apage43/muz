@@ -117,7 +117,10 @@ priv fn pat_method(mut env: Env, id: u64, name: str, a: PatternArgs) -> Value ne
         },
         "lane" => { p.lanes.push(pat_lane(a)?) },
         "with" => {
-            for item in a.args { p.modifiers.append_move(modifiers(env, item.value, site)?) }
+            for item in a.args {
+                prepare_modifier(mut env, item.value, site)?
+                p.modifiers.append_move(modifiers(env, item.value, site)?)
+            }
         },
         "closest_voicing" | "voice_lead" | "fold_octaves" | "in_range" => {
             pat_voicing(mut p, name == "closest_voicing" || name == "voice_lead", a)?
@@ -137,7 +140,7 @@ pub fn pattern_call(mut env: Env, name: str, receiver: Value, args: [Arg], site:
     let slots = check_args(name, signature, args, site)?
     let a = PatternArgs { args, slots: move slots, site }
     if method { return pat_method(mut env, receiver.id, name, a)? }
-    if pat_modifier_name(name) { return pat_make_modifier(env, name, a, signature)? }
+    if pat_modifier_name(name) { return pat_make_modifier(mut env, name, a, signature)? }
     let p = match name {
         "note" | "chord" | "rest" => pat_basic(mut env, name, a)?,
         "seq" | "stack" => pat_compose(mut env, name == "seq", a)?,

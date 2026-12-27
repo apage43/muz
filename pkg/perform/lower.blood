@@ -1,20 +1,37 @@
 namespace perform
 
+/// Resolved in the defining score module. Only code and scalar constants
+/// cross into the performance compiler, never a live evaluator or callback.
+pub struct Function {
+    name: str
+    words: Vec<str> = []
+    params: Vec<Parameter> = []
+    result: str = ""
+    annotations: Map<str, str> = Map.new<str, str>()
+    captures: Vec<roll.Arg> = []
+    helpers: Vec<Function> = []
+}
+
+pub struct Parameter { name: str, unit: str }
+
+priv struct Binding {
+    kind: str
+    unit: str = ""
+    value: f64 = 0.0
+}
+
 /// A small stack program travels with a modifier, so pattern composition can
 /// carry a closure without borrowing any evaluator state. The only permitted
 /// jumps are forward. Loads of other notes always have a literal signed radius.
 priv struct Compiler {
     site: roll.Site
-    words: Vec<str> = []
+    scope: view Function
+    words: [str]
     pos: u64 = 0
     depth: u64 = 0
     code: Vec<roll.Arg> = []
-    note: str = ""
-    index: str = ""
-    collection: str = ""
-    offsets: Map<str, i64> = Map.new<str, i64>()
-    locals: Map<str, u64> = Map.new<str, u64>()
-    units: Vec<str> = []
+    bound: u64 = 0
+    bindings: Map<str, Binding> = Map.new<str, Binding>()
 }
 
 priv fn peek(c: Compiler) -> view str {
@@ -47,12 +64,12 @@ priv fn nest(mut c: Compiler) fails { roll.Error } {
     if c.depth > 64 { fail issue(c.site, "E0550", "performance expression exceeds 64 nested values") }
 }
 
-priv fn local(mut c: Compiler, name: str, unit: str) fails { roll.Error } {
-    if c.units.len() >= 64 { fail issue(c.site, "E0550", "too many live values in performance function") }
-    let k = c.units.len()
-    emit(mut c, "save", "", k.to_f64())?
-    c.locals.insert(name.clone(), k)
-    c.units.push(unit.clone())
+priv fn save(mut c: Compiler, unit: str) -> Binding fails { roll.Error } {
+    if c.bound >= 64 { fail issue(c.site, "E0550", "too many live values in performance function") }
+    let slot = c.bound.to_f64()
+    emit(mut c, "save", "", slot)?
+    c.bound += 1
+    Binding { kind: "get", unit: unit.clone(), value: slot }
 }
 
 priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
@@ -68,8 +85,8 @@ priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
 
 priv fn offset(mut c: Compiler) -> i64 fails { roll.Error } {
     expect(mut c, "[")?
-    let i = c.index.clone()
-    if i.is_empty() || !eat(mut c, i) { fail issue(c.site, "E0553", "notes must be indexed at a fixed offset from `$i`") }
+    let i = next(mut c)?
+    if kind(c, i) != "index" { fail issue(c.site, "E0553", "notes must be indexed at a fixed offset from the scoped index") }
     if eat(mut c, "]") { return 0 }
     let sign = next(mut c)?
     let n = std.num.parse_i64(next(mut c)?) ?? 9
@@ -161,10 +178,164 @@ priv fn branch(mut c: Compiler, record: bool) -> str fails { roll.Error } {
     result_unit("if", a, b, c.site)?
 }
 
-priv fn call(mut c: Compiler, name: str) -> str fails { roll.Error } {
+priv fn kind(c: Compiler, key: str) -> view str from { c } {
+    if c.bindings.get_view(key) is .Some(v) { return v.kind }
+    ""
+}
+
+priv fn qualified(mut c: Compiler, name: str) -> str fails { roll.Error } {
+    if !c.bindings.contains(name) && eat(mut c, ".") {
+        let member = next(mut c)?
+        return "$name.$member"
+    }
+    name.clone()
+}
+
+priv fn check_note(c: Compiler, key: str) fails { roll.Error } {
+    if c.bindings.get_view(key) is .Some(v) {
+        if v.kind == "note" && v.value == 0.0 && peek(c) != "." { return }
+    }
+    fail issue(c.site, "E0554", "performance function must return the current note or note changes")
+}
+
+priv fn captures(f: Function, site: roll.Site) -> Map<str, Binding> fails { roll.Error } {
+    let bindings = Map.new<str, Binding>()
+    for arg in f.captures {
+        if !arg.value.is_finite() || !arg.list.is_empty() || !arg.text.is_empty() {
+            fail issue(site, "E0552", "performance captures must be numeric")
+        }
+        let unit = if arg.unit == "ratio" { "" } else { arg.unit.clone() }
+        bindings.insert(arg.name.clone(), Binding { kind: "const", unit: move unit, value: arg.value })
+    }
+    bindings
+}
+
+priv fn header(mut c: Compiler) -> bool fails { roll.Error } {
+    if eat(mut c, "fn") && peek(c) != "(" { let _ = next(mut c)? }
+    if eat(mut c, "|") { return true }
+    expect(mut c, "(")?
+    false
+}
+
+// Keep the scoped index, note and list symbolic. A computed scalar is never
+// interchangeable with the index, even if it has the same numeric unit.
+priv fn argument(mut c: Compiler) -> Binding fails { roll.Error } {
+    let start = c.pos
+    if c.bindings.lookup(peek(c)) is .Some(v) {
+        if v.kind == "index" || v.kind == "note" || v.kind == "list" {
+            c.pos += 1
+            if v.kind == "list" && peek(c) == "[" {
+                let delta = offset(mut c)?
+                if peek(c) != "." {
+                    emit(mut c, "require", "", delta.to_f64())?
+                    return Binding { kind: "note", value: delta.to_f64() }
+                }
+            } else if peek(c) != "." && precedence(peek(c)) == 0 { return move v }
+            c.pos = start
+        }
+    }
+    let unit = expression_value(mut c, 1)?
+    save(mut c, unit)?
+}
+
+priv fn check_type(site: roll.Site, name: str, expected: str, actual: str) fails { roll.Error } {
+    if expected == "" || expected == "any" || expected == actual { return }
+    if expected == "Pitch" && actual == "pitch" { return }
+    if actual == "" && (expected is "scalar" | "Int" | "ratio" | "Pitch" | "s" | "st" | "beats" | "dB" | "Hz" | "bpm") { return }
+    fail issue(site, "E0350", "`$name` expects $expected, found `$actual`")
+}
+
+priv fn skip_default(mut c: Compiler, close: str) fails { roll.Error } {
+    let depth = 0u64
+    loop {
+        if depth == 0 && (peek(c) == "," || peek(c) == close) { return }
+        let token = next(mut c)?
+        if token is "(" | "[" | "{" { depth += 1 }
+        if token is ")" | "]" | "}" {
+            if depth == 0 { fail issue(c.site, "E0552", "unbalanced helper default") }
+            depth -= 1
+        }
+    }
+}
+
+priv fn parameters(mut c: Compiler, args: [Binding]) -> bool fails { roll.Error } {
+    let pipe = header(mut c)?
+    let close = if pipe { "|" } else { ")" }
+    for i in 0..args.len() {
+        let key = next(mut c)?
+        if eat(mut c, ":") { let _ = next(mut c)? }
+        let fallback = eat(mut c, "=")
+        let value = if args[i].kind == "" {
+            if !fallback { fail issue(c.site, "E0326", "missing argument `$key` for `${c.scope.name}`") }
+            argument(mut c)?
+        } else {
+            if fallback { skip_default(mut c, close)? }
+            args[i].clone()
+        }
+        check_type(c.site, key, c.scope.params[i].unit, binding_unit(value))?
+        c.bindings.insert(move key, move value)
+        if !eat(mut c, ",") { break }
+    }
+    expect(mut c, close)?
+    if eat(mut c, ":") || eat(mut c, "->") { let _ = next(mut c)? }
+    pipe
+}
+
+priv fn inline_helper(mut c: Compiler, index: u64, record: bool) -> str fails { roll.Error } {
+    let base = c.bound
+    let count = c.scope.helpers[index].params.len()
+    let args = Vec.filled<Binding>(count, Binding { kind: "" })
+    let pos = 0u64
+    while !eat(mut c, ")") {
+        let slot = pos
+        if c.pos + 1 < c.words.len() && c.words[c.pos + 1] == "=" {
+            let key = next(mut c)?
+            c.pos += 1
+            slot = 0
+            while slot < count && c.scope.helpers[index].params[slot].name != key { slot += 1 }
+            if slot == count { fail issue(c.site, "E0323", "unknown helper argument `$key`") }
+        } else {
+            if pos >= count { fail issue(c.site, "E0325", "too many helper arguments") }
+            pos += 1
+        }
+        if args[slot].kind != "" { fail issue(c.site, "E0324", "duplicate helper argument") }
+        args[slot] = argument(mut c)?
+        if !eat(mut c, ",") { expect(mut c, ")")?; break }
+    }
+    // Actuals run once, left to right, in the caller. Only the emitted code
+    // and live register count carry over into the callee's lexical scope.
+    let code = std.mem.take(mut c.code)
+    let f = c.scope.helpers[index]
+    let child = Compiler { site: c.site, scope: f, words: f.words, depth: c.depth, bound: c.bound,
+        code: move code, bindings: captures(f, c.site)? }
+    let pipe = parameters(mut child, args)?
+    let unit = body(mut child, pipe, record)?
+    check_type(child.site, f.name, f.result, unit)?
+    if child.bound > base { emit(mut child, "unbind", "", base.to_f64())? }
+    c.code = move child.code
+    c.bound = base
+    unit
+}
+
+priv fn call(mut c: Compiler, name: str, record: bool) -> str fails { roll.Error } {
+    if c.bindings.contains(name) { fail issue(c.site, "E0552", "`$name` is not a performance function") }
+    for i in 0..c.scope.helpers.len() {
+        if c.scope.helpers[i].name == name { return inline_helper(mut c, i, record)? }
+    }
+    if record { fail issue(c.site, "E0552", "performance functions cannot invoke `$name`") }
+    builtin(mut c, name)?
+}
+
+priv fn binding_unit(v: Binding) -> view str {
+    match v.kind {
+        "list" => "list", "note" => "record", _ => v.unit,
+    }
+}
+
+priv fn builtin(mut c: Compiler, name: str) -> str fails { roll.Error } {
     if name == "len" {
-        let list = c.collection.clone()
-        if list.is_empty() || !eat(mut c, list) { fail issue(c.site, "E0552", "len must read the scoped note list") }
+        let list = next(mut c)?
+        if kind(c, list) != "list" { fail issue(c.site, "E0552", "len must read the scoped note list") }
         expect(mut c, ")")?
         emit(mut c, "count", "", 0.0)?
         return ""
@@ -222,24 +393,24 @@ priv fn primary(mut c: Compiler) -> str fails { roll.Error } {
     }
     if token == "true" || token == "false" { emit(mut c, "const", "", if token == "true" { 1.0 } else { 0.0 })?; return "bool" }
     if std.text.is_ascii_digit(token.byte(0)) { return literal(mut c, token)? }
-    if token.len() >= 2 && token.byte(0) >= 'A' && token.byte(0) <= 'G' && std.text.is_ascii_digit(token.byte(token.len() - 1)) && !c.locals.contains(token) {
+    let key = qualified(mut c, token)?
+    if eat(mut c, "(") { return call(mut c, key, false)? }
+    if c.bindings.lookup(key) is .Some(binding) {
+        if binding.kind == "list" || binding.kind == "note" {
+            let delta = if binding.kind == "list" { offset(mut c)?.to_f64() } else { binding.value }
+            expect(mut c, ".")?
+            let field = next(mut c)?
+            let unit = field_unit(field, c.site)?
+            emit(mut c, "load", field, delta)?
+            return unit
+        }
+        emit(mut c, binding.kind, "", binding.value)?
+        return binding.unit.clone()
+    }
+    if token.len() >= 2 && token.byte(0) >= 'A' && token.byte(0) <= 'G' && std.text.is_ascii_digit(token.byte(token.len() - 1)) {
         let midi = conductor.pitch(token, c.site)?
         emit(mut c, "const", "", midi.to_f64())?
         return "pitch"
-    }
-    if eat(mut c, "(") { return call(mut c, token)? }
-    if token == c.index { emit(mut c, "index", "", 0.0)?; return "" }
-    if token == c.collection || c.offsets.contains(token) {
-        let delta = if token == c.collection { offset(mut c)? } else { c.offsets.lookup(token) ?? 0 }
-        expect(mut c, ".")?
-        let field = next(mut c)?
-        let unit = field_unit(field, c.site)?
-        emit(mut c, "load", field, delta.to_f64())?
-        return unit
-    }
-    if c.locals.lookup(token) is .Some(slot) {
-        emit(mut c, "get", "", slot.to_f64())?
-        return c.units[slot].clone()
     }
     fail issue(c.site, "E0552", "unbound or impure performance value `$token`")
 }
@@ -273,8 +444,8 @@ priv fn changes(mut c: Compiler) fails { roll.Error } {
         let seen = Set.new<str>()
         while !eat(mut c, "}") {
             if eat(mut c, "...") {
-                let note = c.note.clone()
-                expect(mut c, note)?
+                let key = next(mut c)?
+                check_note(c, key)?
             } else {
                 let field = next(mut c)?
                 if (field != "onset" && field != "release" && field != "pitch" && field != "velocity") || !seen.insert(field.clone()) {
@@ -288,8 +459,10 @@ priv fn changes(mut c: Compiler) fails { roll.Error } {
             if !eat(mut c, ",") { expect(mut c, "}")?; break }
         }
     } else {
-        let note = c.note.clone()
-        if !eat(mut c, note) || peek(c) == "." { fail issue(c.site, "E0554", "performance function must return a note or note changes") }
+        let name = next(mut c)?
+        let key = qualified(mut c, name)?
+        if eat(mut c, "(") { let _ = call(mut c, key, true)? }
+        else { check_note(c, key)? }
     }
     c.depth -= 1
 }
@@ -299,15 +472,26 @@ pub fn lower(name: str, source: str, site: roll.Site) -> roll.Modifier fails { r
 }
 
 pub fn captured(name: str, source: str, site: roll.Site, captures: Vec<roll.Arg>) -> roll.Modifier fails { roll.Error } {
-    let c = Compiler { site }
+    let f = function(name, source, site)?
+    for arg in captures {
+        if f.words.contains(arg.name) { f.captures.push(arg.clone()) }
+    }
+    compile(f, site)?
+}
+
+pub fn function(name: str, source: str, site: roll.Site) -> Function fails { roll.Error } {
+    let f = Function { name: name.clone() }
     for token in syntax.lex(source) {
         if token.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
-        if token.start < token.end { c.words.push(source[token.start..token.end].clone()) }
-        if c.words.len() > 16384 { fail issue(site, "E0550", "performance function is too large") }
+        if token.start < token.end { f.words.push(source[token.start..token.end].clone()) }
+        if f.words.len() > 16384 { fail issue(site, "E0550", "performance function is too large") }
     }
-    if eat(mut c, "fn") && peek(c) != "(" { let _ = next(mut c)? }
-    let pipe = eat(mut c, "|")
-    if !pipe { expect(mut c, "(")? }
+    move f
+}
+
+pub fn compile(f: Function, site: roll.Site) -> roll.Modifier fails { roll.Error } {
+    let c = Compiler { site, scope: f, words: f.words, bindings: captures(f, site)? }
+    let pipe = header(mut c)?
     let close = if pipe { "|" } else { ")" }
     let names = Vec.new<str>()
     while !eat(mut c, close) {
@@ -318,41 +502,31 @@ pub fn captured(name: str, source: str, site: roll.Site, captures: Vec<roll.Arg>
         if !eat(mut c, ",") { expect(mut c, close)?; break }
     }
     if names.is_empty() { fail issue(site, "E0552", "performance function needs a note parameter") }
-    c.note = names[0].clone()
-    c.offsets.insert(c.note.clone(), 0)
-    if names.len() >= 2 { c.index = names[1].clone() }
-    if names.len() >= 3 { c.collection = names[2].clone() }
+    c.bindings.insert(names[0].clone(), Binding { kind: "note" })
+    if names.len() >= 2 { c.bindings.insert(names[1].clone(), Binding { kind: "index" }) }
+    if names.len() >= 3 { c.bindings.insert(names[2].clone(), Binding { kind: "list" }) }
     if eat(mut c, ":") || eat(mut c, "->") { let _ = next(mut c)? }
-    for arg in captures {
-        if names.contains(arg.name) || !c.words.contains(arg.name) { continue }
-        if !arg.value.is_finite() || !arg.list.is_empty() || !arg.text.is_empty() { fail issue(site, "E0552", "performance captures must be numeric") }
-        emit(mut c, "const", "", arg.value)?
-        local(mut c, arg.name, if arg.unit == "ratio" { "" } else { arg.unit.clone() })?
-    }
-    let block = !pipe && !eat(mut c, "=") && !eat(mut c, "=>")
+    let _ = body(mut c, pipe, true)?
+    roll.Modifier { name: "fn:${f.name}", site, args: move c.code }
+}
+
+priv fn body(mut c: Compiler, pipe: bool, record: bool) -> str fails { roll.Error } {
+    if !pipe && !eat(mut c, "=") { eat(mut c, "=>") }
+    let block = peek(c) == "{" && c.pos + 1 < c.words.len() && c.words[c.pos + 1] != "..." && c.words[c.pos + 1] != "}" && (c.pos + 2 >= c.words.len() || c.words[c.pos + 2] != ":")
     if block { expect(mut c, "{")? }
     while eat(mut c, "let") {
         let key = next(mut c)?
+        let ty = if eat(mut c, ":") { next(mut c)? } else { "" }
         expect(mut c, "=")?
-        let before = c.pos
-        if !c.collection.is_empty() && peek(c) == c.collection {
-            c.pos += 1
-            let delta = offset(mut c)?
-            if peek(c) != "." {
-                c.offsets.insert(move key, delta)
-                emit(mut c, "require", "", delta.to_f64())?
-                eat(mut c, ";")
-                continue
-            }
-            c.pos = before
-        }
-        let unit = expression_value(mut c, 1)?
-        local(mut c, key, unit)?
+        let value = argument(mut c)?
+        if c.scope.annotations.lookup(ty) is .Some(unit) { check_type(c.site, key, unit, binding_unit(value))? }
+        c.bindings.insert(move key, move value)
         eat(mut c, ";")
     }
-    if c.pos + 1 < c.words.len() && c.words[c.pos + 1] == "(" && peek(c) != "if" { fail issue(site, "E0552", "performance functions cannot invoke effects") }
-    changes(mut c)?
+    eat(mut c, "return")
+    let unit = if record { changes(mut c)?; "record" } else { expression_value(mut c, 1)? }
+    eat(mut c, ";")
     if block { expect(mut c, "}")? }
-    if c.pos != c.words.len() { fail issue(site, "E0552", "unexpected `${peek(c)}` after performance result") }
-    roll.Modifier { name: "fn:$name", site, args: move c.code }
+    if c.pos != c.words.len() { fail issue(c.site, "E0552", "unexpected `${peek(c)}` after performance result") }
+    unit
 }

@@ -82,9 +82,14 @@ priv fn symbol(text: str, site: roll.Site, code: str) -> Chord fails { roll.Erro
     let minor = false
     let dim = false
     let major = false
-    if body.starts_with("maj") || body.starts_with("Maj") || body.starts_with("M") {
+    if body.starts_with("maj") || body.starts_with("Maj") {
         major = true
-        pos = pos + if body.starts_with("maj") || body.starts_with("Maj") { 3u64 } else { 1u64 }
+        pos += 3
+    } else if body.starts_with("M") {
+        // Only M7 and M9 claim the seventh. After a bare M triad, 11
+        // and 13 are ordinary extensions, unlike maj11 and maj13.
+        major = body.starts_with("M7") || body.starts_with("M9")
+        pos += 1
     } else if body.starts_with("dim") {
         dim = true
         intervals[1] = 3

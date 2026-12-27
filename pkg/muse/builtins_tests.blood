@@ -54,6 +54,21 @@ test "builtins merge curve axes, map dimensional values and integrate backward" 
     }
 }
 
+test "curve scalar queries use ticks while points and map retain beat units" {
+    provide { dsp.Math } {
+        let env = core_env("let rise = curve([[0beats, 0], [2, 4]])\nlet times = rise.map(fn(y,x) => x)\n")?
+        let area = probe(mut env, 0, "rise.integral(0beats, 1beats)")?
+        assert area.dim.is_empty() && area.n == 960000.0
+        assert probe(mut env, 0, "curve_integral(rise, 1920000, 480000ticks)")?.n == -3600000.0
+        assert probe(mut env, 0, "rise.at(480000)")?.n == 1.0
+        assert probe(mut env, 0, "curve_value(rise, 0.5beats)")?.n == 1.0
+        assert probe(mut env, 0, "times.value(1beats)")?.n == 960000.0
+        assert probe(mut env, 0, "times.integral(0, 960000ticks)")?.n == 460800000000.0
+        assert probe(mut env, 0, "times.points[1][1] == 2beats")?.n == 1.0
+        assert probe(mut env, 0, "curve([[0s, 0], [1s, 2]]).integral(0s, 500ms)")?.n == 0.25
+    }
+}
+
 test "builtins validate option structures and keep device overrides independent" {
     provide { dsp.Math } {
         let env = core_env("let eq1 = fx.hp(140Hz).id(\"a\")\n")?
