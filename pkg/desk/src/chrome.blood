@@ -130,7 +130,8 @@ priv fn output_state(live: session.Desk, updating: bool, preparing: bool, wide: 
     else if live.frame == live.loop_end && live.loop_end != 0 && !live.requested { "Finished" }
     else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
     else if preparing { "Preparing ${session.mix_percent(live)}%" }
-    else if updating { "Updating mix" } else if live.preview { "Audition" }
+    else if updating { "Updating mix" }
+    else if live.preview { if live.requested { "Audition" } else { "Live mix" } }
     else if live.trial { "Staged" } else if live.unsaved { "New" } else { "Saved" }
 }
 

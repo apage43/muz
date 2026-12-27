@@ -42,6 +42,7 @@ pub struct Engine {
     priv pre: bool
     priv profiling: bool
     priv auto_tail: bool
+    priv tail_outputs: u64
     priv form: u64
     priv quiet: u64 = 0
     priv minimum: u64 = 0
@@ -125,6 +126,9 @@ priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choi
 priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut]) needs { patch.Jit, host.Worker } fails { roll.Error } {
     let choice = select(m.routing, p, opts, cuts)?
     if choice.outputs.is_empty() { fail issue(roll.Site {}, "E0320", "Rendering requires an output route") }
+    // Resolve meters after selecting dependencies. In particular, a meter
+    // upstream of a frozen bus must not bring the live instrument back.
+    for id in opts.meters { choice.outputs.push(require_route(p, id)?) }
     let offsets = Vec.filled<u64>(p.routes.len(), 0)
     let latencies = Vec.filled<u64>(p.routes.len(), 0)
     let tails = Vec.filled<u64>(p.routes.len(), 0)
@@ -171,7 +175,8 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     e.cache_history = move tails
     e.minimum = std.num.min(e.end, std.num.max(e.form, last.saturating_add(history)))
     for i in choice.outputs {
-        e.readers.push(Reader { source: i, active: choice.active[i], lag: delay(e.latency - latencies[i]) })
+        let lag = if choice.active[i] { e.latency - latencies[i] } else { 0u64 }
+        e.readers.push(Reader { source: i, active: choice.active[i], lag: delay(lag) })
         e.signals.push(Signal { id: p.routes[i].id.clone(), pcm: Vec.with_capacity<f32>(e.block * 2) })
     }
 }
@@ -197,6 +202,7 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
         else if opts.preview { preview_origin(opts.first, opts.rate) } else { 0u64 }
     let e = Engine { at, first: opts.first, end, form, rate: opts.rate, block: opts.block,
         auto_tail: opts.end == 0 && opts.tail.is_none() && !clock.tail_explicit,
+        tail_outputs: opts.outputs.len(),
         pre: opts.pre, profiling: opts.profile, times: Vec.filled<Time>(opts.block, Time {}), work: planes(opts.block),
         key_track: track, key_plan: move note }
     try { configure(mut e, m, p, opts, cuts)? } catch { err => { close(mut e); fail err } }
@@ -322,7 +328,7 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64 needs { 
                 x = aligned(mut e.readers[j].lag, Pair { l: src.left[i], r: src.right[i] })
             }
             if emit { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
-            if x.l.abs() > 0.00001 || x.r.abs() > 0.00001 { loud = true }
+            if e.auto_tail && j < e.tail_outputs && (x.l.abs() > 0.00001 || x.r.abs() > 0.00001) { loud = true }
         }
         if emit { count += 1 }
         if e.auto_tail && at >= e.latency {

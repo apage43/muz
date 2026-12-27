@@ -24,6 +24,21 @@ bus master = [fx.limiter(lookahead_ms = 3ms, ceiling_db = -6dB)]
 '''
 FRAMES = 24_000 + 1_488  # Including the explicit tail; neither packet nor callback aligned.
 
+# The wash rings for 1.5s on its strip, but none reaches the master.
+SILENT_RETURN = '''piece silent_return
+meter 1/4
+tempo 120bpm
+form song:1
+patch resonance() : Instrument {
+  node ring = env.adsr(1ms, 5ms, 100%, 1500ms)
+  out stereo(osc.sine(note.freq) * ring * 0.20)
+}
+patch null_return() : Fx { out stereo(audio.in_l * 0, audio.in_r * 0) }
+track dry = note(C5, 0.18beats) -> synth.studio() -> master
+track wash = note(C3, 0.8beats) -> resonance() -> muted
+bus muted = [null_return()] -> master
+'''
+
 # A dense late entrance after the four-second chase, with sustained voices
 # across the cue and real processor latency. The second chase falls inside
 # a page; neither the first traversal nor the combined stream ends on one.
@@ -245,6 +260,8 @@ def main(root):
     # beyond the initial lead and exactly on a page boundary.
     source.write_text(SCORE.replace('answer:1', 'answer:7').replace('tail 0.031s\n', ''))
     play(root, env, 480, end=96_000, silence=6_000)
+    source.write_text(SILENT_RETURN)
+    play(root, env, 512, end=24_000)
     source.write_text(SEEK_SCORE)
     check(root, env, 'seek', 512, interrupt=True)
     seek = check(root, env, 'seek', 480)

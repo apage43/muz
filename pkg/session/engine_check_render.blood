@@ -11,7 +11,7 @@ priv struct EngineSample {
 
 priv fn engine_begin(p: Project, profile: bool, live: bool) -> sound.Engine needs { patch.Jit, host.Worker } fails { Error } {
     let opts = sound.Options { block: ENGINE_BLOCK, profile, live }
-    for track in p.music.routing.tracks { opts.outputs.push(track.id.clone()) }
+    if profile { for track in p.music.routing.tracks { opts.meters.push(track.id.clone()) } }
     try { sound.begin(p.music, p.rig, move opts, [])? } catch { e => fail export_error(p, e) }
 }
 
@@ -34,9 +34,9 @@ priv fn engine_reference(p: Project) -> str needs { patch.Jit, host.Worker } fai
 // Never turn the observation boundary into a graph end or hash packet pad.
 priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { patch.Jit, host.Worker } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("no score at playback verification") }
-    let opts = listen_options(s)
+    let opts = live_options(s)
+    plugin_options(s, mut opts)
     opts.first = q.cue
-    opts.profile = false
     opts.live = q.cue != 0
     opts.live_seek = q.cue != 0
     let e = seek_engine(p, move opts, s.cuts)?

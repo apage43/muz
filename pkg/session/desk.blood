@@ -303,7 +303,7 @@ pub fn stop(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
     s.playing = false
     s.active = false
     s.pending_pause = false
-    s.preview = false
+    s.preview = adjusted(s)
     s.trial = false
     s.comparing = false
     s.telemetry = output.Status {}

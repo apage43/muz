@@ -20,6 +20,31 @@ priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> 
     pcm
 }
 
+test "strip meters observe a frozen return without reactivating its instrument; an explicit stem still renders" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+        let m = input_score(r#"piece observed
+form a:1
+patch steady() { out stereo(0.25, 0.5) }
+track voice = note(C4) -> steady() -> room @ 0dB
+bus room = -> master
+"#)?
+        let rig = prepare(mut m, "meters")?
+        load(mut m, mut rig, ".", "meters", Options {})?
+        let cuts = [Cut { id: "room", digest: "room", pcm: [0.125, -0.125] }]
+        let metered = begin(m, rig, Options { meters: ["voice", "room"], end: 64 }, cuts)?
+        defer close(mut metered)
+        let _ = step(m, rig, mut metered, cuts)?
+        assert metered.profiles[0].frames == 0
+        assert metered.signals[0].pcm[0] == 0.125 && metered.signals[0].pcm == metered.signals[2].pcm
+        assert metered.signals[1].pcm.len() == 128 && !metered.signals[1].pcm.any({ x => x != 0.0 })
+        let stems = begin(m, rig, Options { outputs: ["master", "voice"], end: 64 }, cuts)?
+        defer close(mut stems)
+        let _ = step(m, rig, mut stems, cuts)?
+        assert stems.signals[0].pcm == metered.signals[0].pcm
+        assert stems.signals[1].pcm[0] == 0.25 && stems.signals[1].pcm[1] == 0.5
+    }
+}
+
 test "a live move glides for twenty milliseconds; a scheduled step does not" {
     provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
         let m = input_score(r#"piece fades

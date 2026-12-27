@@ -62,7 +62,6 @@ priv struct Collection {
 }
 
 priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
-    let outputs = opts.outputs.len()
     let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
     let start = engine.first
     let capacity = engine.end.saturating_sub(start)
@@ -72,7 +71,7 @@ priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -
     }
     let pcm = Vec.with_capacity<f32>(capacity * 2)
     let meters: Vec<Vec<f32>> = []
-    for _ in 1..outputs { meters.push(Vec.with_capacity<f32>((capacity + METER_PERIOD - 1) / METER_PERIOD)) }
+    for _ in 1..engine.signals.len() { meters.push(Vec.with_capacity<f32>((capacity + METER_PERIOD - 1) / METER_PERIOD)) }
     Collection { engine, pcm, meters }
 }
 

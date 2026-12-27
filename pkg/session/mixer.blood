@@ -71,7 +71,7 @@ priv fn listen_options(s: Desk) -> sound.Options {
     opts.profile = true
     opts.first = s.loop_start
     opts.end = if s.playback == .Loop { s.loop_end } else { 0u64 }
-    for t in s.strips { if t.kind != "master" { opts.outputs.push(t.id.clone()) } }
+    for t in s.strips { if t.kind != "master" { opts.meters.push(t.id.clone()) } }
     opts
 }
 

@@ -105,6 +105,9 @@ pub struct Options {
     tail: Option<f64> = .None
     only: Vec<str> = []
     outputs: Vec<str> = ["master"]
+    // Appended to signals after the outputs. Meters only observe routes
+    // that the requested audio already needs; they never extend its tail.
+    meters: Vec<str> = []
     pre: bool = false
     preview: bool = false
     live_seek: bool = false

@@ -150,6 +150,8 @@ track voice = line -> pair(amount = 18%) -> memory() -> master @ -6dB
             assert live.pcm[i].to_bits() == reference.pcm[634 + i].to_bits()
             assert take.samples[i].to_bits() == live.pcm[i].to_bits()
         }
+        stop(mut s)
+        assert s.preview && s.strips[0].db == -12.0
         restore_mix(mut s)?
         assert !s.preview && !s.trial && audition(s)?.pcm == before.pcm
         assert !std.sys.Fs.exists(path)?
