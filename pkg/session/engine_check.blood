@@ -92,6 +92,9 @@ priv fn engine_summary(r: EngineReport) -> Reply {
         text.push("\nstart=${q.start} cue=${q.cue} end=${q.end} pages=${q.pages} lead_frames=${q.lead_frames} stress_frames=${q.stress_frames} pumps=${q.pumps} cancelled=${q.cancelled} stopped=${q.stopped}")
         text.push("\nstartup_ns=${q.startup_ns} setup_ns=${q.setup_ns} repeat_setup_ns=${q.repeat_setup_ns} first_page_ns=${q.first_page_ns} prepared_ns=${q.prepared_ns} first_consumed_ns=${q.first_consumed_ns} first_signal_ns=${q.first_signal_ns}")
         text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} starved_frames=${q.starved_frames}")
+        if r.profile == "play" {
+            text.push("\nreference=${q.reference} finished=${q.finished} first_signal_frame=${q.first_signal_frame} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames}")
+        }
     }
     for i in 0..std.num.min(20u64, r.nodes.len()) {
         let node = r.nodes[i]
@@ -104,6 +107,7 @@ priv fn engine_summary(r: EngineReport) -> Reply {
 /// No window, physical sink, MIDI device or review/approval flow. Full and
 /// audition stream the graph through EOF. Offline measures it unpaced before
 /// the same paced transport checks. A plain check stops after a sounding run.
+/// Play observes the first three seconds from the cue or the natural end.
 pub fn check_engine(path: str, profile: str, period: u64) -> Reply
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
     if period != 480 && period != 512 { fail Error { code: 2, message: "--period expects 480 or 512" } }
@@ -113,7 +117,8 @@ pub fn check_engine(path: str, profile: str, period: u64) -> Reply
         "audition" => "audition"
         "offline" => "offline"
         "seek" => "seek"
-        _ => fail Error { code: 2, message: "BMZ_PROFILE expects 1, full, audition, offline or seek" }
+        "play" => "play"
+        _ => fail Error { code: 2, message: "BMZ_PROFILE expects 1, full, audition, offline, seek or play" }
     }
     let launched = std.perf.now_ns()
     let p = project(path)?
@@ -122,6 +127,10 @@ pub fn check_engine(path: str, profile: str, period: u64) -> Reply
     let s = Desk { project: path.clone(), silent: .Some(true) }
     if !output.paced_sink(mut s.player, period) { fail engine_problem("cannot configure paced silent sink") }
     defer output.stop(mut s.player)
+    if r.profile == "play" {
+        check_play(mut s, move p, mut r, launched)?
+        return engine_summary(r)
+    }
     if r.profile == "seek" {
         check_seek(mut s, move p, mut r, launched)?
         return engine_summary(r)

@@ -70,7 +70,7 @@ priv fn listen_options(s: Desk) -> sound.Options {
     plugin_options(s, mut opts)
     opts.profile = true
     opts.first = s.loop_start
-    opts.end = s.loop_end
+    opts.end = if s.playback == .Loop { s.loop_end } else { 0u64 }
     for t in s.strips { if t.kind != "master" { opts.outputs.push(t.id.clone()) } }
     opts
 }
@@ -179,7 +179,8 @@ priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { patch.Jit, host.Wor
     }
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     if job.pass.is_none() && s.cached_loop.take() is .Some(loop_audio) {
-        if loop_audio.start == s.loop_start && loop_audio.end == s.loop_end && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty() {
+        let covers = if s.playback == .Once { loop_audio.end >= s.loop_end } else { loop_audio.end == s.loop_end }
+        if loop_audio.start == s.loop_start && covers && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty() {
             loop_audio.meters = std.mem.take(mut s.meters)
             install_mix(mut s, move loop_audio, false, false)?
             s.status = "Exact seek · reused verified audio"

@@ -58,6 +58,7 @@ pub struct Player {
     priv installed: u64 = 0
     priv ack_ns: u64 = 0
     priv frames: u64 = 0
+    priv mode: Playback = .Loop
     priv state: Status = Status {}
     priv device: Device = Device {}
     priv inbox: MidiQueue = MidiQueue {}
@@ -74,7 +75,7 @@ pub extern service Linux {
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a0000000008
+priv const WIRE: u64 = 0x424d5a0000000009
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -93,7 +94,7 @@ pub const PAGE_FRAMES: u64 = 24000
 // The clocked full-song driver queues consecutive 10 ms packets, not
 // competing live edits. Bound that lead separately from interactive changes.
 pub const PACED_PACKETS: u64 = 8
-priv const MAX_PAGES: u64 = 1200
+pub const MAX_STREAM: u64 = 1200 * PAGE_FRAMES
 priv const BAD_LOOP: u64 = 1
 priv const SPAWN: u64 = 2
 priv const SUBMIT: u64 = 3
@@ -203,6 +204,7 @@ pub fn play(mut p: Player, samples: [f32], offset: u64, silent: bool, mode: Play
     if samples.len() == 0 || samples.len() % 2 != 0 { return disconnect(mut p, BAD_LOOP) }
     let frames = samples.len() / 2
     let origin = offset % frames
+    p.mode = mode
     if !p.state.active {
         if mode == .Loop { return launch(mut p, samples, origin, silent) }
         if !launch(mut p, [], 0, silent) { return false }
@@ -217,21 +219,29 @@ pub fn play(mut p: Player, samples: [f32], offset: u64, silent: bool, mode: Play
 // paused, then install one transport generation for the entire page stream.
 pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: bool, mode: Playback) -> bool needs { Linux } {
     if poll(mut p).failed { return false }
-    if offset >= frames || frames > PAGE_FRAMES * MAX_PAGES / 2 || samples.len() != 2 * std.num.min(PAGE_FRAMES, span(offset, frames, mode)) {
+    if offset >= frames || frames > stream_limit(mode) || samples.len() != 2 * std.num.min(PAGE_FRAMES, span(offset, frames, mode)) {
         return disconnect(mut p, BAD_LOOP)
     }
     if !p.state.active && !launch(mut p, [], 0, silent) { return false }
     if silent != p.silent { return disconnect(mut p, SINK_CHANGED) }
     p.frames = frames
+    p.mode = mode
     p.state.paused = false
     enqueue(mut p, samples, if mode == .Loop { SEEK } else { SEEK_ONCE }, offset)
 }
 
 // Later pages are not new auditions or seeks. Like key messages, they
 // carry the current ticket and cannot advance installation or heard credit.
-pub fn feed(mut p: Player, samples: [f32], at: u64) -> bool needs { Linux } {
+// A quiet automatic release may settle before the upper bound in SEEK_ONCE.
+// Announce that endpoint with the page containing it, even on a full page.
+pub fn feed(mut p: Player, samples: [f32], at: u64, frames: u64) -> bool needs { Linux } {
     if poll(mut p).failed || !p.state.active || p.state.paused { return false }
     let words = packet(p.requested, at, MORE)
+    if frames != p.frames {
+        if p.mode != .Once || frames == 0 || frames > p.frames { return disconnect(mut p, BAD_LOOP) }
+        words[4] = frames
+        p.frames = frames
+    }
     if Linux.submit(p.channel, samples, words) != 0 { return disconnect(mut p, SUBMIT) }
     true
 }
@@ -248,7 +258,9 @@ pub fn pause(mut p: Player) -> bool needs { Linux } {
 pub fn replace(mut p: Player, samples: [f32], glide: bool) -> bool needs { Linux } {
     let _ = poll(mut p)
     if p.channel.socket < 0 { return false }
-    if p.frames == 0 || samples.len() != p.frames * 2 { return disconnect(mut p, BAD_LOOP) }
+    if p.frames == 0 || samples.is_empty() || samples.len() % 2 != 0 ||
+            (p.mode == .Loop && samples.len() != p.frames * 2) { return disconnect(mut p, BAD_LOOP) }
+    p.frames = samples.len() / 2
     enqueue(mut p, samples, SWAP, if glide { 1 } else { 0 })
 }
 

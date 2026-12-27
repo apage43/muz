@@ -11,11 +11,11 @@ import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A0000000008
+WIRE = 0x424D5A0000000009
 COMMAND = struct.Struct('<18Q')
 STATUS = struct.Struct('<24Q')
 AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_PCM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
-KEYS_SILENT, SEEK, MORE = 4, 12, 13
+SWAP, KEYS_SILENT, SEEK, MORE = 2, 4, 12, 13
 PLAY_ONCE, SEEK_ONCE = 14, 15
 ALSA_NULL, LOOPBACK = 3, 4
 PCM = struct.pack('<ff', .5, -.25) * 8192
@@ -128,8 +128,9 @@ def check(exe, config):
             w.until(lambda r: r[13] > 0)
             head = struct.pack('<ff', .5, 0) * 24000
             tail = struct.pack('<ff', 0, .25)
-            w.send(2, 1000, SEEK_ONCE, 25001, pcm=head)
-            w.send(2, 24000, MORE, pcm=tail)
+            # A release can finish earlier than its upper bound.
+            w.send(2, 1000, SEEK_ONCE, 80000, pcm=head)
+            w.send(2, 24000, MORE, 25001, pcm=tail)
             r = w.until(lambda r: r[6] >= 24001)
             assert r[6:9] == (24001, 25001, 0) and r[23] == 24001, r
             if quantum == 480:
@@ -142,6 +143,24 @@ def check(exe, config):
             if quantum == 480:
                 assert (peak(r, 9), peak(r, 10)) == (0, .25), r
             w.isolated()
+
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 512)
+        w.until(lambda r: r[13] > 0)
+        w.send(2, 0, SEEK_ONCE, 50000, pcm=head)
+        w.send(2, 24000, MORE, 48000, pcm=head)
+        done = w.until(lambda r: r[6] >= 48000)
+        assert done[6:9] == (48000, 48000, 0) and not done[4], done
+
+    # A replacement can have a shorter auto release. It must not rewind.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        w.until(lambda r: r[13] > 0)
+        w.send(2, 30000, PLAY_ONCE, pcm=head * 2)
+        w.until(lambda r: r[1] == 2 and r[6] >= 480)
+        w.send(3, 0, SWAP, pcm=head)
+        done = w.until(lambda r: r[1] == 3 and r[2] > r[3])
+        assert done[7:11] == (24000, 0, 0, 0) and not done[4], done
 
     # The literal null PCM is defined in a private ALSA configuration; do not
     # consult the user's default output or let an alias resolve to hardware.

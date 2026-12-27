@@ -5,6 +5,7 @@ namespace session
 priv struct SeekPass {
     cue: u64
     total: u64
+    once: bool
     sent: u64 = 0
     pages: Vec<Vec<f32>> = []
     began: u64
@@ -33,7 +34,7 @@ priv fn seek_load(s: Desk, cue: u64, total: u64) -> Vec<u64> {
     let starts = Vec.filled<u64>(count, 0)
     let ends = Vec.filled<u64>(count + 1, 0)
     let start = if s.playback == .Loop { s.loop_start } else { cue }
-    let intro = total - (s.loop_end - start)
+    let intro = if s.playback == .Loop { total - (s.loop_end - start) } else { 0u64 }
     for t in s.tracks {
         let lo = 0u64
         let hi = t.events.len()
@@ -67,21 +68,25 @@ priv fn begin_seek(mut s: Desk) -> SeekPass needs { patch.Jit, host.Worker } fai
     if length == 0 || length > MAX_FRAMES {
         fail Error { message: "select a nonempty passage up to five minutes for in-memory playback or review", code: 3 }
     }
-    let cue = if s.frame >= s.loop_start && s.frame < s.loop_end { s.frame } else { s.loop_start }
+    let cue = if s.frame >= s.loop_start && s.frame < s.loop_end { s.frame + s.post_roll } else { s.loop_start }
     let opts = listen_options(s)
     let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(opts.clone()) } else { .None }
-    let total = s.loop_end - cue + (if repeat.is_some() { length } else { 0u64 })
     let size = 2 * (output.PAGE_FRAMES + opts.block)
     opts.first = cue
     let start = std.perf.now_ns()
     let engine = seek_engine(p, move opts, s.cuts)?
+    if engine.end - s.loop_start > output.MAX_STREAM {
+        sound.close(mut engine)
+        fail conflict("Piece and release exceed ten minutes · choose a shorter passage or use Render")
+    }
+    let total = engine.end - cue + (if repeat.is_some() { length } else { 0u64 })
     let began = std.perf.now_ns()
     let planned = total + (engine.first - engine.at) + engine.latency
     if repeat.is_some() { planned += std.num.min(s.loop_start, 4 * RATE) + engine.latency }
     s.cached_loop = .None
     s.meters.clear()
     for _ in 1..engine.signals.len() { s.meters.push(Vec.with_capacity<f32>((total + METER_PERIOD - 1) / METER_PERIOD)) }
-    SeekPass { cue, total, began, setup_ns: began - start, planned,
+    SeekPass { cue, total, once: s.playback == .Once, began, setup_ns: began - start, planned,
         load: seek_load(s, cue, total), page_capacity: size, pcm: Vec.with_capacity<f32>(size), engine: .Some(move engine), repeat: move repeat }
 }
 
@@ -153,6 +158,11 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
             fail export_error(p, err)
         } }
         q.work += e.at - before
+        if q.once && e.done && e.end < q.cue + q.total {
+            q.planned -= q.cue + q.total - e.end
+            q.total = e.end - q.cue
+            target = 2 * std.num.min(output.PAGE_FRAMES, q.total - base)
+        }
         if n > 0 {
             let at = base + q.pcm.len() / 2
             q.pcm.append_copy(e.signals[0].pcm)
@@ -168,16 +178,17 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     q.pcm.len() >= target
 }
 
-priv fn send_seek(mut s: Desk, cue: u64, at: u64, pcm: [f32], mut probe: SeekProbe) needs { output.Linux } fails { Error } {
+priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe) needs { output.Linux } fails { Error } {
+    let frames = if s.playback == .Once { cue + total - s.loop_start } else { s.loop_end - s.loop_start }
     if at == 0 {
         let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
         review_leave(mut s)
-        if !output.seek(mut s.player, pcm, cue - s.loop_start, s.loop_end - s.loop_start, silent, s.playback) {
+        if !output.seek(mut s.player, pcm, cue - s.loop_start, frames, silent, s.playback) {
             refresh(mut s)
             fail conflict(s.status)
         }
         s.origin = s.loop_start
-        s.frame = cue
+        position_playhead(mut s, cue, false)
         s.history_playing = ""
         s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
         s.trial = false; s.preview = adjusted(s); s.comparing = false
@@ -185,7 +196,7 @@ priv fn send_seek(mut s: Desk, cue: u64, at: u64, pcm: [f32], mut probe: SeekPro
         submitted(mut s, if s.preview { "Live mix" } else if chased { "Live · chase" } else { "Live" })
         let action = if s.playback == .Loop { "Looping" } else { "Playing once" }
         s.status = if chased { "$action · four-second pre-roll · Space to pause" } else { "$action · Space to pause" }
-    } else if !output.feed(mut s.player, pcm, at) {
+    } else if !output.feed(mut s.player, pcm, at, frames) {
         refresh(mut s)
         fail conflict(s.status)
     }
@@ -196,10 +207,11 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
         needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     let base = seek_frontier(q)
-    let n = std.num.min(output.PAGE_FRAMES, q.total - base)
-    let full = if q.sent != 0 && q.sent < base { q.pcm.len() >= 2 * n }
+    let full = if q.sent != 0 && q.sent < base { q.pcm.len() >= 2 * std.num.min(output.PAGE_FRAMES, q.total - base) }
         else { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
     if !full && q.sent == base { return false }
+    // The engine can shorten an automatic release inside the last block.
+    let n = std.num.min(output.PAGE_FRAMES, q.total - base)
     if q.sent == 0 {
         if !full && base < 3 * output.PAGE_FRAMES { return false }
         let now = std.perf.now_ns()
@@ -209,7 +221,7 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
         let replay = q.planned.saturating_sub(q.work + (q.total - buffered - partial))
         let setup = if q.repeat.is_some() { q.setup_ns } else { 0u64 }
         let budget = SeekBudget { buffered, total: q.total, work: q.work, elapsed_ns: now - q.began,
-            partial, replay, setup_ns: setup, intro: q.total.saturating_sub(s.loop_end - s.loop_start) }
+            partial, replay, setup_ns: setup, intro: if q.once { 0u64 } else { q.total.saturating_sub(s.loop_end - s.loop_start) } }
         let required = seek_required(budget, q.load)
         let ready = (buffered + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
         if ready < required {
@@ -233,13 +245,13 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
     for _ in 0..4 {
         if q.sent == base { break }
         let page = std.mem.take(mut q.pages[q.sent / output.PAGE_FRAMES])
-        send_seek(mut s, q.cue, q.sent, page, mut probe)?
+        send_seek(mut s, q.cue, q.total, q.sent, page, mut probe)?
         q.sent += output.PAGE_FRAMES
     }
     if q.sent != base { return false }
     q.pages.clear()
     if !full { return false }
-    send_seek(mut s, q.cue, q.sent, q.pcm[0..2 * n], mut probe)?
+    send_seek(mut s, q.cue, q.total, q.sent, q.pcm[0..2 * n], mut probe)?
     q.sent += n
     let extra = q.pcm.len() - 2 * n
     if extra > 0 { std.slice.copy_within(mut q.pcm, 0, 2 * n, extra) }

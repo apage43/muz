@@ -4,7 +4,7 @@ test "a deep Desk seek starts four seconds behind the cursor, not behind its con
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seek")?
         defer tmp.close_quiet()
-        let s = untitled(tmp.join("deep.mz")?, "piece deep\ntempo 120bpm\nform verse:64\ntrack notes = note(C4) -> synth.studio() -> master\n")?
+        let s = untitled(tmp.join("deep.mz")?, "piece deep\ntempo 120bpm\nform verse:64\ntail 0s\ntrack notes = note(C4) -> synth.studio() -> master\n")?
         defer stop(mut s)
         s.silent = .Some(true)
         let cue = 73 * RATE + 137
@@ -52,7 +52,7 @@ test "a one-section score only repeats by choice; releasing it preserves the cue
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-once")?
         defer tmp.close_quiet()
-        let s = untitled(tmp.join("one.mz")?, "piece one\nform solo:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        let s = untitled(tmp.join("one.mz")?, "piece one\nform solo:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
         defer stop(mut s)
         s.silent = .Some(true)
         let end = s.loop_end
@@ -69,6 +69,32 @@ test "a one-section score only repeats by choice; releasing it preserves the cue
         s.frame = end
         decide(mut s, .Play)?
         assert s.frame == 0 && s.playback == .Once && updating(s)
+    }
+}
+
+test "Play drains the release, a pause resumes inside it and a whole-form loop cuts at the bar" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-release")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("piece.mz")?, "piece ring\nmeter 1/4\ntempo 240bpm\nform solo:1\ntail 0.125s\ntrack lead = note(C4, 1beats) -> synth.studio() -> master\n")?
+        let .Some(p) = s.saved else { assert false; return }
+        let reference = collect(p, sound.Options {}, [])?
+        assert s.loop_end == 12000 && reference.end == 18000
+        assert reference.pcm[24000..].any({ x => x != 0.0 })
+        let q = begin_seek(mut s)?
+        defer close_seek(mut q)
+        let probe = SeekProbe {}
+        while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        assert q.total == 18000 && q.pcm == reference.pcm
+        position_playhead(mut s, 13031, false)
+        assert s.frame == 11999 && s.post_roll == 1032
+        let resumed = begin_seek(mut s)?
+        defer close_seek(mut resumed)
+        while !fill_seek(mut resumed, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        assert resumed.cue == 13031 && resumed.total == 4969
+        for i in 0..resumed.pcm.len() { assert resumed.pcm[i] == reference.pcm[26062 + i] }
+        set_range(mut s, 0, 12000, 0, .Loop)?
+        assert s.post_roll == 0 && audition(s)?.end == 12000
     }
 }
 

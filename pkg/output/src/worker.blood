@@ -217,13 +217,13 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         if command.len() < 5 { return false }
         let frames = command[4]
         let playback: Playback = if mode == SEEK_ONCE { .Once } else { .Loop }
-        if value >= frames || frames > PAGE_FRAMES * MAX_PAGES / 2 || size <= 0 ||
+        if value >= frames || frames > stream_limit(playback) || size <= 0 ||
                 size.to_u64() != std.num.min(PAGE_FRAMES, span(value, frames, playback)) { return false }
         t.song = Song { playing: true, frames, cursor: value, elapsed: t.song.elapsed, began: t.song.elapsed, mode: playback,
             intro: if playback == .Loop && value != 0 { frames - value } else { 0u64 },
             skip: if playback == .Once { value } else { 0u64 } }
     } else if mode == SWAP {
-        if size <= 0 || size.to_u64() != t.song.frames || value > 1 { return false }
+        if size <= 0 || t.song.frames == 0 || (t.song.mode == .Loop && size.to_u64() != t.song.frames) || value > 1 { return false }
     } else { return false }
     t.installed = command[1]
     t.first = t.queued
@@ -323,7 +323,7 @@ priv fn stream() -> u64 needs { Worker } {
                 continue
             }
             if command[3] == MORE {
-                if !append_page(mut pages, t, command, next) { return PROTOCOL }
+                if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
                 continue
             }
             if command[3] == PANIC { router = Router {} }
@@ -335,7 +335,12 @@ priv fn stream() -> u64 needs { Worker } {
                 } else { blend.offset = 2 * PERIOD }
                 if command[3] != PAUSE {
                     pages.loaded = 0
-                    if command[3] == SWAP { t.song.intro = 0; t.song.skip = 0 }
+                    if command[3] == SWAP {
+                        // Capture the old glide before changing its address space.
+                        t.song.intro = 0; t.song.skip = 0
+                        t.song.frames = next.to_u64()
+                        if t.song.cursor >= t.song.frames { t.song.cursor = t.song.frames; t.song.playing = false }
+                    }
                 }
             }
             if command[3] == SEEK || command[3] == SEEK_ONCE {

@@ -1,5 +1,8 @@
 namespace output
 
+// A loop may need both its first partial traversal and the entire loop.
+priv fn stream_limit(mode: Playback) -> u64 { if mode == .Once { MAX_STREAM } else { MAX_STREAM / 2 } }
+
 // Unroll only the first partial traversal. Subsequent loops read a single
 // continuous performance from the loop head, never splice at the seek cue.
 priv fn span(offset: u64, frames: u64, mode: Playback) -> u64 {
@@ -42,7 +45,12 @@ priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bo
         size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
 }
 
-priv fn append_page(mut pages: Pages, t: Timeline, command: [u64], size: i64) -> bool needs { Worker } {
+priv fn append_page(mut pages: Pages, mut t: Timeline, command: [u64], size: i64) -> bool needs { Worker } {
+    let end = command[4]
+    if end != 0 {
+        if t.song.mode != .Once || end >= t.song.frames || end <= t.song.skip + pages.loaded { return false }
+        t.song.frames = end
+    }
     accepts_page(pages, t, command, size) && install_page(mut pages, size.to_u64())
 }
 

@@ -70,6 +70,7 @@ pub struct Desk {
     selected: u64 = 0
     section: u64 = 0
     frame: u64 = 0
+    priv post_roll: u64 = 0
     loop_start: u64 = 0
     loop_end: u64 = 0
     playback: output.Playback = .Once
@@ -312,6 +313,18 @@ pub fn stop(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
     for t in mut s.strips { t.peak = 0.0 }
 }
 
+// Score navigation stays inside the form. Preserve the exact audio position
+// while a release drains, including a pause in that release. Only consumed
+// EOF puts the cursor at the exclusive end and arms replay.
+priv fn position_playhead(mut s: Desk, at: u64, finished: bool) {
+    s.post_roll = 0
+    if finished { s.frame = s.loop_end }
+    else if at >= s.loop_end {
+        s.frame = s.loop_end - 1
+        s.post_roll = at - s.frame
+    } else { s.frame = at }
+}
+
 priv fn refresh(mut s: Desk) needs { output.Linux } {
     let current = output.poll(mut s.player)
     s.telemetry = current
@@ -323,7 +336,12 @@ priv fn refresh(mut s: Desk) needs { output.Linux } {
     s.right = current.right
     review_refresh(mut s, current)
     if !current.failed && !current.pending && !current.stale && !s.review.active && (s.requested || s.pending_pause) {
-        s.frame = s.origin + current.frame
+        let releasing = s.post_roll != 0
+        let at = s.origin + current.frame
+        position_playhead(mut s, at, current.finished)
+        if !releasing && s.post_roll != 0 && s.playing && s.history_playing.is_empty() {
+            s.status = "Playing release · Space to pause"
+        }
         if s.pending_pause { s.reconciling = false }
         s.pending_pause = false
         let slot = current.meter_frame / METER_PERIOD
@@ -375,13 +393,21 @@ priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool
     let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
     let comparing = source is .SavedA | .StagedB
     let mode: output.Playback = if comparing { .Loop } else { s.playback }
-    let offset = if s.frame >= audio.start && s.frame < audio.end { s.frame - audio.start } else { 0u64 }
-    let ok = if keep_position && s.requested && s.playback == mode && s.origin == audio.start && s.loop_end == audio.end {
+    let at = s.frame + s.post_roll
+    let offset = if at >= audio.start && at < audio.end { at - audio.start } else { 0u64 }
+    if comparing { s.post_roll = 0 }
+    if !comparing && mode == .Once && at >= audio.end && !keep_position {
+        position_playhead(mut s, audio.end, true)
+        s.status = "End of piece · Space to replay"
+        return
+    }
+    let ok = if keep_position && s.requested && s.playback == mode && s.origin == audio.start && (mode == .Once || s.loop_end == audio.end) {
         output.replace(mut s.player, audio.pcm, glide)
     } else { output.play(mut s.player, audio.pcm, offset, silent, mode) }
     s.origin = audio.start
     s.history_playing = ""
-    s.loop_start = audio.start; s.loop_end = audio.end
+    s.loop_start = audio.start
+    if mode == .Loop { s.loop_end = audio.end }
     s.playback = mode
     s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
     s.trial = source == .StagedB; s.preview = source == .Preview; s.comparing = comparing
@@ -416,6 +442,8 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     if !s.history_playing.is_empty() || mode != s.playback || start != s.loop_start || end != s.loop_end { s.recorder.active = "" }
     if s.requested || !s.history_playing.is_empty() { stop(mut s) }
     else { cancel_remix(mut s) }
+    if s.playback != mode { s.cached_loop = .None }
+    s.post_roll = 0
     s.loop_start = start; s.loop_end = end; s.frame = frame; s.pending_pause = false
     s.playback = mode
     for i in 0..s.sections.len() { if s.sections[i].start <= frame && frame < s.sections[i].end { s.section = i; break } }

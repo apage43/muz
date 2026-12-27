@@ -79,7 +79,9 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
     if s.confirmed_revision == s.revision && s.confirmed_end > s.confirmed_start {
         s.loop_start = s.confirmed_start; s.loop_end = s.confirmed_end
         s.playback = s.confirmed_playback
-        s.frame = std.num.clamp(s.consumed_frame, s.loop_start, s.loop_end)
+        let at = std.num.max(s.consumed_frame, s.loop_start)
+        let finished = s.frame == s.loop_end && s.post_roll == 0 && at >= s.loop_end
+        position_playhead(mut s, at, finished)
         for i in 0..s.sections.len() { if s.sections[i].start <= s.frame { s.section = i } }
     }
     // Mixer edits are absolute; their current values are the single source
@@ -106,7 +108,7 @@ pub fn seek_mode(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
 pub fn meter_scene(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("Choose a playable piece for the metering scene") }
     let opts = listen_options(s)
-    opts.end = std.num.min(opts.end, opts.first + RATE)
+    opts.end = std.num.min(s.loop_end, opts.first + RATE)
     let audio = collect(p, move opts, s.cuts)?
     for i in 0..audio.meters.len() {
         let value = 0.0f32

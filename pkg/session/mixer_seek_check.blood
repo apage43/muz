@@ -13,6 +13,7 @@ priv struct SeekStats {
     rendered_frames: u64 = 0, chase_frames: u64 = 0, latency_frames: u64 = 0, starved_frames: u64 = 0
     intro_blocks: u64 = 0, loop_blocks: u64 = 0, streamed_blocks: u64 = 0
     cancelled: bool = false, stopped: bool = false
+    finished: bool = false, emitted_frames: u64 = 0, reference: str = "loop_chase"
 }
 
 // Empty vectors allocate nothing in the normal UI. Only the probe stores
@@ -21,7 +22,7 @@ priv struct SeekProbe {
     active: bool = false, began: u64 = 0, cue: u64 = 0
     setup_ns: u64 = 0, repeat_setup_ns: u64 = 0, first_page_ns: u64 = 0, prepared_ns: u64 = 0
     ready_pages: u64 = 0, required_pages: u64 = 0, prepared_frames: u64 = 0
-    intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, latency: u64 = 0
+    intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, chase: u64 = 0
     node_ns: u64 = 0, overruns: u64 = 0, node_overruns: u64 = 0, total_ns: u64 = 0
     times: Vec<EngineBlock> = [], samples: Vec<f32> = []
 }
@@ -30,9 +31,11 @@ priv struct SeekProbe {
 // Do not charge engine construction, transport submission, telemetry scans,
 // paced waits or the independent comparison render to the producer.
 priv fn seek_step(mut probe: SeekProbe, e: sound.Engine, before: u64, emitted: u64, elapsed: u64) {
-    let frames = e.at - before
+    // Automatic decay can finish inside the last DSP quantum. Count only
+    // the valid span, and only its portion before the cue as chase.
+    let frames = std.num.min(e.at, e.end + e.latency) - before
     let ns = 0u64
-    if e.done { probe.latency += e.latency }
+    probe.chase += std.num.min(frames, e.first.saturating_sub(before))
     for node in e.profiles { ns += node.ns }
     let node_ns = ns - probe.node_ns
     probe.node_ns = ns
@@ -48,7 +51,9 @@ priv fn seek_step(mut probe: SeekProbe, e: sound.Engine, before: u64, emitted: u
 }
 
 priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport) fails { Error } {
-    if probe.emitted != r.frames { fail engine_problem("producer did not render the complete seek") }
+    if probe.emitted < r.frames || ((r.profile == "seek" || q.finished) && probe.emitted != r.frames) {
+        fail engine_problem("producer did not render the expected playback span")
+    }
     q.setup_ns = probe.setup_ns
     q.repeat_setup_ns = probe.repeat_setup_ns
     q.first_page_ns = probe.first_page_ns
@@ -57,10 +62,13 @@ priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport
     q.required_pages = probe.required_pages
     q.prepared_frames = probe.prepared_frames
     q.rendered_frames = probe.work
-    q.latency_frames = probe.latency
-    q.chase_frames = probe.work - probe.emitted - probe.latency
-    q.intro_blocks = if q.start == q.cue { 0u64 } else { probe.intro_blocks }
-    q.loop_blocks = probe.times.len() - q.intro_blocks
+    q.emitted_frames = probe.emitted
+    q.chase_frames = probe.chase
+    q.latency_frames = probe.work - probe.emitted - probe.chase
+    if r.profile == "seek" {
+        q.intro_blocks = if q.start == q.cue { 0u64 } else { probe.intro_blocks }
+        q.loop_blocks = probe.times.len() - q.intro_blocks
+    }
     q.streamed_blocks = probe.streamed_blocks
     r.overruns = probe.overruns
     r.blocks_with_node_sum_over_budget = probe.node_overruns
@@ -98,6 +106,21 @@ priv fn seek_window(s: Desk) -> SeekStats needs { std.sys.Env } fails { Error } 
     let head = std.sys.Env.var("BMZ_SEEK_HEAD") ?? ""
     if !head.is_empty() && head != "1" { fail Error { code: 2, message: "BMZ_SEEK_HEAD expects 1" } }
     SeekStats { start, cue: if head == "1" { start } else { end - intro }, end }
+}
+
+// Receipts can coalesce. Credit a nonzero sample only after its position
+// has actually been consumed, not when the producer submits its page.
+priv fn seek_observe(mut q: SeekStats, probe: SeekProbe, progress: u64, consumed: u64) {
+    if q.first_signal_ns != 0 { return }
+    let observed = std.perf.now_ns() - probe.began
+    if q.first_consumed_ns == 0 { q.first_consumed_ns = observed }
+    for i in progress..std.num.min(consumed, probe.samples.len() / 2) {
+        if probe.samples[2 * i] != 0.0 || probe.samples[2 * i + 1] != 0.0 {
+            q.first_signal_ns = observed
+            q.first_signal_frame = i
+            break
+        }
+    }
 }
 
 // The worker reports the peaks of the 480-frame producer block containing
@@ -223,19 +246,7 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         if q.starved_frames != 0 { fail engine_problem("paged producer starved (${q.starved_frames} frames)") }
         if st.pending || st.consumed == progress { continue }
         if !s.playing || s.frame != q.start + st.frame { fail engine_problem("Desk seek did not follow worker consumption") }
-        let observed = std.perf.now_ns() - probe.began
-        if q.first_consumed_ns == 0 { q.first_consumed_ns = observed }
-        // Receipts can coalesce. Only credit a nonzero sample once its
-        // position has actually been consumed, not on page submission.
-        if q.first_signal_ns == 0 {
-            for i in progress..std.num.min(st.consumed, probe.samples.len() / 2) {
-                if probe.samples[2 * i] != 0.0 || probe.samples[2 * i + 1] != 0.0 {
-                    q.first_signal_ns = observed
-                    q.first_signal_frame = i
-                    break
-                }
-            }
-        }
+        seek_observe(mut q, probe, progress, st.consumed)
         seek_presented(st, span, probe.samples)?
         r.sink_peak = r.sink_peak.max(st.left.max(st.right).to_f64())
         progress = st.consumed

@@ -1,0 +1,113 @@
+namespace session
+
+priv const PLAY_WINDOW: u64 = 3 * RATE
+
+// The worker's absolute next frame can advance past the form during decay.
+// Desk holds the ruler at the end, while meters index the submitted suffix.
+priv fn play_presented(s: Desk, q: SeekStats, pcm: [f32]) fails { Error } {
+    let st = s.telemetry
+    let score_frame = if st.finished { q.end } else { std.num.min(q.end - 1, st.frame) }
+    if st.consumed > pcm.len() / 2 || st.frame != q.cue + st.consumed || st.meter_frame != st.consumed ||
+        s.frame != score_frame || (!st.finished && s.frame + s.post_roll != st.frame) ||
+        s.playing != st.playing || s.requested == st.finished {
+        fail engine_problem("Desk playback disagrees with consumed frames")
+    }
+    // A coalesced EOF receipt may already describe a subsequent silent block.
+    if st.finished { return }
+    if !st.playing { fail engine_problem("playback stopped before EOF") }
+    let first = (st.consumed - 1) / ENGINE_PACKET * ENGINE_PACKET
+    let left = 0f32
+    let right = 0f32
+    for i in first..std.num.min(first + ENGINE_PACKET, pcm.len() / 2) {
+        left = left.max(pcm[2 * i].abs())
+        right = right.max(pcm[2 * i + 1].abs())
+    }
+    if left != st.left || right != st.right { fail engine_problem("playback at sink differs from submitted PCM") }
+}
+
+priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+    projection(mut s, p)?
+    if !s.playable { fail engine_problem(s.status) }
+    s.saved = .Some(move p)
+    s.sink = "null"
+    defer stop(mut s)
+    let q = SeekStats { start: 0, cue: 0, end: s.sections[s.sections.len() - 1].end, reference: "offline" }
+    if std.sys.Env.var_non_empty("BMZ_SEEK_AT") is .Some(value) {
+        q.cue = std.num.parse_u64(value) ?? std.u64.MAX
+        if q.cue >= q.end { fail Error { code: 2, message: "BMZ_SEEK_AT expects a frame inside the score (0 <= frame < ${q.end})" } }
+    }
+    if q.cue != 0 {
+        decide(mut s, .Seek(q.cue))?
+        q.reference = "live_seek"
+        r.seeks = 1
+    }
+    if s.playback != .Once || s.loop_start != 0 || s.loop_end != q.end || s.frame != q.cue {
+        fail engine_problem("Play did not start on the whole score")
+    }
+    q.startup_ns = std.perf.now_ns() - launched
+    // Keep a page beyond the window for callback lookahead. Do not narrow
+    // playback or keep pumping the rest of a long piece just to test its head.
+    let lead = PLAY_WINDOW + output.PAGE_FRAMES
+    let probe = SeekProbe { active: true, cue: q.cue, samples: Vec.with_capacity<f32>(2 * lead),
+        times: Vec.with_capacity<EngineBlock>((lead + std.num.min(q.cue, 4 * RATE)) / ENGINE_BLOCK + 2) }
+    probe.began = std.perf.now_ns()
+    decide(mut s, .Play)?
+    let until = 0u64
+    let frozen = 0u64
+    loop {
+        if !q.finished && mix_ready(s) && probe.samples.len() / 2 < lead {
+            drive_mix(mut s, mut probe)?
+            q.pumps += 1
+            if !s.requested { continue }
+            if q.lead_frames == 0 {
+                q.lead_frames = probe.samples.len() / 2
+                r.warm_ns = std.perf.now_ns() - probe.began
+                until = std.perf.now_ns() + ENGINE_TIMEOUT
+            }
+        } else {
+            if !s.requested && !q.finished { fail engine_problem("Play stopped without submitting audio") }
+            let _ = engine_wait(mut s.player, r, until)?
+        }
+        refresh(mut s)
+        let st = s.telemetry
+        engine_status(st, r)?
+        q.starved_frames = st.missing
+        if st.underruns != 0 || st.missing != 0 { fail engine_problem("paced playback lost ${st.missing} frames (${st.underruns} underruns)") }
+        if q.finished {
+            if !st.finished || st.pending || st.playing || st.consumed != r.paced_frames || st.frame != q.cue + r.paced_frames {
+                fail engine_problem("playback moved or restarted after EOF")
+            }
+            if st.periods < frozen + 3 { continue }
+            if st.left != 0.0 || st.right != 0.0 { fail engine_problem("playback sounded after EOF") }
+            break
+        }
+        if st.pending || st.consumed == r.paced_frames { continue }
+        let frames = std.num.min(st.consumed, PLAY_WINDOW)
+        seek_observe(mut q, probe, r.paced_frames, frames)
+        play_presented(s, q, probe.samples)?
+        r.sink_peak = r.sink_peak.max(st.left.max(st.right).to_f64())
+        r.paced_frames = st.consumed
+        r.frames = frames
+        until = std.perf.now_ns() + ENGINE_TIMEOUT
+        if st.finished && st.consumed <= PLAY_WINDOW {
+            if updating(s) || s.reconciling || st.consumed != probe.samples.len() / 2 {
+                fail engine_problem("playback finished without draining the submitted audio")
+            }
+            q.finished = true
+            frozen = st.periods
+        } else if frames == PLAY_WINDOW { break }
+    }
+    if s.playback != .Once || s.loop_start != 0 || s.loop_end != q.end || s.heard != .Neither {
+        fail engine_problem("playback changed the score range or credited a silent audition")
+    }
+    engine_tally(mut s.player, mut r)?
+    if r.sink_underruns != 0 || r.missing_frames != 0 { fail engine_problem("lost frames before stopping playback") }
+    decide(mut s, .Stop)?
+    q.stopped = !s.active && !s.requested && !updating(s) && !output.poll(mut s.player).active
+    if !q.stopped { fail engine_problem("playback worker remained active after stop") }
+    q.pages = (probe.samples.len() / 2 + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
+    seek_profile(mut probe, mut q, mut r)?
+    play_reference(s, q, probe.samples, mut r)?
+    r.seek = .Some(move q)
+}

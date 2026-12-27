@@ -55,15 +55,17 @@ priv fn take_playback(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux 
     let first = row.first
     let end = first + row.frames
     let id = row.id.clone()
-    let offset = if s.recorder.request.resume && s.frame >= first && s.frame < end { s.frame - first } else { 0u64 }
+    let at = s.frame + s.post_roll
+    let offset = if s.recorder.request.resume && s.frame != s.loop_end && at >= first && at < end { at - first } else { 0u64 }
     review_leave(mut s)
     let mode: output.Playback = if row.looped { .Loop } else { .Once }
     let ok = if row.stored { output.play(mut s.player, samples, offset, silent, mode) }
         else { output.play(mut s.player, row.samples, offset, silent, mode) }
     if !ok { refresh(mut s); fail conflict(s.status) }
-    s.frame = first + offset
     s.origin = first
-    s.loop_start = first; s.loop_end = end
+    s.loop_start = first
+    s.loop_end = if row.looped { end } else { s.sections[s.sections.len() - 1].end }
+    position_playhead(mut s, first + offset, false)
     s.playback = mode
     for j in 0..s.sections.len() {
         if s.sections[j].start <= s.frame && s.frame < s.sections[j].end { s.section = j; break }

@@ -125,12 +125,14 @@ def check(root, env, mode, period, *, interrupt=False):
             if process.poll() is None:
                 process.kill()
     assert process.returncode == 0, (command, process.returncode, stdout, stderr)
-    if mode == 'seek':
-        assert len(outputs) == 1, ('expected one paced seek worker', outputs)
+    if mode in ('seek', 'play'):
+        assert len(outputs) == 1, (f'expected one paced {mode} worker', outputs)
     else:
         assert len(outputs) >= 2, ('no observed restart of the paced worker', outputs)
     r = json.loads(stdout)
     assert (r['profile'], r['rate'], r['period'], r['block']) == (mode or 'check', 48000, period, 256), r
+    if mode == 'play':
+        return r
     if mode == 'seek':
         q = r['seek']
         if env.get('BMZ_SEEK_HEAD'):
@@ -188,6 +190,32 @@ def check(root, env, mode, period, *, interrupt=False):
     return r['pcm_blake3']
 
 
+def play(root, env, period, *, end, cue=0, tail=0, silence=0):
+    if cue:
+        env = {**env, 'BMZ_SEEK_AT': str(cue)}
+    r = check(root, env, 'play', period)
+    q = r['seek']
+    assert (q['start'], q['cue'], q['end']) == (0, cue, end), r
+    assert r['seeks'] == int(cue != 0) and q['reference'] == ('live_seek' if cue else 'offline'), r
+    assert q['chase_frames'] == min(cue, 4 * 48_000), r
+    remaining = end + tail - cue
+    assert r['frames'] == min(3 * 48_000, remaining), r
+    assert q['stopped'] and q['finished'] is (remaining <= 3 * 48_000), r
+    assert r['frames'] <= r['paced_frames'] <= r['periods'] * period, r
+    if q['finished']:
+        assert r['paced_frames'] == r['frames'], r
+    assert r['loop_wraps'] == r['replayed_frames'] == r['missing_frames'] == r['sink_underruns'] == 0, r
+    assert q['starved_frames'] == 0 and r['master_peak'] > 0 and r['sink_peak'] > 0, r
+    assert r['reference_blake3'] == r['pcm_blake3'] and len(r['pcm_blake3']) == 64, r
+    # Receipts may coalesce, so distinguish silence by PCM position, not wall time.
+    assert 0 < r['warm_ns'] <= q['first_consumed_ns'] <= q['first_signal_ns'], r
+    assert silence <= q['first_signal_frame'] < silence + r['block'], r
+    print(f"play {period}: cue={cue} frames={r['frames']} consumed={r['paced_frames']} "
+          f"finished={q['finished']} first={q['first_consumed_ns']}ns "
+          f"signal={q['first_signal_ns']}ns at={q['first_signal_frame']}")
+    return r['pcm_blake3']
+
+
 def main(root):
     env = environment(root)
     source = root / 'spine.mz'
@@ -205,11 +233,23 @@ def main(root):
     offline = check(root, env, 'offline', 480)
     assert check(root, env, 'full', 480) == offline
     assert check(root, env, 'audition', 512) == offline
+    assert play(root, env, 512, end=24_000, tail=1_488, silence=6_000) == offline
+    # The tail is audible playback time but not a valid position in the form.
+    result = subprocess.run([BMZ, 'desk', '.', '--check-engine', '--json', '--period', '480'],
+                            env={**env, 'BMZ_PROFILE': 'play', 'BMZ_SEEK_AT': '24000'}, cwd=root,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
+    assert result.returncode == 2 and 'BMZ_SEEK_AT' in result.stdout + result.stderr, result
     assert source.read_text() == SCORE
+    # No explicit tail: the graph discovers silence right at the form,
+    # beyond the initial lead and exactly on a page boundary.
+    source.write_text(SCORE.replace('answer:1', 'answer:7').replace('tail 0.031s\n', ''))
+    play(root, env, 480, end=96_000, silence=6_000)
     source.write_text(SEEK_SCORE)
     check(root, env, 'seek', 512, interrupt=True)
     seek = check(root, env, 'seek', 480)
     assert check(root, {**env, 'BMZ_SEEK_AT': str(9 * 24000)}, 'seek', 512) == seek
+    head = play(root, env, 480, end=24 * 24_000)
+    assert play(root, env, 512, end=24 * 24_000, cue=9 * 24_000 + 1) != head
     assert source.read_text() == SEEK_SCORE
     source.write_text(SEEK_RISE)
     check(root, {**env, 'BMZ_SEEK_AT': '0', 'BMZ_SEEK_HEAD': '1'}, 'seek', 512)
