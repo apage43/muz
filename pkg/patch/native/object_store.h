@@ -9,6 +9,7 @@
 #include <openssl/evp.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -235,7 +236,13 @@ static void jit_store_put(const unsigned char key[32], uint64_t mask,
         close(dir);
         return;
     }
+    // Sibling channels finish compilation together. Queue their publishes
+    // locally instead of dropping a repaired object on our own flock. Other
+    // processes must still never stall this render over an optional cache.
+    static pthread_mutex_t publish_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&publish_lock);
     if (!flock(dir, LOCK_EX | LOCK_NB) && jit_make_room(entries, name, sizeof header + size))
         jit_publish(dir, name, &header, data, size);
     closedir(entries);
+    pthread_mutex_unlock(&publish_lock);
 }
