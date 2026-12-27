@@ -128,7 +128,7 @@ priv fn algorithm(d: Device) -> Algorithm fails { roll.Error } {
 }
 
 priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u64, inputs: [Feed],
-                  mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut profiles: Vec<Profile>, mut stages: Vec<Processor>) -> u64
+                  mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut stages: Vec<Processor>) -> u64
         needs { patch.Jit, host.Worker } fails { roll.Error } {
     let d = p.devices[index]
     if d.unavailable is .Some(e) { fail e.clone() }
@@ -144,16 +144,15 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
     if d.synced { state.sync = if d.id == "fx.stutter" { 1u64 } else { 0u64 } }
     match state.algorithm {
         .Hosted => {
-            state.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut profiles[index])?
-            state.latency = profiles[index].latency
-            state.tail = profiles[index].tail
+            state.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut state.counts)?
+            state.latency = state.counts.latency
+            state.tail = state.counts.tail
         }
         .Patch => {
             if d.program is .Some(program) {
                 state.kernel = kernels.len()
                 kernels.push(patch.start(program, rate, !opts.interpreted)?)
                 state.latency = patch.latency(program)
-                profiles[index].backend = if opts.interpreted { "interpreter" } else { "llvm" }
             }
         }
         .Dynamics => {
@@ -187,7 +186,7 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
                 let leg = Leg { dry: planes(opts.block), levels: [b.db, b.pan, 0.0, 0.0] }
                 let tail = 0u64
                 for sub in b.chain {
-                    let slot = processor(m, p, opts, sub, origin, inputs, mut kernels, mut hosts, mut profiles, mut stages)?
+                    let slot = processor(m, p, opts, sub, origin, inputs, mut kernels, mut hosts, mut stages)?
                     tail = tail.saturating_add(stages[slot].tail)
                     leg.processors.push(slot)
                 }
@@ -209,9 +208,8 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
             }
         }
     }
-    profiles[index].latency = state.latency
-    profiles[index].tail = state.tail
-    state.counts = counts(profiles[index])
+    state.counts.latency = state.latency
+    state.counts.tail = state.tail
     let slot = stages.len()
     stages.push(move state)
     slot

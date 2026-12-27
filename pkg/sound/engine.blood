@@ -78,35 +78,30 @@ priv fn tap_of(edge: wire.Edge) -> Tap {
     match edge.tap { "input" => .Input, "insert" => .Insert, _ => .Output }
 }
 
-priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choice: Selection,
-                     i: u64, cuts: [Cut]) -> Channel needs { patch.Jit, host.Worker } fails { roll.Error } {
-    let r = p.routes[i]
-    let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, r) }
-    errdefer close_channel(mut c)
-    if e.key_plan.is_some() { c.level.windows = false }
-    if c.cut != std.u64.MAX { e.buses[i].latency = cuts[c.cut].latency; return c }
+priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inputs: [Feed],
+                     origin: u64, key: Option<perform.Plan>, track: u64) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    let r = p.routes[c.route]
+    if key.is_some() { c.level.windows = false }
+    if c.cut != std.u64.MAX { return }
     if r.source != std.u64.MAX {
-        if e.key_plan is .Some(single) {
-            if r.track == e.key_track {
-                c.player = player(m, single, p, r, opts, e.at, true, mut c.kernels)?
+        if key is .Some(single) {
+            if r.track == track {
+                c.player = player(m, single, p, r, opts, origin, true, mut c.kernels)?
             }
-        } else { c.player = player(m, score.playing(m, r.track, r.id), p, r, opts, e.at, false, mut c.kernels)? }
+        } else { c.player = player(m, score.playing(m, r.track, r.id), p, r, opts, origin, false, mut c.kernels)? }
         if c.player.kind == .Hosted {
             let d = p.devices[r.source]
-            for feed in choice.through[i] {
+            for feed in inputs {
                 let edge = m.routing.edges[feed.edge]
                 if feed.key && edge.stage == d.path {
                     c.player.detector = feed.source
                     c.player.detector_gain = link_gain(edge.db)
                 }
             }
-            c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, e.at, c.player.detector != std.u64.MAX, mut c.player.bank, mut e.profiles[r.source])?
-        } else if c.player.kind == .Sung { e.profiles[r.source].backend = p.devices[r.source].realization.clone() }
-        if c.player.kind != .Hosted { e.profiles[r.source].latency = c.player.latency }
-        if c.player.kind == .Program { e.profiles[r.source].backend = if opts.interpreted { "interpreter" } else { "llvm" } }
-        c.counts = counts(e.profiles[r.source])
+            c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts)?
+        } else { c.counts.latency = c.player.latency }
     }
-    for feed in choice.through[i] {
+    for feed in inputs {
         if feed.key { c.detectors.push(feed.source); continue }
         let edge = m.routing.edges[feed.edge]
         let tap = tap_of(edge)
@@ -114,10 +109,9 @@ priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choi
         c.feeds.push(Link { source: feed.source, tap, gain: move gain })
     }
     for index in r.chain {
-        let slot = processor(m, p, opts, index, e.at, choice.through[i], mut c.kernels, mut c.hosts, mut e.profiles, mut c.stages)?
+        let slot = processor(m, p, opts, index, origin, inputs, mut c.kernels, mut c.hosts, mut c.stages)?
         c.effects.push(slot)
     }
-    c
 }
 
 // The same topological pass wires the initial graph and handles a live
@@ -171,9 +165,20 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     for i in 0..p.routes.len() { e.buses.push(Bus {}) }
     let last = 0u64
     let history = 0u64
-    for i in p.order {
-        if !choice.active[i] { continue }
-        let c = wire_channel(mut e, m, p, opts, choice, i, cuts)?
+    e.channels = prepare_channels(m, p, opts, choice, e.at, e.key_plan, e.key_track)
+    for j in 0..e.channels.len() {
+        if e.channels[j].problem.take() is .Some(err) { fail move err }
+        let c = e.channels[j]
+        let i = c.route
+        if c.cut != std.u64.MAX { e.buses[i].latency = cuts[c.cut].latency }
+        if c.player.kind != .None {
+            let index = c.player.device
+            initialize_profile(mut e.profiles[index], p.devices[index], opts, c.counts)
+            if c.player.kind == .Sung { e.profiles[index].backend = p.devices[index].realization.clone() }
+        }
+        for stage in c.stages {
+            initialize_profile(mut e.profiles[stage.device], p.devices[stage.device], opts, stage.counts)
+        }
         let r = p.routes[i]
         let cached = c.cut != std.u64.MAX && cuts[c.cut].cached
         if cached {
@@ -190,7 +195,7 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
             }
             for t in score.playing(m, r.track, r.id).tones { last = std.num.max(last, sample_at(t.release, e.rate)) }
         }
-        let tail = if cached { cuts[c.cut].history } else if r.source != std.u64.MAX { e.profiles[r.source].tail } else { 0u64 }
+        let tail = if cached { cuts[c.cut].history } else { c.counts.tail }
         for feed in choice.through[i] {
             tail = std.num.max(tail, tails[feed.source])
             if tap_of(m.routing.edges[feed.edge]) == .Input && e.buses[feed.source].input.left.is_empty() {
@@ -202,7 +207,6 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
         history = std.num.max(history, tail)
         e.buses[i].insert = planes(e.block)
         e.buses[i].output = planes(e.block)
-        e.channels.push(move c)
     }
     plan_waves(mut e, choice)
     e.cache_history = move tails

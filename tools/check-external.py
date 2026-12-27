@@ -193,41 +193,46 @@ def qualify(cli, build, fmt):
     assert selected.cast('f')[1] == .25
 
 
-def rendezvous(cli, crash):
-    # No elapsed-time test: neither processor can finish its first audio
-    # callback until both isolated workers in its dependency level arrive.
-    path = cli.root / ('crash.sock' if crash else 'mix.sock')
+def rendezvous(cli, crash, *, startup=False):
+    # No elapsed-time test. Require concurrent creation before any audio,
+    # or pairs of simultaneous process callbacks in graph dependency order.
+    path = cli.root / ('start.sock' if startup else 'crash.sock' if crash else 'mix.sock')
     cli.env['BMZ_PROBE_RENDEZVOUS'] = str(path)
+    if startup:
+        cli.env['BMZ_PROBE_STARTUP'] = '1'
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, \
             ThreadPoolExecutor(1) as pool, ExitStack() as clients:
         server.bind(str(path))
         server.listen(4)
         server.settimeout(5)
         if crash:
-            render = pool.submit(rejected, cli, fault='settle', words=['plugin', 'brass.tint', 'crash'])
+            failed = 'reed.instrument' if startup else 'brass.tint'
+            render = pool.submit(rejected, cli, fault='settle', words=['plugin', failed, 'crash'])
         else:
             render = pool.submit(cli.export, 'concurrent', *FLAGS, '--block-size=127')
         workers = {}
-        for expected in ((b'Cs', b'Vs'), (b'Ce', b'Ve')):
+        levels = ((b'Cs', b'Vs', b'Ce', b'Ve'),) if startup else ((b'Cs', b'Vs'), (b'Ce', b'Ve'))
+        for expected in levels:
             pair = {}
             for _ in expected:
                 conn = clients.enter_context(server.accept()[0])
                 conn.settimeout(2)
                 tag = conn.recv(2)
                 assert tag in expected and tag not in pair, (tag, expected)
-                pair[tag] = conn
                 pid, _, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 assert pid not in workers, workers
                 fd = os.pidfd_open(pid)
                 clients.callback(os.close, fd)
                 workers[pid] = fd
-                if tag == b'Ve':
-                    victim = fd
+                pair[tag] = (conn, fd)
             if crash and b'Ve' in pair:
-                # Kill one insert while its sibling is still inside process().
-                pair.pop(b'Ve').sendall(b'x')
-                assert select.select([victim], [], [], 1)[0], 'insert did not exit'
-            for conn in pair.values():
+                # At setup, fail both sources in reverse order: the earlier
+                # score route must win, and both healthy effects must close.
+                for tag in ((b'Vs', b'Cs') if startup else (b'Ve',)):
+                    victim, fd = pair.pop(tag)
+                    victim.sendall(b'x')
+                    assert select.select([fd], [], [], 1)[0], 'worker did not exit'
+            for conn, _ in pair.values():
                 conn.sendall(b'r')
         result = render.result()
         exited = select.select(list(workers.values()), [], [], 0)[0]
@@ -279,6 +284,7 @@ automate winds.bloom.Gain = curve([[0, 0.25], [0.25beats, 0.75]], "step")
         assert (row['backend'], row['latency'], row['tail']) == (backend, latency, 32), row
         assert row['frames'] == parallel['frames'] + parallel['latency'], row
     rendezvous(cli, crash=True)
+    rendezvous(cli, crash=True, startup=True)
     assert not (cli.root / 'rejected.wav.partial').exists()
 
 

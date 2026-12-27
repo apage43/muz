@@ -12,9 +12,10 @@ priv struct Counts {
     restarts: u64 = 0
 }
 
-priv fn counts(profile: Profile) -> Counts {
-    Counts { frames: profile.frames, ns: profile.ns, latency: profile.latency, tail: profile.tail,
-             lost: profile.lost, restarts: profile.restarts }
+priv fn initialize_profile(mut profile: Profile, d: Device, opts: Options, c: Counts) {
+    if d.hosted { profile.backend = std.text.ascii_lower_str(d.plugin.format) }
+    else if d.program.is_some() { profile.backend = if opts.interpreted { "interpreter" } else { "llvm" } }
+    publish_counts(mut profile, c)
 }
 
 priv fn publish_counts(mut profile: Profile, c: Counts) {

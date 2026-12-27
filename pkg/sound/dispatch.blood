@@ -45,6 +45,25 @@ priv fn run_wave(mut channels: [Channel], m: score.Score, p: Plan, buses: [Bus],
     for c in mut channels { if c.problem.take() is .Some(err) { fail move err } }
 }
 
+// Wiring needs no upstream audio. Each host still initializes and settles
+// on its own process's main thread. Cap simultaneous starts separately from
+// processing width: a single plugin can itself start a bank of loader threads.
+priv fn prepare_channels(m: score.Score, p: Plan, opts: Options, choice: Selection, origin: u64,
+                         key: Option<perform.Plan>, track: u64) -> Vec<Channel>
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } {
+    let order = p.order.filter { i => choice.active[i] }
+    let limit = std.num.min(std.tasks.Tasks.width(), 8u64)
+    std.tasks.for_n_bounded<Channel>(order.len(), limit) { j =>
+        let i = order[j]
+        let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, p.routes[i]) }
+        // Return even partially wired routes to the engine. It owns all
+        // workers and kernels before propagating the first error in order.
+        try { wire_channel(mut c, m, p, opts, choice.through[i], origin, key, track)? }
+        catch { err => c.problem = .Some(move err) }
+        c
+    }
+}
+
 priv fn exchange_buses(mut channels: [Channel], mut buses: [Bus]) {
     for c in mut channels { std.mem.swap(mut c.bus, mut buses[c.route]) }
 }

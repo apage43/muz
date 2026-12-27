@@ -57,7 +57,7 @@ pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: boo
     }
 }
 
-priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Transport, side: bool, mut bank: Bank, mut profile: Profile)
+priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Transport, side: bool, mut bank: Bank, mut profile: Counts)
         needs { host.Worker } fails { roll.Error } {
     let offline = !opts.live && (d.offline ?? true)
     if opts.live && opts.plugin_path == d.path {
@@ -77,7 +77,6 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
     h.expression = info.note_expression
     h.wheel = info.wheel ?? info.midi
     h.initial_tail = h.session.tail
-    profile.backend = info.format.clone()
     profile.latency = h.session.latency
     profile.tail = h.session.tail
     profile.restarts = h.session.restarts
@@ -114,7 +113,7 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
 }
 
 priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
-               side: bool, mut bank: Bank, mut profile: Profile) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
+               side: bool, mut bank: Bank, mut profile: Counts) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
     let (transport, _) = quantum(clock, position(clock, origin, opts.rate), opts.rate, opts.block)
     let slot = all.len()
     all.push(Hosted {})

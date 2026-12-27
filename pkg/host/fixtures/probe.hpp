@@ -91,10 +91,10 @@ struct Voice {
     explicit Voice(bool instrument) : instrument(instrument) {
         if (!instrument && fault("settle")) latency = 39;
     }
-    // Only the first playing block participates. The test releases a pair
-    // after both callbacks arrive, never during serial startup/settling.
-    bool rendezvous(char format) {
-        if (!gate) return true;
+    // Wait in the first playing callback, or during setup when testing
+    // failed starts. Only one rendezvous per isolated instance.
+    bool rendezvous(char format, bool playing) {
+        if (!gate || (!playing && !getenv("BMZ_PROBE_STARTUP"))) return true;
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         if (strlen(gate) >= sizeof address.sun_path) return false;
