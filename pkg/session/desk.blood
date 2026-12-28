@@ -158,7 +158,7 @@ priv fn project_hits(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], off
     lane_contours(mut lane, plan, notes, clock, values)
 }
 
-priv fn projection(mut s: Desk, p: Project) needs { dsp.Math } fails { Error } {
+priv fn projection(mut s: Desk, p: Project) needs { dsp.Math, std.tasks.Tasks } fails { Error } {
     let music = p.music
     s.piece = music.piece.clone()
     s.revision = p.revision.clone()

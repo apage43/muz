@@ -57,7 +57,7 @@ priv struct MonitorFailure { slot: u64, id: u64, message: str }
 // A project load owns the expensive projection. The first attack hands that
 // snapshot to the producer; the next chord, controller or fader change only
 // sends the current controls. No written performance ever runs in a key job.
-priv fn prepare_monitors(mut monitors: Monitors, p: Project) {
+priv fn prepare_monitors(mut monitors: Monitors, p: Project) needs { std.tasks.Tasks } {
     for i in 0..p.music.tracks.len() {
         if monitor(p, i, []).is_none() {
             monitors.graph = .Some(PlaybackGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) })

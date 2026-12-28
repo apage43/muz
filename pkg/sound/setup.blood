@@ -45,21 +45,40 @@ priv fn prepare_patch(program: patch.Program, opts: Options, meter: Setup) -> pa
     patch.start(program, opts.rate, !opts.interpreted)?
 }
 
+priv fn playback_device(d: Device) -> Device {
+    Device { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
+        instrument: d.instrument, unavailable: d.unavailable.clone(), hosted: d.hosted,
+        realization: d.realization.clone(), sung: d.sung.clone(),
+        plugin: d.plugin.clone(), module: d.module.clone(), state: d.state.clone(), state_class: d.state_class.clone(),
+        legato_notes: d.legato_notes, offline: d.offline, knobs: d.knobs.clone(), values: d.values.clone(),
+        ir: d.ir.clone(), call: d.call.clone(), synced: d.synced, branches: d.branches.clone(), mods: d.mods.clone(),
+        bank: d.bank.clone(), program: d.program.clone() }
+}
+
+priv fn multiple_banks(devices: [Device]) -> bool {
+    let found = false
+    for d in devices {
+        if d.bank.is_some() || (d.graph is .Some(graph) && graph.nodes.any({ n => n.op == "zone_reader" })) {
+            if found { return true }
+            found = true
+        }
+    }
+    false
+}
+
 /// The Desk retains the editable graph; the producer owns one playback
 /// projection across jobs. Unlike a setup-only task it also runs step(), so
 /// its snapshot includes sample banks, prepared programs and vocal audio.
-pub fn playback_setup(p: Plan) -> Plan {
+pub fn playback_setup(p: Plan) -> Plan needs { std.tasks.Tasks } {
     let setup = Plan { routes: p.routes.clone(), order: p.order.clone(), master: p.master, implicit_tail: p.implicit_tail }
-    for d in p.devices {
-        let device = Device { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
-            instrument: d.instrument, unavailable: d.unavailable.clone(), hosted: d.hosted,
-            realization: d.realization.clone(), sung: d.sung.clone(),
-            plugin: d.plugin.clone(), module: d.module.clone(), state: d.state.clone(), state_class: d.state_class.clone(),
-            legato_notes: d.legato_notes, offline: d.offline, knobs: d.knobs.clone(), values: d.values.clone(),
-            ir: d.ir.clone(), call: d.call.clone(), synced: d.synced, branches: d.branches.clone(), mods: d.mods.clone() }
-        device.bank = d.bank.clone()
-        device.program = d.program.clone()
-        setup.devices.push(move device)
+    // Copy each cold bank once into its original slot. There are no live
+    // instances here: plugin launches and JIT setup stay on the producer.
+    let width = std.num.min(std.tasks.Tasks.width(), 8u64)
+    if width > 1 && multiple_banks(p.devices) {
+        setup.devices = std.tasks.for_n_bounded<Device>(p.devices.len(), width) { i => playback_device(p.devices[i]) }
+    } else {
+        setup.devices.reserve(p.devices.len())
+        for d in p.devices { setup.devices.push(playback_device(d)) }
     }
     move setup
 }

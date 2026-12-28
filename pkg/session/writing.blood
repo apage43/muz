@@ -15,7 +15,8 @@ priv struct NoteAttachment {
     start: u64, end: u64, message: str
 }
 
-priv fn projected(move p: Project, path: str, unsaved: bool) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+priv fn projected(move p: Project, path: str, unsaved: bool) -> Desk
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error } {
     let s = shell(path)
     s.unsaved = unsaved
     projection(mut s, p)?
