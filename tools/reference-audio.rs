@@ -34,6 +34,7 @@ struct Request {
     end: u64,
     focus: Option<Focus>,
     builtin_vocals: bool,
+    exact: bool,
 }
 
 fn arguments() -> Option<Request> {
@@ -44,12 +45,14 @@ fn arguments() -> Option<Request> {
     let (mut score, mut output, mut end, mut rate, mut block) = (None, None, None, None, None);
     let mut focus = None;
     let mut builtin_vocals = false;
+    let mut exact = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--onset") if focus.is_none() => focus = Some(Focus::Onset),
             Some("--busy") if focus.is_none() => focus = Some(Focus::Busy),
             Some("--release") if focus.is_none() => focus = Some(Focus::Release),
             Some("--builtin-vocals") if !builtin_vocals => builtin_vocals = true,
+            Some("--exact") if !exact => exact = true,
             Some("-o") if output.is_none() => output = Some(PathBuf::from(args.next()?)),
             Some("--frames") if end.is_none() => {
                 end = Some(args.next()?.to_str()?.strip_prefix("0:")?.parse::<u64>().ok()?);
@@ -65,11 +68,10 @@ fn arguments() -> Option<Request> {
     if rate? != RATE || block? != BLOCK || !(1..PREFIX_LIMIT).contains(&end) {
         return None;
     }
-    Some(Request { score: score?, output: output?, end, focus, builtin_vocals })
+    Some(Request { score: score?, output: output?, end, focus, builtin_vocals, exact })
 }
 
-// Short lead-ins retain exact state from frame zero. Long ones use the
-// renderer's bounded preview, never an exact seek that must replay the prefix.
+// Preserve the same output window in a bounded preview and its exact replay.
 fn window(args: &Request, attack: Option<u64>, song_end: u64) -> Result<(u64, u64), u8> {
     if args.focus == Some(Focus::Onset) {
         let at = attack.filter(|&at| at < song_end).ok_or(EMPTY)?;
@@ -263,7 +265,7 @@ fn run() -> Result<(), u8> {
     } else {
         window(&args, attack, song_end)?
     };
-    let preview = start != 0;
+    let preview = start != 0 && !args.exact;
     let mode = if preview { SectionMode::Preview } else { SectionMode::Exact };
     let request = RenderRequest {
         scope: RenderScope::Span { frames: start..end, mode },

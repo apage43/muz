@@ -96,6 +96,8 @@ def command(root, binary, reference, packs, action='check'):
     for key in ('HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR'):
         path = '/tmp/' + key
         args.extend(['--perms', '0700', '--dir', path, '--setenv', key, path])
+    if not reference and 'BMZ_PATCH_TUNING' in os.environ:
+        args.extend(['--setenv', 'BMZ_PATCH_TUNING', os.environ['BMZ_PATCH_TUNING']])
     if packs:
         args.extend(['--ro-bind', packs, '/tmp/XDG_DATA_HOME/mz/packs'])
     args.extend(['--', name, action, '--json'])

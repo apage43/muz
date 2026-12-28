@@ -75,6 +75,11 @@ def patch_voice(part, body, mode=''):
 
 
 def patch_probes():
+    # A 100%-gate attack ends precisely on the form boundary. Unlike a
+    # bounded release window, the exported WAV must include its decay.
+    final = 'part strike : Poly { score { | a4:q | } with gate(100%) }\n'
+    decay = '  out stereo(osc.sine(note.freq) * env.adsr(1ms, 5ms, 80%, 125ms) * 0.25)'
+    yield 'patch.final_release', patch_voice(final, decay), ['source']
     # The same +7 st expression must be consumed only by the second patch.
     # The first oscillator reads the played key, the second reads key + lane.
     tuning = 'part strike : Poly = note(A4, 0.75beats, gate = 1.0).express({ tuning: 7 })\n'
@@ -349,6 +354,8 @@ class Engine:
         preview = name.endswith('.chase')
         header = ('piece compat\nmeter 3/4, probe: 1/4\ntempo 120bpm\ntail 0s\nform lead:1 probe:1\n'
                   if preview else HEADER)
+        if name == 'patch.final_release':
+            header = 'piece compat\nmeter 1/4\ntempo 240bpm\ntail 0.25s\nform probe:1\n'
         (cwd / 'probe.mz').write_text(header + score, encoding='utf-8')
         files = {}
         for cmd, args in [('stems', ['--format', 'wav', '--buses', '-o', 'stems']),
@@ -500,6 +507,13 @@ def trial(name, score, taps, engines, assets, dry):
         metrics, issues = compare(pcm)
         if name in EXACT_PROBES and len(pcm) == 2 and not np.array_equal(pcm['candidate'], pcm['reference']):
             issues.append('nonzero sample residual')
+        if name == 'patch.final_release':
+            for side, x in pcm.items():
+                # A truncated, padded or unreleased voice cannot pass simply
+                # because both engines mishandle the same boundary.
+                if len(x) == FRAMES and (np.max(np.abs(x[FRAMES // 2:])) < 0.01
+                                        or np.max(np.abs(x[-WINDOW:])) > LIMITS['active']):
+                    issues.append(f'{side} missing or unterminated post-form release')
         # Anchor the bypass in the generated input, independently of both
         # samplers. This also detects a common decoder/gain/attack regression.
         if name == 'dry' and tap == 'feed':
@@ -571,6 +585,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='audio-compat-') as temp:
         root = Path(temp)
         engines = {side: Engine(path, root / side) for side, path in binaries.items()}
+        if 'BMZ_PATCH_TUNING' in os.environ:
+            engines['candidate'].env['BMZ_PATCH_TUNING'] = os.environ['BMZ_PATCH_TUNING']
         assets = root / 'assets'
         assets.mkdir()
         kernels['assets'](assets)
@@ -589,6 +605,7 @@ def main():
                 shutil.rmtree(engine.root / name)
     if args.json:
         print(json.dumps(dict(rate=RATE, frames=FRAMES, window=WINDOW, limits=LIMITS,
+                              patch_tuning=os.getenv('BMZ_PATCH_TUNING', 'smooth'),
                               summary=summary, probes=results), allow_nan=False))
     else:
         for key, names in summary.items():

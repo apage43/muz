@@ -425,6 +425,7 @@ def run(opts, root, tasks, skipped):
             reasons.update(differences)
             failures.setdefault(digest(task[0]), Counter()).update(differences)
     print(json.dumps({'targets': len(tasks), 'matched': matched, 'failed': failed, 'skipped': skipped,
+                      'patch_tuning': os.getenv('BMZ_PATCH_TUNING', 'smooth'),
                       'events': totals, 'counts': reasons, 'targets_by_hash': failures},
                      sort_keys=True, indent=2))
     return int(bool(failed))

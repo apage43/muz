@@ -16,6 +16,8 @@ Use --busy to compare the window with the most simultaneous and successive
 attacks, favoring the middle of the form on ties.
 Use --release instead for a separate pass at the last scheduled note-off,
 with 3/8 of the window left for decay where the form permits.
+Use --exact with --only-from to replay a failed window from the beginning
+without changing the requested samples or tolerances. This is not a preview.
 Pass --packs to expose an existing local vault read-only on both sides.
 With --builtin-vocals both engines use their own formant synthesizer, not
 external singers. External plugins remain ineligible, also inside racks.
@@ -132,7 +134,7 @@ def unique(pairs):
     return obj
 
 
-def metadata(raw, requested, prefix=None, focus=None):
+def metadata(raw, requested, prefix=None, focus=None, exact=False):
     if len(raw) > MAX_REPORT:
         raise ValueError
     info = json.loads(raw, object_pairs_hook=unique)
@@ -159,8 +161,9 @@ def metadata(raw, requested, prefix=None, focus=None):
         end = min(song_end, at + after)
         start = max(0, end - requested)
         if (type(info['start']) is not int or type(info['origin']) is not int
-                or info['start'] != start or frames != end - start or info['preview'] is not (start != 0)
-                or info['origin'] != max(0, start - RATE) // BLOCK * BLOCK):
+                or info['start'] != start or frames != end - start
+                or info['preview'] is not (start != 0 and not exact)
+                or info['origin'] != (0 if exact else max(0, start - RATE) // BLOCK * BLOCK)):
             raise ValueError
         return info
     if prefix is None:
@@ -173,11 +176,12 @@ def metadata(raw, requested, prefix=None, focus=None):
             or type(preview) is not bool):
         raise ValueError
     end = start + frames
-    # The form may end within the requested post-attack window. The *clipped*
-    # end selects the mode; a late attack never permits unbounded exact replay.
+    # The clipped end selects the output window. Exact replay changes only
+    # how the engines reach it, never which samples were under comparison.
+    late = end > MAX_FRAMES
     if (not attack < end <= attack + requested or end >= 1 << 64
-            or preview != (end > MAX_FRAMES) or start != (attack if preview else 0)
-            or origin != max(0, start - RATE) // BLOCK * BLOCK):
+            or preview != (late and not exact) or start != (attack if late else 0)
+            or origin != (0 if exact else max(0, start - RATE) // BLOCK * BLOCK)):
         raise ValueError
     return info
 
@@ -207,7 +211,7 @@ def limit_files(builtin_vocals):
     resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
 
 
-def render(root, binary, path, frames, *, reference, packs, builtin_vocals, timeout, onset=None, focus=None):
+def render(root, binary, path, frames, *, reference, packs, builtin_vocals, timeout, onset=None, focus=None, exact=False):
     # Keep the detached checker sandbox, but replace --json with the render
     # contract. Never share writable state, even between the two sides.
     args = PROJECTS['command'](root, binary, reference, packs, 'render')
@@ -224,6 +228,8 @@ def render(root, binary, path, frames, *, reference, packs, builtin_vocals, time
             args.append('--' + focus)
         elif reference and onset is not None:
             args.append('--onset')
+        if reference and exact:
+            args.append('--exact')
         if reference and builtin_vocals:
             args.append('--builtin-vocals')
         if not reference:
@@ -244,7 +250,7 @@ def render(root, binary, path, frames, *, reference, packs, builtin_vocals, time
             info = None
             if reference:
                 out.seek(0)
-                info = metadata(out.read(MAX_REPORT + 1), frames, onset, focus)
+                info = metadata(out.read(MAX_REPORT + 1), frames, onset, focus, exact)
             elif onset is not None:
                 out.seek(0)
                 verify_receipt(out.read(MAX_RECEIPT + 1), onset)
@@ -272,7 +278,7 @@ def measure(root, path, opts, prefix=None):
     try:
         code, info, expected = render(root, opts.reference, path, opts.frames, reference=True,
                                       packs=opts.packs, builtin_vocals=opts.builtin_vocals, onset=prefix,
-                                      focus=opts.focus, timeout=opts.timeout)
+                                      focus=opts.focus, timeout=opts.timeout, exact=opts.exact)
         if opts.focus == 'busy' and code == 9:
             return Result('unsupported', reasons=['reference.no_attack'], mode='busy'), None
         if opts.focus == 'release' and code == 8:
@@ -524,6 +530,11 @@ def self_check():
     busy = dict(family='patch', first_attack=150, busy_attack=97331, song_end=185000,
                 start=97331, frames=24000, preview=True, origin=49152)
     metadata(json.dumps(busy), 24000, None, 'busy')
+    for window, opening, kind in ((busy, None, 'busy'), (release, None, 'release'), (preview, prefix, None)):
+        replay = window | dict(preview=False, origin=0)
+        metadata(json.dumps(replay), 24000, opening, kind, True)
+        reject(metadata, json.dumps(window), 24000, opening, kind, True)
+        reject(metadata, json.dumps(replay), 24000, opening, kind)
     metadata(json.dumps(busy | dict(busy_attack=184999, start=161000, origin=112896)), 24000, None, 'busy')
     for change in (dict(busy_attack=149), dict(busy_attack=185000), dict(first_attack=None),
                    dict(frames=24001), dict(origin=49331), dict(start=97000)):
@@ -572,6 +583,7 @@ def main():
     window.add_argument('--release', dest='focus', action='store_const', const='release', help='compare the last scheduled note-off and its decay')
     parser.add_argument('--failures', action='store_true', help='include every failing hash, family and channel metrics')
     parser.add_argument('--only-from', type=Path, metavar='REPORT', help='recheck just the failures from a --failures report')
+    parser.add_argument('--exact', action='store_true', help='exact replay of the selected failures, not a cold seek')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--single', action='store_true', help='render the given directory itself or one .mz file')
     mode.add_argument('--self-check', action='store_true', help='synthetic PCM checks only; no binaries or scores')
@@ -580,6 +592,8 @@ def main():
         self_check()
         print('Corpus audio comparison self-checks passed.')
         return 0
+    if opts.exact and not (opts.only_from or opts.single):
+        parser.error('select --only-from or --single before requesting exact history')
     if (not shutil.which('bwrap') or not 1 <= opts.jobs <= 16 or not 1 <= opts.frames <= MAX_FRAMES
             or not 1 <= opts.timeout <= 600
             or not opts.root or opts.root.is_symlink()
@@ -621,6 +635,7 @@ def main():
     report = summarize(results(root, selected, opts), failures=opts.failures)
     report.update(rate=RATE, block_size=BLOCK, requested_frames=opts.frames, timeout=opts.timeout, onset=opts.onset,
                   release=opts.focus == 'release', busy=opts.focus == 'busy', packs=bool(opts.packs),
+                  exact=opts.exact, patch_tuning=os.getenv('BMZ_PATCH_TUNING', 'smooth'),
                   builtin_vocals=opts.builtin_vocals, skipped=skipped, limits=LIMITS)
     print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
     return int(any(report['totals'][status] for status in FAILURES))
