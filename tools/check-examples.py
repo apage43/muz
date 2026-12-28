@@ -38,6 +38,9 @@ def check_piece(cli, rel, rules):
         name, target, status = row['gate_id'], row['target'], row['status']
         assert isinstance(name, str) and name and isinstance(target, str), row
         assert row['severity'] == acoustic['SEVERITY'][status], row
+        if status == 'Skipped':
+            assert row['value'] is None and row['detail']['Skipped']['scope'] in ('section', 'named'), row
+            continue
         value = row['value']
         if type(value) in (int, float):
             assert isfinite(value), row

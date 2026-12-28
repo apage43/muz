@@ -40,7 +40,8 @@ priv fn previous_run(piece: str, text: str) -> Vec<Reading> fails { roll.Error }
     for row in move saved.metrics {
         if !comparable(row.gate_id) { continue }
         if row.detail is .Some(d) {
-            if d.get_view("Unevaluated").is_some() || d.get_view("Assertion").is_some() || d.get_view("Diagnostic").is_some() { continue }
+            if d.get_view("Unevaluated").is_some() || d.get_view("Skipped").is_some() ||
+                    d.get_view("Assertion").is_some() || d.get_view("Diagnostic").is_some() { continue }
         }
         if row.value.as_str_view() is .Some(s) && (s is "NaN" | "inf" | "+inf" | "-inf") { continue }
         let .Some(value) = row.value.as_f64() else { fail comparison_error("Invalid baseline value for ${row.gate_id} on `${row.target}`") }
@@ -50,7 +51,7 @@ priv fn previous_run(piece: str, text: str) -> Vec<Reading> fails { roll.Error }
     previous
 }
 
-priv fn eligible(r: Reading) -> bool { r.reason.is_empty() && r.value.is_finite() && comparable(r.gate_id) }
+priv fn eligible(r: Reading) -> bool { r.skipped.is_none() && r.reason.is_empty() && r.value.is_finite() && comparable(r.gate_id) }
 
 // A series is short even for large reports: one row per distinct measurement
 // setting. Keep source order in each chain, comparing the numeric settings

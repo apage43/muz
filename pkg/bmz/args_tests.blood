@@ -160,3 +160,13 @@ test "human diagnostics use stderr and an early reader exit preserves the comman
         assert diagnostic(true, 3, "invalid part") == 3
     }
 }
+
+test "failed snapshot gates reach Desk with their report and failing status" {
+    provide { std.sys.Stdio.Capture } {
+        let reply = session.Reply { text: "Left clip", json: r#"[{"gate_id":"peak","target":"left","status":"Failed","value":1.2,"section":null,"threshold":1,"location":null,"detail":null}]"#, exit: 1 }
+        let code = emit_snapshot(reply)
+        let report = session.health_report([], std.sys.Stdio.Capture.stdout_text()?, code)
+        assert code == 1 && report.failed && report.error.is_empty() && report.failures == 1
+        assert report.rows[0].title == "peak · left" && report.rows[0].message.contains("1.2")
+    }
+}

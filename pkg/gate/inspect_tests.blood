@@ -40,6 +40,82 @@ test "failed comparisons remain inspectable with numeric and structural operands
     }
 }
 
+test "all reports the first late row at its source without replaying the predicate or reaching later clauses" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment(r#"let rows = [...map(range(64), fn(x) => { n: x }),
+  { n: 99 }, { n: 100 }]
+fn valid(row) { if row.n == 100 { fail("past row") }; if row.n == 99 { warn("bad row") }; row.n < 90 }
+check len(rows) == 66 && (all(rows, valid) && fail("past clause")), "late row"
+check all(rows, fn(row) => row.n <= 100)"#)?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        assert env.warnings.len() == 1 && env.warnings[0].message == "bad row"
+        assert report.readings[0].status == "Failed" && report.readings[1].status == "Passed"
+        assert report.assertions[1].element.is_none() && report.assertions[1].clause.is_none()
+        let bytes = std.bytes.of_str(failing_json(report))
+        let detail = std.json.Cursor.new(bytes).index(0)?.field("detail")?.field("Assertion")?
+        assert detail.field("message")?.as_str()? == "late row"
+        assert detail.field("clause")?.field("text")?.as_str()? == "all(rows, valid)"
+        let bad = detail.field("element")?
+        assert bad.field("index")?.as_f64()? == 64.0 && bad.field("value")?.as_str()? == "{n: 99}"
+        assert bad.field("source")?.field("text")?.as_str()? == "{ n: 99 }"
+        assert bad.field("source")?.field("line")?.as_f64()? == 2.0
+        let text = failing_human(report)
+        assert text.contains("late row: `all(rows, valid)` is false")
+        assert text.contains("index 64: {n: 99}") && text.contains("source: parts/take0.mz:2:3")
+    }
+}
+
+test "disjoint locates the earliest gated overlap in the score's actual meter and section" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let src = source(r#"let early = note(C4, gate=50%).repeat(3)
+let late = note(D4, gate=50%).repeat(3)
+let front = seq(early, note(F4), note(A4))
+let back = seq(late, note(G4), note(B4)).at(0.5beats)
+check disjoint(early, back)
+check true && disjoint(front, back) && fail("past pair"), "leave space""#, 0)?
+        let clock = conductor.Clock { end: 7 * roll.PPQ, sections: [
+            conductor.Section { name: "intro", id: "intro#1", end: 3 * roll.PPQ },
+            conductor.Section { name: "turn", id: "turn#1", start: 3 * roll.PPQ, end: 7 * roll.PPQ, start_bar: 2, first: 1 },
+        ], bars: [
+            conductor.Bar { end: 3 * roll.PPQ, num: 3 },
+            conductor.Bar { start: 3 * roll.PPQ, end: 7 * roll.PPQ, number: 2, section: 1 },
+        ] }
+        let env = muse.initialize([move src], move clock)?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        assert report.assertions[0].passed && report.assertions[0].overlap.is_none()
+        assert report.readings[1].status == "Failed" && report.readings[1].section == .Some("turn#1")
+        let bytes = std.bytes.of_str(assertions_json(report))
+        let failure = std.json.Cursor.new(bytes).index(1)?
+        assert failure.field("clause")?.field("text")?.as_str()? == "disjoint(front, back)"
+        let pair = failure.field("overlap")?
+        assert pair.field("left")?.field("pitch_midi")?.as_f64()? == 65.0
+        assert pair.field("right")?.field("pitch_midi")?.as_f64()? == 67.0
+        assert pair.field("bar")?.as_f64()? == 2.0 && pair.field("beat_in_bar")?.as_f64()? == 1.5
+        assert pair.field("beat")?.as_f64()? == 3.5
+        let text = human(report)
+        assert text.contains("leave space: `disjoint(front, back)` is false")
+        assert text.contains("section turn#1, bar 2, beat 1.5") && text.contains("F4 (MIDI 65)") && text.contains("G4 (MIDI 67)")
+    }
+}
+
+test "rejected alternatives and negated calls do not supply evidence for a later failure" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment(r#"fn observed(x) { warn("once"); x }
+check observed(3) > 5
+check (all([0], fn(x) => x > 0) || true) && observed(7) < 5
+check !disjoint(note(C4), note(E4)) && false
+check all(range(3), fn(x) => x < 2)"#)?
+        let report = inspect(mut env, "", wire.Routing {}, [], [])?
+        assert env.warnings.len() == 2
+        assert report.readings[0].value == 3.0 && report.readings[1].value == 7.0
+        assert report.assertions[1].element.is_none() && report.assertions[2].overlap.is_none()
+        let .Some(clause) = report.assertions[2].clause else { assert false; return }
+        assert clause.text == "false"
+        let .Some(bad) = report.assertions[3].element else { assert false; return }
+        assert bad.index == 2 && bad.value == "2" && bad.source.text == "range(3)"
+    }
+}
+
 test "score bounds, tolerance and explicit tracks use the performed notes" {
     provide { dsp.Math, std.sys.Host, waves.Codec } {
         let env = environment("let band = C4..D4\ncheck voice: range(band), range(< D4), range(>= C4), monophonic(tolerance = 0.25beats)\ncheck solo: range(> D4)")?

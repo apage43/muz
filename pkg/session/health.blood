@@ -12,6 +12,7 @@ pub struct HealthReport {
     failed: bool = false
     warnings: u64 = 0
     passes: u64 = 0
+    skipped: u64 = 0
     failures: u64 = 0
     error: str = ""
 }
@@ -27,7 +28,8 @@ pub fn health_issues(s: Desk) -> HealthReport {
     for row in p.checks.readings {
         if row.severity != "Fail" && row.severity != "Warn" { continue }
         if row.severity == "Fail" { result.failed = true; result.failures += 1 } else { result.warnings += 1 }
-        let message = if !row.diagnostic.is_empty() { row.diagnostic.clone() } else { row.reason.clone() }
+        let message = if row.gate_id == "assert" { gate.assertion_text(p.checks.assertions[row.assertion]) }
+            else if !row.diagnostic.is_empty() { row.diagnostic.clone() } else { row.reason.clone() }
         result.rows.push(HealthRow { status: row.status.clone(), title: "${row.gate_id} · ${row.target}", message, site: row.site })
     }
     result
@@ -76,6 +78,10 @@ priv fn failed_job(files: [roll.Source], data: str, code: u8) -> HealthReport {
 priv fn reading_message(r: HealthReading) -> str {
     if r.detail is .Some(detail) {
         if detail.get_view("Diagnostic") is .Some(d) && d.get_view("message") is .Some(v) && v.as_str_view() is .Some(text) { return text.to_owned() }
+        if detail.get_view("Skipped") is .Some(s) {
+            if s.get_view("section") is .Some(v) && v.as_str_view() is .Some(name) { return "Only checked in $name" }
+            if s.get_view("scope") is .Some(v) && v.as_str_view() is .Some(scope) { return "Outside the selected scope · requires $scope" }
+        }
         if detail.get_view("Unevaluated") is .Some(why) {
             if why.as_str_view() is .Some(reason) {
                 if reason == "NoReference" { return "Supply --reference ${r.target}=WAV with bmz check" }
@@ -84,6 +90,7 @@ priv fn reading_message(r: HealthReading) -> str {
             return std.json.encode(why)
         }
         if detail.get_view("Assertion") is .Some(a) {
+            if a.get_view("explanation") is .Some(v) && v.as_str_view() is .Some(text) { return text.to_owned() }
             if a.get_view("message") is .Some(m) && m.as_str_view() is .Some(text) { return text.to_owned() }
             if a.get_view("comparison") is .Some(c) && !(c is .Null) { return std.json.encode(c) }
             return "Assertion ${r.status.lower()}"
@@ -106,6 +113,7 @@ pub fn health_report(files: [roll.Source], data: str, code: u8) -> HealthReport 
     for r in move rows {
         if r.status == "Failed" { result.failed = true; result.failures += 1 }
         if r.status == "Passed" { result.passes += 1 }
+        if r.status == "Skipped" { result.skipped += 1 }
         if r.status is "Warned" | "Unverified" { result.warnings += 1 }
         let title = "${r.gate_id} · ${r.target}"
         if r.section is .Some(section) { title.push(" · $section") }

@@ -53,6 +53,7 @@ pub struct Acoustics {
     references: Vec<str> = []
     priv inputs: Vec<Meter> = []
     priv requests: Vec<Request> = []
+    priv skipped: Vec<u64> = []
     priv reference_inputs: Vec<u64> = []
     priv section: Option<str> = .None
     priv rate: u64 = 0
@@ -102,7 +103,8 @@ pub fn acoustics(report: Report, routing: wire.Routing, rate: u64, start_frame: 
     for name in ["lra", "true_peak", "crest", "ltas", "sub_mono_corr"] { need(mut a.inputs[0], rate, name, 150.0) }
     for i in 0..report.rules.len() {
         let r = report.rules[i]
-        if !applies(r, section) { continue }
+        if !r.acoustic { continue }
+        if !applies(r, section) { a.skipped.push(i); continue }
         let (route, error) = resolve_signal(routing, r.target)
         let signal = 0u64
         if error.is_empty() {

@@ -64,7 +64,9 @@ priv fn health_summary(j: HealthJob) -> (str, u32) {
         .Failed => ("$name · failed", ROSE)
         .Cancelled => ("$name · cancelled", DIM)
         .Stale => ("$name · stale", AMBER)
-        .Complete => if j.report.warnings == 0 { ("$name · complete", MINT) } else { ("$name · ${j.report.warnings} warnings", AMBER) }
+        .Complete => if j.report.warnings != 0 { ("$name · ${j.report.warnings} warnings", AMBER) }
+            else if j.report.skipped != 0 { ("$name · ${j.report.skipped} outside scope", BLUE) }
+            else { ("$name · complete", MINT) }
     }
 }
 

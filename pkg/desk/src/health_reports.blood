@@ -73,7 +73,7 @@ priv fn health_jobs(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
         else if j.phase == .Verifying { "Worker finished · checking source membership before accepting the result…" }
         else if j.phase == .Cancelled { "Cancelled · no measurements accepted." }
         else if j.phase == .Ready { "D runs static diagnostics. G renders exact audio from the installed score, not the live mix or a draft." }
-        else { "${report.rows.len()} readings · ${report.passes} passed · ${report.warnings} warnings · ${report.failures} failed · ${j.elapsed} ms" }
+        else { "${report.rows.len()} readings · ${report.passes} passed · ${report.skipped} skipped · ${report.warnings} warnings · ${report.failures} failed · ${j.elapsed} ms" }
     if report.rows.is_empty() {
         v.scroll("notice", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: surface(mut v, PLANE) }) { mut v =>
             label(mut v, "title", if j.audio { "Exact gates" } else { "Diagnostics" }, 17.0, INK, ui.FACE_SEMIBOLD)
@@ -90,7 +90,7 @@ priv fn health_jobs(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
     v.col("results", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
         for i in start..std.num.min(start + count, report.rows.len()) {
             let r = report.rows[i]
-            let color = if stale { DIM } else if r.status == "Failed" { ROSE } else if r.status is "Warned" | "Unverified" { AMBER } else { MINT }
+            let color = if stale || r.status == "Skipped" { DIM } else if r.status == "Failed" { ROSE } else if r.status is "Warned" | "Unverified" { AMBER } else { MINT }
             health_entry(mut v, i, at, r.title, r.status, color, ((width - 130.0) / 9.0).to_u64())
         }
     }

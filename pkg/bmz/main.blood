@@ -6,8 +6,7 @@ priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
     fails { cli.Usage, session.Error, std.sys.IoError } {
     if daemon_command(raw) is .Some(rc) { return rc }
     if raw.len() == 1 && std.bytes.eq(raw[0], "__snapshot") && relay.worker() {
-        let reply = session.run_snapshot(relay.read_snapshot())?
-        return output(std.json.encode(reply))
+        return emit_snapshot(session.run_snapshot(relay.read_snapshot())?)
     }
     let args = parse(raw)?
     let req = match move args {
@@ -27,6 +26,13 @@ priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
     if supervise(req, json) is .Some(rc) { return rc }
     let reply = if req.job is .Note | .Request | .Requests | .Answer { session.request(req)? } else { session.execute(req)? }
     emit_reply(reply, json)
+}
+
+// Desk verifies both the process status and the payload. A failed gate
+// still has a complete report with measurements and source locations.
+priv fn emit_snapshot(reply: session.Reply) -> u8 needs { std.sys.Stdio } {
+    let rc = output(std.json.encode(reply))
+    if rc != 0 { rc } else { reply.exit }
 }
 
 priv fn emit_reply(reply: session.Reply, json: bool) -> u8 needs { std.sys.Stdio } {

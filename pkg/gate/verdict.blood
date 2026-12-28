@@ -94,6 +94,13 @@ pub fn finish(mut a: Acoustics, mut report: Report, sources: [roll.Source]) {
         row.section = a.section.clone()
         add(mut report, sources, move row)
     }
+    for index in a.skipped {
+        let rule = report.rules[index]
+        let skipped = SkippedScope { scope: rule.scope.clone(),
+            section: if rule.scope == "named" { .Some(rule.section.clone()) } else { .None } }
+        add(mut report, sources, Reading { gate_id: rule.name.clone(), target: rule.target.clone(),
+            site: rule.site, section: a.section.clone(), severity: "Info", skipped: .Some(move skipped) })
+    }
     let master = a.inputs[0]
     for (name, value) in [
         ("lufs", master.lufs), ("lra", master.lra), ("true_peak_dbtp", master.dbtp), ("crest_db", master.crest),

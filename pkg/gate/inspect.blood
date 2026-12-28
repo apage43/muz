@@ -17,6 +17,8 @@ priv fn record_assertion(mut result: Report, sources: [roll.Source], site: roll.
     let m = Reading { gate_id: "assert", target: "$file:${a.line}", site, assertion: index,
         severity: if a.passed { "Pass" } else { "Fail" }, value: if a.passed { 1.0 } else { 0.0 } }
     if a.operands is .Some(ab) { m.value = ab[0]; m.threshold = .Some(ab[1]) }
+    if a.clause is .Some(clause) { m.site.start = clause.span.start; m.site.end = clause.span.end }
+    if a.overlap is .Some(pair) { m.section = pair.section.clone() }
     add(mut result, sources, move m)
 }
 

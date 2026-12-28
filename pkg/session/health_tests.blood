@@ -42,13 +42,16 @@ test "failed gates retain real linked measurements and malformed replies cannot 
     let site = roll.Site { start: 6, end: 11 }
     let report = gate.Report { readings: [
         gate.Reading { gate_id: "lufs", target: "master", file: files[0].path.clone(), site, value: std.f64.NEG_INFINITY, status: "Failed", severity: "Fail" },
-        gate.Reading { gate_id: "stem_null", target: "voice", file: "/other/score.mz", site, status: "Unverified", severity: "Warn", reason: "NoReference" }
+        gate.Reading { gate_id: "stem_null", target: "voice", file: "/other/score.mz", site, status: "Unverified", severity: "Warn", reason: "NoReference" },
+        gate.Reading { gate_id: "lufs", target: "master", site, status: "Skipped", severity: "Info",
+            skipped: .Some(gate.SkippedScope { scope: "named", section: .Some("verse#2") }) }
     ] }
     let data = std.json.encode(Reply { text: "", json: gate.json(report), exit: 1 })
     let r = health_report(files, data, 1)
     assert r.failed && r.error.is_empty() && r.warnings == 1
     assert r.rows[0].site == site && r.rows[0].message.contains("-inf")
     assert r.rows[1].site.end == 0 && r.rows[1].message.contains("--reference voice=WAV")
+    assert r.skipped == 1 && r.passes == 0 && r.failures == 1 && r.rows[2].message.contains("verse#2")
     assert health_report(files, data, 0).failed
     assert health_report(files, "{", 0).failed
     let error = r#"{"error":{"code":3,"message":"bad check","diagnostic":{"file":"/dir/score.mz","site":{"file":5,"start":6,"end":11}}}}"#
