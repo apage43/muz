@@ -10,6 +10,22 @@ priv struct MixPage {
     pcm: Vec<f32> = [], meters: Vec<f32> = [], stride: u64 = 0, profiles: Vec<u64> = []
 }
 
+priv fn meter_slots(base: u64, frames: u64) -> u64 {
+    (base % METER_PERIOD + frames + METER_PERIOD - 1) / METER_PERIOD
+}
+
+priv fn append_peaks(mut meters: Vec<Vec<f32>>, peaks: [f32], stride: u64, base: u64, frames: u64) {
+    let slot = base / METER_PERIOD
+    let count = meter_slots(base, frames)
+    for i in 0..meters.len() {
+        for k in 0..count {
+            let peak = peaks[i * stride + k]
+            if slot + k == meters[i].len() { meters[i].push(peak) }
+            else { meters[i][slot + k] = meters[i][slot + k].max(peak) }
+        }
+    }
+}
+
 priv fn render_position(queue: SetupQueue, e: sound.Engine) {
     queue.at.store(e.at, .Release)
     queue.first.store(e.first + e.latency, .Release)
@@ -110,7 +126,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         let sampled = 0u64
         let base = frames
         let size = target - base + opts.block
-        let stride = (base % METER_PERIOD + size + METER_PERIOD - 1) / METER_PERIOD
+        let stride = meter_slots(base, size)
         let page = MixPage { cue, total, planned, setup_ns: began - start, limiter, pcm: Vec.with_capacity<f32>(size * width),
             stride, meters: Vec.filled<f32>(stride * (e.signals.len() - 1), 0.0) }
         while frames < target {
@@ -227,16 +243,7 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
     if q.delivery == .Pulling { q.delivery = .Window }
     q.inflight = inflight; q.seam = page.seam
     q.total = page.total; q.planned = page.planned
-    let base = q.frames
-    let slot = base / METER_PERIOD
-    let count = (base % METER_PERIOD + page.pcm.len() / output.frame_width(q.master) + METER_PERIOD - 1) / METER_PERIOD
-    for i in 0..s.meters.len() {
-        for k in 0..count {
-            let peak = page.meters[i * page.stride + k]
-            if slot + k == s.meters[i].len() { s.meters[i].push(peak) }
-            else { s.meters[i][slot + k] = s.meters[i][slot + k].max(peak) }
-        }
-    }
+    append_peaks(mut s.meters, page.meters, page.stride, q.frames, page.pcm.len() / output.frame_width(q.master))
     for i in 0..page.profiles.len() { s.devices[i].live_ns = page.profiles[i] }
     remember_seek(mut q, page.pcm)
     price_audio(mut q, page.work, page.runtime, page.batch_ns)

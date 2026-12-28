@@ -37,6 +37,10 @@ priv struct SeekPass {
     frames: u64 = 0
     pages: Vec<Vec<f32>> = []
     packet: Vec<f32> = []
+    // Only an inline producer needs scratch. Direct playback receives
+    // merged packets and batch costs from the render worker.
+    peaks: Vec<f32> = [], stride: u64 = 0
+    cost: BatchCost = BatchCost {}
     engine: Option<sound.Engine>
     repeat: Option<sound.Options> = .None
 }
@@ -144,6 +148,7 @@ priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move op
     } else { output.SharedMaster {} }
     if master.project != 0 && s.saved is .Some(p) { sound.pair_master(p.rig, mut engine) }
     opts.first = s.loop_start
+    let stride = meter_slots(METER_PERIOD - 1, FIRST_PULL + opts.block)
     let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(move opts) } else { .None }
     if resident_limit(s.loop_start, engine.end) is .Some(err) {
         sound.close(mut engine)
@@ -156,6 +161,7 @@ priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move op
     s.meters.clear()
     for _ in 1..engine.signals.len() { s.meters.push([]) }
     SeekPass { cue, total, master, once: s.playback == .Once, setup_ns, planned,
+        stride, peaks: Vec.filled<f32>(stride * s.meters.len(), 0.0),
         intro: if repeat.is_some() { total - length } else { 0u64 },
         mix: s.recorder.mix.clone(), load: seek_load(s, cue, total),
         engine: .Some(move engine), repeat: move repeat }
@@ -201,6 +207,8 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     let frames = 0u64
     let runtime = 0u64
     let target = std.num.min(q.total, (q.frames / FIRST_PULL + 1) * FIRST_PULL)
+    let base = q.frames
+    for peak in mut q.peaks { peak = 0.0 }
     for _ in 0..128 {
         if q.frames >= target { break }
         let e = match q.engine.take() {
@@ -216,7 +224,10 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
         }
         let before = e.at
         let step = std.perf.now_ns()
-        let n = try { sound.step(p.music, p.rig, mut e, cuts)? } catch { err => {
+        let n = try {
+            sound.step_metered(p.music, p.rig, mut e, cuts, mut q.peaks,
+                q.frames - base + base % METER_PERIOD, METER_PERIOD, q.stride)?
+        } catch { err => {
             sound.close(mut e)
             fail export_error(p, err)
         } }
@@ -226,13 +237,10 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
             q.total = e.end - q.cue
             target = q.total
         }
-        if n > 0 {
-            let at = q.frames
-            remember_seek(mut q, e.signals[0].pcm)
-            for i in 0..meters.len() { append_meter(mut meters[i], at, e.signals[i + 1].pcm) }
-        }
+        if n > 0 { remember_seek(mut q, e.signals[0].pcm) }
         let took = std.perf.now_ns() - step
         runtime += took
+        if q.once { time_batch(mut q.cost, e.at - before, took) }
         if probe.active { seek_step(mut probe, e, before, n, took) }
         if e.done || q.frames >= target {
             for i in 0..devices.len() { devices[i].live_ns = e.profiles[i].ns }
@@ -240,7 +248,8 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
         if e.done { sound.close(mut e) } else { q.engine = .Some(move e) }
         if std.perf.now_ns() - began >= 4000000 { break }
     }
-    if frames != 0 { price_audio(mut q, frames, runtime) }
+    if q.frames != base { append_peaks(mut meters, q.peaks, q.stride, base, q.frames - base) }
+    if frames != 0 { price_audio(mut q, frames, runtime, batch_peak(q.cost)) }
 }
 
 priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe, glide: bool,
