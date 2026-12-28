@@ -1,10 +1,36 @@
 # BMZ · Can it replace Rust mz?
 
-**Not yet. Keep Rust available.** G6a.1 repairs the reproduced correctness failures. Stepped patch tuning now matches the compared Rust event schedules, but 12 audio windows still exceed the original limits. Daily use, production load and attended cutover remain separate qualifications.
+**Keep Rust available.** G6b qualifies the daily Desk workflows below on the native app and silent output, not production load or an attended session. Smooth tuning remains the default. The last stepped-tuning comparison still has 12 audio windows outside the original limits.
 
-The [original matrix](SURFACE.md) defines the required journeys. The [G6a.1 results](#g6a1-repair-qualification) below supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G6b daily Desk
+
+Candidate `73676b8a6f` including `422244877a`, `33ea7291cb` and `b0ad925cdb`. This is a workflow check, not a new Rust corpus comparison. See the [Desk walkthrough](PROPOSAL.md) for the controls.
+
+### Playback and capture
+
+| Whole selection at 48 kHz | Bounce frames | Late Fast and Exact playback |
+| --- | ---: | --- |
+| 300 s | 14,400,000 | Final marker, then Finished |
+| 300 s + 31 ms release | 14,401,488 | Final marker and release, then Finished |
+| 301 s | 14,448,000 | Final marker, then Finished |
+| 301 s + 31 ms release | 14,449,488 | Final marker and release, then Finished |
+
+Each full Bounce matched fresh master PCM byte for byte. The four native windows started playback and sought late; they did **not** run uninterrupted for five minutes. A half-second end loop repeated. The isolated engine check consumed and reused all 12,000 or 13,488 requested frames from the late cue, with first signal at frame 3,001. Two graphical Exact runs (300 s without release and 301 s with release) each reported **480 missing frames** on the paced silent sink. These are not dropout-free or physical-device results. The whole selection including release is bounded at 600 s: exactly 600 passed, 600.001 and 601 were refused even with a late cue.
+
+- **Play take** keeps the chosen recording across edits, seek, pause, replay and output recovery. A remained audible in the rendered signal while the new mix was muted; explicit Update produced silent B without altering A. Switching between compatible targets during playback carried the current loop and cue. Unrelated or incompatible targets started paused. Returning restored the original draft. No gapless-switch claim.
+- **Lab** compared saved MIDI 62 with staged 63. Freeze and Record kept the saved pitch with live mix controls, not the staged edit. Separate reopens checked degree-relative edits, velocity and held notes. Gate-only entries can ring but cannot be trimmed. Resetting a failed output retained a draft and left playback stopped until Play.
+- **Keys** and the score share the master limiter in Fast playback on an eligible static, centered, unity-gain master with a single limiter. Tests include held input, release and gain transitions. Other master graphs and Exact still combine processed audition with playback; this does not establish shared processing for arbitrary plug-ins.
+- **Review** loaded both sides of a 301-second comparison. The paired listening copies exceeded the 64 MiB transaction limit individually. Retry returned the same request; altered audio was rejected. A crash before publication can leave unreferenced complete copies. A blind trial can switch while paused. Revealing X is neither a vote nor proof of listening. Silent output earned no credit.
+
+### Native interactions and repeatable checks
+
+Rendered 20 scenes each at 800×560 and 1240×820, with 11 baseline views per size and no change to the score or review store. `sketch-keys` shows simultaneous editing and held keys; `review-abx` uses a reproducible revealed example, not the live random choice. Native input covered grouping and scrolling, stacked curves, pointer release, ruler zoom, selective capture and undo, focused text, patch port and source return, vocal fallback navigation, blind trials and visible output recovery. Clicking a meter pinned a frame across three concurrent tones; forward and reverse source-line navigation returned to the same owner without moving it.
+
+`make studio` and 486 tests passed across `journal`, `waves`, `relay`, `output`, `fx`, `sound`, `keys`, `sketch`, `session`, `bmz` and `desk`; two DSP package tests, ABI and CLAP host checks passed separately. Integration checks: `tools/check-{engine,monitor,output,windows,review,decision,journal,evidence,changes,daemon,record,writing,devices,vocals,kernels,docs}.py`. Use `build/bmz-output` for the output check and `build/bmz` for the others. **Next: G6c** matched production workloads and fault recovery, then **G6d** physical devices, real listening and migration approval. See [order of work](#order-of-work).
 
 ## G6a.1 repair qualification
 
