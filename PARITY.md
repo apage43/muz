@@ -1,10 +1,50 @@
 # BMZ · Can it replace Rust mz?
 
-**Keep Rust available.** G6b qualifies the daily Desk workflows below on the native app and silent output, not production load or an attended session. Smooth tuning remains the default. The last stepped-tuning comparison still has 12 audio windows outside the original limits.
+**Keep Rust available.** G6c passed the automated production rehearsal, not an attended cutover. Repeat Play was close to Rust on three scores. Fast seek was slower, and the sample-heavy score could still hold playback for seconds. Smooth tuning remains the default. The last stepped-tuning comparison still has 12 audio windows outside the original limits.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G6c production rehearsal
+
+Runtime through `61f04f0f4d`; release checks and refreshed build identities at `a08fe8bd07`. Linux x86-64, Threadripper 3990X, 128 logical CPUs. The reference was a fresh offline, locked release of Rust mz, not the older installed binary. Both engines passed the same 112 static gates on two native scores (A: 47 tracks, B: 20) and a sample/plug-in score (P: 22). The 37 source files were pinned in private copies; later edits in the live library were not mixed into the comparison. No new assets, private scores or recordings are distributed.
+
+### Playback under load
+
+Private drivers used the production engines, fresh user/cache roots, 48 kHz paced silent output and 480-frame periods. **First** includes opening the score and any advance preparation through first consumption, not just time after pressing Play. After two seconds: pause, return to zero, wait 100 ms, play two seconds, then Fast seek to quarter 64. Timings are individual observations in ms, Rust / BMZ, not guarantees or physical-device latency. The long-seek measurements include the pre-roll and WAV improvements at `41a9031829`, before the final snapshot optimization.
+
+| Score | First | Repeat | Seek to resumed consumption | Short frames reported |
+| --- | ---: | ---: | ---: | ---: |
+| A | 1,461 / 1,126 | 18.6 / 17.2 | 268 / 356 | 11,424 / 0 |
+| B | 490 / 683 | 18.5 / 20.0 | 394 / 493 | 17,184 / 0 |
+| P | 2,119 / 4,498 | 20.6 / 19.1 | 2,162 / 17,249 | 102,336 / 0 |
+
+**Held output is not seamless playback.** BMZ waited for the new graph and its reserve. It reported neither a dry producer nor a sink shortage during those runs. Rust's short-frame counts are not additional elapsed time. P also took 3,531 ms to confirm mute and 1,588 ms to restore it in the slow run. In an earlier run P sought in 3,036 ms and confirmed both changes in 260 ms. Heavy system contention was observed around the outlier, not controlled or proven causal. Do not treat that pair as an isolated regression or discard it. A and B confirmed mute/restore in 50–60 ms. Rust's queue advancing past a command is **not** proof of the changed mix.
+
+**Controlled shorter comparison on P.** Same start and repeat sequence with 300 ms of play each, seek to frame 65,455, then mute and restore. CPU pressure during these runs was 0.3% / 0.2%, memory pressure 0% / 0%. First consumption: 2,326 / 2,261 ms; repeat: 18.6 / 18.7 ms; seek: 721 / 923 ms; short frames: 33,056 / 0. BMZ spent 86 ms on setup and 814 ms producing audio including chase, with 60 ms of lead. Confirmed changes took 260 / 270 ms **in BMZ**. This is not a repeat of the long seek.
+
+The first playback snapshot still runs synchronously. Bounded parallel copies cut this hold from 1,009 to 192 ms on P and open-through-first from 4,008 to 2,261 ms. On ten independent sample banks the hold fell from 116–124 to 22 ms with comparable peak RSS (562 vs 558 MiB); the single-worker path stayed serial. First, repeat and post-seek frame and level witnesses agreed. Cancelling preparation in Desk left it stopped; explicit Play then advanced normally.
+
+**Native windows, separate from worker timing.** On Xvfb at 1040×680, sampled the changing Arrange area for three seconds during playback, then pressed the first Mix strip's mute twice. The 95th-percentile visible update gaps on A and P were 33 / 29 ms and 109 / 33 ms respectively (Rust / BMZ). First mute highlight took 159 / 73 ms and 144 / 80 ms. These are screen readbacks, not audio acknowledgements. The 48-track, 98,304-event study passed offscreen GPU geometry and readback, reached track 48 event 2,048 after zoom and pan, and kept it visible at 800×560. A normal window failed explicitly without a display.
+
+### Sound, capture and recovery
+
+- **Hosted devices.** CLAP, MIDI-only and VST3 event probes matched current Rust on order, timing, switches, bend, pressure, legato and chase. Mixed meter, stepped automation, live override, restore and latency changes have separate checks. Two instances of one class kept 0.25 and 0.75 independently in each format. Both sounded together, survived editor restoration, and printed to a private take. Writing and explicitly binding both presets reproduced reference PCM; swapping them did not. No automatic score edits. Six installed CLAP/VST3 modules each printed 96,000 non-silent frames; this is not vendor-wide certification.
+- **Voices.** An installed offline SoulX-Singer on CPU stored one aligned phrase in 31.85 s, reused it in 1.97 s and exported 96,000 frames without fallback. Separate checks covered legacy and v3 requests, prompt/profile and model identity, interrupted batches, cache corruption, disabled storage and explicit mixed fallback. No claims about other models or GPUs.
+- **Record and export.** A whole-piece take of A contained 8,928,416 stereo frames (186.009 s including release). Reopening and playing the pinned take preserved its original receipt. A fresh 32-bit float WAV matched the full PCM SHA-256; file and receipt hashes were checked independently. After an engine identity change, Desk flagged the older mix and still played the original bytes. A cold miss and warm hit both matched the first 96,000 frames. The [300/301-second cases](#playback-and-capture) remain separate.
+- **Interchange is lossy.** Parsed all 48 MIDI tracks (15,800 events) and checked the DAWProject ZIP and XML (55 tracks, 5,495 notes). Both reported two unbound parts. MIDI additionally dropped five expression mappings and approximated shared channels, pitch, velocity and tempo (41 approximations). DAWProject dropped one expression mapping and approximated automation smoothing, glide and the tempo ramp (nine approximations). These were permissive exports, not strict or DAW reopens.
+- **Failures.** Independently lost the sink, a live host and the graph task with a dirty roll in the affected window. Reset where required did not auto-play. After explicit Play, staging still produced MIDI 63 over the unchanged MIDI 62 source. The graph test interrupted a real producer before its terminal result in a private build; this is not containment of a whole-process crash. Killed bounce, comparison and Lab jobs separately, checked cancellation, explicit retry, publication and draft retention. A null sink never earned listening credit.
+
+### Release and handoff
+
+Both Linux archives ran after relocation. Headless native commands also ran in a private Bubblewrap root with the extracted product, work directory and loader dependencies, without Rust, the checkout, window libraries or sound servers. The full profile used a private display. Moved a controlled Rust request, answer, two different recordings and their receipts; reopened with the original offline, checked hashes, then restored the original and reopened it with Rust. Matching bytes remain **unverified listening evidence**. No live project was migrated.
+
+The scoped Blood cohorts passed 422 and 341 tests; the final projection rerun passed 369 affected tests, not 369 additional cases. All 11 public pieces plus the decision example passed acoustic checks. The DSP ring delivered 24,000 frames with zero deadline misses or missing frames; an injected 17-frame shortage was counted and zero-filled. The native CLAP host exercised two concurrent instances and a 1,029-event burst without callback allocations, frees or locks. The product chain matched through the tail at 44.1 and 48 kHz with aligned and irregular blocks.
+
+Repeat with `make test-dsp test-clap test-examples test-physical test-windows test-dist`, `python3 tools/check-dist.py --headless-only --isolated` and `python3 tools/check-cutover.py --reference /path/to/current/mz`. Also run `tools/check-{output,monitor,engine,external,host,devices,vocals,resources,record,migration,midi-events,interchange,decision,daemon}.py` with `build/bmz` (`build/bmz-output` for output), `--desk` for host/devices and `--reference /path/to/current/mz` for migration/MIDI. Private performance measurements require the same scores, assets and observation intervals; the fixtures do not reproduce those timings.
+
+**Next: G6d** — [attended cutover](SURFACE.md#cutover-test), including physical devices, an actual DAW and listening, commercial rigs where relevant and explicit owner approval. Do not retire Rust on these results.
 
 ## G6b daily Desk
 
@@ -30,7 +70,7 @@ Each full Bounce matched fresh master PCM byte for byte. The four native windows
 
 Rendered 20 scenes each at 800×560 and 1240×820, with 11 baseline views per size and no change to the score or review store. `sketch-keys` shows simultaneous editing and held keys; `review-abx` uses a reproducible revealed example, not the live random choice. Native input covered grouping and scrolling, stacked curves, pointer release, ruler zoom, selective capture and undo, focused text, patch port and source return, vocal fallback navigation, blind trials and visible output recovery. Clicking a meter pinned a frame across three concurrent tones; forward and reverse source-line navigation returned to the same owner without moving it.
 
-`make studio` and 486 tests passed across `journal`, `waves`, `relay`, `output`, `fx`, `sound`, `keys`, `sketch`, `session`, `bmz` and `desk`; two DSP package tests, ABI and CLAP host checks passed separately. Integration checks: `tools/check-{engine,monitor,output,windows,review,decision,journal,evidence,changes,daemon,record,writing,devices,vocals,kernels,docs}.py`. Use `build/bmz-output` for the output check and `build/bmz` for the others. **Next: G6c** matched production workloads and fault recovery, then **G6d** physical devices, real listening and migration approval. See [order of work](#order-of-work).
+`make studio` and 486 tests passed across `journal`, `waves`, `relay`, `output`, `fx`, `sound`, `keys`, `sketch`, `session`, `bmz` and `desk`; two DSP package tests, ABI and CLAP host checks passed separately. Integration checks: `tools/check-{engine,monitor,output,windows,review,decision,journal,evidence,changes,daemon,record,writing,devices,vocals,kernels,docs}.py`. Use `build/bmz-output` for the output check and `build/bmz` for the others. See [G6c](#g6c-production-rehearsal) for subsequent production checks and [order of work](#order-of-work) for the remaining handoff.
 
 ## G6a.1 repair qualification
 

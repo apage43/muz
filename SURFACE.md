@@ -2,7 +2,7 @@
 
 Companion to the [proposal](PROPOSAL.md). Reference: the public files in the local muz2 checkout, whose `main` pointed to `b9d7c48b235ff79940c1b560767e64f34f33fd34` at inspection. Paths below are relative to that checkout. These are **requirements and proposed tests**, not passing results. G0–G5 are the proposal's exit gates. A gate names when the *whole row* must work; earlier slices exercise smaller examples.
 
-See [G6b daily Desk](PARITY.md#g6b-daily-desk) for playback, capture, review and native UI results, and [G6a.1](PARITY.md#g6a1-repair-qualification) for the tuning policy and remaining audio discrepancies. The [G6a audit](PARITY.md#reproduced-blockers) preserves the pre-repair findings. The requirements below remain the acceptance criteria.
+See [G6c production rehearsal](PARITY.md#g6c-production-rehearsal) for matched workloads, plug-ins, recovery, capture and relocated packages, [G6b daily Desk](PARITY.md#g6b-daily-desk) for daily workflows and native UI checks, and [G6a.1](PARITY.md#g6a1-repair-qualification) for the tuning policy and remaining audio discrepancies. The [G6a audit](PARITY.md#reproduced-blockers) preserves the pre-repair findings. The requirements below remain the acceptance criteria.
 
 For each row, keep an executable fixture, observable result, comparison rule and evidence of the last qualified build. Start from the named reference tests and expand by enumerating the actual command, device, operator, standard-library, report and scene inventories. An unclassified entry is a coverage failure. A changed spelling is fine with a documented destination; dropping the task is not. Separate test-only internals from product capabilities. Preserve mature behavior and label experimental sounds honestly.
 
