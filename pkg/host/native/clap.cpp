@@ -66,6 +66,7 @@ class Clap final : public Plugin {
                 d[fd] = flags;
                 return true;
             }, [](Host h, int fd) { return self(h).descriptors.erase(fd) != 0; }};
+#ifdef BMZ_HOST_X11
         static const clap_host_gui_t gui{
             [](Host h) { self(h).resized = true; },
             [](Host h, uint32_t w, uint32_t height) {
@@ -73,6 +74,8 @@ class Clap final : public Plugin {
             }, [](Host) { return false; },
             [](Host h) { self(h).closing = true; return true; },
             [](Host h, bool) { self(h).closing = true; }};
+        if (!strcmp(id, CLAP_EXT_GUI)) return &gui;
+#endif
         if (!strcmp(id, CLAP_EXT_THREAD_CHECK)) return &threads;
         if (!strcmp(id, CLAP_EXT_PARAMS)) return &params;
         if (!strcmp(id, CLAP_EXT_STATE)) return &state;
@@ -80,7 +83,6 @@ class Clap final : public Plugin {
         if (!strcmp(id, CLAP_EXT_TAIL)) return &tail;
         if (!strcmp(id, CLAP_EXT_TIMER_SUPPORT)) return &timers;
         if (!strcmp(id, CLAP_EXT_POSIX_FD_SUPPORT)) return &fds;
-        if (!strcmp(id, CLAP_EXT_GUI)) return &gui;
         return nullptr;
     }
     clap_host_t host{CLAP_VERSION, this, "BMZ", "BMZ", "https://github.com/free-audio/clap", "1",
@@ -234,10 +236,12 @@ public:
         plug = factory->create_plugin(factory, &host, desc.id.c_str());
         require(plug && plug->init(plug), "Cannot initialize CLAP plugin");
         parameters = ext<clap_plugin_params_t>(CLAP_EXT_PARAMS);
-        gui = ext<clap_plugin_gui_t>(CLAP_EXT_GUI);
         state = ext<clap_plugin_state_t>(CLAP_EXT_STATE);
+#ifdef BMZ_HOST_X11
+        gui = ext<clap_plugin_gui_t>(CLAP_EXT_GUI);
         editor = gui && (gui->is_api_supported(plug, CLAP_WINDOW_API_X11, true) ||
                          gui->is_api_supported(plug, CLAP_WINDOW_API_X11, false));
+#endif
     }
     void activate() override {
         if (auto *render = ext<clap_plugin_render_t>(CLAP_EXT_RENDER)) {
@@ -310,7 +314,7 @@ public:
         t.song_pos_beats = std::llround(c.beat * CLAP_BEATTIME_FACTOR);
         t.song_pos_seconds = std::llround(c.frame / rate * CLAP_SECTIME_FACTOR);
         t.bar_start = std::llround(c.bar_start * CLAP_BEATTIME_FACTOR);
-        t.bar_number = std::floor(c.bar_start / (4. * c.numerator / c.denominator));
+        t.bar_number = std::min(c.bar_number, uint32_t(INT32_MAX));
         t.tempo = c.bpm; t.tsig_num = c.numerator; t.tsig_denom = c.denominator;
         for (auto &b : out) b.constant_mask = 0;
         clap_process_t block{steady, uint32_t(frames), &t, in.data(), out.data(), uint32_t(in.size()),

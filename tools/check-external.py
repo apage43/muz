@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify score-to-worker audio with the repository's two isolated probes."""
 
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -75,6 +76,87 @@ def swapped_module(cli, module, config, settings):
     assert witness.read_text().count('loaded') >= 2
     del cli.env['BMZ_PROBE_LOADED']
     config.write_text(json.dumps(settings))
+
+
+def timeline(cli, fmt):
+    # Read the playing callbacks from each receiving ABI independently. The
+    # preview starts inside the second 4/4 bar, without seeing the 3/4 opener.
+    vst = fmt == 'vst3'
+    (cli.root / 'mode.raw').write_bytes(struct.pack('<dd', .5, .625 if vst else 1.))
+    base = f'''piece timeline
+meter 3/4, middle: 4/4, closing: 5/8
+tempo 120bpm
+form opening:1 middle:2 closing:2
+tail 1.5s
+track lead = note(A4, 16beats) -> {fmt}("lead_voice", p8 = 0.375) -> plugin("aux", id = "room", state = "mode.raw") -> master @ 0dB
+'''
+    cli.score(base + f'automate lead.instrument.p8 = curve([[1beats, {5 if vst else 2}]])\n')
+    rejected(cli, words=['automation', 'p8', 'outside'])
+    if vst:
+        # A 256-frame linear ramp crosses half-steps 64 and 192 samples in.
+        cli.score(base + '''automate lead.instrument.p8 = curve([[1beats, 2], [2beats, 1], [3beats, 4], [7beats, 0], [11beats, 3]], "step")
+automate lead.room.Mode = curve([[1beats, 2], [1.064beats, 4]], "linear")
+''')
+        initial = {'synth': .375, 'effect': .625}
+        moves = {'synth': [(4000, .5), (8000, .25), (12000, 1.), (28000, 0.), (44000, .75)],
+                 'effect': [(4000, .5), (4064, .75), (4192, 1.)]}
+    else:
+        cli.score(base + '''automate lead.instrument.p8 = curve([[1beats, 1], [3beats, 0], [7beats, 1]], "step")
+automate lead.room.Mode = curve([[1beats, 0], [2beats, 0.5], [3beats, 0]], "step")
+''')
+        initial = {'synth': 0., 'effect': 1.}
+        moves = {'synth': [(4000, 1.), (12000, 0.), (28000, 1.)],
+                 'effect': [(4000, 0.), (8000, 1.), (12000, 0.)]}
+    edges = [0, 12000, 28000, 44000, 54000, 64000, 74000, 84000]
+    reference = None
+    for block, seek in ((127, False), (5003, False), (5003, True)):
+        label = f'timeline-{block}-{seek}'
+        directory = cli.root / label
+        directory.mkdir()
+        cli.env.update(BMZ_PROBE_EVENTS=str(directory), BMZ_PROBE_FAULT='timeline')
+        section = ('--section=closing', '--preview') if seek else ()
+        report, audio = cli.export(label, *FLAGS, f'--block-size={block}', *section)
+        assert report['lost'] == 0, report['profiles']
+        origin = report['pre_roll_origin'] if seek else 0
+        if seek:
+            assert edges[2] < origin < edges[3], report
+        elif reference is None:
+            reference = audio
+            assert report['end'] == 76000, report
+            if vst:
+                samples = audio.cast('f')
+                assert any(samples[7800:8000]) and not any(samples[8000:8128]) and any(samples[8128:8300])
+        else:
+            record['same'](audio, reference, 'discrete automation across uneven quanta')
+        seen = set()
+        for path in directory.glob('*.events'):
+            rows = [line.split() for line in path.read_text().splitlines()]
+            role = rows[1][3]
+            assert role in initial and role not in seen, (label, rows[:2])
+            seen.add(role)
+            assert rows[0][3] == 'origin' and float(rows[0][7]) == initial[role], rows[:2]
+            cursor, changes = origin, []
+            for row in rows[1:]:
+                start, size, offset = map(int, row[:3])
+                assert 0 <= offset < size <= min(block, 4096), row
+                if row[3] == 'param' and float(row[8]) == 8:
+                    changes.append((start + offset, float(row[7])))
+                if row[3] != role:
+                    continue
+                bar = bisect_right(edges, start) - 1
+                meter = (3, 4) if not bar else (4, 4) if bar <= 2 else (5, 8)
+                assert start == cursor and start + size <= edges[bar + 1], (label, cursor, row)
+                assert tuple(map(int, row[4:7])) == (*meter, -1 if vst else bar), row
+                assert abs(float(row[7]) - start / 4000) < 1e-9 and float(row[8]) == edges[bar] / 4000, row
+                cursor += size
+            assert cursor == report['end'], (label, cursor, report['end'])
+            expected = moves[role]
+            if seek:
+                held = next(v for at, v in reversed(expected) if at < origin)
+                expected = [(origin, held)] + [(at, v) for at, v in expected if at >= origin]
+            assert changes == expected, (label, role, changes, expected)
+        assert seen == initial.keys(), (label, seen)
+    del cli.env['BMZ_PROBE_EVENTS'], cli.env['BMZ_PROBE_FAULT']
 
 
 def qualify(cli, build, fmt):
@@ -171,6 +253,7 @@ def qualify(cli, build, fmt):
     assert missing['input_coverage'] == 'unverified'
     assert {p['path']: p['lost'] for p in missing['profiles'] if p['lost']} == {'lead.instrument': 2}
     assert any('lead.instrument' in w and 'lost 2' in w for w in missing['warnings']), missing['warnings']
+    timeline(cli, fmt)
     # A raw component state is restored before alias/score settings. Replace
     # it under the same path; both formats must follow the new bytes.
     settings['lead_voice'].pop('params')

@@ -48,7 +48,9 @@ inline void started() {
 }
 struct Settings {
     double gain = .5, mode = 0;
-    bool valid() const { return gain >= 0 && gain <= 1 && (mode == 0 || mode == 1); }
+    bool valid(bool binary = true) const {
+        return gain >= 0 && gain <= 1 && (binary ? mode == 0 || mode == 1 : mode >= 0 && mode <= 1);
+    }
 };
 // Opt-in consumer-side witness. Record the actual ABI payload at the sample
 // where the plugin applies it, not a copy of the host's scheduled events.
@@ -142,6 +144,10 @@ struct Voice {
         cursor = 0;
         return true;
     }
+    void transport(bool first, int num, int den, int bar, double beat, double start) {
+        if (first) trace.event(0, "origin", -1, -1, -1, settings.mode, settings.gain);
+        trace.event(0, instrument ? "synth" : "effect", num, den, bar, beat, start);
+    }
     void note(bool down, int pitch, int note_id, double v) {
         if (down) {
             key = pitch; id = note_id; velocity = v;
@@ -150,7 +156,7 @@ struct Voice {
     }
     void parameter(unsigned id, double value) {
         if (id == 7) settings.gain = value;
-        if (id == 8) settings.mode = std::round(value);
+        if (id == 8) settings.mode = value;
         if (id == 9) mod = value;
         if (id == 10) bend = (value * 16383 - 8192) / 4096;
     }
@@ -163,7 +169,7 @@ struct Voice {
     float sample() {
         phase += std::exp2((key + tuning + bend - 69) / 12.) * 440. / rate;
         phase -= std::floor(phase);
-        double wave = settings.mode ? 2 * phase - 1 : std::sin(phase * 6.283185307179586);
+        double wave = (1 - settings.mode) * std::sin(phase * 6.283185307179586) + settings.mode * (2 * phase - 1);
         float x = wave * velocity * settings.gain * pressure * volume * mod;
         // One actual nonzero output per performance, not editor metadata
         // or stationary setup blocks. Only the private window test opts in.
@@ -177,7 +183,7 @@ struct Voice {
         return x;
     }
     float effect(float main, float side) const {
-        return (settings.mode ? -main : main) * settings.gain + side * .25;
+        return (1 - 2 * settings.mode) * main * settings.gain + side * .25;
     }
 };
 struct Editor {

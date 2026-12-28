@@ -108,7 +108,8 @@ priv fn external_report(r: plugs.Resolved, d: plugs.Descriptor, json: bool) -> s
         if d.params.is_empty() { text.push("params: (none)"); return text }
         text.push("| Key | ID | Name | Module | Min | Max | Default | Stepped | Value |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
         for p in d.params {
-            text.push("| p${p.id} | ${p.id} | ${p.name} | ${p.module} | ${p.min} | ${p.max} | ${p.r#default} | ${p.is_stepped} | ${p.value} |\n")
+            let steps = if p.normalized_steps is .Some(n) { "$n intervals" } else if p.is_stepped { "true" } else { "false" }
+            text.push("| p${p.id} | ${p.id} | ${p.name} | ${p.module} | ${p.min} | ${p.max} | ${p.r#default} | $steps | ${p.value} |\n")
         }
         return text
     }
@@ -147,6 +148,7 @@ priv fn external_report(r: plugs.Resolved, d: plugs.Descriptor, json: bool) -> s
         w.field_f64("default", p.r#default)
         w.field_f64("value", p.value)
         w.field_bool("is_stepped", p.is_stepped)
+        if p.normalized_steps is .Some(n) { w.field_u64("normalized_steps", n) }
         w.field_bool("writable", p.writable)
         w.field_bool("automatable", p.automatable)
         w.field_bool("per_voice", p.per_voice)

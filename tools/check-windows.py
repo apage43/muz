@@ -106,6 +106,76 @@ def players(pid):
     return result
 
 
+def draft_recovery(root, env, *, hosted):
+    # No draft file to reload: the transposition exists only on this roll
+    # until *after* loss, explicit recovery and a second successful Play.
+    root.mkdir()
+    env = env.copy()
+    instrument = 'synth.studio()'
+    if hosted:
+        module = BMZ.parent / 'host/fixtures/Probe.clap'
+        config = root / 'plugins.json'
+        config.write_text(json.dumps({'probe': {'path': str(module), 'class': 'Probe Synth'}}))
+        log = root / 'signal'
+        env.update(BMZ_PLUGIN_CONFIG=str(config), BMZ_PROBE_FIRST_SAMPLE=str(log))
+        instrument = 'plugin("probe", p7 = 0.5)'
+    score = root / 'spine.mz'
+    source = f'''piece recover
+meter 4/4
+tempo 120bpm
+form head:1 sustain:32
+tail 0s
+part melody in head : Poly {{ score {{ | d4:q r:h. | }} }}
+track reed = melody -> synth.studio() -> master @ -12dB
+track drone = note(A4, 132beats) -> {instrument} -> master @ -18dB
+'''
+    score.write_text(source)
+
+    def run(*args, check=True):
+        return sp.run(args, cwd=root, env=env, capture_output=True, timeout=10, text=True, check=check).stdout
+
+    def sounded():
+        if not log.is_file():
+            return set()
+        return {int(pid) for pid, gain, pcm in map(str.split, log.read_text().splitlines())
+                if float(gain) == .5 and float(pcm) != 0}
+
+    def staged():
+        return next((root / '.bmz').glob('change-*.json'), None)
+
+    with sp.Popen([DESK, '.', '--size', '1040x680', '--silent', '--no-daemon'], cwd=root, env=env) as desk:
+        try:
+            win = until(lambda: run('xdotool', 'search', '--onlyvisible', '--name', '^BMZ Desk$',
+                                    check=False).strip(), 'no recovery window')
+            run('xdotool', 'windowfocus', '--sync', win, 'sleep', '.35', 'key', '--delay', '145',
+                '5', 'Tab', 'Up', 'ctrl+1', 'space')
+            player, = until(lambda: players(desk.pid), 'no initial output')
+            if hosted:
+                host, = until(sounded, 'host did not play the fixture')
+                kill_worker(host, BMZ.with_name('bmz-host'))
+            else:
+                kill_worker(player, OUTPUT)
+            until(lambda: not players(desk.pid), 'failed graph kept playing')
+            assert not staged() and score.read_text() == source
+            # A typed plugin fault stops the graph; a lost sink additionally
+            # requires Reset. Neither is allowed to auto-resume playback.
+            if not hosted:
+                run('xdotool', 'key', '--delay', '180', 'ctrl+9', 'ctrl+r')
+            assert not players(desk.pid)
+            run('xdotool', 'key', 'space')
+            assert player not in until(lambda: players(desk.pid), 'explicit Play did not recover')
+            if hosted:
+                until(lambda: sounded() - {host}, 'replacement host did not make audio')
+            run('xdotool', 'key', '--delay', '145', 'space', 'ctrl+5', 'ctrl+Return')
+            change = until(staged, 'lost the edited roll').stem.removeprefix('change-')
+            after = json.loads(run(BMZ, 'eval', '.', '--change', change, '--json'))
+            assert after['performed']['melody']['tones'][0]['pitch_midi'] == 63 and score.read_text() == source
+        finally:
+            if desk.poll() is None:
+                desk.terminate()
+            desk.wait(timeout=5)
+
+
 def qualify(root, env):
     def run(*words, check=True):
         return sp.run(words, cwd=root, env=env, capture_output=True, text=True, timeout=15, check=check)
@@ -194,6 +264,20 @@ def qualify(root, env):
             # The listener's journal append must not invalidate the original
             # source closure. Loss, retry, cancellation and promotion are
             # different outcomes; only the last produces a history entry.
+            # The window that owns the staged edit must keep it across a
+            # dead Lab job. Retry from Lab itself, not by restaging.
+            keys(one, '4', 'alt+l')
+            lost_lab = until(lambda: job(a, 'compare'), 'Lab did not start a comparison')
+            kill_worker(lost_lab, BMZ)
+            until(lambda: not job(a, 'compare'), 'dead Lab worker still in status')
+            assert not players(a.pid) and client(a.pid)['edit_epoch'] == first
+            keys(one, 'alt+l')
+            retry_lab = until(lambda: job(a, 'compare'), 'Lab could not retry after worker loss')
+            assert retry_lab != lost_lab
+            keys(one, 'c')
+            until(lambda: not job(a, 'compare'), 'retried Lab survived cancellation')
+            assert not players(a.pid)
+            keys(one, 'e')
             cache = Path(env['XDG_CACHE_HOME']) / 'bmz' / 'bounces'
             keys(one, 'ctrl+8', 'w')
             child = until(lambda: job(a, 'bounce'), 'bounce did not start in a child')
@@ -212,6 +296,11 @@ def qualify(root, env):
             keys(one, 'space')
             until(lambda: not job(a, 'compare'), 'comparison survived cancellation')
             assert not players(a.pid)
+            keys(one, 'c')
+            lost_compare = until(lambda: job(a, 'compare'), 'comparison did not start')
+            kill_worker(lost_compare, BMZ)
+            until(lambda: not job(a, 'compare'), 'dead comparison still in status')
+            assert not players(a.pid) and client(a.pid)['edit_epoch'] == first
             keys(one, 'c')
             until(lambda: players(a.pid), 'match did not deliver staged playback')
             keys(one, 'c', 'a')
@@ -265,4 +354,6 @@ if __name__ == '__main__':
         for item in EXAMPLE.glob('*.mz'):
             shutil.copyfile(item, tree / item.name)
         qualify(tree, environment)
-    print('Windows passed: separate Desk leases, CLI feedback, lost replies, interrupted output and operator restart')
+        draft_recovery(Path(work) / 'sink', environment, hosted=False)
+        draft_recovery(Path(work) / 'host', environment, hosted=True)
+    print('Windows passed: leases, CLI feedback, interrupted bounce/compare/Lab, live sink and plugin loss with a dirty roll, explicit recovery')

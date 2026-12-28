@@ -7,6 +7,9 @@ priv const TAKE_LIMIT: u64 = 2147483648
 priv const TAKE_HEADER: u64 = 65536
 priv const TAKE_CHUNK: u64 = 524288
 priv const TAKE_HISTORY: u64 = 20
+// Older writers have no cross-tick lease. Count their .part files but do
+// not confuse an unlocked legacy reservation with an abandoned one.
+priv const TAKE_STAGE: str = ".leased.part"
 
 @derive(std.Json)
 priv struct TakeCapture { path: str, format: str, class_id: str, digest: str, size: u64, editor_preview: bool = false }
@@ -20,7 +23,7 @@ priv struct TakeProof {
     created_ns: u64, pcm_blake3: str, peak: f32
     controls: Vec<str> = [], muted: Vec<str> = [], only: Vec<str> = []
     external_inputs: Vec<str> = [], frozen: Vec<str> = [], warnings: Vec<str> = []
-    capture: Option<TakeCapture> = .None
+    capture: Option<Vec<TakeCapture>> = .None
     cache: str = "fresh", reviewable: bool = false
     exact: bool = true, format: str = "stereo-f32le"
 }
@@ -72,7 +75,9 @@ priv fn take_hex(id: str) -> bool {
 }
 
 priv fn take_name(name: str) -> bool {
-    if name.len() != 134 || name.byte(64) != 45 || !(name.ends_with(".take") || name.ends_with(".part")) { return false }
+    let legacy = name.len() == 134 && (name.ends_with(".take") || name.ends_with(".part"))
+    let stage = name.len() == 129 + TAKE_STAGE.len() && name.ends_with(TAKE_STAGE)
+    if (!legacy && !stage) || name.byte(64) != 45 { return false }
     // Check the byte alphabet before slicing untrusted UTF-8 filenames.
     for c in name.chars() { if c > 127 { return false } }
     take_hex(name[0..64]) && take_hex(name[65..129])
@@ -86,6 +91,11 @@ priv fn take_metadata(path: str, workspace: str, id: str) -> Option<Recording> n
         fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
+    take_inspect(fd, workspace, id)?
+}
+
+priv fn take_inspect(fd: std.os.Fd, workspace: str, id: str) -> Option<Recording> needs { std.sys.Fs }
+        fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let st = std.sys.Fs.stat_fd(fd)?
     if !cache_private(st) || st.len < 4 || st.len > TAKE_LIMIT { return .None }
     let bytes = std.bytes.Bytes.new()
@@ -107,17 +117,47 @@ priv fn take_metadata(path: str, workspace: str, id: str) -> Option<Recording> n
     .Some(move row)
 }
 
-priv struct TakeFile { name: str, size: u64, modified: i64 }
+priv struct TakeFile { name: str, stamp: std.sys.Stat }
+
+priv fn take_unchanged(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id().is_some() && a.file_id() == b.file_id() && a.len == b.len && a.changed.ns == b.changed.ns
+}
+
+// A cache-shaped filename is not ownership. Check the private receipt and
+// the original inode while holding a lease that excludes writers and readers.
+priv fn take_reclaim(dir: str, file: TakeFile) -> bool needs { std.sys.Fs }
+        fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(dir, file.name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if !take_unchanged(file.stamp, std.sys.Fs.stat_fd(fd)?) ||
+            take_inspect(fd, file.name[0..64], file.name[65..129])?.is_none() ||
+            !take_unchanged(file.stamp, std.sys.Fs.lstat(path)?) { return false }
+    std.sys.Fs.remove(path)?
+    true
+}
 
 priv fn take_files(dir: str, workspace: str) -> Vec<TakeFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     let result: Vec<TakeFile> = []
     for entry in std.sys.Fs.list(dir)? {
         if entry.kind != .File || !take_name(entry.name) { continue }
-        if !workspace.is_empty() && (!entry.name.starts_with(workspace) || !entry.name.ends_with(".take")) { continue }
-        let st = std.sys.Fs.lstat(std.path.join(dir, entry.name))?
-        if cache_private(st) { result.push(TakeFile { name: entry.name.clone(), size: st.len, modified: st.modified.ns }) }
+        if !workspace.is_empty() && !entry.name.starts_with(workspace) { continue }
+        let st = try { std.sys.Fs.lstat(std.path.join(dir, entry.name))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => ?
+        }
+        if !cache_private(st) { continue }
+        let file = TakeFile { name: entry.name.clone(), stamp: st }
+        if file.name.ends_with(".part") {
+            // Process death drops the file lease. Reclaim on reopen or the
+            // next reservation, never on a timer that can expire mid-render.
+            if file.name.ends_with(TAKE_STAGE) && st.len > 4 && (take_reclaim(dir, file) ?? false) { continue }
+            if !workspace.is_empty() { continue }
+        }
+        result.push(move file)
     }
-    result.sort_by_key(|a| a.modified)
+    result.sort_by_key(|a| a.stamp.modified.ns)
     result
 }
 
@@ -135,31 +175,40 @@ priv fn take_history(dir: str, workspace: str) -> Vec<Recording> needs { std.sys
     rows
 }
 
-// Count reservations as well as completed takes. An interrupted publisher
-// leaves an ordinary eviction candidate, never a playable partial recording.
+// Live reservations count against the budget but are never victims.
 priv fn take_room(dir: str, needed: u64, allowance: u64, keep: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if needed > allowance { return false }
     let files = take_files(dir, "")?
     let used = 0u64
-    for f in files { used = used.saturating_add(f.size) }
+    for f in files { used = used.saturating_add(f.stamp.len) }
     for f in files {
         if used <= allowance - needed { break }
-        if !keep.is_empty() && f.name[65..129] == keep { continue }
-        std.sys.Fs.remove(std.path.join(dir, f.name))?
-        used -= f.size
+        if f.name.ends_with(".part") || (!keep.is_empty() && f.name[65..129] == keep) { continue }
+        if take_reclaim(dir, f) ?? false { used -= f.stamp.len }
     }
     used <= allowance - needed
 }
 
+// Desk jobs cross UI turns. Exactly one work item owns each open descriptor
+// until completion, cancellation or error; the kernel releases it on death.
+priv struct TakeLease { fd: i32, stamp: std.sys.Stat }
+
 priv struct TakeWrite {
-    path: str, target: str, inode: u64, dev: u64
+    path: str, target: str, lease: TakeLease
     offset: u64 = 0, hash: std.hash.Blake3 = std.hash.Blake3.new()
 }
 
-priv fn take_abort(w: TakeWrite) needs { std.sys.Fs } {
-    if (try std.sys.Fs.lstat(w.path)) is .Ok(st) && st.inode == w.inode && st.dev == w.dev {
-        let _ = try std.sys.Fs.remove(w.path)
+priv fn take_unlink(path: str, fd: std.os.Fd) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.file_id().is_some() &&
+            (try std.sys.Fs.lstat(path)) is .Ok(named) && named.file_id() == st.file_id() {
+        let _ = try std.sys.Fs.remove(path)
     }
+}
+
+priv fn take_abort(move w: TakeWrite) needs { std.sys.Fs } {
+    let fd = std.os.from_raw(w.lease.fd)
+    defer std.sys.Fs.close_quiet(move fd)
+    take_unlink(w.path, fd)
 }
 
 priv fn take_reserve(dir: str, workspace: str, row: Recording, keep: str) -> Option<TakeWrite> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -167,19 +216,21 @@ priv fn take_reserve(dir: str, workspace: str, row: Recording, keep: str) -> Opt
     let lock = std.sys.Fs.open(std.path.join(dir, ".lock"), .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
-    let path = std.path.join(dir, "$workspace-${row.id}.part")
+    let path = std.path.join(dir, "$workspace-${row.id}$TAKE_STAGE")
+    let target = take_path(dir, workspace, row.id)
+    if std.sys.Fs.exists(target)? { return .None }
     let size = 4 + row.receipt.len() + row.frames * 8
     if !take_room(dir, size, TAKE_LIMIT, keep)? { return .None }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?
-    defer std.sys.Fs.close_quiet(move fd)
-    errdefer { let _ = try std.sys.Fs.remove(path) }
+    errdefer { take_unlink(path, fd); std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     std.sys.Fs.truncate(fd, size)?
     let header = std.bytes.Bytes.with_capacity(4 + row.receipt.len())
     header.push_u32_le(row.receipt.len().to_u32())
     header.push_str(row.receipt)
     std.sys.Fs.write_all(fd, header)?
     let st = std.sys.Fs.stat_fd(fd)?
-    .Some(TakeWrite { path, target: take_path(dir, workspace, row.id), inode: st.inode, dev: st.dev })
+    .Some(TakeWrite { path, target, lease: TakeLease { stamp: st, fd: std.os.into_raw(move fd) } })
 }
 
 priv fn take_pack(mut bytes: std.bytes.Bytes, samples: [f32]) {
@@ -190,12 +241,12 @@ priv fn take_pack(mut bytes: std.bytes.Bytes, samples: [f32]) {
 // Read back the exact blocks written. The history name appears only after
 // all bytes (including the original receipt) have passed verification.
 priv fn take_publish(mut w: TakeWrite, row: Recording, samples: [f32], mut bytes: std.bytes.Bytes) -> bool
-        needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let fd = std.sys.Fs.open(w.path, .ReadWriteNoFollow)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd)?
+        needs { std.sys.Fs, journal.Os } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.os.from_raw(w.lease.fd)
+    errdefer { take_unlink(w.path, fd); std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.lstat(w.path)?
     let head = 4 + row.receipt.len()
-    if !cache_private(st) || st.inode != w.inode || st.dev != w.dev || st.len != head + row.frames * 8 { fail std.Malformed { at: 0 } }
+    if !cache_private(st) || !take_unchanged(w.lease.stamp, st) || st.len != head + row.frames * 8 { fail std.Malformed { at: 0 } }
     let n = std.num.min(TAKE_CHUNK, row.frames * 8 - w.offset)
     take_pack(mut bytes, samples[w.offset / 4..(w.offset + n) / 4])
     let at = head + w.offset
@@ -204,23 +255,42 @@ priv fn take_publish(mut w: TakeWrite, row: Recording, samples: [f32], mut bytes
     if std.sys.Fs.read_at(fd, at, n, mut bytes)? != n { fail std.Malformed { at } }
     w.hash.update(bytes)
     w.offset += n
-    if w.offset < row.frames * 8 { return false }
+    if w.offset < row.frames * 8 {
+        let stamp = std.sys.Fs.stat_fd(fd)?
+        w.lease = TakeLease { stamp, fd: std.os.into_raw(move fd) }
+        return false
+    }
     if std.enc.hex_32(w.hash.finish()) != row.pcm { fail std.Malformed { at } }
     bytes.clear()
     if std.sys.Fs.read_at(fd, 0, head, mut bytes)? != head || std.bytes.load_u32_le(bytes, 0).to_u64() != head - 4
         || digest(bytes.view_range(4, head)) != row.id { fail std.Malformed { at: 0 } }
     std.sys.Fs.sync(fd, .Stable)?
-    if std.sys.Fs.lstat(w.path)?.file_id() != st.file_id() { fail std.Malformed { at: 0 } }
-    std.sys.Fs.rename(w.path, w.target)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(w.target) ?? "."))?
+    let dir = std.sys.Fs.open(std.path.parent(w.target) ?? ".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let src = std.path.file_name(w.path) ?? ""
+    let dest = std.path.file_name(w.target) ?? ""
+    // Another writer may have installed the target since reservation. Only
+    // the verified stage may move, and never over an existing recording.
+    if std.sys.Fs.lstat("${freeze_anchor(dir)}/$src")?.file_id() != st.file_id() ||
+            journal.Os.rename(dir.borrow().raw_fd(), src, dest, 0) != 0 { fail std.Malformed { at: 0 } }
+    std.sys.Fs.close_quiet(move fd)
     true
 }
 
-priv fn take_read(path: str, row: Recording, mut samples: Vec<f32>, mut bytes: std.bytes.Bytes, mut hash: std.hash.Blake3) -> bool
-        needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn take_reader(path: str) -> TakeLease needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking)?
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    TakeLease { stamp, fd: std.os.into_raw(move fd) }
+}
+
+priv fn take_read(path: str, row: Recording, mut reader: Option<TakeLease>, mut samples: Vec<f32>,
+        mut bytes: std.bytes.Bytes, mut hash: std.hash.Blake3) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lease = match reader.take() { .Some(previous) => move previous, .None => take_reader(path)? }
+    let fd = std.os.from_raw(lease.fd)
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = lease.stamp
     let head = 4 + row.receipt.len()
     if !cache_private(st) || st.len != head + row.frames * 8 { fail std.Malformed { at: 0 } }
     if samples.is_empty() {
@@ -238,7 +308,12 @@ priv fn take_read(path: str, row: Recording, mut samples: Vec<f32>, mut bytes: s
         if !x.is_finite() { fail std.Malformed { at: at + 4 * i } }
         samples.push(x)
     }
-    if at + n < st.len { return false }
+    if at + n < st.len {
+        reader = .Some(TakeLease { stamp: st, fd: std.os.into_raw(move fd) })
+        return false
+    }
+    if !take_unchanged(st, std.sys.Fs.lstat(path)?) { fail std.Malformed { at } }
     if std.enc.hex_32(hash.finish()) != row.pcm { fail std.Malformed { at } }
+    std.sys.Fs.close_quiet(move fd)
     true
 }

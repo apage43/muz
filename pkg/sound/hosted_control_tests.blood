@@ -1,0 +1,107 @@
+namespace sound
+
+priv fn mode_control() -> plugs.Control {
+    plugs.Control { id: 8, name: "Mode", module: "", min: 0.0, max: 1.0, r#default: 0.0, value: 0.375,
+        is_stepped: true, normalized_steps: .Some(4), writable: true, automatable: true, per_voice: false }
+}
+
+test "a normalized Desk choice reaches the same VST step on rebuild and in place" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+track lead = note(C4) -> vst3("test", p8 = 0.5) -> master
+"#)?
+        let rig = prepare(mut m, "events")?
+        let d = rig.devices[0]
+        for rebuild in [false, true] {
+            let opts = Options { rate: 8000 }
+            if rebuild { opts.changes = [Change { path: "lead.instrument.p8", value: 1.0 }] }
+            let player = Player { rate: opts.rate, kind: .Hosted, bank: controls(m, opts, d) }
+            let hosts = [Hosted {}]
+            bind_control(mut hosts[0], d, 0, mode_control(), mut player.bank)?
+            if !rebuild { assert retarget_knob(d, 0, mut player.bank, mut hosts, 0, Time {}, 160, .Some(1.0)) }
+            play_events(mut hosts[0], mut player, d, m.tracks[0], Time {}, 0)
+            let next = Time { frame: 1 }
+            assert retarget_knob(d, 0, mut player.bank, mut hosts, 0, next, 160, .Some(0.72))
+            play_events(mut hosts[0], mut player, d, m.tracks[0], next, 1)
+            let release = Time { frame: 2 }
+            assert retarget_knob(d, 0, mut player.bank, mut hosts, 0, release, 160, .None)
+            play_events(mut hosts[0], mut player, d, m.tracks[0], release, 2)
+            let events = hosts[0].events
+            assert events.len() == 3
+            assert events[0].id == 8 && events[0].offset == 0 && events[0].value == 1.0
+            assert events[1].offset == 1 && events[1].value == 0.75
+            assert events[2].offset == 2 && events[2].value == 0.375
+        }
+    }
+}
+
+test "a stepped CLAP parameter keeps plain units for the lane and Desk override" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+tempo 120bpm
+track lead = note(C4) -> clap("test", p8 = 4) -> master
+automate lead.instrument.p8 = curve([[1beats, 2]], "step")
+"#)?
+        let rig = prepare(mut m, "events")?
+        let d = rig.devices[0]
+        let edit = Change { path: "lead.instrument.p8", at: 4001, previous: .Some(2.0), value: 2.75 }
+        let bank = controls(m, Options { rate: 8000, changes: [move edit] }, d)
+        let c = mode_control()
+        c.normalized_steps = .None
+        c.max = 4.0
+        c.value = 4.0
+        let hosts = [Hosted {}]
+        bind_control(mut hosts[0], d, 0, c, mut bank)?
+        host_automation(mut hosts[0], mut bank, Time { frame: 4000 }, 0)
+        host_automation(mut hosts[0], mut bank, Time { frame: 4001 }, 1)
+        let release = Time { frame: 4002 }
+        assert retarget_knob(d, 0, mut bank, mut hosts, 0, release, 160, .None)
+        host_automation(mut hosts[0], mut bank, release, 2)
+        let events = hosts[0].events
+        assert events.len() == 3 && events[0].value == 2.0 && events[1].value == 3.0 && events[2].value == 2.0
+    }
+}
+
+test "releasing a live VST step before the first score point restores the exact preset" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+tempo 120bpm
+track lead = note(C4) -> vst3("test", p8 = 0.375) -> master
+automate lead.instrument.p8 = curve([[1beats, 2]], "step")
+"#)?
+        let rig = prepare(mut m, "events")?
+        let d = rig.devices[0]
+        let bank = controls(m, Options { rate: 8000 }, d)
+        let hosts = [Hosted {}]
+        bind_control(mut hosts[0], d, 0, mode_control(), mut bank)?
+        let at = Time { frame: 3997 }
+        assert retarget_knob(d, 0, mut bank, mut hosts, 0, at, 160, .Some(0.75))
+        host_automation(mut hosts[0], mut bank, at, 0)
+        let release = Time { frame: 3998 }
+        assert retarget_knob(d, 0, mut bank, mut hosts, 0, release, 160, .None)
+        host_automation(mut hosts[0], mut bank, release, 1)
+        host_automation(mut hosts[0], mut bank, Time { frame: 3999 }, 2)
+        host_automation(mut hosts[0], mut bank, Time { frame: 4000 }, 3)
+        let events = hosts[0].events
+        assert events.len() == 3
+        assert events[0].offset == 0 && events[0].value == 0.75
+        assert events[1].offset == 1 && events[1].value == 0.375
+        assert events[2].offset == 3 && events[2].value == 0.5
+    }
+}
+
+test "a seek counts a partial opening bar once and preserves the continuous beat between ticks" {
+    provide { dsp.Math, std.sys.Host } {
+        for pickup in [1u64, 2u64] {
+            let m = input_score("meter 3/4, b: 4/4\npickup ${pickup}beats\ntempo 120bpm\nform a:1 b:1\ntrack lead = note(A4) -> synth.studio() -> master\n")?
+            let clock = m.env.clock
+            let at = (pickup + 3) * 22050
+            let (before, count) = quantum(clock, position(clock, at - 1, 44100), 44100, 512)
+            let (after, _) = quantum(clock, position(clock, at, 44100), 44100, 512)
+            assert count == 1 && before.numerator == 3 && after.numerator == 4
+            assert before.bar_number + 1 == after.bar_number && after.bar_number == pickup.to_u32()
+            assert after.bar_start == (pickup + 3).to_f64()
+            assert (before.beat - (at - 1).to_f64() / 22050.0).abs() < 1e-10
+        }
+    }
+}

@@ -101,6 +101,10 @@ pub struct Cut {
     last: u64 = 0
 }
 
+// A class may have several instances on the same route. Only the canonical
+// device path identifies which one owns a captured editor state.
+pub struct PluginOverride { path: str, class_id: str, state: Vec<u8> }
+
 pub struct Options {
     rate: u64 = 48000
     block: u64 = 256
@@ -116,9 +120,7 @@ pub struct Options {
     preview: bool = false
     live_seek: bool = false
     live: bool = false
-    plugin_path: str = ""
-    plugin_class: str = ""
-    plugin_state: Vec<u8> = []
+    plugins: Vec<PluginOverride> = []
     interpreted: bool = false
     profile: bool = false
     changes: Vec<Change> = []

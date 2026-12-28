@@ -214,6 +214,10 @@ priv fn review_lab(mut v: ui.View<Msg>, s: Studio, width: f32) {
         text_block(mut v, "summary", s.live.summary, 18.0, INK, ui.FACE_SEMIBOLD)
         v.describe_heading()
         if s.live.review.staged && s.live.review.ready { review_deck(mut v, s.live, width) }
+        else if lab_retry(s) {
+            text_block(mut v, "stale", "The comparison isn’t ready. Your pending edits are still here.", 14.0, AMBER, ui.FACE_MEDIUM)
+            button(mut v, "retry", "Alt+L  Retry comparison", true, .Discuss(.Tab(.Lab)))
+        }
         else { text_block(mut v, "stale", "Pair invalidated · review the pending edits again.", 14.0, ROSE, ui.FACE_MEDIUM) }
         text_block(mut v, "hint", "This test cannot approve edits. Compare saved and staged audio in Edits before applying.", 13.0, BLUE, ui.FACE_MEDIUM)
         button(mut v, "back", "Return to Edits", false, .Discuss(.Tab(.Edits)))

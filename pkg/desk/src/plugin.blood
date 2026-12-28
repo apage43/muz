@@ -1,15 +1,15 @@
 namespace desk
 
 @derive(Copy, Eq)
-priv enum PluginExit { None, Leave, Close, Score, Restore }
+priv enum PluginIntent { None, Leave, Close, Score, Restore, Capture, Forget }
 
 @derive(Copy, Eq)
 priv enum PluginTab { Source, Ports, Controls }
 
 priv struct PluginPanel {
     editor: session.PluginEditor = session.plugin_editor()
-    confirm: PluginExit = .None
-    after_hide: PluginExit = .None
+    confirm: PluginIntent = .None
+    after_hide: PluginIntent = .None
     parent: str = ""
     destination: str = ""
     tab: PluginTab = .Source
@@ -17,13 +17,12 @@ priv struct PluginPanel {
 }
 
 priv enum PluginAction {
-    Exit { intent: PluginExit }
+    Intent { intent: PluginIntent }
     Parent { text: str }
     Destination { text: str }
     Show
     Hide
     Stop
-    Capture
     Write
     Tab { tab: PluginTab }
     Page { first: u64 }
@@ -52,7 +51,7 @@ priv fn plugin_tick(mut s: Studio, _now: u64, inbox: std.sync.Channel<session.Ed
                     plugin_close(mut s)
                     s.live.status = "Editor closed · repeat navigation to leave"
                 }
-            } else { plugin_action(mut s, .Exit(intent)) }
+            } else { plugin_action(mut s, .Intent(intent)) }
         }
     }
     true
@@ -60,7 +59,7 @@ priv fn plugin_tick(mut s: Studio, _now: u64, inbox: std.sync.Channel<session.Ed
 
 // Before accepting a destructive command, drain the last UI notifications.
 // Hide first so a knob cannot change behind a pending discard confirmation.
-priv fn plugin_guard(mut s: Studio, intent: PluginExit) -> bool needs { host.Worker, output.Linux, patch.Jit } {
+priv fn plugin_guard(mut s: Studio, intent: PluginIntent) -> bool needs { host.Worker, output.Linux, patch.Jit } {
     if plugin_active(s) && s.plugin.editor.descriptor.is_some() {
         if s.plugin.editor.busy {
             s.live.status = "Waiting for the plugin host · repeat when ready"
@@ -113,24 +112,52 @@ priv fn plugin_xid(text: str) -> Option<u64> {
 priv fn plugin_action(mut s: Studio, move action: PluginAction)
         needs { std.sys.Fs, host.Worker, output.Linux, patch.Jit } {
     if s.page != .Plugin || !session.is_plugin(s.live, s.device) { return }
-    if s.disconnected && (action is .Show | .Exit(.Score) | .Exit(.Restore) | .Write) {
+    if s.disconnected && (action is .Show | .Intent(.Score) | .Intent(.Restore) | .Write) {
         s.live.status = "Reconnect in Health before using the external editor"; return
     }
-    if !(action is .Exit(_)) { s.plugin.confirm = .None; s.plugin.after_hide = .None }
+    if !(action is .Intent(_)) { s.plugin.confirm = .None; s.plugin.after_hide = .None }
     match move action {
         .Parent(text) => s.plugin.parent = move text
         .Destination(text) => s.plugin.destination = move text
         .Tab(tab) => { s.plugin.tab = tab; s.plugin.first = 0 }
         .Page(first) => s.plugin.first = first
-        .Exit(intent) => {
+        .Intent(intent) => {
             if intent == .None { s.plugin.confirm = .None; s.live.status = "Session kept"; return }
             if intent == .Leave && s.plugin.confirm != .Leave { return }
+            if intent == .Capture {
+                let e = s.plugin.editor
+                let path = s.live.devices[s.device].path
+                if e.active && !e.busy && e.stopped && s.plugin.confirm != .Capture &&
+                        s.live.plugin_preview.captures.get_view(path) is .Some(old) && old.written.is_empty() {
+                    s.plugin.confirm = .Capture
+                    s.live.status = "Previous capture not written · write it first or repeat Capture to replace it"
+                    return
+                }
+                s.plugin.confirm = .None
+                try { session.editor_command(mut s.plugin.editor, mut s.live, s.device, .Capture)? }
+                    catch { err => s.live.status = err.message.clone() }
+                return
+            }
+            if intent == .Forget {
+                if plugin_active(s) || session.editor_dirty(s.plugin.editor) {
+                    s.live.status = "Close this host before discarding a capture"; return
+                }
+                if s.plugin.confirm != .Forget {
+                    s.plugin.confirm = .Forget
+                    s.live.status = "Repeat to discard this instance’s session capture · preset files stay unchanged"
+                    return
+                }
+                s.plugin.confirm = .None
+                try { session.plugin_forget(mut s.live, s.device)?; s.plugin.destination = "" }
+                    catch { err => s.live.status = err.message.clone() }
+                return
+            }
             if !plugin_guard(mut s, intent) { return }
             session.editor_discard(mut s.live)
             session.editor_close(mut s.plugin.editor)
             s.plugin.tab = .Source
             s.plugin.first = 0
-            if intent is .Close | .Leave { s.live.status = "Host closed · any session capture retained"; return }
+            if intent is .Close | .Leave { s.live.status = "Host closed · captures retained until quit"; return }
             try { session.editor_open(mut s.plugin.editor, mut s.live, s.device, intent == .Restore)? }
                 catch { e => s.live.status = e.message.clone() }
         }
@@ -149,7 +176,6 @@ priv fn plugin_action(mut s: Studio, move action: PluginAction)
                 }
                 .Hide => .Hide
                 .Stop => .Stop
-                .Capture => .Capture
                 _ => return
             }
             try { session.editor_command(mut s.plugin.editor, mut s.live, s.device, operation)? }
@@ -164,16 +190,17 @@ priv fn plugin_keys(mut v: ui.View<Msg>, s: Studio) {
     let d = s.live.devices[s.device]
     inspect_source_key(mut v, s, .Char('g'), d.site)
     let e = s.plugin.editor
-    v.key(.Char('l'), m, .Plugin(.Exit(.Score)))
+    v.key(.Char('l'), m, .Plugin(.Intent(.Score)))
     if s.live.plugin_preview.captures.get_view(d.path).is_some() {
-        v.key(.Char('r'), m, .Plugin(.Exit(.Restore)))
+        if session.plugin_restore_ready(s.live, s.device) { v.key(.Char('r'), m, .Plugin(.Intent(.Restore))) }
+        if !e.active && !session.editor_dirty(e) { v.key(.Char('d'), m, .Plugin(.Intent(.Forget))) }
         v.key(.Char('w'), ui.Mods { cmd: true, shift: true }, .Plugin(.Write))
     }
+    if e.active || e.failed { v.key(.Char('x'), m, .Plugin(.Intent(.Close))) }
     if e.active {
         v.key(.Char('e'), m, .Plugin(if e.worker.visible { PluginAction.Hide } else { PluginAction.Show }))
         v.key(.Char('t'), m, .Plugin(.Stop))
-        v.key(.Char('c'), m, .Plugin(.Capture))
-        v.key(.Char('x'), m, .Plugin(.Exit(.Close)))
+        v.key(.Char('c'), m, .Plugin(.Intent(.Capture)))
         v.key(.Char('i'), m, .Plugin(.Tab(.Source)))
         v.key(.Char('p'), m, .Plugin(.Tab(.Ports)))
         v.key(.Char('a'), m, .Plugin(.Tab(.Controls)))

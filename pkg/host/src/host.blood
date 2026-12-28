@@ -22,7 +22,8 @@ pub struct Transport {
     bar_start: f64 = 0.0
     numerator: u64 = 4
     denominator: u64 = 4
-    playing: u64 = 1
+    playing: u32 = 1
+    bar_number: u32 = 0
 }
 
 /// Sorted by offset within this block. Kinds: 1/2 on/off (velocity 0..1),

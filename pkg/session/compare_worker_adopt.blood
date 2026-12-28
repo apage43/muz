@@ -139,10 +139,17 @@ pub fn poll_comparison(mut s: Desk, mut client: relay.Client) -> ComparisonEvent
         relay.drop_audio(mut job.task)
         finish_comparison(mut s, mut client, mut job)?
     } catch { e => {
+        let interrupted = !job.task.error.is_empty()
         relay.cancel(mut job.task)
-        if job.input.mode is "listen" | "verify" { forget_comparison(mut s) }
-        s.status = if job.input.row is .Some(row) && row.blind { blind_pair_error() }
-            else if job.input.mode == "invite" { "Request interrupted · refresh before resending: ${e.message}" }
+        // Losing the independent verification process is not a failed
+        // evidence check. Keep the heard pair; another explicit Apply still
+        // has to check the generation and obtain a fresh proof.
+        if job.input.mode == "listen" || (job.input.mode == "verify" && !interrupted) { forget_comparison(mut s) }
+        s.status = if job.input.row is .Some(row) && row.blind {
+                if interrupted { "Comparison worker interrupted · load the pair again" } else { blind_pair_error() }
+            } else if job.input.mode == "invite" { "Request interrupted · refresh before resending: ${e.message}" }
+            else if interrupted && job.input.mode == "verify" { "${e.message} · retry Apply" }
+            else if interrupted { "${e.message} · retry comparison" }
             else { e.message.clone() }
         .Changed
     } }

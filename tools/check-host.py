@@ -17,7 +17,7 @@ import tempfile
 import time
 
 WIRE = 0x424D5A4800000002
-COMMAND = struct.Struct('<5QdQ3d9Q')
+COMMAND = struct.Struct('<5QdQ3d2Q2I6Q')
 REPLY = struct.Struct('<10Q')
 EVENT = struct.Struct('<3Qq2Qd')
 SCAN, OPEN, SET, LOAD, CAPTURE, BLOCK, STOP, RESTART, SHOW, HIDE, STATUS, CLOSE, PIN, OPEN_PINNED, SETTLE, PREVIEW = range(1, 17)
@@ -44,7 +44,7 @@ class Client:
         path, key = os.fsencode(path), key.encode()
         frames = len(samples) // 2
         assert not side or len(side) == len(samples)
-        header = COMMAND.pack(WIRE, op, 48000, 1, parent, value, frame, 2., 97., 0., 7, 8, 1,
+        header = COMMAND.pack(WIRE, op, 48000, 1, parent, value, frame, 2., 97., 0., 7, 8, 1, 0,
                               len(path), len(key), len(state), len(events), frames, len(side) // 2)
         payload = b''.join(EVENT.pack(*e) for e in events)
         self.sock.sendall(header + path + key + state + payload + struct.pack(f'<{len(samples) + len(side)}f', *samples, *side))
@@ -192,6 +192,29 @@ def effect(binary, plugin, cid):
     with worker(binary, 'unsettled') as c:
         c.call(OPEN, plugin, cid)
         c.call(SETTLE, reject='did not settle')
+
+
+def discrete(binary, plugin, cid):
+    # SET, controller metadata, snapshots and the worker's native event wire
+    # use [0,1], even for a score lane with five distinct choices.
+    with worker(binary) as c:
+        info = c.call(OPEN, plugin, cid, state=struct.pack('<dd', .5, .25))
+        mode = info['params'][1]
+        assert (mode['min'], mode['max'], mode['value'], mode['normalized_steps']) == (0, 1, .25, 4), mode
+        c.call(SET, key='p8', value=.375)
+        c.call(CAPTURE)
+        state = c.state
+        assert state == b'MZV3\x10\0\0\0' + struct.pack('<dd', .5, .375)
+        assert c.call(SET, key='Mode', value=2.)['params'][1]['value'] == 1
+        c.call(LOAD, state=b'MZV3', reject='truncated')
+        c.call(LOAD, state=state)
+        c.call(STOP)
+        mode = c.call(RESTART)['params'][1]
+        assert mode['value'] == .375 and mode['normalized_steps'] == 4
+        pcm = c.call(BLOCK, samples=[1., -.5] * 7, events=[(3, 2, 0, -1, 0, 8, .5), (3, 6, 0, -1, 0, 8, .75)])
+        assert pcm == (.125, -.0625) * 2 + (0., 0.) * 4 + (-.25, .125) and not c.lost, pcm
+        c.call(CAPTURE)
+        assert c.state == b'MZV3\x10\0\0\0' + struct.pack('<dd', .5, .75)
 
 
 def live_preview(binary, plugin, cid):
@@ -372,6 +395,8 @@ def main():
             sealed_module(binary, plugin, classes[0]['id'], root)
             instrument(binary, plugin, classes[0]['id'])
             effect(binary, plugin, classes[1]['id'])
+            if suffix == 'vst3':
+                discrete(binary, plugin, classes[1]['id'])
             live_preview(binary, plugin, classes[1]['id'])
             if args.x11:
                 editor(binary, plugin)

@@ -1,7 +1,7 @@
 namespace session
 
 test "Desk take publication is atomic, verifies audio by identity and preserves original evidence" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, journal.Os } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-take")?
         defer tmp.close_quiet()
         let dir = take_dir(tmp.join("cache")?, true)?
@@ -16,8 +16,10 @@ test "Desk take publication is atomic, verifies audio by identity and preserves 
         let row = take_row(proof, std.json.encode(proof))
         let cancelled = take_reserve(dir, workspace, row, "")?.get()?
         assert !take_publish(mut cancelled, row, data, mut bytes)?
-        take_abort(cancelled)
-        assert !std.sys.Fs.exists(cancelled.path)? && take_history(dir, workspace)?.is_empty()
+        let part = cancelled.path.clone()
+        assert !take_room(dir, 1, 32, "")? && std.sys.Fs.exists(part)?
+        take_abort(move cancelled)
+        assert !std.sys.Fs.exists(part)? && take_history(dir, workspace)?.is_empty()
         let write = take_reserve(dir, workspace, row, "")?.get()?
         assert !take_publish(mut write, row, data, mut bytes)?
         assert take_history(dir, workspace)?.is_empty()
@@ -27,26 +29,77 @@ test "Desk take publication is atomic, verifies audio by identity and preserves 
         assert take_history(dir, digest("another project"))?.is_empty()
         let samples: Vec<f32> = []
         let hash = std.hash.Blake3.new()
-        assert !take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
-        assert take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
+        let reader: Option<TakeLease> = .None
+        assert !take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)?
+        assert !take_room(dir, 1, 32, "")? && std.sys.Fs.exists(write.target)?
+        assert take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)?
         assert samples == data && loaded[0].id == row.id
+        samples.clear(); hash.reset()
+        assert !take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)?
+        let saved = tmp.join("saved")?
+        std.sys.Fs.rename(write.target, saved)?
+        let replacement = std.sys.Fs.read(saved)?
+        replacement[4] = 0
+        std.sys.Fs.write(write.target, replacement)?
+        // Only the already-read header differs. A stitched read can pass
+        // the PCM hash even though the named receipt is no longer valid.
+        let changed: Option<bool> = try take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)
+        assert changed.is_none() && reader.is_none()
+        std.sys.Fs.rename(saved, write.target)?
         let fd = std.sys.Fs.open(write.target, .ReadWriteNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         let last = std.sys.Fs.size(fd)? - 1
         let _ = std.sys.Fs.write_at(fd, last, [0u8])?
         samples.clear(); hash.reset()
-        assert !take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)?
-        let damaged: Option<bool> = try take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)
+        assert !take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)?
+        let damaged: Option<bool> = try take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)
         assert damaged.is_none()
         let _ = std.sys.Fs.write_at(fd, 4, [0u8])?
         assert take_history(dir, workspace)?.is_empty()
         samples.clear(); hash.reset()
-        let replaced: Option<bool> = try take_read(write.target, loaded[0], mut samples, mut bytes, mut hash)
+        let replaced: Option<bool> = try take_read(write.target, loaded[0], mut reader, mut samples, mut bytes, mut hash)
         assert replaced.is_none() && samples.is_empty()
         let unrelated = std.path.join(dir, "user.take")
         std.sys.write_text(unrelated, "untouched")?
-        assert !take_room(dir, 1, 32, row.id)? && std.sys.Fs.exists(write.target)?
-        assert take_room(dir, 1, 32, "")? && !std.sys.Fs.exists(write.target)?
+        // A corrupt header cannot prove this is our cache object to evict.
+        assert !take_room(dir, 1, 32, "")? && std.sys.Fs.exists(write.target)?
         assert std.sys.Fs.read_text(unrelated)? == "untouched"
+    }
+}
+
+test "reopen reclaims a dead publisher but neither cancellation nor publication removes a competing file" {
+    provide { std.sys.Host, journal.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-take-owner")?
+        defer tmp.close_quiet()
+        let dir = take_dir(tmp.join("cache")?, true)?
+        let workspace = digest("workspace")
+        let data = [0.5f32, 0.25f32]
+        let bytes = std.bytes.Bytes.new()
+        take_pack(mut bytes, data)
+        let proof = TakeProof { workspace: workspace.clone(), piece: "test", revision: "saved", engine: "build", rig: "inputs",
+            mix: digest("mix"), rate: RATE, block: 256, first: 7, frames: 1, looped: true, latency: 0,
+            created_ns: 12345678901, pcm_blake3: digest(bytes), peak: 0.5 }
+        let row = take_row(proof, std.json.encode(proof))
+        let dead = take_reserve(dir, workspace, row, "")?.get()?
+        assert take_history(dir, workspace)?.is_empty() && std.sys.Fs.exists(dead.path)?
+        // Loss of the process releases the lease without running abort.
+        std.sys.Fs.close_quiet(std.os.from_raw(dead.lease.fd))
+        let legacy = std.path.join(dir, "$workspace-${row.id}.part")
+        std.sys.Fs.rename(dead.path, legacy)?
+        assert take_history(dir, workspace)?.is_empty() && std.sys.Fs.exists(legacy)?
+        std.sys.Fs.rename(legacy, dead.path)?
+        assert take_history(dir, workspace)?.is_empty() && !std.sys.Fs.exists(dead.path)?
+        let replaced = take_reserve(dir, workspace, row, "")?.get()?
+        std.sys.Fs.remove(replaced.path)?
+        std.sys.write_text(replaced.path, "other writer")?
+        take_abort(move replaced)
+        assert take_history(dir, workspace)?.is_empty() && std.sys.Fs.read_text(dead.path)? == "other writer"
+        std.sys.Fs.remove(dead.path)?
+        let busy = take_reserve(dir, workspace, row, "")?.get()?
+        std.sys.write_text(busy.target, "unrelated output")?
+        let result: Option<bool> = try take_publish(mut busy, row, data, mut bytes)
+        assert result.is_none() && !std.sys.Fs.exists(busy.path)?
+        assert std.sys.Fs.read_text(busy.target)? == "unrelated output"
+        assert take_reserve(dir, workspace, row, "")?.is_none()
     }
 }

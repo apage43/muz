@@ -99,7 +99,7 @@ priv fn audition(s: Desk) -> Audio needs { Rendering } fails { Error } {
 }
 
 priv fn adjusted(s: Desk) -> bool {
-    !s.moves.is_empty() || !s.plugin_preview.path.is_empty() || s.strips.any({ t => t.mute || t.solo })
+    !s.moves.is_empty() || !s.plugin_preview.paths.is_empty() || s.strips.any({ t => t.mute || t.solo })
 }
 
 priv fn install_mix(mut s: Desk, move a: Audio, keep: bool, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
@@ -456,8 +456,11 @@ priv fn restore_mix(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } 
     for d in mut s.devices { for k in mut d.controls { k.value = k.saved; k.changed = false } }
     for i in 0..s.tracks.len() { s.tracks[i].pan = s.strips[i].saved_pan }
     s.moves.clear()
-    let change = if s.plugin_preview.path.is_empty() { MixChange.Dial } else { MixChange.Glide }
-    s.plugin_preview.path = ""
+    let change = if s.plugin_preview.paths.is_empty() { MixChange.Dial } else { MixChange.Glide }
+    s.plugin_preview.paths.clear()
+    s.plugin_preview.editing = .None
+    s.plugin_preview.editing_path = ""
+    s.plugin_preview.was_active = false
     s.candidate_db = s.tracks[s.selected].db
     s.status = "Saved levels and controls · mute and solo retained"
     mix_changed(mut s, change)?

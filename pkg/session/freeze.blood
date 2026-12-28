@@ -148,8 +148,14 @@ priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
     let slot = freeze_slot(p, id)
     let scope = if release { [] } else { freeze_scope(g, target) }
     if !release {
-        if plugin_snapshot(s.plugin_preview).is_some() && freeze_control(g, scope, target, s.plugin_preview.path) {
-            fail conflict("This cut includes a session plug-in preview · restore saved state or record to memory")
+        // A device can itself be named `pan` or `gain_db`. Only real
+        // post-cut fader edits get the exemption in freeze_control.
+        for path in s.plugin_preview.paths {
+            let .Some(i) = s.devices.find_index({ d => d.path == path }) else { fail conflict("Missing preview device · reopen before freezing") }
+            let owner = s.strips[s.devices[i].strip].id
+            if g.index.lookup(owner) is .Some(j) && scope[j] {
+                fail conflict("This cut includes a session plug-in preview · restore saved state or record to memory")
+            }
         }
         capture_guard(p)?
     }

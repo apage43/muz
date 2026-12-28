@@ -22,7 +22,12 @@ priv struct Hosted {
     bend: f64 = 0.0
 }
 
-priv struct NativeControl { id: u64, last: f64, min: f64, max: f64, stepped: bool, writable: bool, moving: bool }
+priv struct NativeControl {
+    id: u64, last: f64, min: f64, max: f64, stepped: bool, writable: bool, moving: bool
+    // Only written VST3 lanes use indices in 0..max. The settled value,
+    // Desk changes and the worker event queue all use native 0..1 units.
+    indexed: bool = false
+}
 
 priv fn plugin_error(d: Device, reason: str) -> roll.Error {
     issue(d.site, "E0374", "Plugin `${d.path}`: $reason")
@@ -59,8 +64,10 @@ pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: boo
 priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Transport, side: bool, mut bank: Bank, mut profile: Counts)
         needs { host.Worker } fails { roll.Error } {
     let offline = !opts.live && (d.offline ?? true)
-    if opts.live && opts.plugin_path == d.path {
-        open_plugin(mut h.session, d, opts.rate, offline, opts.plugin_state, opts.plugin_class)?
+    if opts.live && opts.plugins.find_index({ p => p.path == d.path }) is .Some(i) {
+        let capture = opts.plugins[i]
+        if capture.state.is_empty() || capture.class_id.is_empty() { fail plugin_error(d, "missing captured state or plugin class") }
+        open_plugin(mut h.session, d, opts.rate, offline, capture.state, capture.class_id)?
     } else { open_plugin(mut h.session, d, opts.rate, offline, [], "")? }
     if !host.settle(mut h.session, transport) { fail plugin_error(d, h.session.error) }
     let info = try { plugs.describe(h.session.info)? } catch {
@@ -90,25 +97,38 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
     for i in 0..d.knobs.len() {
         let knob = d.knobs[i]
         let .Some(slot) = plugs.index(info, knob.id) else { fail plugin_error(d, "unknown or ambiguous parameter `${knob.id}`") }
-        let c = info.params[slot]
-        let moving = bank.moves.find_index({ row => row.slot == i }).is_some()
-        let writable = c.automatable && c.writable
-        if moving && !writable { fail plugin_error(d, "`${knob.id}` is not automatable") }
-        if moving && h.params.find_index({ other => other.id == c.id && other.moving }).is_some() {
+        bind_control(mut h, d, i, info.params[slot], mut bank)?
+    }
+}
+
+priv fn bind_control(mut h: Hosted, d: Device, i: u64, c: plugs.Control, mut bank: Bank) fails { roll.Error } {
+    let knob = d.knobs[i]
+    let slot = bank.moves.find_index({ row => row.slot == i })
+    let writable = c.automatable && c.writable
+    let max = if c.normalized_steps is .Some(steps) { steps.to_f64() } else { c.max }
+    let param = NativeControl { id: c.id, last: c.value, min: c.min, max, stepped: c.is_stepped, writable,
+        moving: slot.is_some(), indexed: c.normalized_steps.is_some() }
+    if slot is .Some(k) {
+        if !writable { fail plugin_error(d, "`${knob.id}` is not automatable") }
+        if h.params.any({ other => other.id == c.id && other.moving }) {
             fail plugin_error(d, "multiple automation addresses select `${c.name}`")
         }
-        for row in mut bank.moves {
-            if row.slot != i { continue }
-            row.path.initial = c.value
-            for point in row.path.points {
-                if point.value < c.min || point.value > c.max {
-                    fail plugin_error(d, "automation for `${knob.id}` is outside ${c.min}..${c.max}")
-                }
+        for point in bank.moves[k].path.points {
+            if point.value < c.min || point.value > max {
+                fail plugin_error(d, "automation for `${knob.id}` is outside ${c.min}..$max")
             }
         }
-        bank.values[i] = c.value
-        h.params.push(NativeControl { id: c.id, last: c.value, min: c.min, max: c.max, stepped: c.is_stepped, writable, moving })
+        bank.moves[k].path.initial = c.value
+        // A restored Desk snapshot must use the same target and glide as
+        // retarget_knob, even when the actual preset differs from the score.
+        if bank.moves[k].path.live {
+            bank.moves[k].path.to = host_value(param, bank.moves[k].path.to)
+            if param.stepped { bank.moves[k].path.end = bank.moves[k].path.start }
+            else { bank.moves[k].path.from = host_value(param, bank.moves[k].path.from) }
+        }
     }
+    bank.values[i] = c.value
+    h.params.push(move param)
 }
 
 priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
@@ -123,14 +143,21 @@ priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.
     slot
 }
 
+// Desk's unprobed slider is in startup (native) units. Snap an edit to
+// the nearest choice, but never round the settled preset on return.
 priv fn host_value(c: NativeControl, value: f64) -> f64 {
-    let v = if c.stepped { value.round() } else { value }
-    v.clamp(c.min, c.max)
+    score_value(c, if c.indexed { value * c.max } else { value })
 }
 
-priv fn queue_param(mut h: Hosted, slot: u64, value: f64, offset: u64) {
+priv fn score_value(c: NativeControl, value: f64) -> f64 {
+    let v = if c.stepped { value.round() } else { value }
+    let bounded = v.clamp(c.min, c.max)
+    if c.indexed { bounded / c.max } else { bounded }
+}
+
+priv fn queue_param(mut h: Hosted, slot: u64, value: f64, offset: u64, written: bool = true) {
     let c = h.params[slot]
-    let v = host_value(c, value)
+    let v = if written { score_value(c, value) } else { value }
     if v == c.last { return }
     h.events.push(host.Event { kind: 3, offset, id: c.id, value: v })
     h.params[slot].last = v
@@ -139,7 +166,8 @@ priv fn queue_param(mut h: Hosted, slot: u64, value: f64, offset: u64) {
 priv fn host_automation(mut h: Hosted, mut bank: Bank, t: Time, offset: u64) {
     for change in mut bank.moves {
         let v = dial(mut change.path, t)
-        queue_param(mut h, change.slot, v, offset)
+        let written = change.path.next != 0 && (!change.path.live || t.frame < change.path.start)
+        queue_param(mut h, change.slot, v, offset, written)
     }
 }
 
@@ -150,6 +178,22 @@ priv fn quantum(clock: conductor.Clock, t: Time, rate: u64, remaining: u64) -> (
     let bar = conductor.bar(clock, "", tick)
     let count = std.num.min(4096u64, remaining)
     let edge = conductor.frame(clock, bar.end, rate)
+    // The conductor's score lookup stops at the last written bar. Continue
+    // that meter and its ordinal during release tails and delay compensation.
+    if tick >= bar.end {
+        let length = conductor.meter_length(bar.num, bar.den)
+        let elapsed = (tick - bar.end) / length
+        bar.start = bar.end + elapsed * length
+        bar.number += elapsed + 1
+        bar.end = bar.start + length
+        edge = conductor.frame(clock, bar.end, rate)
+    }
+    if edge <= t.frame {
+        bar.start = bar.end
+        bar.number += 1
+        bar.end += conductor.meter_length(bar.num, bar.den)
+        edge = conductor.frame(clock, bar.end, rate)
+    }
     if edge > t.frame { count = std.num.min(count, edge - t.frame) }
     let low = 0u64
     let high = clock.tempo.len()
@@ -163,8 +207,14 @@ priv fn quantum(clock: conductor.Clock, t: Time, rate: u64, remaining: u64) -> (
         if end > t.frame { count = std.num.min(count, end - t.frame) }
         if segment.bpm != segment.last { count = std.num.min(count, 64u64) }
     }
-    let transport = host.Transport { frame: t.frame, beat: tick.to_f64() / roll.PPQ.to_f64(), bpm: conductor.bpm(clock, tick),
-        bar_start: bar.start.to_f64() / roll.PPQ.to_f64(), numerator: bar.num, denominator: bar.den }
+    // Like the reference meter spans, round a partial opening bar once.
+    let count_pickup = clock.pickup != 0 && 2 * clock.pickup >= conductor.meter_length(clock.bars[0].num, clock.bars[0].den)
+    let number = if count_pickup { bar.number } else { bar.number.saturating_sub(1) }
+    let bar_start = bar.start.to_f64() / roll.PPQ.to_f64()
+    let beat = if tick <= bar.start { bar_start } else { t.beats }
+    let bpm = if tick == t.tick { t.bpm } else { conductor.bpm(clock, tick) }
+    let transport = host.Transport { frame: t.frame, beat, bpm, bar_start, numerator: bar.num, denominator: bar.den,
+        bar_number: number.to_u32() }
     (transport, count)
 }
 

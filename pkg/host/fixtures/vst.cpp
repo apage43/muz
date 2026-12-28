@@ -127,7 +127,7 @@ public:
     tresult setState(IBStream *s) override {
         probe::Settings value;
         int32 got = 0;
-        if (s->read(&value, 16, &got) != kResultOk || got != 16 || !value.valid()) return kResultFalse;
+        if (s->read(&value, 16, &got) != kResultOk || got != 16 || !value.valid(false)) return kResultFalse;
         settings = value; return kResultOk;
     }
     tresult getState(IBStream *s) override { return s->write(&settings, 16); }
@@ -157,6 +157,13 @@ public:
             (!offline || clock->tempo != 97 || clock->timeSigNumerator != 7))) return kResultFalse;
         if (b.numSamples && !rendezvous('V', clock->state & ProcessContext::kPlaying)) return kResultFalse;
         trace.begin(clock->projectTimeSamples, b.numSamples);
+        if (b.numSamples && probe::fault("timeline") && (clock->state & ProcessContext::kPlaying)) {
+            constexpr uint32 required = ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid |
+                                        ProcessContext::kTimeSigValid | ProcessContext::kTempoValid | ProcessContext::kContTimeValid;
+            if ((clock->state & required) != required || clock->tempo != 120) return kResultFalse;
+            transport(clock->continousTimeSamples == 0, clock->timeSigNumerator, clock->timeSigDenominator,
+                      -1, clock->projectTimeMusic, clock->barPositionMusic);
+        }
         int32 next = 0;
         auto *events = b.inputEvents;
         bool echo = instrument && probe::fault("note-output");
@@ -197,7 +204,7 @@ public:
     int32 getParameterCount() override { return instrument ? 4 : 2; }
     tresult getParameterInfo(int32 i, ParameterInfo &p) override {
         if (i < 0 || i >= getParameterCount()) return kInvalidArgument;
-        p = {}; p.id = i + 7; p.stepCount = i == 1;
+        p = {}; p.id = i + 7; p.stepCount = i == 1 ? 4 : 0;
         title(p.title, i == 0 ? u"Gain" : i == 1 ? u"Mode" : i == 2 ? u"Modulation" : u"Wheel");
         p.flags = ParameterInfo::kCanAutomate; p.defaultNormalizedValue = i == 0 ? .5 : i == 1 ? 0 : i == 2 ? 1 : 8192. / 16383;
         return kResultOk;
@@ -211,8 +218,8 @@ public:
         while (*s && *s < 128) text += char(*s++);
         return sscanf(text.c_str(), "%lf", &x) == 1 ? kResultOk : kResultFalse;
     }
-    double normalizedParamToPlain(ParamID, double x) override { return x; }
-    double plainParamToNormalized(ParamID, double x) override { return x; }
+    double normalizedParamToPlain(ParamID id, double x) override { return id == 8 ? x * 4 : x; }
+    double plainParamToNormalized(ParamID id, double x) override { return id == 8 ? x / 4 : x; }
     double getParamNormalized(ParamID id) override { return value(id); }
     tresult setParamNormalized(ParamID id, double x) override { parameter(id, x); return kResultOk; }
     tresult setComponentHandler(IComponentHandler *h) override { handler = h; return kResultOk; }

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the two repository-built plugin probes through the headless CLI."""
+"""Exercise CLAP and VST3 probes through the CLI and, with --desk, private Xvfb."""
+import argparse
 import base64
 import json
+import math
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
@@ -106,6 +109,11 @@ def qualify(cli, plugin, kind, synth, effect):
     fields = {p['key']: p for p in d['params']}
     assert fields['p7']['name'] == 'Gain' and fields['p7']['value'] == 0.375, fields
     assert fields['p8']['is_stepped'] and fields['p8']['id'] == 8, fields
+    assert 'normalized_steps' not in fields['p7'], fields
+    if kind == 'Vst3':
+        assert fields['p8']['normalized_steps'] == 4, fields
+    else:
+        assert 'normalized_steps' not in fields['p8'], fields
     chosen = cli.command('inspect', 'probe', '--class', synth)
     assert chosen['instrument'] and chosen['plugin_id'] == synth, chosen
     human = cli.command('inspect', plugin, '--class', synth, json_output=False)
@@ -161,9 +169,150 @@ def qualify(cli, plugin, kind, synth, effect):
     del cli.env['MZ_PLUGIN_CONFIG']
 
 
+def duet(low='', high=''):
+    return f'''piece duet
+tempo 120bpm
+form a:1
+tail 0s
+track low = note(A4, 4beats) -> plugin("voice"{low}) -> master @ -12dB
+track high = note(A5, 4beats) -> plugin("voice"{high}) -> master @ -12dB
+'''
+
+
+def rebind(cli, score, presets):
+    # Deliberate score edits, not an automatic side effect of Write. Different
+    # pitches make swapping the presets audible even though the sum of gains
+    # stays the same. Read the WAVs, not just reported hashes or descriptors.
+    wav = runpy.run_path(str(Path(__file__).with_name('check-record.py')))['wav']
+
+    def pcm(name, source):
+        score.write_text(source)
+        output = score.with_name(name + '.wav')
+        job = cli.run('render', score, '--fresh', '--no-daemon', '--sample-rate=8000', '-o', output)
+        return wav(output.read_bytes(), job['frames'], 8000, 32)
+
+    expected = pcm('reference', duet(', p7 = 0.25', ', p7 = 0.75'))
+    assert any(expected) and pcm('swapped', duet(', p7 = 0.75', ', p7 = 0.25')) != expected
+    score_args = [f', state = "{preset.name}"' for preset in presets]
+    assert pcm('reopened', duet(*score_args)) == expected, 'written presets did not reproduce their instances'
+
+
+def desk_pair(cli, windows, plugin, synth):
+    root = cli.root / plugin.suffix[1:]
+    root.mkdir()
+    config = root / 'plugins.json'
+    config.write_text(json.dumps({'voice': {'path': str(plugin), 'class': synth}}))
+    score = root / 'duet.mz'
+    score.write_text(duet())
+    extension = '.clap-preset' if plugin.suffix == '.clap' else '.vstpreset'
+    low, high = (root / (name + extension) for name in ('low', 'high'))
+    log, loaded = root / 'signal', root / 'loaded'
+    until = windows['until']
+    with windows['display'](root) as env:
+        env.update(BMZ_PLUGIN_CONFIG=str(config), BMZ_PROBE_FIRST_SAMPLE=str(log), BMZ_PROBE_LOADED=str(loaded))
+
+        def x(*args, check=True):
+            return subprocess.run(['xdotool', *args], cwd=root, env=env, text=True, capture_output=True,
+                                  check=check, timeout=6).stdout.strip()
+
+        def window(title):
+            return x('search', '--onlyvisible', '--name', f'^{title}$', check=False)
+
+        def keys(*names):
+            x('windowraise', main, 'windowfocus', '--sync', main, 'key', '--delay', '200', *names)
+
+        def load(key):
+            n = loaded.stat().st_size if loaded.exists() else 0
+            keys(key)
+            until(lambda: loaded.exists() and loaded.stat().st_size > n, f'{key}: no editor host started')
+            x('sleep', '.25')
+
+        def capture(pos):
+            load('l')
+            keys('e')
+            editor = until(lambda: window('Probe Synth'), 'native editor did not open')
+            x('windowraise', editor, 'mousemove', '--window', editor, str(pos), '10', 'click', '1', 'sleep', '.20')
+            keys('t')
+            until(lambda: not window('Probe Synth'), 'Stop did not hide the editor')
+            keys('c', 'x')
+            assert not low.exists() and not high.exists() and score.read_text() == duet()
+
+        def performance(key, expected):
+            log.write_text('')
+            keys(key)
+            until(lambda: len(log.read_text().splitlines()) >= 2, f'{key}: no complete duet for {expected}')
+            rows = [row.split() for row in log.read_text().splitlines()]
+            assert len(rows) == 2 and rows[0][0] != rows[1][0], rows
+            # Probe logs its first nonzero sample per instance. At the same
+            # velocity, dividing by gain identifies A4 and A5 independently.
+            pair = sorted(((float(gain), float(pcm)) for _, gain, pcm in rows), key=lambda r: r[1] / r[0])
+            assert tuple(g for g, _ in pair) == expected, (expected, pair)
+            ratio = (pair[1][1] / pair[1][0]) / (pair[0][1] / pair[0][0])
+            assert math.isclose(ratio, 2 * math.cos(math.tau * 440 / 48000), rel_tol=1e-5), pair
+            if key == 'space':
+                until(lambda: windows['players'](desk.pid), 'no paced silent output')
+                keys('space')
+
+        def restore_and_write(dest, without):
+            load('l')
+            keys('x')
+            performance('space', without)
+            load('r')
+            # Capture again from the newly restored host. Replacing an
+            # unwritten capture needs a second explicit C.
+            keys('t', 'c', 'c', 'x')
+            assert not dest.exists()
+            # Closed-host row at 1080×700: field then Write new preset.
+            x('mousemove', '--window', main, '420', '224', 'click', '1')
+            x('type', '--delay', '4', str(dest))
+            x('mousemove', '--window', main, '980', '224', 'click', '1')
+            until(dest.exists, f'no preset written for {dest.name}')
+            assert score.read_text() == duet()
+
+        cmd = [windows['DESK'], score, '--silent', '--no-daemon', '--patch', '--size', '1080x700']
+        with subprocess.Popen(cmd, cwd=root, env=env) as desk:
+            try:
+                main = until(lambda: window('BMZ Desk'), 'no Desk window')
+                capture(75)
+                keys('Escape', '3', 'Down', 'p')
+                capture(225)
+                performance('space', (.25, .75))
+                restore_and_write(high, (.25, .5))
+                keys('Escape', 'Up', 'p')
+                restore_and_write(low, (.5, .75))
+                performance('space', (.25, .75))
+                # Restore closes the paused output. A fresh player must then
+                # come from a completed, selectable memory take, not Live.
+                load('r')
+                keys('x', 'Escape', '8')
+                until(lambda: not windows['players'](desk.pid), 'old output still running')
+                performance('w', (.25, .75))
+
+                def play_take():
+                    if not windows['players'](desk.pid):
+                        keys('k')  # Only bound after the recording has finished.
+                    return windows['players'](desk.pid)
+
+                until(play_take, 'private bounce was not playable')
+                assert len(log.read_text().splitlines()) == 2, 'playing the take reopened live voices'
+                assert not list(root.rglob('*.take')), 'a private editor mix was published'
+            finally:
+                if desk.poll() is None:
+                    desk.terminate()
+                desk.wait(timeout=5)
+    cli.env['BMZ_PLUGIN_CONFIG'] = str(config)
+    rebind(cli, score, (low, high))
+    del cli.env['BMZ_PLUGIN_CONFIG']
+
+
 def main():
-    exe = Path(sys.argv[1]).resolve(strict=True)
-    fixtures = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else exe.parent / 'host/fixtures'
+    parser = argparse.ArgumentParser()
+    parser.add_argument('bmz', type=Path)
+    parser.add_argument('fixtures', type=Path, nargs='?')
+    parser.add_argument('--desk', action='store_true', help='also drive two instances of each editor on private Xvfb')
+    args = parser.parse_args()
+    exe = args.bmz.resolve(strict=True)
+    fixtures = (args.fixtures or exe.parent / 'host/fixtures').resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='bmz-devices-') as tmp:
         cli = Devices(exe, Path(tmp))
         expressions(cli)
@@ -173,11 +322,24 @@ def main():
         # Unknown IDs resolve as plugin aliases in the isolated scan worker.
         unknown = json.loads(cli.command('inspect', 'not.a.device', reject=True))['error']
         assert unknown['code'] == 2 and "unknown external plugin alias 'not.a.device'" in unknown['message'], unknown
-        qualify(cli, (fixtures / 'Probe.clap').resolve(strict=True), 'Clap',
-                'org.bmz.probe.synth', 'org.bmz.probe.effect')
-        qualify(cli, (fixtures / 'Probe.vst3').resolve(strict=True), 'Vst3',
-                '112233445566778899AABBCCDDEEFF01', '112233445566778899AABBCCDDEEFF02')
+        if args.desk:
+            argv = sys.argv
+            try:
+                sys.argv = [argv[0], str(exe)]
+                windows = runpy.run_path(str(Path(__file__).with_name('check-windows.py')))
+            finally:
+                sys.argv = argv
+        for kind, synth, effect in (
+            ('Clap', 'org.bmz.probe.synth', 'org.bmz.probe.effect'),
+            ('Vst3', '112233445566778899AABBCCDDEEFF01', '112233445566778899AABBCCDDEEFF02'),
+        ):
+            plugin = (fixtures / ('Probe.' + kind.lower())).resolve(strict=True)
+            qualify(cli, plugin, kind, synth, effect)
+            if args.desk:
+                desk_pair(cli, windows, plugin, synth)
     print('devices: isolated CLAP and VST3 discovery, alias defaults and state round-trips passed')
+    if args.desk:
+        print('devices: paired native captures, simultaneous audition, restore, private bounce and explicit preset rebind passed')
 
 
 if __name__ == '__main__':

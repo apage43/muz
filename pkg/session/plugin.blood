@@ -5,6 +5,9 @@ namespace session
 pub struct PluginCapture {
     format: str, class_id: str, bytes: Vec<u8>, written: str = ""
     identity: str
+    // Resolved module, class request, state and startup controls. An alias
+    // can change underneath the same score revision and instance path.
+    binding: str = ""
 }
 
 priv fn plugin_capture(format: str, class_id: str, move bytes: Vec<u8>) -> PluginCapture {
@@ -13,12 +16,14 @@ priv fn plugin_capture(format: str, class_id: str, move bytes: Vec<u8>) -> Plugi
 }
 
 pub struct PluginPreview {
-    path: str = ""
+    // Sorted for a stable recording identity. Captures can be parked without
+    // auditioning them, and at most one instance has an open native editor.
+    paths: Vec<str> = []
     captures: Map<str, PluginCapture> = Map.new<str, PluginCapture>()
-    // The editor's current sound is not a restore point or a writable
-    // preset. Discard must also restore the previously auditioned instance.
+    // A transient edit shadows this instance alone and is never writable.
     editing: Option<PluginCapture> = .None
-    before: str = ""
+    editing_path: str = ""
+    was_active: bool = false
 }
 
 pub fn is_plugin(s: Desk, index: u64) -> bool {
@@ -44,6 +49,8 @@ pub fn plugin_binding(s: Desk, index: u64) -> str {
     let d = p.rig.devices[index]
     let cfg = sound.host_settings(d)
     let out = std.text.Builder.new()
+    if !muse.field(d.call, "state_nih_json").text.is_empty() { out.push_line("State   ·   inline") }
+    else if !cfg.default_state_path.is_empty() { out.push_line("State   ·   ${cfg.default_state_path}") }
     for param in cfg.params { out.push_line("${param.key} = ${param.value}") }
     let prefix = "${d.path}."
     for lane in p.music.routing.automation {
@@ -52,31 +59,50 @@ pub fn plugin_binding(s: Desk, index: u64) -> str {
     out.finish()
 }
 
-priv fn plugin_snapshot(preview: PluginPreview) -> Option<view PluginCapture> from { preview } {
-    if preview.path.is_empty() { return .None }
-    if preview.editing is .Some(current) { return .Some(current) }
-    preview.captures.get_view(preview.path)
+pub fn plugin_restore_ready(s: Desk, index: u64) -> bool {
+    let .Some(p) = s.saved else { return false }
+    if index >= p.rig.devices.len() { return false }
+    let d = p.rig.devices[index]
+    let .Some(capture) = s.plugin_preview.captures.get_view(d.path) else { return false }
+    d.hosted && d.unavailable.is_none() && !d.digest.is_empty() && capture.binding == d.digest &&
+        capture.format == sound.host_settings(d).format
+}
+
+priv fn plugin_activate(mut preview: PluginPreview, path: str, enabled: bool) {
+    if !enabled { preview.paths.retain { key => key != path }; return }
+    if preview.paths.contains(path) { return }
+    preview.paths.push(path.clone())
+    preview.paths.sort_by { a, b => std.text.cmp(a, b) }
+}
+
+priv fn plugin_snapshot(preview: PluginPreview, path: str) -> Option<view PluginCapture> from { preview } {
+    if preview.editing_path == path && preview.editing is .Some(current) { return .Some(current) }
+    preview.captures.get_view(path)
 }
 
 // Listen, monitor and memory-only recording must agree on the same bytes.
 // Neither comparison nor the persistent mix inherits this state.
 priv fn plugin_options(s: Desk, mut opts: sound.Options) {
-    if plugin_snapshot(s.plugin_preview) is .Some(snapshot) {
-        opts.plugin_path = s.plugin_preview.path.clone()
-        opts.plugin_class = snapshot.class_id.clone()
-        opts.plugin_state = snapshot.bytes.clone()
+    for path in s.plugin_preview.paths {
+        if plugin_snapshot(s.plugin_preview, path) is .Some(snapshot) {
+            opts.plugins.push(sound.PluginOverride { path: path.clone(), class_id: snapshot.class_id.clone(),
+                state: snapshot.bytes.clone() })
+        }
     }
 }
 
 // The isolated host can finish loading after the user has selected a take.
 // The snapshot is still usable; that does not give it the transport.
-priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) -> bool needs { patch.Jit, output.Linux, host.Worker } {
-    if record_pinned(s) || record_preparing(s) || s.worker_failed || s.comparing || s.review.active { return false }
+priv fn plugin_listen(mut s: Desk, path: str, use_capture: bool) -> bool needs { patch.Jit, output.Linux, host.Worker } {
+    if record_pinned(s) || record_preparing(s) || !s.history_playing.is_empty() || s.worker_failed || s.comparing || s.review.active { return false }
     stop(mut s)
     forget_comparison(mut s)
     s.plugin_preview.editing = .None
-    s.plugin_preview.before = ""
-    s.plugin_preview.path = if use_capture { s.devices[index].path.clone() } else { "" }
+    s.plugin_preview.editing_path = ""
+    s.plugin_preview.was_active = false
+    plugin_activate(mut s.plugin_preview, path, use_capture)
+    s.cached_loop = .None
+    s.touched = true
     s.recorder.mode = .Live
     record_unpin(mut s.recorder)
     s.preview = adjusted(s)
@@ -86,9 +112,13 @@ priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) -> bool needs 
 
 priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
         needs { patch.Jit, output.Linux, host.Worker } fails { Error } {
-    if s.plugin_preview.path == path && plugin_snapshot(s.plugin_preview) is .Some(current) && current.identity == state.identity { return }
-    if s.plugin_preview.editing.is_none() { s.plugin_preview.before = std.mem.take(mut s.plugin_preview.path) }
-    s.plugin_preview.path = path.clone()
+    if s.plugin_preview.paths.contains(path) && plugin_snapshot(s.plugin_preview, path) is .Some(current) &&
+            current.identity == state.identity { return }
+    if s.plugin_preview.editing.is_none() {
+        s.plugin_preview.was_active = s.plugin_preview.paths.contains(path)
+        s.plugin_preview.editing_path = path.clone()
+        plugin_activate(mut s.plugin_preview, path, true)
+    }
     s.plugin_preview.editing = .Some(move state)
     // Rebuild on the ordinary setup worker and crossfade at the consumed
     // playhead. Never stop the transport or mark this audition as a take.
@@ -100,8 +130,23 @@ priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
 
 pub fn editor_discard(mut s: Desk) needs { patch.Jit, output.Linux, host.Worker } {
     if s.plugin_preview.editing.take().is_none() { return }
-    s.plugin_preview.path = std.mem.take(mut s.plugin_preview.before)
+    let path = std.mem.take(mut s.plugin_preview.editing_path)
+    let restore = s.plugin_preview.was_active
+    s.plugin_preview.was_active = false
+    plugin_activate(mut s.plugin_preview, path, restore)
     try { mix_changed(mut s, .Glide)? } catch { err => s.status = err.message.clone() }
+}
+
+pub fn plugin_forget(mut s: Desk, index: u64) needs { patch.Jit, output.Linux, host.Worker } fails { Error } {
+    if !is_plugin(s, index) { fail conflict("Select an external device") }
+    let path = s.devices[index].path
+    if s.plugin_preview.editing_path == path { fail conflict("Close this editor before discarding its capture") }
+    if s.plugin_preview.captures.remove(path).is_none() { fail conflict("No session capture for this instance") }
+    if s.plugin_preview.paths.contains(path) {
+        plugin_activate(mut s.plugin_preview, path, false)
+        mix_changed(mut s, .Glide)?
+    }
+    s.status = "Session capture discarded · score and preset files unchanged"
 }
 
 pub fn plugin_write(mut s: Desk, index: u64, path: str) needs { std.sys.Fs } fails { Error } {

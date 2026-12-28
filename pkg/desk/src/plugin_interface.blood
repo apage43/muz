@@ -56,7 +56,8 @@ priv fn plugin_interface(mut v: ui.View<Msg>, s: Studio, height: f32) {
                     let p = info.params[i]
                     let name = if p.module.is_empty() { p.name.clone() } else { "${p.module} / ${p.name}" }
                     let access = if !p.writable { "Read only" } else if p.automatable { "Automatable" } else { "Manual" }
-                    let step = if p.is_stepped { " · stepped" } else { "" }
+                    let step = if p.normalized_steps is .Some(n) { " · normalized, $n intervals" }
+                        else if p.is_stepped { " · stepped" } else { "" }
                     let scope = if p.per_voice { " · per voice" } else { "" }
                     v.col("name", ui.Box { w: .Fill, justify: .Center }) { mut v =>
                         inspect_line(mut v, "id", "${p.id}   $name", 13.0, INK, ui.FACE_MEDIUM)

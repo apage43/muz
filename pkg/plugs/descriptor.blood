@@ -18,6 +18,9 @@ pub struct Control {
     r#default: f64
     value: f64
     is_stepped: bool
+    // VST3 reports the number of intervals in the normalized 0..1 range.
+    // CLAP stepped values are already expressed in plain units.
+    normalized_steps: Option<u64> = .None
     writable: bool
     automatable: bool
     per_voice: bool
@@ -59,6 +62,10 @@ pub fn describe(info: str) -> Descriptor fails { Error } {
     for p in d.params {
         if p.id > 4294967295 || !p.min.is_finite() || !p.max.is_finite() || p.min > p.max || !p.r#default.is_finite() || !p.value.is_finite() {
             fail Error { message: "invalid plugin parameter ${p.name}" }
+        }
+        if p.normalized_steps is .Some(n) &&
+                (d.format != "vst3" || !p.is_stepped || n == 0 || n > 2147483647 || p.min != 0.0 || p.max != 1.0) {
+            fail Error { message: "invalid normalized steps for ${p.name}" }
         }
     }
     d

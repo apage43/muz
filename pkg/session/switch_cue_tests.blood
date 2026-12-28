@@ -127,12 +127,12 @@ test "verified Apply keeps a document's snapshots without reviving the old audit
         let report = std.json.decode<ComparisonReport>(result.json)?
         let .Some(proof) = report.receipt.take() else { assert false; return }
         s.plugin_preview.captures.insert("lead.fx", plugin_capture("Clap", "room", [42, 17]))
-        s.plugin_preview.path = "lead.fx"
+        s.plugin_preview.paths.push("lead.fx")
         approve_comparison(mut s, mut client, verify, move proof)?
         assert s.tracks[0].db == -6.0 && std.sys.Fs.read_text(path)? != source && !s.staged
-        assert s.comparison.is_none() && !s.review.ready && s.plugin_preview.path.is_empty()
+        assert s.comparison.is_none() && !s.review.ready && s.plugin_preview.paths.is_empty()
         let .Some(capture) = s.plugin_preview.captures.get_view("lead.fx") else { assert false; return }
-        assert capture.bytes == [42u8, 17u8] && capture.written.is_empty() && listen_options(s).plugin_state.is_empty()
+        assert capture.bytes == [42u8, 17u8] && capture.written.is_empty() && listen_options(s).plugins.is_empty()
         install(mut s, open(path), false)?
         assert s.plugin_preview.captures.contains("lead.fx")
         install(mut s, untitled(dir.join("other.mz")?, source)?, true)?

@@ -139,7 +139,7 @@ pub fn editor_open(mut e: PluginEditor, mut s: Desk, index: u64, restore: bool) 
     if restore {
         require_open(s, s.devices[index].strip, false)?
         let .Some(capture) = s.plugin_preview.captures.get_view(d.path) else { fail conflict("No capture for this instance") }
-        if capture.format != sound.host_settings(d).format { fail conflict("Capture belongs to another plugin format") }
+        if !plugin_restore_ready(s, index) { fail conflict("Plugin or written settings changed · export or discard the previous capture") }
         load.bytes = capture.bytes.clone(); load.class_id = capture.class_id.clone()
     }
     let serial = e.serial + 1
@@ -205,12 +205,12 @@ priv fn editor_accept(mut e: PluginEditor, mut s: Desk, move reply: EditorResult
     if reply.descriptor.is_some() { e.descriptor = reply.descriptor.take() }
     match reply.op {
         .Load => {
-            if s.plugin_preview.path == e.path && !plugin_listen(mut s, e.index, false) {
+            if s.plugin_preview.paths.contains(e.path) && !plugin_listen(mut s, e.path, false) {
                 s.status = "Loaded score state in host only · audition unchanged"
             } else { s.status = "Loaded score state in isolated host · editor closed" }
         }
         .Restore => {
-            s.status = if plugin_listen(mut s, e.index, true) { "Restored capture · Space auditions it · editor closed" }
+            s.status = if plugin_listen(mut s, e.path, true) { "Restored capture · Space auditions it · editor closed" }
                 else { "Restored capture in host only · audition unchanged" }
         }
         .Show => {
@@ -222,10 +222,23 @@ priv fn editor_accept(mut e: PluginEditor, mut s: Desk, move reply: EditorResult
         .Stop => s.status = "Stopped · capture now or reopen the editor"
         .Capture => {
             let .Some(snapshot) = reply.snapshot.take() else { fail conflict("No session state returned") }
+            let .Some(p) = s.saved else { fail conflict("Score closed before capture") }
+            snapshot.binding = p.rig.devices[e.index].digest.clone()
+            if s.plugin_preview.captures.get_view(e.path) is .Some(previous) && previous.identity == snapshot.identity &&
+                    previous.format == snapshot.format && previous.class_id == snapshot.class_id {
+                snapshot.written = previous.written.clone()
+            }
             s.plugin_preview.captures.insert(e.path.clone(), move snapshot)
             e.uncertain = false; e.preview_error = ""
-            s.status = if plugin_listen(mut s, e.index, true) { "Session capture only · Space auditions it · write a preset to keep it" }
-                else { "Session capture only · audition unchanged · write a preset to keep it" }
+            if plugin_listen(mut s, e.path, true) {
+                s.status = "Session captured · Space auditions the mix · Write saves a new preset"
+            } else {
+                // A historical take can have acquired the transport in flight.
+                // Retire the transient editor proof without unpinning that take.
+                editor_discard(mut s)
+                record_changed(mut s)
+                s.status = "Session captured · transport unchanged · Write saves a new preset"
+            }
         }
         .Preview => {
             let .Some(snapshot) = reply.snapshot.take() else { return changed }

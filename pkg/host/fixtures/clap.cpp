@@ -57,6 +57,14 @@ clap_process_status process(P plug, const clap_process_t *block) {
     if (block->frames_count && !p.rendezvous('C', block->transport->flags & CLAP_TRANSPORT_IS_PLAYING))
         return CLAP_PROCESS_ERROR;
     p.trace.begin(std::llround(block->transport->song_pos_seconds * p.rate / CLAP_SECTIME_FACTOR), block->frames_count);
+    auto &clock = *block->transport;
+    if (probe::fault("timeline") && (clock.flags & CLAP_TRANSPORT_IS_PLAYING)) {
+        constexpr uint32_t required = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE |
+                                      CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+        if ((clock.flags & required) != required || clock.tempo != 120) return CLAP_PROCESS_ERROR;
+        p.transport(block->steady_time == 0, clock.tsig_num, clock.tsig_denom, clock.bar_number,
+                    double(clock.song_pos_beats) / CLAP_BEATTIME_FACTOR, double(clock.bar_start) / CLAP_BEATTIME_FACTOR);
+    }
     auto *events = block->in_events;
     bool echo = p.instrument && probe::fault("note-output");
     uint32_t at = 0;

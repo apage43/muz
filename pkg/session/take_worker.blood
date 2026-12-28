@@ -9,7 +9,7 @@ priv struct TakeCut { id: str, digest: str }
 priv struct TakeJob {
     mix: str, path: str, first: u64, end: u64, rate: u64, block: u64, interpreted: bool
     changes: Vec<sound.Change>, muted: Vec<str>, only: Vec<str>
-    cuts: Vec<TakeCut> = [], capture: Option<TakeCapture>
+    cuts: Vec<TakeCut> = [], capture: Option<Vec<TakeCapture>>
 }
 
 @derive(std.Json)
@@ -26,11 +26,39 @@ priv fn take_job(s: Desk, move opts: sound.Options) -> TakeJob {
     job
 }
 
+// The worker receives one sealed buffer. Sizes in the private manifest
+// delimit it; reject aliases and bound the whole buffer before allocating.
+priv fn take_state_size(rows: [TakeCapture]) -> u64 fails { Error } {
+    if rows.is_empty() { fail conflict("Empty session capture manifest") }
+    let size = 0u64
+    for i in 0..rows.len() {
+        let c = rows[i]
+        if c.path.is_empty() || c.class_id.is_empty() || (i != 0 && std.text.cmp(rows[i - 1].path, c.path) != .Less) {
+            fail conflict("Ambiguous session capture identity")
+        }
+        if c.size == 0 || c.size > plugs.MAX_STATE - size { fail conflict("Session captures must fit in 256 MiB for recording") }
+        size += c.size
+    }
+    size
+}
+
+priv fn take_stage_state(mut task: relay.Task, preview: PluginPreview, rows: [TakeCapture]) -> bool
+        needs { relay.Os } fails { Error } {
+    let size = take_state_size(rows)?
+    let bytes: Vec<u8> = []
+    for c in rows {
+        let .Some(state) = plugin_snapshot(preview, c.path) else { fail conflict("Session capture no longer available") }
+        if rows.len() == 1 { return relay.stage_state(mut task, state.bytes) }
+        if bytes.is_empty() { bytes.reserve(size) }
+        bytes.append_copy(state.bytes)
+    }
+    relay.stage_state(mut task, bytes)
+}
+
 priv fn take_launch(mut w: TakeWork, s: Desk, move opts: sound.Options) needs { relay.Os } fails { Error } {
     let job = take_job(s, move opts)
-    if job.capture is .Some(c) {
-        let .Some(state) = plugin_snapshot(s.plugin_preview) else { fail conflict("Session capture no longer available") }
-        if !relay.stage_state(mut w.task, state.bytes) { fail conflict("Cannot send the session capture to the recording worker") }
+    if job.capture is .Some(rows) && !take_stage_state(mut w.task, s.plugin_preview, rows)? {
+        fail conflict("Cannot send session captures to the recording worker")
     }
     let payload = snapshot_audio(s, "bounce", std.json.encode(job))
     let error = relay.start_audio(mut w.task, s.project, s.daemon, payload, "bounce")
@@ -64,19 +92,32 @@ priv fn take_cuts(p: Project, pins: [TakeCut]) -> Vec<sound.Cut> needs { std.sys
     cuts
 }
 
+priv fn take_unpack(mut opts: sound.Options, rows: [TakeCapture], move bytes: Vec<u8>) fails { Error } {
+    let at = 0u64
+    for c in rows {
+        let end = at + c.size
+        if digest(bytes[at..end]) != c.digest { fail conflict("Session capture changed before recording: ${c.path}") }
+        let state = if rows.len() == 1 { std.mem.take(mut bytes) } else { std.slice.to_vec(bytes[at..end]) }
+        opts.plugins.push(sound.PluginOverride { path: c.path.clone(), class_id: c.class_id.clone(), state })
+        at = end
+    }
+    opts.live = true
+}
+
 priv fn take_options(mut job: TakeJob, p: Project) -> sound.Options needs { relay.Os } fails { Error } {
     let opts = sound.Options { first: job.first, end: job.end, rate: job.rate, block: job.block,
         interpreted: job.interpreted, profile: true, changes: std.mem.take(mut job.changes),
         only: std.mem.take(mut job.only), muted: std.mem.take(mut job.muted) }
-    if job.capture is .Some(c) {
-        if c.size == 0 || c.size > plugs.MAX_STATE || !p.rig.devices.any({ d => d.hosted && d.path == c.path && sound.host_settings(d).format == c.format }) {
-            fail conflict("Session capture does not belong to a device in this mix")
+    if job.capture is .Some(rows) {
+        let size = take_state_size(rows)?
+        for c in rows {
+            if !p.rig.devices.any({ d => d.hosted && d.path == c.path && sound.host_settings(d).format == c.format }) {
+                fail conflict("Session capture does not belong to a device in this mix: ${c.path}")
+            }
         }
-        opts.plugin_state = Vec.filled<u8>(c.size, 0)
-        if !relay.read_state(mut opts.plugin_state) || digest(opts.plugin_state) != c.digest { fail conflict("Session capture changed before recording") }
-        opts.plugin_path = c.path.clone()
-        opts.plugin_class = c.class_id.clone()
-        opts.live = true
+        let bytes = Vec.filled<u8>(size, 0)
+        if !relay.read_state(mut bytes) { fail conflict("Session capture transfer incomplete") }
+        take_unpack(mut opts, rows, move bytes)?
     }
     opts
 }

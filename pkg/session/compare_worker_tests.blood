@@ -105,3 +105,41 @@ test "replacing a chosen attachment after playback restores the unheard confirma
         assert s.review.choice == "dry" && s.review.answers.is_empty() && s.review.played.is_empty()
     }
 }
+
+test "losing the offline verifier preserves prior comparison credit only for the original journal generation" {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, Rendering, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-review-interrupt")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = "piece verify\nmeter 1/4\ntempo 120bpm\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master @ -12dB\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        let client = relay.client()
+        defer relay.close(mut client)
+        assert relay.connect(mut client, path, "forbidden", "desk").is_empty()
+        level(mut s, 0, -6.0)?
+        let scope = control_review(s, .Level(0), false)?
+        control_stage(mut s, scope, [])?
+        let listen = comparison_input(s, "listen")?
+        let pair = render_comparison(fresh(s)?, listen)?
+        let .Some(receipt) = pair.receipt.take() else { assert false; return }
+        let pcm = receipt.pcm_blake3.clone()
+        s.comparison = .Some(Pair { saved: move pair.left, staged: move pair.right, receipt })
+        s.review_generation = listen.generation
+        s.heard = .Both
+        s.supervised = true
+        let input = comparison_input(s, "verify")?
+        let token = digest(std.json.encode(input))
+        let job = ComparisonJob { input, token, sequence: s.sequence }
+        job.task.error = "worker.crashed: compare terminated by signal 9"
+        s.comparing_job = .Some(move job)
+        assert poll_comparison(mut s, mut client) == .Changed && !comparison_pending(s)
+        assert !s.worker_failed && !s.requested && s.status.contains("retry Apply")
+        assert s.staged && s.heard == .Both && s.comparison is .Some(heard) && heard.receipt.pcm_blake3 == pcm
+        assert std.sys.Fs.read_text(path)? == source && same_comparison(s, comparison_input(s, "verify")?)
+        let _ = save_note(fresh(s)?, Request { job: .Note, body: "another review" })?
+        assert !same_comparison(s, comparison_input(s, "verify")?)
+        assert (try verify_comparison(mut s, false)).is_err() && !comparison_pending(s)
+        assert std.sys.Fs.read_text(path)? == source && s.staged
+    }
+}

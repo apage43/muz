@@ -32,6 +32,8 @@ struct Param {
     double min, max, initial, value;
     bool stepped, writable, automatable, per_voice;
     void *cookie = nullptr;
+    // VST3 interval count for score automation. Native values remain normalized.
+    uint32_t normalized_steps = 0;
     double clamp(double x) const { return std::clamp(x, min, max); }
 };
 struct Bus {

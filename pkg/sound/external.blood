@@ -103,7 +103,7 @@ priv fn resolve_plugin(mut d: Device, root: str, retain: bool) needs { std.sys.F
     let params = score_params(d.call)
     for param in move params { spec.params.push(move param) }
     let sha = std.crypto.Sha256.new()
-    sha.update("host/1:$binary:${spec.format}:${spec.plugin_id.len()}:${spec.plugin_id}:${spec.keyswitch_mode}:")
+    sha.update("host/2:$binary:${spec.format}:${spec.plugin_id.len()}:${spec.plugin_id}:${spec.keyswitch_mode}:")
     sha.update("${spec.bend_up.to_bits()}:${spec.bend_down.to_bits()}:${d.legato_notes}:${std.json.encode(d.offline)}:")
     for param in spec.params {
         sha.update("${param.key.len()}:${param.key}:${param.value.to_bits()}:")

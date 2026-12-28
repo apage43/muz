@@ -23,7 +23,10 @@ struct EventData {
 struct ClockData {
     uint64_t frame;
     double beat, bpm, bar_start;
-    uint64_t numerator, denominator, playing;
+    uint64_t numerator, denominator;
+    // Use the spare high half of the little-endian playing word. The
+    // conductor supplies the zero-based ordinal, including after a seek.
+    uint32_t playing, bar_number;
 };
 struct Command {
     uint64_t wire, op, rate, flags, parent;

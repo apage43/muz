@@ -244,9 +244,15 @@ priv fn discussion_submit(mut s: Studio, confirmed: bool) needs { std.sys.Fs, st
     }
 }
 
+priv fn lab_retry(s: Studio) -> bool {
+    s.discussion.tab == .Lab && (s.live.staged || s.live.writing.is_some()) &&
+        !(s.live.review.ready && s.live.review.staged) && !session.comparison_pending(s.live)
+}
+
 priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     if !(action is .Draft(_)) { s.discussion.drafts.discard = "" }
     if s.disconnected && (action is .Pair | .Tab(.Lab)) { s.live.status = "Reconnect before comparing"; return }
+    if action is .Tab(tab) && tab == s.discussion.tab && !lab_retry(s) { return }
     if session.comparison_pending(s.live) && (action is .Slot { .. } | .Link(_) | .Tab(_)) {
         session.cancel_comparison(mut s.live)
     }
@@ -254,7 +260,6 @@ priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys
         .Refresh => discussion_reload(mut s)
         .Archive(page) => s.discussion.archive = page
         .Tab(tab) => {
-            if tab == s.discussion.tab { return }
             s.discussion.archive = 0
             if s.live.review.active { let _ = session.review(mut s.live, .Stop) }
             if tab == .Lab {
@@ -310,7 +315,7 @@ priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
         v.key(.Char('c'), ui.Mods {}, .Discuss(.Run(.Stop)))
         return true
     }
-    if s.discussion.tab == .Edits && (s.live.staged || s.live.writing.is_some()) {
+    if (s.discussion.tab == .Edits && (s.live.staged || s.live.writing.is_some())) || lab_retry(s) {
         v.key(.Char('l'), ui.Mods { opt: true }, .Discuss(.Tab(.Lab)))
     }
     if s.live.unsaved && s.discussion.tab != .Lab { return false }

@@ -151,7 +151,7 @@ class VstHost final : public Plugin, public IHostApplication, public IComponentH
         if (!changes.getParameterCount()) return;
         bool was_active = active;
         if (!active) activate();
-        process({0, 0, 120, 0, 4, 4, 0}, {}, 0);
+        process({0, 0, 120, 0, 4, 4, 0, 0}, {}, 0);
         if (!was_active) stop();
     }
 public:
@@ -239,9 +239,11 @@ public:
         }
         mapping = query<IMidiMapping>(control, IMidiMapping_iid);
         midi = mapping != nullptr;
+#ifdef BMZ_HOST_X11
         auto *v = control->createView(ViewType::kEditor);
         editor = v && v->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultOk;
         drop(v);
+#endif
     }
     void activate() override {
         buses(kInput, inputs, in); buses(kOutput, outputs, out);
@@ -321,8 +323,10 @@ public:
                 if (!u.second.empty()) module = u.second + (module.empty() ? "" : "/" + module);
                 id = u.first;
             }
+            // Like mz's u16 device scale, count both endpoints as choices.
+            auto steps = uint32_t(std::clamp<int32_t>(p.stepCount, 0, UINT16_MAX - 1));
             params.push_back({p.id, utf8(p.title), module, 0, 1, p.defaultNormalizedValue, control->getParamNormalized(p.id),
-                p.stepCount > 0, !(p.flags & ParameterInfo::kIsReadOnly), bool(p.flags & ParameterInfo::kCanAutomate), false});
+                steps != 0, !(p.flags & ParameterInfo::kIsReadOnly), bool(p.flags & ParameterInfo::kCanAutomate), false, nullptr, steps});
         }
         index();
     }

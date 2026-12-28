@@ -29,6 +29,7 @@ priv struct TakeWork {
     stage: TakeStage = .Check
     index: u64 = 0, row: Option<Recording> = .None
     engine: Option<sound.Engine> = .None, write: Option<TakeWrite> = .None
+    reader: Option<TakeLease> = .None
     task: relay.Task = relay.idle(), rendered: Option<TakeRendered> = .None
     samples: Vec<f32> = [], bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     hash: std.hash.Blake3 = std.hash.Blake3.new(), peak: f32 = 0.0
@@ -49,14 +50,22 @@ pub struct Recorder {
     priv underruns: u64 = 0, priv last_gap: u64 = 0, priv prior_gap: u64 = 0
 }
 
-priv fn take_capture(s: Desk) -> Option<TakeCapture> {
-    let .Some(state) = plugin_snapshot(s.plugin_preview) else { return .None }
-    .Some(TakeCapture { path: s.plugin_preview.path.clone(), format: state.format.clone(),
-        class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len(),
-        editor_preview: s.plugin_preview.editing.is_some() })
+priv fn take_capture(s: Desk) -> Option<Vec<TakeCapture>> {
+    let preview = s.plugin_preview
+    if preview.paths.is_empty() { return .None }
+    // Canonical path order, independent of the order the editors were opened.
+    let rows = Vec.with_capacity<TakeCapture>(preview.paths.len())
+    for path in preview.paths {
+        if plugin_snapshot(preview, path) is .Some(state) {
+            rows.push(TakeCapture { path: path.clone(), format: state.format.clone(),
+                class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len(),
+                editor_preview: preview.editing_path == path })
+        }
+    }
+    .Some(move rows)
 }
 
-priv fn take_mix(p: Project, opts: sound.Options, cuts: [sound.Cut], capture: Option<TakeCapture>) -> str {
+priv fn take_mix(p: Project, opts: sound.Options, cuts: [sound.Cut], capture: Option<Vec<TakeCapture>>) -> str {
     let hash = std.hash.Blake3.new()
     hash.update("desk/2:${p.revision}:${p.engine}:${p.rig.digest}:${opts.rate}:${opts.block}:${opts.interpreted}:${p.music.stepped_tuning}:")
     hash.update(std.json.encode(opts.changes))
@@ -93,7 +102,10 @@ priv fn record_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
     record_changed(mut s)
 }
 
-priv fn record_stop(mut s: Desk) { s.recorder.request.play = false }
+priv fn record_stop(mut s: Desk) {
+    s.recorder.request.play = false
+    if s.recorder.mode == .Auto { s.recorder.retry = false }
+}
 
 priv fn record_unpin(mut r: Recorder) {
     r.pinned = false
@@ -129,11 +141,21 @@ pub fn record_wants_play(s: Desk, cmd: RecordCommand) -> bool {
 priv fn take_release(mut w: TakeWork) needs { patch.Jit, host.Worker, std.sys.Fs, relay.Os } {
     relay.cancel(mut w.task)
     match w.engine.take() { .Some(e) => sound.close(mut e), .None => {} }
-    if w.write is .Some(write) { take_abort(write) }
+    if w.reader.take() is .Some(lease) { std.sys.Fs.close_quiet(std.os.from_raw(lease.fd)) }
+    if w.write.take() is .Some(write) { take_abort(move write) }
 }
 
 pub fn record_close(mut s: Desk) needs { patch.Jit, host.Worker, std.sys.Fs, relay.Os } {
-    match s.recorder.work.take() { .Some(w) => take_release(mut w), .None => {} }
+    if s.recorder.work.take() is .Some(w) {
+        take_release(mut w)
+        // A lost project connection closes work before polling can report
+        // the interruption. Retain manual scope, but never replay on reconnect.
+        if s.recorder.mode == .Bounce {
+            s.recorder.request.play = false
+            s.recorder.retry = true
+            s.recorder.notice = "Recording interrupted · Retry to start again"
+        }
+    }
     s.recorder.busy = false
     s.recorder.progress = 0.0
 }
@@ -313,7 +335,7 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
         .Select(i) => { if i < s.recorder.history.len() { s.recorder.selected = i } }
         .Dismiss => take_dismiss(mut s.recorder)
         .Cancel => {
-            if auto_preparing(s) { s.status = "Playback cancelled" }
+            if record_preparing(s) { s.status = "Playback cancelled" }
             record_stop(mut s)
             record_close(mut s)
             s.recorder.retry = false

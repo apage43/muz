@@ -39,9 +39,52 @@ test "an unresolved external call is inspectable without execution or source cha
         assert geometry_ok(scene)
         let panel = ui.key("desk").child("body").child("plugin")
         assert scene.rect_of(panel.child("worker").child("score")).is_some()
-        plugin_action(mut s, .Exit(.Score))
+        plugin_action(mut s, .Intent(.Score))
         assert s.live.status.contains("missing.clap") && !plugin_active(s)
         assert plugin_leave(mut s)
         assert !s.live.requested && !s.live.staged && std.sys.Fs.read(path)? == original
+    }
+}
+
+test "a stale capture can be exported without clobbering a preset or discarding a sibling" {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-plugin-captures")?
+        defer dir.close_quiet()
+        let path = dir.join("duet.mz")?
+        let source = "form a:1\ntrack low = note(C4) -> plugin(\"./missing.clap\") -> master\ntrack high = note(C5) -> plugin(\"./missing.clap\") -> master\n"
+        std.sys.write_text(path, source)?
+        let s = studio(session.open(path), true)
+        assert s.page == .Plugin && s.live.playable
+        let first = s.live.devices[s.device].path.clone()
+        let second = s.live.devices[s.live.strips[1].devices[0]].path.clone()
+        s.live.plugin_preview.captures.insert(first.clone(), session.PluginCapture {
+            format: "Clap", class_id: "probe", identity: "one", bytes: [41], binding: "previous" })
+        s.live.plugin_preview.captures.insert(second.clone(), session.PluginCapture {
+            format: "Clap", class_id: "probe", identity: "two", bytes: [42], binding: "previous" })
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let panel = ui.key("desk").child("body").child("plugin")
+        assert scene.rect_of(panel.child("worker").child("restore")).is_none()
+        assert scene.rect_of(panel.child("worker").child("forget")).is_some()
+        assert scene.rect_of(panel.child("notice").child("stale")).is_some()
+        let file = dir.join("new.clap-preset")?
+        std.sys.write_text(file, "not mine")?
+        plugin_action(mut s, .Destination(file.clone()))
+        plugin_action(mut s, .Write)
+        assert std.sys.Fs.read_text(file)? == "not mine" && s.live.status.contains("cannot save")
+        let dest = dir.join("voice.clap-preset")?
+        plugin_action(mut s, .Destination(dest.clone()))
+        plugin_action(mut s, .Write)
+        let preset = std.sys.Fs.read(dest)?
+        assert preset.len() == 14 && preset[13] == 41 && std.sys.Fs.read_text(path)? == source
+        plugin_action(mut s, .Intent(.Forget))
+        assert s.plugin.confirm == .Forget && s.live.plugin_preview.captures.contains(first)
+        plugin_action(mut s, .Intent(.None))
+        assert s.live.plugin_preview.captures.contains(first)
+        plugin_action(mut s, .Intent(.Forget))
+        plugin_action(mut s, .Intent(.Forget))
+        assert !s.live.plugin_preview.captures.contains(first) && pending_notes(s)
+        assert s.live.plugin_preview.captures.get_view(second) is .Some(other) && other.bytes == [42u8] && other.written.is_empty()
+        assert std.sys.Fs.read(dest)? == preset && std.sys.Fs.read_text(path)? == source
     }
 }

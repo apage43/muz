@@ -91,6 +91,33 @@ track one = line -> synth.studio(waveform = "sine") -> master
     }
 }
 
+test "a sink lost while Auto submits verified audio requires Play, not an abandoned Retry" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-auto-take")?
+        defer dir.close_quiet()
+        let s = untitled(dir.join("take.mz")?, "form a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        defer record_close(mut s)
+        assert configure(mut s, "null", "", "forbidden")
+        act(mut s, .Range { start: 317, end: 2413 })
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let id = s.recorder.history[0].id.clone()
+        record_command(mut s, .Mode(.Auto))?
+        act(mut s, .Play)
+        record_pump(mut s)?
+        assert auto_preparing(s)
+        // The transport has not seen this receipt when the take is ready.
+        assert !output.play(mut s.player, [], 0, true, .Once)
+        assert (try record_pump(mut s)).is_err()
+        assert s.worker_failed && !s.recorder.busy && !s.recorder.retry && s.recorder.notice.contains("Play")
+        act(mut s, .Restart)
+        assert !s.worker_failed && !s.requested && s.recorder.history[0].id == id && s.recorder.history[0].hit
+        act(mut s, .Play)
+        assert auto_preparing(s)
+    }
+}
+
 test "recording prompt counts distinct live dropouts in a rolling five-second window" {
     let r = Recorder {}
     let t = output.Status { sink_missing: .Some(256), underruns: 1 }
@@ -176,5 +203,59 @@ track voice = line -> pair(amount = 18%) -> memory() -> master @ -6dB
         restore_mix(mut s)?
         assert !s.preview && !s.trial && audition(s)?.pcm == before.pcm
         assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "losing the project session during take publication preserves a note draft and retries the same loop without autoplay" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-record-disconnect")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let cache = tmp.join("cache")?
+        let env = std.sys.EnvMap.set(std.sys.EnvMap.empty(), "XDG_CACHE_HOME", cache)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let source = "piece record\nmeter 1/4\ntempo 40bpm\nform a:1\ntail 0s\npart line in a : Poly { score { | c4:q | } }\ntrack lead = line -> synth.studio() -> master\n"
+            std.sys.write_text(path, source)?
+            let s = open(path)
+            defer record_close(mut s)
+            stage_g6b_note(mut s, 0, true, "protect", 67, 0.8)?
+            let draft = std.json.encode(s.writing)
+            decide(mut s, .Range { start: 301, end: 70000 })?
+            record_command(mut s, .Loop)?
+            decide(mut s, .Play)?
+            while s.recorder.busy {
+                record_pump(mut s)?
+                if s.recorder.work is .Some(w) && w.write.is_some() { break }
+            }
+            let .Some(work) = s.recorder.work else { assert false; return }
+            let .Some(write) = work.write else { assert false; return }
+            let part = write.path.clone()
+            assert record_preparing(s) && write.offset > 0 && std.sys.Fs.exists(part)?
+            record_close(mut s)
+            disconnected(mut s)
+            assert s.recorder.retry && !s.recorder.busy && !record_wants_play(s, .Retry)
+            assert !std.sys.Fs.exists(part)? && s.recorder.history.is_empty() && !s.worker_failed
+            record_command(mut s, .Retry)?
+            while s.recorder.busy { record_pump(mut s)? }
+            assert s.recorder.history.len() == 1 && s.recorder.history[0].stored && !s.requested
+            assert std.json.encode(s.writing) == draft && s.writing.is_some() && std.sys.Fs.read_text(path)? == source
+            let again = open(path)
+            defer record_close(mut again)
+            let row = again.recorder.history[0]
+            assert !row.verified && row.first == 301 && row.frames == 69699 && row.receipt == s.recorder.history[0].receipt
+            let id = row.id.clone()
+            record_command(mut again, .Play(id.clone()))?
+            record_pump(mut again)?
+            record_pump(mut again)?
+            assert again.recorder.busy && again.recorder.progress > 0.0
+            record_command(mut again, .Cancel)?
+            assert !again.recorder.retry && !again.requested && !again.recorder.history[0].verified
+            record_command(mut again, .Play(id.clone()))?
+            record_stop(mut again)
+            while again.recorder.busy { record_pump(mut again)? }
+            assert again.recorder.history[0].verified && again.recorder.history[0].hit && again.recorder.active == id
+            assert !take_room(again.recorder.dir, 1, 32, id)?
+            assert take_room(again.recorder.dir, 1, 32, "")?
+        }
     }
 }

@@ -33,7 +33,7 @@ priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, Rendering } fails
     w.block = opts.block
     if s.supervised { take_launch(mut w, s, move opts)?; return }
     plugin_options(s, mut opts)
-    opts.live = !opts.plugin_path.is_empty()
+    opts.live = !opts.plugins.is_empty()
     let engine = take_engine(p, move opts, s.cuts)?
     w.samples.reserve(2 * std.num.min(MAX_TAKE_FRAMES, engine.end.saturating_sub(engine.first)))
     w.engine = .Some(move engine)
@@ -144,7 +144,7 @@ priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, jour
     let row = s.recorder.history[i]
     if row.stored {
         let path = take_path(s.recorder.dir, s.recorder.workspace, row.id)
-        let complete: Option<bool> = try take_read(path, row, mut w.samples, mut w.bytes, mut w.hash)
+        let complete: Option<bool> = try take_read(path, row, mut w.reader, mut w.samples, mut w.bytes, mut w.hash)
         match complete {
             .Some(false) => {
                 s.recorder.progress = w.samples.len().to_f32() / (row.frames * 2).to_f32()
@@ -285,7 +285,7 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
                     return false
                 }
                 .Some(true) => { row.stored = true }
-                .None => { take_abort(write); take_current(s)? }
+                .None => take_current(s)?
             }
         }
         .None => {}
@@ -301,7 +301,7 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
     if row.stored { s.recorder.notice = "Recording saved · audio verified" }
     else {
         row.samples = std.mem.take(mut w.samples)
-        s.recorder.notice = if take_capture(s).is_some() { "Memory only · includes session plug-in capture" }
+        s.recorder.notice = if !s.plugin_preview.paths.is_empty() { "Memory only · includes session plug-in state" }
             else if s.unsaved { "Memory only · unsaved score" } else { "Memory only · render again to keep in history" }
     }
     // Keep the bounded set of newest memory-only takes plus the transport
@@ -361,9 +361,11 @@ pub fn record_pump(mut s: Desk)
     let done = try { take_pump(mut s, mut w)? } catch { e => {
         take_release(mut w)
         s.recorder.busy = false
-        s.recorder.retry = true
+        // An Auto check without transport ownership would cancel itself
+        // on its first pump. Only a fresh Play may reclaim the sink.
+        s.recorder.retry = s.recorder.mode != .Auto || s.recorder.request.play
         s.recorder.progress = 0.0
-        s.recorder.notice = e.message.clone()
+        s.recorder.notice = if s.recorder.retry { e.message.clone() } else { "Playback interrupted · reset the engine, then press Play" }
         fail move e
     } }
     if !done { s.recorder.work = .Some(move w); return }

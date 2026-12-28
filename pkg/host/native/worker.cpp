@@ -1,5 +1,7 @@
 #include "host.hpp"
+#ifdef BMZ_HOST_X11
 #include <X11/Xlib.h>
+#endif
 #include <charconv>
 #include <csignal>
 #include <dlfcn.h>
@@ -65,7 +67,9 @@ string Plugin::info() const {
             << ",\"min\":" << p.min << ",\"max\":" << p.max << ",\"default\":" << p.initial
             << ",\"value\":" << p.value << ",\"is_stepped\":" << p.stepped
             << ",\"writable\":" << p.writable << ",\"automatable\":" << p.automatable
-            << ",\"per_voice\":" << p.per_voice << '}';
+            << ",\"per_voice\":" << p.per_voice;
+        if (p.normalized_steps) out << ",\"normalized_steps\":" << p.normalized_steps;
+        out << '}';
         require(out.tellp() <= MAX_TEXT, "Plugin metadata too large");
     }
     out << "]}";
@@ -191,6 +195,7 @@ static void settle(Plugin &p, ClockData clock, std::vector<float> &pcm) {
 }
 
 WindowHost::~WindowHost() { close(); }
+#ifdef BMZ_HOST_X11
 void WindowHost::open(uint64_t parent, const string &name, unsigned w, unsigned h) {
     require(w && h && w <= 16384 && h <= 16384, "Invalid editor size");
     auto *d = XOpenDisplay(nullptr);
@@ -215,7 +220,14 @@ bool WindowHost::resize(unsigned w, unsigned h) {
     XFlush(d);
     return true;
 }
+#else
+void WindowHost::open(uint64_t, const string &, unsigned, unsigned) {
+    throw std::runtime_error("Plugin editors require the full BMZ host");
+}
+bool WindowHost::resize(unsigned, unsigned) { return false; }
+#endif
 bool WindowHost::dismiss() {
+#ifdef BMZ_HOST_X11
     auto *d = static_cast<Display *>(display);
     while (d && XPending(d)) {
         XEvent e;
@@ -223,13 +235,16 @@ bool WindowHost::dismiss() {
         if (e.type == DestroyNotify) { window = 0; return true; }
         if (e.type == ClientMessage && Atom(e.xclient.data.l[0]) == wm_delete) return true;
     }
+#endif
     return false;
 }
 void WindowHost::close() {
+#ifdef BMZ_HOST_X11
     if (auto *d = static_cast<Display *>(display)) {
         if (owned && window) XDestroyWindow(d, window);
         XCloseDisplay(d);
     }
+#endif
     display = nullptr;
     window = 0;
 }
@@ -359,7 +374,9 @@ int main() {
     pid_t parent = getppid();
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || parent != getppid() ||
         fcntl(CONTROL_FD, F_SETFD, FD_CLOEXEC) < 0) return 2;
+#ifdef BMZ_HOST_X11
     XInitThreads();
+#endif
     Module module;
     Events events;
     std::vector<float> pcm, side;
