@@ -261,6 +261,49 @@ def sandbox(work, root, libraries):
     return [*cmd, '--']
 
 
+def portable_revision(run, data, work):
+    piece = work / 'portable'
+    piece.mkdir()
+    score = ('piece portable\nuse "std/mix" as mix\nuse "packs/plugins.mz" as devices\n'
+             'form a:1\ntrack tone = note(C4) -> synth.studio() -> master\n')
+    (piece / 'spine.mz').write_text(score)
+    moved = shutil.copytree(piece, work / 'nested/another depth/copy')
+
+    def evaluate(target, **env):
+        return json.loads(run('bmz', 'eval', target, '--json', extra=env))
+
+    installed = evaluate(piece)
+    revision = installed['revision']
+    modules = [data / 'std/mix.mz', data / 'packs/plugins.mz']
+    assert all(str(p) in installed['loaded_files'] for p in modules)
+    assert evaluate(moved)['revision'] == evaluate(moved / 'spine.mz')['revision'] == revision
+    # Remove each independently: neither the stock std nor pack path may
+    # make existing reviews stale when the identical built-in is used.
+    for module in modules:
+        saved = module.rename(work / module.name)
+        try:
+            fallback = evaluate(moved)
+            assert 'embedded:' + str(module.relative_to(data)) in fallback['loaded_files']
+            assert fallback['revision'] == revision
+            module.write_bytes(saved.read_bytes() + b'\n')
+            assert evaluate(moved)['revision'] != revision
+        finally:
+            saved.replace(module)
+
+    # A matching filename and identical bytes in an override are not stock.
+    override = work / 'other/share/bmz'
+    (override / 'std').mkdir(parents=True)
+    shutil.copyfile(modules[0], override / 'std/mix.mz')
+    assert evaluate(moved, BMZ_STD_DIR=str(override))['revision'] != revision
+    (moved / 'spine.mz').write_text(score.replace('C4', 'D4'))
+    assert evaluate(moved)['revision'] != revision
+    (moved / 'spine.mz').write_text(score)
+    assert evaluate(moved)['revision'] == revision
+    (moved / 'std').mkdir()
+    shutil.copyfile(modules[0], moved / 'std/mix.mz')
+    assert b'E0370' in run('bmz', 'eval', moved, '--json', reject=True)
+
+
 def qualify(archive, profile, work, *, headless_only, isolated):
     unpacked = work / 'unpacked'
     manifest = extract(archive, unpacked, profile)
@@ -316,6 +359,7 @@ def qualify(archive, profile, work, *, headless_only, isolated):
     assert b'BMZ' in run('bmz', 'docs')
     assert b'std/selftest.mz' in run('bmz', 'docs', 'std')
     data = root / DATA
+    portable_revision(run, data, work)
     # This module cannot be satisfied by the compiler's embedded copy.
     (data / 'std/install_probe.mz').write_text('let marker = 314\n')
     source = work / 'install_test.mz'

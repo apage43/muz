@@ -17,7 +17,7 @@ priv fn relative(root: str, path: str) -> str {
 priv fn identity(root: str, sources: [roll.Source], media: [roll.Audio]) -> str {
     let hash = std.hash.Blake3.new()
     for file in sources {
-        let key = relative(root, file.path)
+        let key = if file.stock_key.is_empty() { relative(root, file.path) } else { file.stock_key.clone() }
         hash.update("source:${key.len()}:$key:${file.text.len()}:")
         hash.update(file.text)
     }

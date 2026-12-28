@@ -95,6 +95,8 @@ priv fn ancestors(mut probes: Probes, dir: str, rel: str, depth: u64) -> str nee
     ""
 }
 
+priv fn distribution(bin: str) -> str { std.path.join(parent(bin), "share/bmz") }
+
 priv fn installed(searches: Search, mut probes: Probes, rel: str) -> str needs { std.sys.Fs } {
     let dir = searches.override_dir
     if dir != "" {
@@ -104,7 +106,7 @@ priv fn installed(searches: Search, mut probes: Probes, rel: str) -> str needs {
         if found != "" { return found }
     }
     if searches.bin != "" {
-        let installed = probe(mut probes, std.path.join(parent(searches.bin), "share/bmz"), rel)
+        let installed = probe(mut probes, distribution(searches.bin), rel)
         if installed != "" { return installed }
     }
     ancestors(mut probes, searches.bin, rel, 6)
@@ -118,8 +120,23 @@ priv fn user_copy(searches: Search, mut probes: Probes, rel: str) -> str needs {
     ""
 }
 
+priv fn module_key(rel: str) -> str {
+    if rel.ends_with(".mz") { rel.clone() } else { "$rel.mz" }
+}
+
+// The same release can load its modules on disk or from the executable.
+// A matching suffix is not provenance: overrides, symlink targets outside
+// the distribution and edited copies keep their actual dependency paths.
+priv fn stock_key(ctx: Search, rel: str, source: roll.Source) -> str {
+    if ctx.bin.is_empty() || source.role != "library" || !library(rel) { return "" }
+    let key = module_key(rel)
+    if source.path != std.path.join(distribution(ctx.bin), key) { return "" }
+    if embedded(key) is .Some(bytes) && bytes == source.text { return "embedded:$key" }
+    ""
+}
+
 priv fn builtin_path(rel: str) -> str {
-    let key = if rel.ends_with(".mz") { rel.clone() } else { "$rel.mz" }
+    let key = module_key(rel)
     if embedded(key) is .Some(_) { return "embedded:$key" }
     ""
 }

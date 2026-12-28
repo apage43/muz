@@ -73,6 +73,9 @@ pub struct Source {
     path: str
     text: str
     role: str = "entry"
+    // Logical revision key for an unmodified module in this installation.
+    // Keep the physical path for lookup guards, ownership and diagnostics.
+    stock_key: str = ""
     active: bool = true
     // An aliased external helper can contribute music without declaring
     // names in this project's shared part namespace.

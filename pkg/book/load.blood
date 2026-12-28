@@ -119,6 +119,7 @@ priv fn visit(mut graph: Graph, ctx: Search, move source: roll.Source) -> u64 ne
         let index = graph.ids.get(target) ?? NONE
         if index == NONE {
             let child = parse_module(target, role_for(target, is_library(source) || library(rel)))?
+            child.stock_key = stock_key(ctx, rel, child)
             index = visit(mut graph, ctx, move child)?
         }
         source.imports.push(roll.Import { file: index, alias: d.name.clone(), site })

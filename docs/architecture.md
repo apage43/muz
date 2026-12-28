@@ -19,6 +19,8 @@ A freeze replaces a captured cut; its exposed strip controls remain live. A boun
 
 The local project store `.bmz/` holds review history, staged proposals, private listening keys and publication recovery records. Notes and requests are additive; neither is an edit. Staging produces an addressable proposal based on a snapshot. Applying checks the exact proposed source, impact, ownership and reviewed recording. A conflict stays open for review. Use `changes list --all` and `changes preview`; never repair a conflict by editing the store. Cache files are not an editable score or a substitute for backups.
 
+Moving a piece doesn’t change its source revision just because the path to a stock `std/` or `packs/` module changed. The installed copy must match the built-in module byte for byte. Local dependencies, overrides and changed libraries still count. Older approvals keep their original revision: if it differs, review again rather than rewriting history.
+
 A project supervisor arbitrates transport and editing independently. Read-only work does not grant either lease. Reuse the same operation ID only to retry the identical mutation. Standalone mode does not bypass a running owner's fence. After a crash, check status and reopen before submitting another change.
 
 ## Trust and delivery
