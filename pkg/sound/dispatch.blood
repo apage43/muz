@@ -3,16 +3,53 @@ namespace sound
 @derive(Copy)
 priv struct Quantum { frames: u64, elapsed: u64, rate: u64, profile: bool }
 
+priv fn input_wave(feeds: [Feed], depth: [u64]) -> u64 {
+    let level = 0u64
+    for feed in feeds { level = std.num.max(level, depth[feed.source] + 1) }
+    level
+}
+
+// Count hosted stages back from the outputs. A track insert and two
+// independent returns can then run together even if one return needs a
+// native submix and another needs a hosted instrument first. Every path
+// between two hosted routes strictly increases this count upstream.
+priv fn group_hosts(channels: [Channel], choice: Selection, mut depth: [u64]) {
+    let stage = Vec.filled<u64>(depth.len(), 0)
+    let ready: Vec<u64> = [0]
+    for c in channels { depth[c.route] = input_wave(choice.through[c.route], depth) }
+    let left = channels.len()
+    while left > 0 {
+        left -= 1
+        let c = channels[left]
+        let at = c.route
+        if !c.hosts.is_empty() { stage[at] += 1 }
+        for feed in choice.through[at] {
+            stage[feed.source] = std.num.max(stage[feed.source], stage[at])
+        }
+        if c.hosts.is_empty() { continue }
+        let i = stage[at]
+        if i == ready.len() { ready.push(depth[at]) }
+        else { ready[i] = std.num.max(ready[i], depth[at]) }
+    }
+    for c in channels {
+        if !c.hosts.is_empty() { depth[c.route] = ready[stage[c.route]] }
+    }
+}
+
 // The selected graph can be shallower than the score: a freeze or a solo
 // removes incoming edges. Include detectors even though they aren't summed.
 // Stable grouping leaves each channel's own reduction order untouched.
 priv fn plan_waves(mut e: Engine, choice: Selection) needs { std.tasks.Tasks } {
     let depth = Vec.filled<u64>(choice.active.len(), 0)
+    if e.channels.count({ c => !c.hosts.is_empty() }) > 1 {
+        group_hosts(e.channels, choice, mut depth)
+    }
+    // A target is a lower bound. Propagate every delayed producer through
+    // the actual edges, including native buses between two hosted stages.
     for c in e.channels {
-        let level = 0u64
-        for feed in choice.through[c.route] { level = std.num.max(level, depth[feed.source] + 1) }
+        let level = std.num.max(depth[c.route], input_wave(choice.through[c.route], depth))
         depth[c.route] = level
-        if level == e.waves.len() { e.waves.push(0) }
+        while level >= e.waves.len() { e.waves.push(0) }
         e.waves[level] += 1
     }
     if e.waves.len() < e.channels.len() {

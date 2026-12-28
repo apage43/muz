@@ -323,7 +323,7 @@ def rendezvous(cli, crash, *, startup=False):
         return result
 
 
-def parallel_chains(cli, build):
+def parallel_rig(cli, build):
     shutil.copy2(build / 'bmz-host', cli.root / 'bmz-host')
     aliases = {}
     for fmt in ('clap', 'vst3'):
@@ -331,6 +331,11 @@ def parallel_chains(cli, build):
         aliases[fmt + '_voice'] = {'path': module, 'class': 'Probe Synth'}
         aliases[fmt + '_fx'] = {'path': module, 'class': 'Probe Effect'}
     (cli.root / 'plugins.json').write_text(json.dumps(aliases))
+    cli.env.update(BLOOD_THREADS='1', BMZ_PROBE_FAULT='settle')
+
+
+def parallel_chains(cli, build):
+    parallel_rig(cli, build)
     cli.score('''piece crossing
 meter 1/4
 tempo 120bpm
@@ -342,7 +347,6 @@ bus winds = [plugin("clap_fx", id = "bloom", sidechain = "horn", params = {Gain:
 bus brass = [plugin("vst3_fx", id = "tint", sidechain = "reed", params = {Gain: 0.5}), fx.gain(-6dB)] -> master
 automate winds.bloom.Gain = curve([[0, 0.25], [0.25beats, 0.75]], "step")
 ''')
-    cli.env.update(BLOOD_THREADS='1', BMZ_PROBE_FAULT='settle')
     serial, reference = cli.export('serial', *FLAGS, '--block-size=127')
     cli.env['BLOOD_THREADS'] = '4'
     parallel, actual = rendezvous(cli, crash=False)
@@ -371,6 +375,27 @@ automate winds.bloom.Gain = curve([[0, 0.25], [0.25beats, 0.75]], "step")
     assert not (cli.root / 'rejected.wav.partial').exists()
 
 
+def parallel_returns(cli, build):
+    # The direct insert must overlap the return, even though only the
+    # return has to wait for an upstream submix and two hosted voices.
+    parallel_rig(cli, build)
+    cli.score('''piece returns
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+track reed = note(A4, 1beats) -> clap("clap_voice") -> pair
+track horn = note(C4, 1beats) -> vst3("vst3_voice") -> pair
+bus pair = [fx.gain(-6dB)] -> group
+bus group = [plugin("clap_fx")] -> master
+track lead = note(E4, 1beats) -> synth.studio() -> [plugin("vst3_fx")] -> master
+''')
+    _, reference = cli.export('serial', *FLAGS, '--block-size=127')
+    cli.env['BLOOD_THREADS'] = '4'
+    _, actual = rendezvous(cli, crash=False)
+    record['same'](actual, reference, 'independent track and return inserts')
+
+
 if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve(strict=True)
     for name in ('clap', 'vst3'):
@@ -378,4 +403,6 @@ if __name__ == '__main__':
             qualify(Cli(Path(directory), binary), binary.parent, name)
     with tempfile.TemporaryDirectory(prefix='bmz-parallel-') as directory:
         parallel_chains(Cli(Path(directory), binary), binary.parent)
+    with tempfile.TemporaryDirectory(prefix='bmz-returns-') as directory:
+        parallel_returns(Cli(Path(directory), binary), binary.parent)
     print('Hosted instruments, inserts, transport, state and failure isolation passed')
