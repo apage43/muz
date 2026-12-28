@@ -1,10 +1,30 @@
 # BMZ · Can it replace Rust mz?
 
-**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. Fast seek was slower than Rust in G6c, and the sample-heavy score could still hold playback for seconds. Smooth tuning remains the default; 12 stepped-tuning windows remain outside the original limits.
+**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. G7a keeps playback responsive during freeze, but Fast seek still trails Rust on all four measured scores. Smooth tuning remains the default; 12 stepped-tuning windows remain outside the original limits.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G7a Play, seek and freeze
+
+Same Linux x86-64 machine and [G6c sequence](#playback-under-load), fresh user and cache roots, locked Rust release, 48 kHz paced silent output, 480-frame periods. The production engines used private copies pinned to 53 source and preset files. A now has 51 tracks; H adds a 31-track plug-in score. These are single observations, not hardware latency or a listening test.
+
+**Rust / BMZ, milliseconds** through consumed output. First includes opening and advance preparation. Play two seconds, pause and return to zero, wait 100 ms, replay two seconds, then seek to quarter 64. The mute and restore columns are **BMZ only**, from command to consumption of the changed mix. Rust queue movement alone does not establish that change.
+
+| Score | First | Repeat | Fast seek | BMZ mute / restore | Short frames, Rust / BMZ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 1,156 / 1,065 | 18.5 / 19.6 | 255 / 269 | 50 / 50 | 10,432 / 0 |
+| B | 454 / 649 | 18.5 / 19.1 | 416 / 511 | 50 / 50 | 18,592 / 0 |
+| P | 2,003 / 2,015 | 18.5 / 19.0 | 1,958 / 2,238 | 239 / 240 | 92,768 / 0 |
+| H | 5,610 / 4,772 | 20.6 / 17.0 | 1,860 / 4,607 | 120 / 120 | 87,488 / 0 |
+
+**A held seek is still a wait.** BMZ reported no starvation, missing frames or sink underruns in these runs. Post-seek observation covered four seconds on A, B and P, and 36 seconds on H, including a chorus, not the whole piece. H's longest observed gap between advances was 10.82 ms. After pressing Play on an open score, first consumption took 85, 61, 210 and 1,461 ms respectively. Sharing the prepared score removed the second copy on Play: P's first synchronous playback handoff took 6 µs, previously 192 ms. That timing excludes opening the score, preparing the graph and playing it.
+
+- **Fast diagnostics.** A separate inline Play probe on H lost 480 frames with no device underrun. After sharing the live meter and cost path, the same three-second check had no loss and matched both the previous release's PCM and a fresh Fast render. Setup took 1,248 ms, the full 192,000-frame chase through first output took another 3,000 ms, and reserve added 29 ms. First consumption was at 4,290 ms versus 4,542 ms on G6d. This is not the paired Desk run above. On two single-worker, 32-track sampler controls, first output fell from 257 to 78 ms and 280 to 82 ms with identical PCM.
+- **Mixer.** A controlled signal at the consumed output went from 0.5 to silence, back to 0.5, down to 0.125594 at −12 dB, then back to 0.5. Each change reached the sink in 48–52 ms. This does not predict response on a graph running near its deadline.
+- **Freeze.** Native windows at 800×560 and 1280×800 accepted input during rendering. Changed selection and views, cancelled by button and key, retried, and froze a 137-second strip while transport advanced. The output process stayed in place. Cancelling replacement preserved the previous audio byte for byte. Desk refused to write through a symlink; retry succeeded after removing it.
+- **Bounce.** Replaced both executable paths while a relocated Desk was open. It started the original matching worker and played H's exact recording: 12,886,953 stereo frames including release, about 6 min 26 s to render. A fresh process in the relocated full package reused that verified take without rendering. A different source identity correctly kept the older audio separate. Missing, incompatible, symlinked and group-writable replacements at startup were rejected without disabling Live.
 
 ## G6d attended cutover
 
