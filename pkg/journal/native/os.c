@@ -277,8 +277,8 @@ int bmz_journal_writable(int root, const char *s, size_t n, int exists,
 }
 
 // A named stage is always complete, even after process death during write.
-int bmz_journal_stage(int root, const char *s, size_t n, const unsigned char *data,
-                      size_t len, const char *like, size_t like_len) {
+static int stage_file(int root, const char *s, size_t n, const unsigned char *data,
+                      size_t len, const char *like, size_t like_len, int *owned) {
     char buf[PATH_MAX];
     const char *leaf;
     int dir = parent(root, buf, s, n, &leaf);
@@ -300,10 +300,16 @@ int bmz_journal_stage(int root, const char *s, size_t n, const unsigned char *da
     if (!rc && flistxattr(fd, NULL, 0) != 0) rc = -ENOTSUP;
     if (!rc && fsync(fd)) rc = -errno;
     if (!rc && linkat(fd, "", dir, leaf, AT_EMPTY_PATH)) rc = -errno;
+    if (!rc && owned) { *owned = fd; fd = -1; }
     if (fd >= 0 && close(fd) && !rc) rc = -errno;
     if (!rc && fsync(dir)) rc = -errno;
     close(dir);
     return rc;
+}
+
+int bmz_journal_stage(int root, const char *s, size_t n, const unsigned char *data,
+                      size_t len, const char *like, size_t like_len) {
+    return stage_file(root, s, n, data, len, like, like_len, NULL);
 }
 
 static int rename_paths(int root, const char *a, size_t an, const char *b, size_t bn,
@@ -362,6 +368,34 @@ int bmz_journal_sync_parent(int root, const char *s, size_t n) {
     int rc = fsync(dir) ? -errno : 0;
     close(dir);
     return rc;
+}
+
+// Only a newly linked copy yields an ownership handle. A surviving file from
+// an interrupted attempt must be durable too; the journal verifies its digest.
+int bmz_journal_listening_copy(int root, const char *s, size_t n, const unsigned char *data,
+                              size_t len, int *owned, size_t count) {
+    if (count != 1) return -EINVAL;
+    *owned = -1;
+    int fd = bmz_journal_open(root, s, n);
+    if (fd == -ENOENT) return stage_file(root, s, n, data, len, "", 0, owned);
+    if (fd < 0) return fd;
+    int rc = bmz_journal_size(fd) == (int64_t)len ? 0 : -ESTALE;
+    if (!rc && fsync(fd)) rc = -errno;
+    close(fd);
+    return rc ? rc : bmz_journal_sync_parent(root, s, n);
+}
+
+// Never remove an existing copy or a replacement racing a failed publication.
+void bmz_journal_discard_copy(int root, const char *s, size_t n, int owned) {
+    char buf[PATH_MAX];
+    const char *leaf;
+    int dir = parent(root, buf, s, n, &leaf);
+    if (dir < 0) return;
+    struct stat expected, actual;
+    if (!fstat(owned, &expected) && !fstatat(dir, leaf, &actual, AT_SYMLINK_NOFOLLOW) &&
+        expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino &&
+        !unlinkat(dir, leaf, 0)) fsync(dir);
+    close(dir);
 }
 
 int bmz_journal_remove(int root, const char *s, size_t n) {

@@ -161,7 +161,7 @@ priv fn frame_header(data: [u8], mut pos: u64, info: Clip, depth: u64) -> (u64, 
     (size, assignment)
 }
 
-priv fn decode_flac(data: [u8], depth: u64, mode: Decode, mut out: Clip) fails { BadFlac } {
+priv fn decode_flac(data: [u8], depth: u64, mode: Decode, limit: u64, mut out: Clip) fails { BadFlac } {
     if depth < 4 || std.bytes.load_u24_be(data, 5) != 34 { fail BadFlac {} }
     let at = 4u64
     while true {
@@ -180,7 +180,7 @@ priv fn decode_flac(data: [u8], depth: u64, mode: Decode, mut out: Clip) fails {
     while frames < out.frames || (out.frames == 0 && pos / 8 < data.len()) {
         let start = pos / 8
         let (size, assignment) = frame_header(data, mut pos, out, depth)?
-        if out.frames > 0 && size > out.frames - frames { fail BadFlac {} }
+        if size > limit - frames || (out.frames > 0 && size > out.frames - frames) { fail BadFlac {} }
         if channel.len() < size {
             channel = Vec.filled(size, 0i64)
             if !(mode is .Verify) { sum = Vec.filled(size, 0i64) }

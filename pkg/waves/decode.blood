@@ -3,6 +3,19 @@ namespace waves
 @derive(Copy)
 priv enum Decode { Metadata, Mono, Stereo, Verify }
 
+priv struct DecodeLimits {
+    bytes: u64 = std.u64.MAX, frames: u64 = std.u64.MAX, seconds: u64 = std.u64.MAX
+}
+
+// The decoded allocation is independent of the size of a compressed file.
+// Check known lengths before reserving, and enforce the same bound per block
+// on streams whose length is missing or incorrectly advertised.
+priv fn frame_limit(out: Clip, limits: DecodeLimits) -> u64 fails { roll.Error } {
+    let limit = std.num.min(limits.frames, limits.seconds.saturating_mul(out.rate))
+    if out.frames > limit { fail bad_audio(out.path, "recording exceeds the decoded frame or duration limit") }
+    limit
+}
+
 priv fn bad_audio(path: str, reason: str) -> roll.Error {
     roll.problem(0, 0, "audio", "$path: $reason")
 }
@@ -20,6 +33,13 @@ pub fn read(path: str) -> Clip needs { std.sys.Fs, Codec } fails { roll.Error } 
     mapped(path, .Stereo)?
 }
 
+/// Bound a listening attachment by encoded size, decoded stereo frames at
+/// its native rate, and duration. Other imports keep their own policies.
+pub fn read_bounded(path: str, max_bytes: u64, max_frames: u64, max_seconds: u64) -> Clip
+        needs { std.sys.Fs, Codec } fails { roll.Error } {
+    mapped(path, .Stereo, DecodeLimits { bytes: max_bytes, frames: max_frames, seconds: max_seconds })?
+}
+
 /// Check the same stream as playback, including compressed blocks and float
 /// samples, without retaining PCM or computing a content digest.
 pub fn duration(path: str) -> f64 needs { std.sys.Fs, Codec } fails { roll.Error } {
@@ -28,12 +48,13 @@ pub fn duration(path: str) -> f64 needs { std.sys.Fs, Codec } fails { roll.Error
     clip.frames.to_f64() / clip.rate.to_f64()
 }
 
-priv fn mapped(path: str, mode: Decode) -> Clip needs { std.sys.Fs, Codec } fails { roll.Error } {
+priv fn mapped(path: str, mode: Decode, limits: DecodeLimits = DecodeLimits {}) -> Clip needs { std.sys.Fs, Codec } fails { roll.Error } {
     try {
         let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         defer file.close()?
         let data = file.view_of()
-        let clip = decode(path, data, mode)?
+        if data.len() > limits.bytes { fail bad_audio(path, "recording exceeds the encoded byte limit") }
+        let clip = decode(path, data, mode, limits)?
         if mode is .Stereo { clip.digest = std.enc.hex_32(std.crypto.sha256(data)) }
         clip
     } catch {
@@ -46,7 +67,7 @@ priv fn mapped(path: str, mode: Decode) -> Clip needs { std.sys.Fs, Codec } fail
     }
 }
 
-priv fn decode(path: str, data: [u8], mode: Decode) -> Clip needs { Codec } fails { roll.Error } {
+priv fn decode(path: str, data: [u8], mode: Decode, limits: DecodeLimits = DecodeLimits {}) -> Clip needs { Codec } fails { roll.Error } {
     let tag = if data.len() >= 4 { std.bytes.load_u32_be(data, 0) } else { 0u32 }
     let result = Clip { path: path.clone() }
     if tag == 0x664c6143 && data.len() >= 26 && (data[4] & 127) == 0 {
@@ -63,17 +84,18 @@ priv fn decode(path: str, data: [u8], mode: Decode) -> Clip needs { Codec } fail
         if strict && result.channels > 2 { fail bad_audio(path, "expected mono or stereo FLAC") }
         if !(mode is .Metadata) {
             let bits = ((packed >> 36) & 31) + 1
-            try { decode_flac(data, bits, mode, mut result)? }
+            let limit = frame_limit(result, limits)?
+            try { decode_flac(data, bits, mode, limit, mut result)? }
             catch { BadFlac { .. } => fail bad_audio(path, "invalid or incomplete FLAC stream") }
         }
     } else if tag == 0x7776706b {
         if data.len() >= 8 && std.bytes.load_u32_be(data, 4) == 0x4d5a4631 {
-            framed(data, mode, mut result)?
+            framed(data, mode, limits, mut result)?
         } else {
-            unpack(data, mode, mut result)?
+            unpack(data, mode, limits, mut result)?
         }
     } else if tag == 0x52494646 && data.len() >= 12 && std.bytes.load_u32_be(data, 8) == 0x57415645 {
-        wave(data, mode, mut result)?
+        wave(data, mode, limits, mut result)?
     } else {
         fail bad_audio(path, "expected RIFF WAVE, FLAC or WavPack")
     }
@@ -102,7 +124,7 @@ priv fn sample(data: [u8], offset: u64, format: u16, bits: u64) -> f32 {
     else { std.bytes.load_u32_le(data, offset).to_i32().to_f32() / 2147483648.0 }
 }
 
-priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
+priv fn wave(data: [u8], mode: Decode, limits: DecodeLimits, mut out: Clip) fails { roll.Error } {
     let strict = mode is .Stereo | .Verify
     let end = if strict { std.bytes.load_u32_le(data, 4).to_u64() + 8 } else { data.len() }
     if end > data.len() { fail bad_audio(out.path, "truncated RIFF container") }
@@ -158,6 +180,7 @@ priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
     if bits == 24 && align == 3 && size % 6 == 4 && data[first + size - 1] == 0 { size -= 1 }
     if strict && size % align != 0 { fail bad_audio(out.path, "incomplete WAV sample frame") }
     out.frames = size / align
+    let _ = frame_limit(out, limits)?
     if mode is .Metadata { return }
     if !(format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) && !(format == 3 && bits == 32) {
         fail bad_audio(out.path, "unsupported WAV encoding (tag $format, $bits bits)")

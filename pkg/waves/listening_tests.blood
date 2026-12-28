@@ -1,0 +1,59 @@
+namespace waves
+
+test "listening attachments bound encoded bytes, stereo expansion and duration independently of ordinary imports" {
+    provide { std.sys.MemFs, Codec } {
+        let data = loop_sample()
+        let path = "/mono.wav"
+        std.sys.Fs.write(path, data)?
+        let clip = read_bounded(path, data.len(), 3, 1)?
+        assert clip.pcm == [-1.0f32, -1.0, 0.5, 0.5, 0.25, 0.25] && clip.digest == read(path)?.digest
+        assert (try read_bounded(path, data.len() - 1, 3, 1)).is_err()
+        assert (try read_bounded(path, data.len(), 2, 1)).is_err()
+        data.put_u32_le(24, 2)
+        std.sys.Fs.write(path, data)?
+        assert (try read_bounded(path, data.len(), 3, 1)).is_err()
+        assert read(path)?.frames == 3 && read_bounded(path, data.len(), 3, 2)?.rate == 2
+    }
+}
+
+test "an unknown-length FLAC cannot expand past the listening limit in its second block" {
+    provide { std.sys.MemFs, Codec } {
+        // STREAMINFO: 48 kHz, mono, 16 bits, no advertised total. Two
+        // fixed-size blocks each hold 16 samples of a constant 0.5 signal.
+        let data = Vec.new<u8>()
+        let _ = data.push_hex_decoded("664c614380000022001000100000000000000bb800f000000000")?
+        for _ in 0..16 { data.push(0) }
+        for i in 0u64..2u64 {
+            let start = data.len()
+            let _ = data.push_hex_decoded("fff86000")?
+            data.push(i.to_u8()); data.push(15)
+            let header = crc(data[start..], 8, 7)
+            data.push(header.to_u8())
+            let _ = data.push_hex_decoded("004000")?
+            let body = crc(data[start..], 16, 0x8005)
+            data.push((body >> 8).to_u8()); data.push((body & 255).to_u8())
+        }
+        let path = "/unbounded.flac"
+        std.sys.Fs.write(path, data)?
+        let clip = read_bounded(path, data.len(), 32, 1)?
+        assert clip.frames == 32 && clip.rate == 48000 && clip.pcm == Vec.filled(64, 0.5f32)
+        assert (try read_bounded(path, data.len(), 31, 1)).is_err()
+    }
+}
+
+test "a compressed WavPack listens exactly at its native frame budget" {
+    provide { std.sys.Host, Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-bounded-wv")?
+        defer tmp.close_quiet()
+        let path = tmp.join("silent.wv")?
+        let writer = begin(path, 44100, 32, true)?
+        defer cancel(mut writer)
+        let pcm = Vec.filled(16384, 0.0f32)
+        append(mut writer, pcm)?
+        let saved = finish(mut writer)?
+        let size = std.sys.Fs.stat(path)?.len
+        assert (try read_bounded(path, size, 8191, 1)).is_err()
+        let clip = read_bounded(path, size, 8192, 1)?
+        assert clip.pcm == pcm && clip.digest == saved.file_sha256
+    }
+}

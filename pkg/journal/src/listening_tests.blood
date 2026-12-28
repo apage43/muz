@@ -1,0 +1,103 @@
+namespace journal
+
+// Small binary bodies exercise the same out-of-line publication as long WAVs.
+priv fn listening_fixture() -> (ListeningCopies, Vec<Edit>, str) {
+    let copies = ListeningCopies { files: [std.bytes.of_str("one\0"), std.bytes.of_str("two\0")] }
+    let a = std.enc.hex_32(std.crypto.sha256(copies.files[0]))
+    let b = std.enc.hex_32(std.crypto.sha256(copies.files[1]))
+    let key = "{\"version\":2,\"record\":{\"blind\":true,\"matched_sha256\":[\"$a\",\"$b\"]}}"
+    let path = ".bmz/listen-${hash(key)}"
+    (copies, [create("$path.json", key)], path)
+}
+
+test "an invitation never overwrites or follows a colliding copy, or leaves a new copy on failed preparation" {
+    provide { std.sys.Host, Os } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let (copies, edits, base) = listening_fixture()
+        let a = "$root/$base-1.wav"
+        let b = "$root/$base-2.wav"
+        let user = Operation {}
+        let guards = Guards {}
+        let wrong = [create(".bmz/elsewhere.json", "unsealed")]
+        assert (try publish_guarded(root, "ask", 0, wrong, guards, user, copies)).is_err()
+        copies.files.swap(0, 1)
+        assert (try publish_guarded(root, "ask", 0, edits, guards, user, copies)).is_err()
+        copies.files.swap(0, 1)
+        assert !std.sys.Fs.exists("$root/.bmz")?
+        std.sys.Fs.make_dir_all("$root/.bmz")?
+        for other in ["bad!", "short or long"] {
+            std.sys.Fs.write(b, std.bytes.of_str(other))?
+            assert (try publish_guarded(root, "ask", 0, edits, guards, user, copies)).is_err()
+            assert !std.sys.Fs.exists(a)? && std.sys.Fs.read_text(b)? == other
+            std.sys.Fs.remove(b)?
+        }
+        let other = tmp.join("unrelated")?
+        std.sys.Fs.write(other, copies.files[1])?
+        std.sys.Fs.symlink(other, b)?
+        assert (try publish_guarded(root, "ask", 0, edits, guards, user, copies)).is_err()
+        assert !std.sys.Fs.exists(a)? && std.sys.Fs.lstat(b)?.kind == .Symlink
+        std.sys.Fs.remove(b)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(other), std.path.OsPath.from_str(b))?
+        assert (try publish_guarded(root, "ask", 0, edits, guards, user, copies)).is_err()
+        assert !std.sys.Fs.exists(a)? && std.sys.Fs.read(other)? == copies.files[1]
+        assert !std.sys.Fs.exists("$root/$base.json")? && !std.sys.Fs.exists("$root/$REDO")? && recover(root)? == 0
+    }
+}
+
+test "an interrupted pre-redo copy is reused without replacing it; a stale project publishes neither key nor new copy" {
+    provide { std.sys.Host, Os } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let (copies, edits, base) = listening_fixture()
+        let a = "$root/$base-1.wav"
+        let b = "$root/$base-2.wav"
+        std.sys.Fs.make_dir_all("$root/.bmz")?
+        std.sys.Fs.write(a, copies.files[0])?
+        let id = std.sys.Fs.stat(a)?.file_id()
+        let inputs = Guards { inputs: [input("song.mz", "loaded")] }
+        let user = Operation { id: "ask-once", payload: "blind A/B", result: "anonymous invitation" }
+        std.sys.Fs.write("$root/song.mz", b"changed")?
+        assert (try publish_guarded(root, "ask", 0, edits, inputs, user, copies)).is_err()
+        assert std.sys.Fs.stat(a)?.file_id() == id && !std.sys.Fs.exists(b)?
+        assert !std.sys.Fs.exists("$root/$base.json")? && !std.sys.Fs.exists("$root/$REDO")?
+        std.sys.Fs.write("$root/song.mz", b"loaded")?
+        let saved = publish_guarded(root, "ask", 0, edits, inputs, user, copies)?
+        assert !saved.replayed && saved.revision == 1 && std.sys.Fs.stat(a)?.file_id() == id
+        let second = std.sys.Fs.stat(b)?.file_id()
+        assert std.sys.Fs.read(b)? == copies.files[1] && std.sys.Fs.read("$root/$base.json")? == edits[0].after
+        let again = publish_guarded(root, "ask", 0, edits, inputs, user, copies)?
+        assert again.replayed && again.revision == 1 && again.result == user.result && std.sys.Fs.stat(b)?.file_id() == second
+    }
+}
+
+test "redo refuses a replaced listening copy before publishing the key or operation receipt" {
+    provide { std.sys.Host, Os } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let (copies, edits, base) = listening_fixture()
+        let user = Operation { id: "listen-once", payload: "pick", result: "anonymous pair" }
+        {
+            let fd = Os.lock(root)
+            check(fd, root, "lock")?
+            defer Os.close(fd)
+            let guards = listening_guards(edits, copies, Guards {})?
+            let record = encode("ask", 0, edits, guards, command_receipt(user, "ask", 0)?)?
+            prepare(fd, 0, edits, guards, record, copies)?
+        }
+        let path = "$root/$base-2.wav"
+        std.sys.Fs.write(path, b"swap")?
+        let refused = try replay(root, user.id, user.payload)
+        assert refused is .Err(e) && e.path == "$base-2.wav" && e.reason.contains("dependency changed")
+        assert !std.sys.Fs.exists("$root/$base.json")? && !std.sys.Fs.exists("$root/$REVISION")?
+        assert std.sys.Fs.exists("$root/$REDO")? && !std.sys.Fs.exists("$root/${command_path(user.id)}")?
+        assert std.sys.Fs.read_text(path)? == "swap"
+        std.sys.Fs.write(path, copies.files[1])?
+        let .Some(saved) = replay(root, user.id, user.payload)? else { assert false; return }
+        assert saved.replayed && saved.revision == 1 && saved.result == user.result
+        assert std.sys.Fs.read("$root/$base.json")? == edits[0].after && recover(root)? == 1
+    }
+}

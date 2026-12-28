@@ -22,7 +22,7 @@ priv fn pair(left: f32, right: f32, mode: Decode, mut out: Clip) fails { roll.Er
     }
 }
 
-priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { roll.Error } {
+priv fn unpack(data: [u8], mode: Decode, limits: DecodeLimits, mut out: Clip) needs { Codec } fails { roll.Error } {
     let info = [0u64; 4]
     let decoder = Codec.open(data, mut info)
     if decoder == 0 { fail bad_audio(out.path, "invalid WavPack stream") }
@@ -33,6 +33,7 @@ priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { 
     if out.rate == 0 || out.channels < 1 || out.channels > 2 || info[3] > 32 {
         fail bad_audio(out.path, "expected mono or stereo PCM WavPack")
     }
+    let limit = frame_limit(out, limits)?
     if mode is .Metadata && out.frames != 0 { return }
     // libwavpack returns right-justified signed integers or raw IEEE bits.
     let floating = info[3] == 0
@@ -43,6 +44,7 @@ priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { 
         let n = Codec.block(decoder, mut words)
         if n < 0 { fail bad_audio(out.path, "WavPack checksum or decode failure") }
         if n == 0 { break }
+        if n.to_u64() > limit - frames { fail bad_audio(out.path, "WavPack exceeds the decoded frame or duration limit") }
         frames += n.to_u64()
         if mode is .Metadata || (mode is .Verify && !floating) { continue }
         for i in 0..n.to_u64() {
@@ -62,7 +64,7 @@ priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { 
 
 // Earlier recordings used a private `wvpkMZF1` float container. It has a
 // header CRC and independent 4096-frame block CRCs, not WavPack bitstreams.
-priv fn framed(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
+priv fn framed(data: [u8], mode: Decode, limits: DecodeLimits, mut out: Clip) fails { roll.Error } {
     if data.len() < 24 || std.hash.crc32(data[8..20]) != std.bytes.load_u32_le(data, 20) {
         fail bad_audio(out.path, "invalid MZF1 header")
     }
@@ -73,6 +75,7 @@ priv fn framed(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
         24 + 8 * out.frames + 4 * ((out.frames + 4095) / 4096) != data.len() {
         fail bad_audio(out.path, "invalid MZF1 length or rate")
     }
+    let _ = frame_limit(out, limits)?
     if mode is .Metadata { return }
     let at = 24u64
     while at < data.len() {

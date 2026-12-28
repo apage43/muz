@@ -10,6 +10,10 @@ pub struct Edit {
     after: Vec<u8>
 }
 
+/// Two anonymous matched WAVs named by the digest of their sealed key.
+/// Only their byte guards, not the PCM payloads, belong in the redo.
+pub struct ListeningCopies { files: Vec<Vec<u8>> = [] }
+
 pub fn replace(path: str, before: str, after: str) -> Edit {
     Edit { path: path.clone(), before: .Some(std.bytes.of_str(before)), after: std.bytes.of_str(after) }
 }
@@ -37,6 +41,8 @@ pub shareable extern service Os {
     fn writable(root: i32, path: [u8], exists: i32, probe_dir: [u8]) -> i32 = "bmz_journal_writable"
     fn read(fd: i32, mut data: [u8]) -> i32 = "bmz_journal_read"
     fn stage(root: i32, path: [u8], data: [u8], like: [u8]) -> i32 = "bmz_journal_stage"
+    fn listening_copy(root: i32, path: [u8], data: [u8], mut owned: [i32]) -> i32 = "bmz_journal_listening_copy"
+    fn discard_copy(root: i32, path: [u8], owned: i32) = "bmz_journal_discard_copy"
     fn rename(root: i32, src: [u8], dest: [u8], exchange: i32) -> i32 = "bmz_journal_rename"
     fn install(root: i32, src: [u8], dest: [u8], exchange: i32) -> i32 = "bmz_journal_install"
     fn sync_parent(root: i32, path: [u8]) -> i32 = "bmz_journal_sync_parent"
@@ -155,7 +161,50 @@ priv fn preflight_revision(root: i32, base: u64) needs { Os } fails { Error } {
     check(Os.writable(root, REVISION, exists, STORE), REVISION, "check revision metadata")?
 }
 
-priv fn prepare(root: i32, base: u64, edits: [Edit], guards: Guards, record: [u8]) needs { Os } fails { Error } {
+// Neither a user-supplied path nor a path in an archived key can select
+// a write target. The only legal names derive from this one create edit.
+priv fn listening_guards(edits: [Edit], copies: ListeningCopies, guards: Guards) -> Guards fails { Error } {
+    if edits.len() != 1 || edits[0].before.is_some() || edits[0].after.len() > LIMIT || copies.files.len() != 2 {
+        fail problem(STORE, "expected a single listening key and two matched recordings")
+    }
+    let base = ".bmz/listen-${hash(edits[0].after)}"
+    if edits[0].path != "$base.json" { fail problem(STORE, "invalid listening key name") }
+    let data = std.bytes.to_str(edits[0].after) ?? fail problem(STORE, "invalid listening key")
+    let sealed = guards.clone()
+    try {
+        let key = std.json.Cursor.new(data)
+        let record = key.field("record")?
+        if key.field("version")?.as_u64()? != 2 || !record.field("blind")?.as_bool()? { fail problem(STORE, "invalid listening key") }
+        let hashes = record.field("matched_sha256")?
+        for i in 0..copies.files.len() {
+            let .Some(want) = hashes.next_elem()? else { fail problem(STORE, "missing listening copy digest") }
+            let bytes = copies.files[i]
+            if bytes.is_empty() || want.as_str()? != std.enc.hex_32(std.crypto.sha256(bytes)) {
+                fail problem(STORE, "listening copy does not match its key")
+            }
+            sealed.inputs.push(input("$base-${i + 1}.wav", bytes))
+        }
+        if hashes.next_elem()?.is_some() { fail problem(STORE, "unexpected listening copy digest") }
+    } catch { std.json.Bad { .. } => fail problem(STORE, "invalid listening key"), _ => ? }
+    sealed
+}
+
+priv fn release_copies(root: i32, inputs: [Input], owned: [i32], prepared: bool) needs { Os } {
+    // Even a failed redo directory sync can leave a recoverable transaction.
+    // Never withdraw one of its inputs, or a copy we did not install.
+    let redo = if prepared { -1i32 } else { Os.open(root, REDO) }
+    if redo >= 0 { Os.close(redo) }
+    for i in 0..owned.len() {
+        if owned[i] < 0 { continue }
+        if redo == -2 {
+            let buffer = std.bytes.Bytes.zeroed(65536).into_vec()
+            if (try dependency(root, inputs[i], mut buffer)).is_ok() { Os.discard_copy(root, inputs[i].path, owned[i]) }
+        }
+        Os.close(owned[i])
+    }
+}
+
+priv fn prepare(root: i32, base: u64, edits: [Edit], guards: Guards, record: [u8], copies: ListeningCopies = ListeningCopies {}) needs { Os } fails { Error } {
     check(Os.mkdir(root, ".bmz", 0), ".bmz", "create store")?
     check(Os.mkdir(root, STORE, 1), STORE, "create private journal")?
     if read(root, NEXT)? is .Some(_) { fail problem(NEXT, "unexpected revision stage") }
@@ -167,9 +216,17 @@ priv fn prepare(root: i32, base: u64, edits: [Edit], guards: Guards, record: [u8
             fail problem(edit.path, "conflict: reserved journal slot already exists")
         }
     }
+    let owned = [-1i32; 2]
+    let assets = guards.inputs[guards.inputs.len() - copies.files.len()..]
+    let prepared = false
+    defer { if !assets.is_empty() { release_copies(root, assets, owned, prepared) } }
+    for i in 0..assets.len() {
+        check(Os.listening_copy(root, assets[i].path, copies.files[i], mut owned[i..i + 1]), assets[i].path, "seal listening copy")?
+    }
     verify_inputs(root, guards, edits, false)?
     compare_revision(revision(root)?, base)?
     stage(root, REDO, record, "")?
+    prepared = true
 }
 
 priv fn commit_revision(root: i32, base: u64) needs { Os } fails { Error } {
@@ -266,22 +323,25 @@ pub fn publish(root: str, operation: str, expected: u64, edits: [Edit]) -> u64 n
 
 /// Resolve a user retry before comparing the generation. Its exact response,
 /// guards, edits and internal publication identity share one durable redo.
-pub fn publish_guarded(root: str, operation: str, expected: u64, edits: [Edit], guards: Guards, user: Operation)
+pub fn publish_guarded(root: str, operation: str, expected: u64, edits: [Edit], guards: Guards, user: Operation,
+        copies: ListeningCopies = ListeningCopies {})
         -> Outcome needs { Os } fails { Error } {
+    let sealed = if copies.files.is_empty() { Guards {} } else { listening_guards(edits, copies, guards)? }
+    let scope: view Guards = if copies.files.is_empty() { guards } else { sealed }
     let fd = Os.lock(root)
     check(fd, root, "lock project directory")?
     defer Os.close(fd)
     let current = resume(fd)?
     if lookup(fd, current, user.id, user.payload)? is .Some(saved) { return saved }
     let command = command_receipt(user, operation, expected)?
-    let record = encode(operation, expected, edits, guards, command)?
+    let record = encode(operation, expected, edits, scope, command)?
     let receipts = identify(operation, expected, record, move command)
     if complete(fd, receipts)? {
         if current <= expected { fail problem(REVISION, "receipt ahead of project revision") }
         return Outcome { revision: expected + 1, result: user.result.clone(), replayed: true }
     }
     compare_revision(current, expected)?
-    prepare(fd, expected, edits, guards, record)?
-    finish(fd, expected, edits, guards, receipts, false)?
+    prepare(fd, expected, edits, scope, record, copies)?
+    finish(fd, expected, edits, scope, receipts, false)?
     Outcome { revision: expected + 1, result: user.result.clone(), replayed: false }
 }
