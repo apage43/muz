@@ -237,6 +237,22 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
     return r['pcm_blake3']
 
 
+def long_cues(root, env):
+    # Exercise the full selection, not a short replacement range. The only
+    # note enters 62.5 ms after the cue and sounds through the last bar.
+    for seconds in (300, 301):
+        end = seconds * 48_000
+        for tail in (0, 1488):
+            (root / 'spine.mz').write_text(f'''piece finish
+meter 1/4
+tempo 120bpm
+form ending:{seconds * 2}
+tail {tail / 48_000}s
+track lead = note(C4, 0.375beats, gate = 1).shift({2 * seconds - .375}beats) -> synth.studio() -> master
+''')
+            play(root, env, 512, cue=end - 12_000, end=end, tail=tail, silence=3_000)
+
+
 def plugin_latency(root, env):
     # Keep a dry voice sounding through both changes. The parallel rack
     # starts later, exposing a misplaced branch, duplicated attack or lost
@@ -304,6 +320,7 @@ def main(root):
     source.write_text(SEEK_RISE)
     check(root, {**env, 'BMZ_SEEK_AT': '0', 'BMZ_SEEK_HEAD': '1'}, 'seek', 512)
     assert source.read_text() == SEEK_RISE
+    long_cues(root, env)
     assert not list(root.rglob('*.receipt.json')) and not list(root.rglob('*.wav'))
     plugin_latency(root, env)
 

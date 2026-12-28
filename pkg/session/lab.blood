@@ -1,0 +1,40 @@
+namespace session
+
+// Lab renders the immutable base and reviewed notation, not the editable
+// roll or the Desk mixer. A different repeat can otherwise sound identical
+// on both sides even though the intended edit changes the pitch.
+priv fn require_lab_section(input: ComparisonInput, d: Draft) fails { Error } {
+    if d.section != "whole form" && d.section != input.name {
+        fail conflict("Select ${d.section} for this edit · Lab is on ${input.name}")
+    }
+}
+
+priv fn lab_input(s: Desk) -> ComparisonInput needs { journal.Os } fails { Error } {
+    let input = comparison_input(s, "lab")?
+    if input.draft is .Some(d) {
+        require_lab_section(input, d)?
+        if input.unsaved && input.change != digest(std.json.encode(d)) {
+            fail conflict("Sketch changed · stage the passage again")
+        }
+    } else if input.unsaved { fail conflict("Stage a passage in this new score first") }
+    input
+}
+
+priv fn label_lab(s: Desk, mut pair: ListeningPair) {
+    pair.label_a = if s.unsaved { "Unsaved base" } else { "Saved score" }
+    pair.label_b = "Staged edits"
+    pair.alignment = "${s.sections[s.section].name} · no live mix or freezes"
+}
+
+// Check at the user's switch/resume, never on a meter tick. Feedback can
+// advance the journal independently; a changed source or a withdrawn edit
+// cannot keep playing as the current A/B pair.
+priv fn check_lab(s: Desk) needs { std.sys.Fs, journal.Os } fails { Error } {
+    if s.unsaved { return }
+    let .Some(p) = s.saved else { fail conflict("Open a score before comparing") }
+    try { journal.check_sources(p.root, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason} · reopen before comparing") }
+    for id in std.text.split_views(s.change, ",") {
+        if !pending(p.root, id)? { fail conflict("Pending edits changed · compare again") }
+        let _ = change_bytes(p.root, id)?
+    }
+}

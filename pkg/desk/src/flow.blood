@@ -7,7 +7,7 @@ priv fn flow_color(kind: FlowKind) -> u32 {
 priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
     let t = s.live.strips[i]
     let chosen = i == s.strip
-    let cost = mix_strip_cost(t, s.live.devices, !s.live.history_playing.is_empty())
+    let cost = mix_strip_cost(t, s.live.devices, mix_history(s.live))
     let state = flow_state(t)
     let color = if chosen { LIME } else { INK }
     let bg = if chosen { ACTIVE } else if mix_master(t) { RAISED } else if i % 2 == 0 { PLANE } else { PANEL }

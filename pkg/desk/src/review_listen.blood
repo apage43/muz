@@ -31,8 +31,8 @@ priv fn review_candidate_row(mut v: ui.View<Msg>, d: Discussion, r: session.Revi
         if !q.blind && c.audio_path is .Some(path) { text_block(mut v, "path", path, 11.5, DIM, ui.FACE_MONO) }
         v.row("slot", review_bar()) { mut v =>
             if c.audio_path.is_some() {
-                button(mut v, "a", "A", d.a == .Some(i), .Discuss(.Slot { a: true, index: i }))
-                button(mut v, "b", "B", d.b == .Some(i), .Discuss(.Slot { a: false, index: i }))
+                button(mut v, "a", "A", d.a == c.id, .Discuss(.Slot { a: true, id: c.id.clone() }))
+                button(mut v, "b", "B", d.b == c.id, .Discuss(.Slot { a: false, id: c.id.clone() }))
             } else { label(mut v, "text", "No audio", 12.0, DIM, ui.FACE_MEDIUM) }
             v.space()
             button(mut v, "choose", if chosen { "Chosen" } else { "Choose" }, chosen, .Discuss(.Run(.Choose(c.id.clone()))))
@@ -52,9 +52,10 @@ priv fn review_request(mut v: ui.View<Msg>, s: Studio, q: session.RequestRecord,
             for i in 0..q.candidates.len() { review_candidate_row(mut v, d, r, q, i) }
             review_anchor(mut v, s.live, q.ulid, q.base_revision, q.target_file, q.section, q.part_id, q.span, q.attached_changes)
         }
-        if d.a is .Some(a) && d.b is .Some(b) {
+        if review_index(q, d.a) is .Some(a) && review_index(q, d.b) is .Some(b) {
             v.row("load", review_bar()) { mut v =>
-                button(mut v, "load", if r.ready { "Reload pair" } else { "Load pair" }, true, .Discuss(.Pair))
+                let action = if !r.ready { "Load pair" } else if r.a == d.a && r.b == d.b { "Reload pair" } else { "Replace pair" }
+                button(mut v, "load", "L   $action", true, .Discuss(.Pair))
                 v.space()
                 label(mut v, "assign", "A ${a + 1}   B ${b + 1}", 12.5, BLUE, ui.FACE_MONO)
             }
@@ -76,24 +77,39 @@ priv fn review_trial_controls(mut v: ui.View<Msg>, r: session.Review) {
                 button(mut v, "a", "Guess A", false, .Discuss(.Run(.Guess("A"))))
                 button(mut v, "b", "Guess B", false, .Discuss(.Run(.Guess("B"))))
             } else { text_block(mut v, "listen", "Play X before guessing.", 13.0, DIM, ui.FACE_REGULAR) }
-            button(mut v, "reveal", "Reveal X", false, .Discuss(.Run(.Reveal)))
+            button(mut v, "reveal", "R   Reveal X", false, .Discuss(.Run(.Reveal)))
         } else {
-            let guess = if r.guess.is_empty() { "Skipped" } else if r.guess == r.revealed { "Correct" } else { "Guessed ${r.guess}" }
-            text_block(mut v, "result", "X = ${r.revealed}   ·   $guess   ·   local only", 13.5, MINT, ui.FACE_SEMIBOLD)
+            let guess = if r.guess.is_empty() { "Revealed without a guess" } else if r.guess == r.revealed { "Correct guess" } else { "Guessed ${r.guess}" }
+            text_block(mut v, "result", "$guess   ·   local only", 13.5, MINT, ui.FACE_SEMIBOLD)
         }
-        button(mut v, "fresh", "New trial", false, .Discuss(.Run(.Fresh)))
+        button(mut v, "fresh", "F   New trial", false, .Discuss(.Run(.Fresh)))
     }
 }
 
-priv fn review_deck(mut v: ui.View<Msg>, r: session.Review, width: f32) {
-    let limit = if width < 960.0 { 16u64 } else { 28u64 }
-    let a = review_snip(r.label_a, limit)
-    let b = review_snip(r.label_b, limit)
+// Blind references always use current file numbers, never cached labels
+// from the worker or the prospective slots.
+priv fn review_assignment(r: session.Review, a: bool, limit: u64) -> str {
+    if r.staged || !r.requests[r.selected].blind {
+        if a { return review_snip(r.label_a, limit) }
+        return review_snip(r.label_b, limit)
+    }
+    let q = r.requests[r.selected]
+    if a { review_pick(q, r.a) } else { review_pick(q, r.b) }
+}
+
+priv fn review_deck(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
+    let r = live.review
+    let limit = if width < 960.0 { 15u64 } else { 25u64 }
+    let a = review_assignment(r, true, limit)
+    let b = review_assignment(r, false, limit)
     let level = std.text.fmt_f64_fixed(r.lufs, 1)
-    v.row("assignments", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
-        text_block(mut v, "a", "A   $a", 13.5, MINT, ui.FACE_SEMIBOLD)
-        text_block(mut v, "b", "B   $b", 13.5, BLUE, ui.FACE_SEMIBOLD)
-        label(mut v, "trial", "X   #${r.trial}", 12.5, INK, ui.FACE_MONO)
+    let paused = r.active && !live.requested
+    let revealed = !r.revealed.is_empty()
+    v.row("assignments", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
+        text_block(mut v, "a", "A   $a", 14.0, MINT, ui.FACE_SEMIBOLD)
+        text_block(mut v, "b", "B   $b", 14.0, BLUE, ui.FACE_SEMIBOLD)
+        label(mut v, "trial", "#${r.trial}", 12.5, DIM, ui.FACE_MONO)
+        label(mut v, "x", if revealed { "X = ${r.revealed}" } else { "X = ?" }, 18.0, if revealed { LIME } else { INK }, ui.FACE_BOLD)
     }
     text_block(mut v, "alignment", "${r.alignment}    ·    Matched to $level LUFS", 12.5, DIM, ui.FACE_MEDIUM)
     v.row("play", review_bar()) { mut v =>
@@ -104,11 +120,11 @@ priv fn review_deck(mut v: ui.View<Msg>, r: session.Review, width: f32) {
     }
     let at = std.text.fmt_f64_fixed(r.frame.to_f64() / 48000.0, 2)
     let end = std.text.fmt_f64_fixed(r.frames.to_f64() / 48000.0, 2)
-    let side = if r.active { "Slot ${r.side}" } else { "Ready" }
+    let side = if paused { "Paused · ${r.side}" } else if r.active { "Slot ${r.side}" } else { "Ready" }
     v.row("cursor", review_bar()) { mut v =>
         label(mut v, "slot", side, 12.5, if r.active { MINT } else { DIM }, ui.FACE_MEDIUM)
         if r.frames > 0 {
-            let rail = std.f32.min(280.0, width * 0.15)
+            let rail = std.f32.min(280.0, width * 0.13)
             let x = rail * std.num.min(r.frame, r.frames).to_f32() / r.frames.to_f32()
             v.canvas_static("position", ui.Size { w: rail, h: 12.0 }) { mut g =>
                 line(mut g, 0.0, 6.0, rail, 6.0, 3.0, EDGE)
@@ -121,7 +137,10 @@ priv fn review_deck(mut v: ui.View<Msg>, r: session.Review, width: f32) {
         if !r.staged { button(mut v, "close", "Close pair", false, .Discuss(.Run(.Close))) }
     }
     review_trial_controls(mut v, r)
-    text_block(mut v, "local", "X guesses stay local and do not count as preferences.", 12.5, DIM, ui.FACE_REGULAR)
+    let hint = if paused { "A/B/X change sides without moving the cue. Space resumes." }
+        else if live.sink is "null" | "alsa:null" { "Silent output earns no listening credit. X is never a vote." }
+        else { "A/B/X switch at the same position. Space pauses. X never votes." }
+    text_block(mut v, "local", hint, 12.5, DIM, ui.FACE_REGULAR)
 }
 
 priv fn review_reply(mut v: ui.View<Msg>, s: Studio, q: session.RequestRecord) {
@@ -136,11 +155,14 @@ priv fn review_reply(mut v: ui.View<Msg>, s: Studio, q: session.RequestRecord) {
         if !r.choice.is_empty() { button(mut v, "clear", "Clear", false, .Discuss(.Run(.Choose("")))) }
     }
     if r.confirm {
-        text_block(mut v, "warning", "Unheard choice   ·   Confirm to send without device playback.", 13.0, ROSE, ui.FACE_SEMIBOLD)
+        v.row("warning", review_bar()) { mut v =>
+            text_block(mut v, "detail", "Send without hearing this choice on a device?", 13.0, ROSE, ui.FACE_SEMIBOLD)
+            button(mut v, "confirm", "Confirm unheard", true, .Discuss(.Confirm))
+        }
     }
     v.row("respond", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
         review_field(mut v, "comment${q.ulid}", "Comment or reason", review_comment(s.discussion, q.ulid), .Comment)
-        button(mut v, "submit", if r.confirm { "Confirm unheard" } else { "Send answer" }, true, .Discuss(.Submit))
+        if !r.confirm { button(mut v, "submit", "Send answer", true, .Discuss(.Submit)) }
     }
 }
 
@@ -149,7 +171,7 @@ priv fn review_listen(mut v: ui.View<Msg>, s: Studio, width: f32) {
     if r.selected >= r.requests.len() {
         v.scroll("empty", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
             caption(mut v, "title", "LISTENING REQUESTS    /    BASE ${short_id(s.live.revision)}")
-            text_block(mut v, "lead", "No listening requests yet", 18.0, INK, ui.FACE_SEMIBOLD)
+            text_block(mut v, "lead", "No listening requests · A/B/X unavailable", 18.0, INK, ui.FACE_SEMIBOLD)
             v.describe_heading()
             text_block(mut v, "detail", "Ask for comments, or attach two recordings for a level-matched A/B/X comparison.", 13.5, DIM, ui.FACE_REGULAR)
             button(mut v, "ask", "New request", true, .Discuss(.Tab(.Ask)))
@@ -162,10 +184,15 @@ priv fn review_listen(mut v: ui.View<Msg>, s: Studio, width: f32) {
         v.col("decision", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), gap: 6.0, style: surface(mut v, BASE) }) { mut v =>
             v.scroll("deck", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
                 let mode = if q.blind { "BLIND" } else { "OPEN" }
-                caption(mut v, "which", "$mode REQUEST    /    ${short_id(q.ulid)}")
-                if r.ready && !r.staged { review_deck(mut v, r, width) }
-                else if s.discussion.a.is_some() && s.discussion.b.is_some() {
-                    text_block(mut v, "lead", "Compare A and B", 18.0, INK, ui.FACE_SEMIBOLD)
+                let title = if s.discussion.snapshot { "$mode REQUEST    /    A/B/X SNAPSHOT" } else { "$mode REQUEST" }
+                caption(mut v, "which", "$title    /    ${short_id(q.ulid)}")
+                if r.ready && !r.staged { review_deck(mut v, s.live, width) }
+                else if s.discussion.snapshot {
+                    text_block(mut v, "lead", "A/B/X unavailable", 18.0, AMBER, ui.FACE_SEMIBOLD)
+                    text_block(mut v, "detail", "No compatible pair could be loaded. Check attachments, receipts and equal durations. Each recording needs at least 400 ms of audible material.", 13.5, DIM, ui.FACE_REGULAR)
+                    text_block(mut v, "credit", "No trial, playback or answer recorded.", 12.5, BLUE, ui.FACE_MEDIUM)
+                } else if !s.discussion.a.is_empty() && !s.discussion.b.is_empty() {
+                    text_block(mut v, "lead", "Compare A/B/X", 18.0, INK, ui.FACE_SEMIBOLD)
                     text_block(mut v, "detail", "Assign two recordings on the left, then load the pair to match their levels. If a file is missing, restore it and try again.", 13.5, DIM, ui.FACE_REGULAR)
                     text_block(mut v, "credit", "Only audible device playback of A or B marks it heard. X is a local test, not a vote.", 12.5, BLUE, ui.FACE_MEDIUM)
                 } else if q.candidates.is_empty() {
@@ -186,7 +213,7 @@ priv fn review_lab(mut v: ui.View<Msg>, s: Studio, width: f32) {
         caption(mut v, "title", "PENDING EDITS    /    LOCAL A/B/X TEST")
         text_block(mut v, "summary", s.live.summary, 18.0, INK, ui.FACE_SEMIBOLD)
         v.describe_heading()
-        if s.live.review.staged && s.live.review.ready { review_deck(mut v, s.live.review, width) }
+        if s.live.review.staged && s.live.review.ready { review_deck(mut v, s.live, width) }
         else { text_block(mut v, "stale", "Pair invalidated · review the pending edits again.", 14.0, ROSE, ui.FACE_MEDIUM) }
         text_block(mut v, "hint", "This test cannot approve edits. Compare saved and staged audio in Edits before applying.", 13.0, BLUE, ui.FACE_MEDIUM)
         button(mut v, "back", "Return to Edits", false, .Discuss(.Tab(.Edits)))

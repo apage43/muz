@@ -4,9 +4,15 @@ namespace session
 /// before callers can consume a block or drop a plugin session.
 pub bundle Rendering = { patch.Jit, host.Worker, std.tasks.PoolTasks }
 
-// Only interactive playback and blind review keep a whole take in memory.
-// File delivery streams the same engine without this bound.
-priv const MAX_FRAMES: u64 = 14400000
+// Check the selected span with its planned release, not the remaining
+// suffix at the playhead. File delivery streams without this resident cap.
+priv fn resident_limit(first: u64, end: u64) -> Option<Error> {
+    if end <= first { return .Some(Error { code: 3, message: "Select a nonempty playback or review passage" }) }
+    if end - first > output.MAX_STREAM {
+        return .Some(Error { code: 3, message: "Playback and review hold ten minutes including release · choose a shorter passage or use Render" })
+    }
+    .None
+}
 
 priv struct Audio {
     pcm: Vec<f32>
@@ -80,11 +86,11 @@ priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -
 
 priv fn collect_engine(move engine: sound.Engine) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
     let start = engine.first
-    let capacity = engine.end.saturating_sub(start)
-    if capacity == 0 || capacity > MAX_FRAMES {
+    if resident_limit(start, engine.end) is .Some(err) {
         sound.close(mut engine)
-        fail Error { message: "select a nonempty passage up to five minutes for in-memory playback or review", code: 3 }
+        fail move err
     }
+    let capacity = engine.end - start
     let pcm = Vec.with_capacity<f32>(capacity * 2)
     let meters: Vec<Vec<f32>> = []
     for _ in 1..engine.signals.len() { meters.push(Vec.with_capacity<f32>((capacity + METER_PERIOD - 1) / METER_PERIOD)) }
@@ -193,7 +199,7 @@ priv fn verified_receipt(path: str) -> Receipt needs { std.sys.Fs } fails { Erro
         fail conflict("review requires a complete exact default-format master or section with a current receipt")
     }
     let audio = path[0..path.len() - suffix.len()].clone()
-    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(audio, MAX_FRAMES * 8 + 56)? } catch { e => fail io_error(e) }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(audio, output.MAX_STREAM * 8 + 56)? } catch { e => fail io_error(e) }
     if bytes.len() < 56 || digest(bytes) != proof.wav_blake3 || std.enc.hex_32(std.crypto.sha256(bytes)) != proof.file_sha256 ||
             bytes.len() != 56 + proof.frames * 8 || digest(bytes.view_of()[56..]) != proof.pcm_blake3 ||
             std.enc.hex_32(std.crypto.sha256(bytes.view_of()[56..])) != proof.pcm_sha256 {

@@ -12,6 +12,7 @@ priv fn review(mut v: ui.View<Msg>, s: Studio) {
             text_block(mut v, "summary", live.summary, 20.0, INK, ui.FACE_SEMIBOLD)
             text_block(mut v, "proposal", "Staged  ${short_id(live.change)}    /    ${live.scope}", 14.0, AMBER, ui.FACE_MEDIUM)
             if live.writing.is_some() {
+                text_block(mut v, "capture", "Lab · Alt+L compares these notes. Freeze and Record use ${session.capture_source(live)}.", 13.0, BLUE, ui.FACE_MEDIUM)
                 let style = v.style(ui.Style { bg: .Some(rgb(PLANE)), color: .Some(rgb(INK)), pad: ui.Insets.xy(10.0, 7.0), radius: 4.0,
                     font: ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR } })
                 v.field("annotation", "Optional note · saved with this change and bar range", s.annotation, ui.FieldSpec { style }) { move value => .Annotate(move value) }
@@ -57,11 +58,11 @@ priv fn review(mut v: ui.View<Msg>, s: Studio) {
 }
 
 priv fn unsaved_work(s: Studio) -> bool {
-    if s.live.unsaved || s.pad.dirty || s.pinned.len() != 0 || !s.keys.captured.is_empty() ||
+    if pending_notes(s) || s.live.unsaved || s.pad.dirty || s.pinned.len() != 0 || !s.keys.captured.is_empty() ||
             s.live.writing.is_some() || !s.annotation.is_empty() || s.pencil.stroke.is_some() { return true }
     for versions in s.benches.values_view() {
         for b in versions.values_view() {
-            if !b.blank.is_empty() || b.buffers.len() != 0 || b.staged.is_some() || !b.keys.captured.is_empty() || !b.note.is_empty() { return true }
+            if bench_dirty(b) { return true }
         }
     }
     false
@@ -87,7 +88,7 @@ priv fn close_view(mut v: ui.View<Msg>) {
         v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.col("card", ui.Box { w: .Fixed(530.0), h: .Hug, gap: 14.0, pad: ui.Insets.all(24.0), style: surface(mut v, PANEL) }) { mut v =>
                 label(mut v, "title", "Close with unsaved work?", 20.0, INK, ui.FACE_SEMIBOLD)
-                text_block(mut v, "message", "Closing discards unsaved scores, sketches and key captures, including drafts in other open pieces. Saved files stay unchanged.", 14.0, DIM, ui.FACE_REGULAR)
+                text_block(mut v, "message", "Closing discards unsaved scores, sketches, captures and notes, including drafts in other open pieces. Saved files stay unchanged.", 14.0, DIM, ui.FACE_REGULAR)
                 v.row("choices", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
                     button(mut v, "keep", "Esc   Keep editing", true, .Close(false))
                     v.space()

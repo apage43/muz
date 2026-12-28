@@ -220,7 +220,7 @@ priv fn request_audio(queue: SetupQueue, mut q: SeekPass, mut s: Desk) needs { o
     if !q.inflight || q.delivery == .Draining { return }
     if q.sent == 0 {
         let through = q.skip + render_ahead(q)
-        queue.demand.release(std.num.min(8u64, periods(through.saturating_sub(q.pcm.len() / 2))))
+        queue.demand.release(std.num.min(8u64, periods(through.saturating_sub(q.frames))))
         return
     }
     if q.delivery == .Direct {
@@ -230,7 +230,8 @@ priv fn request_audio(queue: SetupQueue, mut q: SeekPass, mut s: Desk) needs { o
     }
     if queued_audio(q) { return }
     let at = q.skip + q.sent
-    let .Some(writer) = output.producer(mut s.player, q.sent, q.cue + q.skip - s.loop_start, q.pcm[at * 2..]) else {
+    let tail = seek_packet(q.pages, mut q.packet, at, q.frames, output.frame_width(q.master))
+    let .Some(writer) = output.producer(mut s.player, q.sent, q.cue + q.skip - s.loop_start, tail, q.master) else {
         refresh(mut s)
         fail conflict(s.status)
     }
@@ -294,8 +295,9 @@ priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, cu
     if reply.parked {
         let .Some(q) = job.seek.take() else { fail conflict("Missing playback continuation") }
         if q.delivery != .Draining {
-            stop(mut s)
-            fail conflict("Lost the live audio feed")
+            output.producer_lost(mut s.player)
+            refresh(mut s)
+            fail conflict(s.status)
         }
         q.delivery = .Window
         deliver_page(mut s, queue, move job, move q)?

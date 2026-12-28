@@ -40,8 +40,6 @@ priv fn confirm_output(mut s: Desk, now: output.Status) {
     }
     if s.review.active || s.comparing || !s.history_playing.is_empty() { return }
     s.consumed_frame = s.origin + now.frame
-    s.confirmed_start = s.loop_start; s.confirmed_end = s.loop_end
-    s.confirmed_playback = s.playback
     s.confirmed_revision = s.revision.clone()
 }
 
@@ -60,33 +58,33 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
     if !s.worker_failed { return }
     // A restart never opens the file as a replacement document; an unsaved
     // score belongs to this Desk even if its intended destination now exists.
-    let .Some(base) = s.saved else { fail conflict("No installed score to restore") }
-    let snap = book.Snapshot { root: base.root.clone(), entry: base.music.entry, files: base.music.env.sources.clone(), isolated: base.music.isolated,
-        members: base.members.clone(), siblings: base.siblings.clone(), lookups: base.lookups.clone(), imported_by: base.music.imported_by.clone(),
-        assumed_parts: base.music.assumed_parts.clone(), assumed_tracks: base.music.assumed_tracks.clone(), assumed_buses: base.music.assumed_buses.clone() }
-    let checked = from_snapshot(move snap, base.generation, .None)?
-    if checked.revision != base.revision || checked.rig.digest != base.rig.digest {
-        fail conflict("Audio inputs changed · reopen and review before restarting")
+    // A pinned recording is self-contained; changed live assets must not
+    // make a previously verified take inaccessible after a sink failure.
+    let pinned = record_pinned(s)
+    if !pinned {
+        let .Some(base) = s.saved else { fail conflict("No installed score to restore") }
+        let snap = book.Snapshot { root: base.root.clone(), entry: base.music.entry, files: base.music.env.sources.clone(), isolated: base.music.isolated,
+            members: base.members.clone(), siblings: base.siblings.clone(), lookups: base.lookups.clone(), imported_by: base.music.imported_by.clone(),
+            assumed_parts: base.music.assumed_parts.clone(), assumed_tracks: base.music.assumed_tracks.clone(), assumed_buses: base.music.assumed_buses.clone() }
+        let checked = from_snapshot(move snap, base.generation, .None)?
+        if checked.revision != base.revision || checked.rig.digest != base.rig.digest {
+            fail conflict("Audio inputs changed · reopen and review before restarting")
+        }
     }
     let interrupted = s.reconciling || updating(s)
     stop(mut s)
     review_lost(mut s)
-    s.recorder.active = ""; s.recorder.mode = .Live
-    if s.confirmed_revision == s.revision && s.confirmed_end > s.confirmed_start {
-        s.loop_start = s.confirmed_start; s.loop_end = s.confirmed_end
-        s.playback = s.confirmed_playback
-        let at = std.num.max(s.consumed_frame, s.loop_start)
-        let finished = s.frame == s.loop_end && s.post_roll == 0 && at >= s.loop_end
-        position_playhead(mut s, at, finished)
-        for i in 0..s.sections.len() { if s.sections[i].start <= s.frame { s.section = i } }
-    }
+    // The transport already holds the last observed position, or a newer
+    // operator seek, loop, pause or take cue. Output receipts are evidence,
+    // never instructions to undo those edits.
     // Mixer edits are absolute; their current values are the single source
     // for the next Play. Never reapply a delta or resume a held key or trial.
     s.worker_failed = false; s.reconciling = false; s.submitted_mix = ""
     s.telemetry = output.Status {}; s.cached_loop = .None
     listen_midi(mut s)
     if !s.worker_failed {
-        s.status = if interrupted { "Engine reset · interrupted controls retained once · press Play" }
+        s.status = if pinned { "Engine reset · recording and cue retained · press Play" }
+            else if interrupted { "Engine reset · interrupted controls retained once · press Play" }
             else { "Engine reset · buffers and mix retained · press Play" }
     }
 }

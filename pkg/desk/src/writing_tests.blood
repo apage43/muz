@@ -177,8 +177,8 @@ test "an overlong sibling rejected before install leaves the existing graph and 
         let root = d.path()
         let first = "$root/one.mz"
         let second = "$root/two.mz"
-        std.sys.write_text(first, catalog.new_piece(8, 4, 4, 120, "lead")?)?
-        std.sys.write_text(second, catalog.new_piece(8, 4, 4, 5, "lead")?)?
+        std.sys.write_text(first, catalog.new_piece(13, 4, 4, 120, "lead")?)?
+        std.sys.write_text(second, catalog.new_piece(13, 4, 4, 5, "lead")?)?
         let s = studio(session.open(""), false)
         defer relay.close(mut s.client)
         let index = catalog.Index {}

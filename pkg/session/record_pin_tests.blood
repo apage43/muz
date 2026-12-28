@@ -1,0 +1,169 @@
+namespace session
+
+test "manual loop keeps its cue through a pending seek, mixer edit, Stop and a second render" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pinned-loop")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("loop.mz")?, "form a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer record_close(mut s)
+        defer stop(mut s)
+        decide(mut s, .Range { start: 317, end: 2413 })?
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let id = s.recorder.history[0].id.clone()
+        let pcm = s.recorder.history[0].pcm.clone()
+        record_command(mut s, .Play(id.clone()))?
+        record_pump(mut s)?
+        decide(mut s, .Mute(0))?
+        decide(mut s, .Seek(708))?
+        decide(mut s, .Seek(1587))?
+        assert record_preparing(s) && record_pinned(s) && s.recorder.stale && !updating(s)
+        assert (try decide(mut s, .Seek(2413))).is_err() && s.frame == 1587 && s.loop_start == 317
+        assert take_offset(s, s.recorder.history[0], s.recorder.request.resume)? == 1270
+        decide(mut s, .Play)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert !s.requested && s.recorder.history[0].hit && s.recorder.active == id
+        decide(mut s, .Seek(1611))?
+        decide(mut s, .Play)?
+        assert record_preparing(s) && s.recorder.request.id == id && s.frame == 1611
+        decide(mut s, .Stop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        record_command(mut s, .Redo)?
+        while s.recorder.busy { record_pump(mut s)? }
+        assert !s.requested && record_pinned(s) && s.recorder.active == id && s.recorder.selected == 1
+        assert s.recorder.history[1].pcm == pcm && s.recorder.history[1].peak > 0.0 && s.recorder.history[1].stale
+        assert s.recorder.history[0].pcm != pcm && s.recorder.history[0].peak == 0.0 && !s.recorder.history[0].stale
+        decide(mut s, .Play)?
+        assert s.recorder.request.id == id && take_offset(s, s.recorder.history[1], s.recorder.request.resume)? == 1294
+        decide(mut s, .Stop)?
+        record_command(mut s, .Mode(.Auto))?
+        decide(mut s, .Play)?
+        assert !record_pinned(s) && auto_preparing(s) && s.recorder.request.id.is_empty()
+        assert take_match(s.recorder, take_loop(s)) == .Some(0)
+    }
+}
+
+test "missing pinned audio never becomes a new performance and Retry keeps the last seek" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-retry-take")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("take.mz")?, "form a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer record_close(mut s)
+        defer stop(mut s)
+        record_open(mut s)
+        decide(mut s, .Range { start: 121, end: 2407 })?
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let dir = take_dir(tmp.join("cache")?, true)?
+        let row = s.recorder.history[0]
+        let id = row.id.clone()
+        let write = take_reserve(dir, s.recorder.workspace, row, "")?.get()?
+        let bytes = std.bytes.Bytes.new()
+        assert take_publish(mut write, row, row.samples, mut bytes)?
+        s.recorder.dir = dir.clone()
+        s.recorder.history = take_history(dir, s.recorder.workspace)?
+        record_command(mut s, .Play(id.clone()))?
+        record_pump(mut s)?
+        let missing = tmp.join("offline")?
+        std.sys.Fs.rename(write.target, missing)?
+        let failed = try record_pump(mut s)
+        assert failed is .Err(e) && e.message.contains("missing or damaged")
+        assert !s.requested && !updating(s) && s.recorder.retry && !s.recorder.history[0].verified
+        decide(mut s, .Mute(0))?
+        decide(mut s, .Seek(1876))?
+        std.sys.Fs.rename(missing, write.target)?
+        record_command(mut s, .Retry)?
+        assert s.recorder.request.id == id && s.recorder.request.resume && record_preparing(s)
+        record_stop(mut s)
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.active == id && s.recorder.stale && s.recorder.history.len() == 1
+        assert s.recorder.history[0].verified && s.recorder.history[0].hit && s.frame == 1876 && !s.requested
+    }
+}
+
+test "whole-take release resumes at its exact offset, EOF replays, and a shorter form cannot absorb the tail" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-take-release")?
+        defer tmp.close_quiet()
+        let path = tmp.join("take.mz")?
+        let source = "tempo 240bpm\nform a:1\ntail 0.125s\ntrack lead = note(C4) -> synth.studio() -> master\n"
+        let s = untitled(path, "meter 1/4\n$source")?
+        defer record_close(mut s)
+        record_command(mut s, .Whole)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let id = s.recorder.history[0].id.clone()
+        record_command(mut s, .Play(id.clone()))?
+        record_stop(mut s)
+        while s.recorder.busy { record_pump(mut s)? }
+        assert s.recorder.history[0].frames == 18000 && s.loop_end == 12000
+        position_playhead(mut s, 13031, false)
+        assert take_offset(s, s.recorder.history[0], true)? == 13031
+        decide(mut s, .Seek(11337))?
+        assert s.post_roll == 0 && take_offset(s, s.recorder.history[0], true)? == 11337
+        position_playhead(mut s, 18000, true)
+        assert take_offset(s, s.recorder.history[0], true)? == 0
+        let next = untitled(path, "meter 1/8\n$source")?
+        record_changed(mut next)
+        record_carry(mut s, mut next)
+        assert record_pinned(next) && next.recorder.active == id && next.status.contains("does not fit")
+        assert (try decide(mut next, .Play)).is_err() && !updating(next) && !next.recorder.busy
+        assert (try decide(mut next, .Seek(7))).is_err() && record_pinned(next)
+        record_command(mut next, .Mode(.Live))?
+        decide(mut next, .Seek(7))?
+        assert next.frame == 7 && !record_pinned(next)
+    }
+}
+
+test "supervised Bounce requires the entire 300 or 301 second form and its exact explicit release" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-take-limit")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        for bars in [600u64, 602, 1200] {
+            for tail in ["0s", "0.125s"] {
+                let source = "piece boundary\nmeter 1/4\ntempo 120bpm\nform solo:$bars\ntail $tail\ntrack lead = note(C4) -> synth.studio() -> master\n"
+                let s = untitled(path, source)?
+                record_changed(mut s)
+                let .Some(p) = s.saved else { assert false; return }
+                let opts = live_options(s)
+                let expected = bars * 24000 + (if tail == "0s" { 0u64 } else { 6000u64 })
+                if expected > output.MAX_STREAM {
+                    let error = try take_engine(p, move opts, [])
+                    assert error is .Err(e) && e.message.contains("including release")
+                    continue
+                }
+                let engine = take_engine(p, move opts, [])?
+                defer sound.close(mut engine)
+                assert engine.end == expected
+                let result = TakeRendered { mix: s.recorder.mix.clone(), first: 0, frames: expected, latency: engine.latency,
+                    pcm: digest("worker evidence"), profiles: engine.profiles.clone() }
+                take_validate(s, result, 2 * expected)?
+                result.frames -= 1
+                assert (try take_validate(s, result, 2 * result.frames)).is_err()
+                result.frames = output.MAX_STREAM + 1
+                assert (try take_validate(s, result, 2 * result.frames)).is_err()
+            }
+        }
+    }
+}
+
+test "automatic Bounce attests the emitted release, not the longer planning bound" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-take-auto-tail")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("quiet.mz")?, "meter 1/4\ntempo 120bpm\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        s.strips[0].mute = true
+        record_changed(mut s)
+        let .Some(p) = s.saved else { assert false; return }
+        let engine = take_engine(p, live_options(s), [])?
+        defer sound.close(mut engine)
+        let planned = engine.end
+        let work = TakeWork {}
+        while !engine.done { take_step(p, [], mut work, mut engine)? }
+        let result = take_result(work, mut engine, s.recorder.mix, p)?
+        assert result.frames > s.loop_end && result.frames < planned && work.samples.len() == result.frames * 2
+        take_validate(s, result, work.samples.len())?
+        result.frames = s.loop_end
+        assert (try take_validate(s, result, 2 * result.frames)).is_err()
+    }
+}

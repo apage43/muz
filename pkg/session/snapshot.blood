@@ -1,5 +1,25 @@
 namespace session
 
+/// Material used by a new take or strip freeze, not historical playback.
+/// Staging changes neither the installed score nor the live mixer.
+pub fn capture_source(s: Desk) -> str {
+    if !s.playable || s.saved.is_none() { return "No playable score" }
+    let pending = s.staged || s.writing.is_some()
+    if s.unsaved {
+        if pending { "Unsaved base + live mix · excludes B" } else { "Unsaved base + live mix" }
+    } else {
+        if pending { "Saved + live mix · excludes B" } else { "Saved + live mix" }
+    }
+}
+
+// Appending a proposal or listener note does not change the material.
+// Only guard the source closure, not the installed journal generation.
+priv fn capture_guard(p: Project) needs { journal.Os } fails { Error } {
+    try { journal.check_sources(p.root, guards(p))? } catch { e => {
+        fail conflict("${e.path}: ${e.reason} · reopen before capturing")
+    } }
+}
+
 // A worker recompiles the immutable source closure, not whatever happens to
 // be on disk when it gets scheduled. Only the authenticated private worker
 // entrypoint consumes these messages; they are never read from a project.
@@ -10,6 +30,7 @@ priv struct SnapshotJob {
     root: str
     revision: str
     entry: u64
+    unsaved: bool
     isolated: bool
     files: Vec<roll.Source>
     members: Option<Vec<str>>
@@ -38,6 +59,7 @@ priv fn snapshot_message(s: Desk, req: Request, tag: str, extra: str) -> str {
     out.field("request", req)
     out.field_str("root", p.root)
     out.field_str("revision", p.revision)
+    out.field_bool("unsaved", s.unsaved)
     out.field_u64("entry", p.music.entry)
     out.field_bool("isolated", p.music.isolated)
     out.field("files", p.music.env.sources)
@@ -74,6 +96,7 @@ pub fn run_snapshot(payload: str) -> Reply
     if p.revision != job.revision { fail conflict("Snapshot inputs changed · reopen before running this job") }
     if !job.task.is_empty() {
         if !(req.job is .Render) { fail conflict("Invalid audio worker request") }
+        if job.task == "bounce" && !job.unsaved { capture_guard(p)? }
         cached_singing(mut p)
         prepare_audio(mut p, sound.Options {})?
         if p.rig.digest != job.rig { fail conflict("Sound inputs changed · reopen before rendering this score") }

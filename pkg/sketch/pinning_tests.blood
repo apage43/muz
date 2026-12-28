@@ -47,4 +47,8 @@ test "overlapping attacks do not hide a tie or an extended gate on the edit boun
     assert tied.incoming.len() == 1 && tied.notes.is_empty() && (try render_bars(tied, 0)).is_err()
     let gate = from_score(scope, [roll.Note { at: 2880000, gate: 1.5 }])
     assert gate.incoming[0].end == 4320000 && (try render_bars(gate, 0)).is_err()
+    gate.boundary = "clip"
+    assert (try render_bars(gate, 0)).is_err()
+    gate.boundary = "ring"
+    assert render_bars(gate, 0)? == ["r:w"]
 }

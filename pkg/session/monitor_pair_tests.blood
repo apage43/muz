@@ -1,0 +1,80 @@
+namespace session
+
+test "fast paired pages preserve wet PCM, input alignment and the last frame across an off-grid resume" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-monitor-pages")?
+        defer tmp.close_quiet()
+        for ms in [0u64, 2, 20] {
+            let s = untitled(tmp.join("pair.mz")?, "piece pair\nform bar:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master @ 0dB\nbus master = [fx.limiter(ceiling_db = -6dB, lookahead_ms = ${ms}ms)]\n")?
+            s.loop_start = 137
+            s.loop_end = s.loop_start + output.PAGE_FRAMES + 53
+            s.frame = s.loop_start
+            s.playback = .Loop
+            let pcm = Vec.filled<f32>(s.loop_end * 2, 0.0)
+            pcm[2 * s.loop_start] = 0.875
+            pcm[2 * (s.loop_start + output.PAGE_FRAMES) - 2] = -0.625
+            pcm[2 * s.loop_end - 1] = 0.75
+            s.cuts.push(sound.Cut { id: "lead", digest: "captured", pcm })
+            let reference = audition(s)?
+            let q = begin_seek(mut s)?
+            defer close_seek(mut q)
+            let .Some(p) = s.saved else { assert false; return }
+            let probe = SeekProbe {}
+            while q.frames < q.total { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
+            assert q.master.project != 0 && q.frames == output.PAGE_FRAMES + 53
+            assert q.master.values[2] == ms.to_f64() && s.meters == reference.meters
+            let first = 79u64
+            let width = output.frame_width(q.master)
+            let resumed = seek_packet(q.pages, mut q.packet, first, q.frames, width)
+            assert q.pages[0][2] == 0.875 && q.pages[0][0] == reference.pcm[0]
+            assert resumed[resumed.len() - 1] == 0.75 && resumed[resumed.len() - 3] > 0.0
+            for i in first..q.frames {
+                let offset = (i - first) * width
+                for channel in 0..2 {
+                    assert resumed[offset + channel] == reference.pcm[i * 2 + channel]
+                    assert resumed[offset + channel + 2] == s.cuts[0].pcm[(s.loop_start + i) * 2 + channel]
+                }
+            }
+        }
+    }
+}
+
+test "paired monitor keeps the solo return and the dry held note distinct through release" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-monitor-limiter")?
+        defer tmp.close_quiet()
+        let path = tmp.join("solo.mz")?
+        std.sys.write_text(path, r#"piece solo
+form phrase:1
+patch strike() { out stereo(note.gate * 0.875, note.gate * 0.25) }
+track lead = note(C4) -> strike() -> master @ 0dB
+bus master = [fx.limiter(ceiling_db = -6dB, lookahead_ms = 20ms)]
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let wet = sound.monitor_key(p.music, p.rig, 0, 913, 60, 110, 7, sound.Options {})?
+        defer sound.close(mut wet)
+        let pair = sound.monitor_key(p.music, p.rig, 0, 913, 60, 110, 7, sound.Options {})?
+        defer sound.close(mut pair)
+        sound.pair_master(p.rig, mut pair)
+        let stereo = [0f32; 960]
+        let both = [0f32; 1920]
+        for k in 0..10 {
+            if k == 4 {
+                sound.monitor_lift(mut wet, p.rig, 7)
+                sound.monitor_lift(mut pair, p.rig, 7)
+            }
+            sound.monitor_period(p.music, p.rig, mut wet, mut stereo)?
+            sound.monitor_period(p.music, p.rig, mut pair, mut both)?
+            for j in 0..480 {
+                assert both[4 * j] == stereo[2 * j] && both[4 * j + 1] == stereo[2 * j + 1]
+                if k < 4 {
+                    assert both[4 * j] <= 0.502 && both[4 * j + 2] == 0.875 && both[4 * j + 3] == 0.25
+                }
+                if k >= 7 { assert both[4 * j + 2] == 0.0 && both[4 * j + 3] == 0.0 }
+            }
+        }
+        let changed = sound.Options { changes: [sound.Change { path: "master.gain_db", value: -6.0 }] }
+        assert sound.monitor_limiter(p.rig, changed, []).is_none()
+        assert sound.monitor_limiter(p.rig, sound.Options { muted: ["master"] }, []).is_none()
+    }
+}

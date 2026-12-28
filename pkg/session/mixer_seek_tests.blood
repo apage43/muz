@@ -41,9 +41,10 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         let probe = SeekProbe {}
         while q.engine.is_some() || q.repeat.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         let looped = audition(s)?
-        assert looped.peak > 0.0 && q.total == 2097 && q.pcm.len() == q.total * 2
-        for i in 0..2 { assert q.pcm[i] == looped.pcm[4190 + i] }
-        for i in 0..4192 { assert q.pcm[i + 2] == looped.pcm[i] }
+        assert looped.peak > 0.0 && q.total == 2097 && q.frames == q.total
+        let pcm = seek_packet(q.pages, mut q.packet, 0, q.frames, output.frame_width(q.master))
+        for i in 0..2 { assert pcm[i] == looped.pcm[4190 + i] }
+        for i in 0..4192 { assert pcm[i + 2] == looped.pcm[i] }
         assert q.engine.is_none() && s.cached_loop.is_none()
     }
 }
@@ -85,14 +86,15 @@ test "Play drains the release, a pause resumes inside it and a whole-form loop c
         defer close_seek(mut q)
         let probe = SeekProbe {}
         while q.engine.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
-        assert q.total == 18000 && q.pcm == reference.pcm
+        assert q.total == 18000 && q.frames == q.total && q.pages[0] == reference.pcm
         position_playhead(mut s, 13031, false)
         assert s.frame == 11999 && s.post_roll == 1032
         let resumed = begin_seek(mut s)?
         defer close_seek(mut resumed)
         while resumed.engine.is_some() { fill_seek(mut resumed, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         assert resumed.cue == 13031 && resumed.total == 4969
-        for i in 0..resumed.pcm.len() { assert resumed.pcm[i] == reference.pcm[26062 + i] }
+        assert resumed.frames == resumed.total
+        for i in 0..resumed.frames * 2 { assert resumed.pages[0][i] == reference.pcm[26062 + i] }
         set_range(mut s, 0, 12000, 0, .Loop)?
         assert s.post_roll == 0 && audition(s)?.end == 12000
     }

@@ -6,13 +6,14 @@ import fcntl
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import struct
 import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A0000000010
+WIRE = 0x424D5A0000000011
 COMMAND = struct.Struct('<18Q')
 STATUS = struct.Struct('<25Q')
 AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_STREAM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
@@ -80,12 +81,12 @@ class Channel:
             os.close(fd)
 
     @contextlib.contextmanager
-    def pipe(self, generation, mode, value=0):
+    def pipe(self, generation, mode, value=0, *, project=0):
         producer, consumer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with producer:
             producer.settimeout(2)
             with consumer:
-                data = COMMAND.pack(WIRE, generation, value, mode, *([0] * 14))
+                data = COMMAND.pack(WIRE, generation, value, mode, 0, 0, 0, 0, project, *([0] * 9))
                 rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [consumer.fileno()]))]
                 assert self.sock.sendmsg([data], rights) == len(data)
             yield producer
@@ -261,8 +262,105 @@ def check_live(exe, config):
             w.until(lambda r: True, error=5)
 
 
+def limiter(delay, release=4):
+    return struct.unpack('<4Q', struct.pack('<4d', -6.020599913279624, release, delay, 0))
+
+
+@contextlib.contextmanager
+def paired_start(exe, config, mode, backing, packets, controls):
+    # Queue both sources before the first callback: the last-frame case
+    # must not depend on how the scheduler interleaves two socket writes.
+    with worker(exe, config) as w:
+        os.kill(w.pid, signal.SIGSTOP)
+        assert os.WIFSTOPPED(os.waitpid(w.pid, os.WUNTRACED)[1])
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        with w.pipe(1, MONITOR_LINK, project=37) as link:
+            # The stopped reader cannot drain this burst until SIGCONT.
+            link.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            for block in packets:
+                link.sendall(block)
+            w.send(2, 0, mode, len(backing) // 16, 0, 0, 0, 37, *controls, pcm=backing, refill=480)
+            os.kill(w.pid, signal.SIGCONT)
+            yield w, link
+
+
+def check_paired_edges(exe, config):
+    silence = bytes(480 * 16)
+    left = struct.pack('<4f', .2, 0, .2, 0) * 480
+    attack = bytes(479 * 16) + struct.pack('<4f', 0, .4, 0, .4)
+    for delay, periods in ((2, 1), (20, 2)):
+        packets = [silence, silence, attack] + [silence] * 4
+        with paired_start(exe, config, SEEK_ONCE, left * 3, packets, limiter(delay)) as (w, link):
+            last = w.until(lambda r: r[8] == FINISHED)
+            assert last[6:8] == (1440, 1440) and peak(last, 9) > .19 and not last[10], last
+            for period in range(1, 5):
+                r = w.until(lambda r: r[13] > last[13])
+                assert r[6:10] == (1440, 1440, FINISHED, 0), r
+                assert abs(peak(r, 10) - (.14 if period == periods else 0)) < 1e-5, r
+                last = r
+            for _ in packets:
+                assert link.recv(2) == b'\x01'
+
+    # Opposite signs cancel on a common detector. A silent lead-in gives
+    # no license to import the gain of a subsequent score-only attack.
+    negative = struct.pack('<4f', -.5, 0, -1, 0) * 480
+    beat = struct.pack('<4f', .5, 0, .75, 0) * 480
+    with paired_start(exe, config, SEEK, silence * 2 + beat * 3, [negative] * 5, limiter(0, 100)) as (w, _):
+        for period, expected in enumerate((.35, .35, .4, .4), 1):
+            r = w.until(lambda r: r[6] >= 480 * period)
+            assert abs(peak(r, 9) - expected) < 1e-5 and not r[10], r
+
+    held = struct.pack('<4f', .4, .2, .4, .2) * 480
+    old = struct.pack('<4f', .5, 0, .8, 0) * 480
+    new = struct.pack('<4f', .5, 0, .7, 0) * 480
+    for delay in (0, 2, 20):
+        with paired_start(exe, config, SEEK, old * 20, [held] * 20, limiter(delay)) as (w, _):
+            w.until(lambda r: r[6] >= 1920 and peak(r, 10) > .03)
+            w.send(3, 0, REPLACE_SEEK, 9600, 1, 0, 0, 37, *limiter(delay), pcm=new * 20, refill=480)
+            for period in (1, 2, 3):
+                r = w.until(lambda r: r[1] == 3 and r[2] >= r[3] + 480 * period)
+                assert (r[21] == 2) == (period <= 2), r
+                # Falling input is still subject to the limiter's release.
+                assert .43 < peak(r, 9) <= .50001 and peak(r, 10) > .03, r
+
+
+def check_paired(exe, config):
+    # A shared limiter may receive pre-master PCM only from the same
+    # installed plan. A stale monitor must use both already processed taps.
+    source = struct.pack('<4f', .5, .125, .8, .2) * 480
+    monitor = struct.pack('<4f', .4, .2, .4, .2) * 480
+    controls = limiter(2)
+    for project, left, right in ((37, .5, .5 * .27 / .94), (38, .64, .195)):
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+            w.send(2, 0, SEEK, 24000, 0, 0, 0, 37, *controls, inline=source, refill=480)
+            w.send(2, 480, MORE, pcm=source * 49, refill=480)
+            idle = w.until(lambda r: r[1] == 2 and r[6] >= 960)
+            assert (peak(idle, 9), peak(idle, 10)) == (.5, .125), idle
+            with w.pipe(2, MONITOR_LINK, project=project) as link:
+                for _ in range(10):
+                    link.sendall(monitor)
+                for _ in range(10):
+                    assert link.recv(2) == b'\x01'
+                start = w.until(lambda r: peak(r, 10) > .13)
+                played = w.until(lambda r: r[13] >= start[13] + 5)
+                assert abs(peak(played, 9) - left) < 1e-5 and abs(peak(played, 10) - right) < 1e-5, played
+                w.send(2, 0, PANIC)
+                expect_gate(link, -1)
+                back = w.until(lambda r: r[13] > played[13] and peak(r, 10) == .125)
+                assert peak(back, 9) == .5 and back[6] > played[6], back
+
+    for project, args in ((0, controls), (37, (*controls[:2], 0x7ff8000000000000, 0)), (37, (*controls, 1))):
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+            w.send(2, 0, SEEK, 24000, 0, 0, 0, project, *args, inline=source, refill=480)
+            w.until(lambda r: True, error=5)
+
+
 def check(exe, config):
     check_live(exe, config)
+    check_paired(exe, config)
+    check_paired_edges(exe, config)
     check_producer(exe, config)
     for quantum in (480, 512):
         with worker(exe, config) as w:

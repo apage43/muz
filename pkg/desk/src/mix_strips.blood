@@ -44,7 +44,7 @@ priv fn mix_meter(mut g: ui.canvas.Ctx, x: f32, h: f32, peak: f32) {
 priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32, bank: MixWindow) {
     let t = s.live.strips[i]
     let master = mix_master(t)
-    let available = master || (s.live.history_playing.is_empty() && t.captured.is_empty())
+    let available = master || (!mix_history(s.live) && t.captured.is_empty())
     let peak = if master { std.f32.max(s.live.left, s.live.right) } else if available { t.peak } else { 0.0f32 }
     let changeable = t.captured.is_empty()
     let dirty = t.db != t.saved_db
@@ -84,6 +84,17 @@ priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32, bank: MixWindow
                     mix_text(mut v, "db", tick, 10.0, if j == 1 { LIME } else { DIM }, ui.FACE_MEDIUM)
                 }
                 last = end
+            }
+        }
+        if mix_meter_link(s.live, t) {
+            // Leave the fader's full capture region (x = 24..63) untouched.
+            v.row("meter", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.rect("trace", ui.Box { w: .Fixed(32.0), h: .Fill, style: v.style(ui.Style {
+                    border: .Some(rgb(EDGE)), hover_border: .Some(rgb(MINT)), pressed_border: .Some(rgb(ACCENT)),
+                    border_w: 1.0, radius: 4.0 }) })
+                v.on_click(.Read(.StripMeter(i)))
+                let what = if t.track < s.live.tracks.len() { "Trace notes at the playhead" } else { "Show bus declaration" }
+                v.describe(ui.SELECTABLE, "${t.id} · $what")
             }
         }
     }
@@ -177,7 +188,7 @@ priv fn mix_selected(mut v: ui.View<Msg>, s: Studio, width: f32, h: f32) {
                     let d = t.devices[j]
                     let slot = s.live.devices[d]
                     let chosen = d == i
-                    let cost = mix_cost(slot, mix_measuring(t, !s.live.history_playing.is_empty()))
+                    let cost = mix_cost(slot, mix_measuring(t, mix_history(s.live)))
                     v.row_ix(d, ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0),
                             style: v.style(ui.Style { bg: .Some(rgb(if chosen { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(RAISED)),
                                 border_w: 1.0, border: .Some(rgb(if chosen { ACCENT } else { HAIRLINE })), radius: 3.0 }) }) { mut v =>

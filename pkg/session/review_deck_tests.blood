@@ -1,0 +1,13 @@
+namespace session
+
+test "selecting X or another reference while paused holds the review cursor without starting a device" {
+    provide { std.sys.Host, output.Linux, Rendering } {
+        let s = Desk { project: ".", review: test_preference() }
+        s.review.frame = 12345
+        for side in ["X", "A", "B"] {
+            review_play(mut s, side)?
+            assert s.review.active && s.review.side == side && s.review.frame == 12345
+            assert !s.requested && !s.playing && !s.review.heard_a && !s.review.heard_b && !s.review.heard_x
+        }
+    }
+}

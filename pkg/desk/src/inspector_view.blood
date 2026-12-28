@@ -37,15 +37,15 @@ priv fn inspect_button(mut v: ui.View<Msg>, id: str, text: str, active: bool, mo
 }
 
 priv fn inspect_source_button(mut v: ui.View<Msg>, s: Studio, id: str, text: str, site: roll.Site) {
-    if read_valid(s.live.files, site) { inspect_button(mut v, id, text, false, .Expression(site)) }
+    if inspect_current(s) && read_valid(s.live.files, site) { inspect_button(mut v, id, text, false, .Expression(site)) }
 }
 
 priv fn inspect_header(mut v: ui.View<Msg>, s: Studio, wide: bool) {
     let live = s.live
     let d = live.devices[s.device]
     let g = d.graph
-    let frozen = d.strip < live.strips.len() && (live.strips[d.strip].frozen || !live.strips[d.strip].captured.is_empty())
-    let history = !live.history_playing.is_empty()
+    let state = if !inspect_current(s) { "Stale graph" } else if d.definition { "Uncalled" }
+        else { inspect_connection(s, d.strip) }
     let revision = if g.revision.is_empty() { live.revision } else { g.revision }
     v.row("header", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 7.0, style: surface(mut v, PANEL) }) { mut v =>
         inspect_button(mut v, "back", "Back  Esc", false, .View(s.patch_return))
@@ -55,9 +55,8 @@ priv fn inspect_header(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             inspect_line(mut v, "name", "$mode   /   $name", 13.0, INK, ui.FACE_SEMIBOLD)
             inspect_line(mut v, "path", d.path, 11.5, BLUE, ui.FACE_MONO)
         }
-        if inspect_failed(live) { inspect_button(mut v, "failed", if wide { "Last valid · Error" } else { "Error" }, false, .Read(.Evidence)) }
-        if frozen { label(mut v, "frozen", "FROZEN", 11.5, AMBER, ui.FACE_SEMIBOLD) }
-        if history { label(mut v, "history", "HISTORY", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        if inspect_failed(live) { inspect_button(mut v, "failed", "Error  E", false, .Read(.Evidence)) }
+        if !state.is_empty() { label(mut v, "connection", state, 11.5, AMBER, ui.FACE_SEMIBOLD) }
         let mode_text = if inspect_opaque(d) { "INTERFACE" } else { "${g.oversample}×" }
         caption(mut v, "rev", if wide { "READ ONLY   $mode_text   ${short_id(revision)}" } else { "READ ONLY   $mode_text" })
         let next = inspect_sibling(live.devices, s.device, true)
@@ -88,8 +87,8 @@ priv fn inspect_toolbar(mut v: ui.View<Msg>, s: Studio, wide: bool) {
         if !x.query.is_empty() { inspect_button(mut v, "clear", "Clear", false, .Inspect(.Query(""))) }
         if !opaque {
             inspect_button(mut v, "list", if x.list { "Graph" } else { "List" }, x.list, .Inspect(.List))
-            inspect_button(mut v, "upstream", "Upstream", x.isolate == .Upstream, .Inspect(.Isolate(.Upstream)))
-            inspect_button(mut v, "downstream", "Downstream", x.isolate == .Downstream, .Inspect(.Isolate(.Downstream)))
+            inspect_button(mut v, "upstream", if wide { "Upstream" } else { "Inputs" }, x.isolate == .Upstream, .Inspect(.Isolate(.Upstream)))
+            inspect_button(mut v, "downstream", if wide { "Downstream" } else { "Feeds" }, x.isolate == .Downstream, .Inspect(.Isolate(.Downstream)))
             if inspect_folds(x) {
                 fold_controls(mut v, .Inspector)
                 let group = x.index.vertices[s.node].group
@@ -115,6 +114,9 @@ priv fn inspect_footer(mut v: ui.View<Msg>, s: Studio, wide: bool) needs { dsp.M
             inspect_button(mut v, "next", "›", false, .Inspect(.Step(1)))
         }
         inspect_button(mut v, "info", "Details  I", x.details, .Inspect(.Details))
+        if !x.trail.is_empty() {
+            inspect_button(mut v, "previous", if wide { "‹ Node  Backspace" } else { "‹ Node" }, false, .Inspect(.Previous))
+        }
         if x.isolate != .All {
             inspect_line(mut v, "anchor", "Path: ${d.graph.nodes[x.anchor].name}", 12.0, LIME, ui.FACE_MONO)
         } else if wide && !inspect_opaque(d) {

@@ -20,7 +20,6 @@ priv struct HealthWatch {
     reload: bool = false
     explicit: bool = false
     open: u64 = 0
-    target: str = ""
 }
 
 // Recheck this at *adoption*, too. A draft, editor gesture, held key or X
@@ -32,7 +31,7 @@ priv fn health_hold(s: Studio) -> str {
     if s.page == .Control { return "Finish the control edit" }
     if live.worker_failed { return "Recover the worker first" }
     if live.staged || live.trial || live.writing.is_some() || discussion_pending(s) { return "Finish the pending review" }
-    if !live.history_playing.is_empty() { return "Leave historical playback" }
+    if !live.history_playing.is_empty() || session.record_pinned(live) { return "Leave historical playback" }
     if live.recorder.busy || choir_active(s) { return "Finish or cancel the render" }
     if plugin_active(s) || session.editor_dirty(s.plugin.editor) || live.plugin_preview.captures.len() != 0 { return "Finish the plug-in edit" }
     if s.pad.dirty || s.pencil.stroke.is_some() || !s.annotation.is_empty() { return "Finish the sketch" }
@@ -50,7 +49,7 @@ priv fn health_hold(s: Studio) -> str {
 }
 
 priv fn health_failed_load(s: Studio) -> bool {
-    s.library.failures.contains(s.live.project) || (!s.health.watch.target.is_empty() && s.library.failures.contains(s.health.watch.target))
+    s.library.failures.contains(s.live.project)
 }
 
 priv fn health_accept(mut s: Studio, ticket: u64) -> bool {
@@ -95,24 +94,11 @@ priv fn health_scanned(mut s: Studio, ticket: u64, move result: session.SourceWa
 priv fn health_watch_tick(mut s: Studio, now: u64) -> bool
         needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.live.unsaved || s.live.project.is_empty() || !s.library.pending.is_empty() { return false }
-    if s.health.watch.open != 0 {
-        let accepted = s.health.watch.open == s.library.generation && !s.library.failures.contains(s.health.watch.target)
-        s.health.watch.open = 0
-        if accepted {
-            // Membership of an isolated part can change without changing the
-            // revision of its source text. Reset that baseline on success.
-            s.health.watch.installed = session.installed_sources(s.live)
-            s.health.watch.changed = false
-            s.health.watch.problem = ""
-            s.health.watch.force = true
-        }
-    }
     if s.health.watch.reload && (s.health.auto_reload || s.health.watch.explicit) && health_hold(s).is_empty() {
         s.health.watch.reload = false
         let path = s.live.project.clone()
         request_open(mut s, path)
         s.health.watch.open = s.library.generation
-        s.health.watch.target = s.library.pending.clone()
         return true
     }
     if s.health.watch.requested != 0 || (!s.health.watch.force && now < s.health.watch.next) { return false }

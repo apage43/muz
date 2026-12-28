@@ -12,7 +12,8 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     let sink = if !args.render.is_empty() || args.silent { "null" } else { live.sink.clone() }
     let _ = session.configure(mut live, sink, args.midi, args.daemon)
     if !args.change.is_empty() && live.playable { session.resume(mut live, args.change) }
-    let app = studio(move live, args.patch || args.scene == "patch")
+    let app = studio(move live, args.patch || (args.scene is "patch" | "patch-inspector"))
+    if args.scene == "patch-inspector" { inspector_scene(mut app) }
     tl_open_layout(mut app)
     app.primary = move primary
     app.roots = move roots
@@ -26,8 +27,8 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     if args.scene == "health" { app.page = .Health }
     if (args.source || args.scene == "source-view") && !app.live.files.is_empty() { app.page = .Source }
     if app.live.playable {
-        if args.keys || (args.scene is "keys" | "sketch-keys") { app.page = .Keys; app.keys.armed = true }
-        if args.scene == "sketch-keys" { app.keyboard.scale = true; app.keyboard.chord = true }
+        if args.keys || args.scene == "keys" { app.page = .Keys; app.keys.armed = true }
+        if args.scene == "sketch-keys" { sketch_keys_scene(mut app, !args.render.is_empty()) }
         if args.sketch || args.scene == "sketch" { app.page = .Sketch }
         if args.mix || (args.scene is "mix-view" | "signal-flow" | "flow-devices" | "signal-flow-graph" | "playing-meters") {
             app.page = .Mix
@@ -35,15 +36,10 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
                 "signal-flow" => .List, "flow-devices" => .Devices, "signal-flow-graph" => .Graph, _ => .Strips
             }
         }
-        if args.scene == "auto-lanes" {
-            app.timeline.details = true
-            for i in 0..app.live.tracks.len() {
-                if tl_channels(app.timeline.plots[i]) > 1 { app.timeline.lanes[i].control = 1 }
-            }
-        }
+        if args.scene == "auto-lanes" { tl_curves_scene(mut app) }
         if args.record || args.scene == "record" { app.page = .Record }
         if args.scene == "review" { app.page = .Review; discussion_open(mut app) }
-        if args.scene == "review-abx" { discussion_scene(mut app) }
+        if args.scene == "review-abx" { discussion_scene(mut app, !args.render.is_empty()) }
         if args.scene == "vocals" { app.page = .Choir; choir_enter(mut app) }
     }
     app
@@ -59,8 +55,8 @@ priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.
     if !s.live.recorder.busy {
         try { session.record_pump(mut s.live)? } catch { e => s.live.status = e.message.clone() }
     }
-    if s.page == .Keys && s.live.playing { keys_guide(mut s) }
-    if s.page == .Keys || s.preview_end != 0 || s.keyboard.replay.is_some() { update_notes(mut s, now) }
+    if keys_visible(s) && s.live.playing { keys_guide(mut s) }
+    if keys_visible(s) || s.preview_end != 0 || s.keyboard.replay.is_some() { update_notes(mut s, now) }
 }
 
 priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>,
@@ -84,14 +80,16 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
         tl_open_layout(mut app)
         if wiring {
             let requested = app.live.requested
+            let failed = app.live.worker_failed
             try { session.poll_setup(mut app.live, setup, results, mut wiring)? } catch { e => app.live.status = e.message.clone() }
+            if !failed && app.live.worker_failed { disarm(mut app) }
             if !wiring && (!session.updating(app.live) || requested != app.live.requested) { scene.invalidate() }
         }
         // Drain completed audio in bounded slices. Don't spin while a
         // separate worker is still preparing the take.
         let draining = app.live.recorder.busy && !session.record_waiting(app.live)
         let active = app.live.active || app.live.requested || session.updating(app.live) ||
-                     app.preview_end != 0 || app.page == .Keys || app.live.recorder.busy
+                     app.preview_end != 0 || keys_visible(app) || app.live.recorder.busy
         let now = std.perf.now_ns()
         if now >= next_watch {
             next_watch = now + 64000000
@@ -106,7 +104,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
         // the transport; user changes still invalidate immediately.
         if active && now >= next_refresh && burst == 0 {
             pulse(mut app, now)
-            let interval = if app.page == .Keys { 12_000_000u64 } else if app.live.playing { 16_666_667u64 } else { 32_000_000u64 }
+            let interval = if keys_visible(app) { 12_000_000u64 } else if app.live.playing { 16_666_667u64 } else { 32_000_000u64 }
             next_refresh = now + interval
             scene.invalidate()
         }
@@ -131,7 +129,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
                 viewport = vp
             }
         }
-        let focus = if app.page == .Patch { inspector_focus(mut app) } else { browse_focus(mut app) }
+        let focus = if app.page == .Patch || app.inspector.focus.is_some() { inspector_focus(mut app) } else { browse_focus(mut app) }
         if focus is .Some(id) {
             scene.input_with(mut app, .Focus { id }, studio_draw, enqueue)
             scene.invalidate()
@@ -186,7 +184,11 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if request_close(mut app) { break }
             scene.quit = false; scene.invalidate(); continue
         }
-        if app.pending.is_some() { dispatch(mut app); scene.invalidate() }
+        if app.pending.is_some() {
+            inspector_remember(mut app, scene.focused())
+            dispatch(mut app)
+            scene.invalidate()
+        }
         if app.exit == .Discard {
             if plugin_leave(mut app) { break }
             app.exit = .Running

@@ -112,6 +112,7 @@ priv fn draw_side() -> bool needs { std.sys.Random } fails { Error } {
 // review record, never a write token. Only apply accepts a render receipt.
 priv fn invitation(p: Project, move r: RequestRecord) -> Reply
         needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
+    let stamp = attachment_stamp(p.root, r, 0, 1)?
     let pair: Vec<Candidate> = []
     let audio: Vec<Audio> = []
     for i in 0..r.candidates.len() {
@@ -120,6 +121,7 @@ priv fn invitation(p: Project, move r: RequestRecord) -> Reply
         pair.push(Candidate { name: c.id.clone(), label: c.label.clone(), receipt: move take.proof })
         audio.push(move take.audio)
     }
+    if stamp != attachment_stamp(p.root, r, 0, 1)? { fail conflict("Listening files changed · retry the invitation") }
     r.candidates.clear()
     let section_name = ""
     if pair[0].receipt is .Some(x) && pair[1].receipt is .Some(y) {
@@ -133,36 +135,44 @@ priv fn invitation(p: Project, move r: RequestRecord) -> Reply
     if draw_side()? { pair.swap(0, 1); audio.swap(0, 1) }
     if r.section is .Some(name) && name != section_name { fail conflict("request section differs from the listening files") }
     r.section = present(section_name)
-    let copies: Vec<Vec<u8>> = []
+    let copies = journal.ListeningCopies {}
     for a in move audio {
         let bytes = wav(a)
         r.matched_sha256.push(std.enc.hex_32(std.crypto.sha256(bytes)))
-        copies.push(std.bytes.Bytes.into_vec(move bytes))
+        copies.files.push(std.bytes.Bytes.into_vec(move bytes))
     }
     let key = SealedKey { prompt: r.prompt.clone(), order: pair, record: move r }
     let data = std.json.encode(key)
+    if data.len() > MAX_TEXT { fail conflict("Listening key exceeds the 4 MiB review record limit · use smaller receipts") }
     let id = digest(data)
-    let dir = ".bmz/listen-$id"
-    let edits: Vec<journal.Edit> = [journal.create("$dir.json", data)]
-    let files: Vec<str> = []
-    for bytes in move copies {
-        let path = "$dir-${files.len() + 1}.wav"
-        files.push(std.path.join(p.root, path))
-        edits.push(journal.Edit { path, before: .None, after: move bytes })
+    let edits: Vec<journal.Edit> = [journal.create(".bmz/listen-$id.json", data)]
+    let reply = invitation_reply(p.root, Invitation { request: id.clone(), ulid: id.clone(), prompt: move key.prompt,
+        files: [], section: section_name, lufs, aligned: !key.record.unverified })
+    let value = if p.operation.id.is_empty() { "" } else { std.json.encode(reply) }
+    let done = commit_edit(p, "request:$id", mut edits, .None, value, copies)?
+    // A racing writer can win with a different shuffle. Verify its files,
+    // not the two we prepared and never published.
+    if done.replayed && !p.operation.id.is_empty() {
+        let saved = stored_reply(done.result)?
+        return verify_invitation(p.root, saved.json)?
     }
-    let aligned = !key.record.unverified
-    let invite = Invitation { request: id.clone(), ulid: id.clone(), prompt: move key.prompt, files, section: section_name, lufs, aligned }
-    let alignment = if aligned { "Aligned · verified receipts" } else { "Unverified alignment · duration only" }
-    let level = std.text.fmt_f64_fixed(lufs, 1)
-    let reply = Reply { text: "${invite.prompt}\n1  ${invite.files[0]}\n2  ${invite.files[1]}\nRequest $id · $alignment · Matched to $level LUFS", json: std.json.encode(invite) }
-    publish_reply(p, "request:$id", mut edits, .None, move reply)?
+    reply
+}
+
+priv fn invitation_reply(root: str, move invite: Invitation) -> Reply {
+    let dir = ".bmz/listen-${invite.request}"
+    invite.files = [std.path.join(root, "$dir-1.wav"), std.path.join(root, "$dir-2.wav")]
+    let alignment = if invite.aligned { "Aligned · verified receipts" } else { "Unverified alignment · duration only" }
+    let level = std.text.fmt_f64_fixed(invite.lufs, 1)
+    Reply { text: "${invite.prompt}\n1  ${invite.files[0]}\n2  ${invite.files[1]}\nRequest ${invite.request} · $alignment · Matched to $level LUFS", json: std.json.encode(invite) }
 }
 
 priv fn invited_request(id: str, data: str) -> RequestRecord fails { Error } {
     if digest(data) != id { fail conflict("modified listening key $id") }
     let (r, pair) = match try std.json.decode<SealedKey>(data) {
         .Ok(key) => {
-            if key.version != 2 || key.record.matched_sha256.len() != 2 { fail conflict("invalid listening key $id") }
+            if key.version != 2 || key.record.matched_sha256.len() != 2 ||
+                    key.record.matched_sha256.any({ h => !take_hex(h) }) { fail conflict("invalid listening key $id") }
             (move key.record, move key.order)
         }
         .Err(_) => {
@@ -180,8 +190,8 @@ priv fn invited_request(id: str, data: str) -> RequestRecord fails { Error } {
     if !r.unverified && !r.matched_sha256.is_empty() {
         let .Some(a) = pair[0].receipt else { fail conflict("missing first receipt in $id") }
         let .Some(b) = pair[1].receipt else { fail conflict("missing second receipt in $id") }
-        if !a.reviewable || !b.reviewable || a.preview || b.preview || a.base != r.base_revision ||
-                a.sample_rate != RATE || !same_review_timeline(a, b) {
+        if !review_evidence(a) || !review_evidence(b) || !cache_evidence(a) || !cache_evidence(b) ||
+                a.base != r.base_revision || r.section != present(a.section) || !same_review_timeline(a, b) {
             fail conflict("invalid alignment evidence in $id")
         }
     }
@@ -245,7 +255,7 @@ priv fn hide_preference(mut r: RequestRecord) {
 // ever matched. Validate every supplied recording before publishing, keeping
 // just the first receipt as a timeline reference, not a bank of decoded PCM.
 priv fn validate_blind_set(p: Project, mut r: RequestRecord)
-        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     let first: Option<Receipt> = .None
     for i in 0..r.candidates.len() {
         if r.candidates[i].audio_path.is_none() { continue }
@@ -313,6 +323,47 @@ priv fn list_feedback(root: str, notes: bool) -> Reply needs { std.sys.Fs, journ
     Reply { text: out, json: std.json.encode(f.inbox) }
 }
 
+// A retry may outlive its original process, source files and project path.
+// Reopen only the two slots named by the sealed key, never paths from the
+// serialized reply. A changed file cannot acquire the original alignment.
+priv fn matched_file(root: str, id: str, slot: u64) -> i32 needs { journal.Os } fails { Error } {
+    if !take_hex(id) || slot >= 2 { fail conflict("Invalid listening copy identity") }
+    let fd = journal.Os.external(std.path.join(root, ".bmz/listen-$id-${slot + 1}.wav"))
+    if fd < 0 { fail conflict("Missing or aliased listening copy") }
+    let size = journal.Os.size(fd)
+    if size < (56 + 8 * MIN_REVIEW_FRAMES).to_i64() || size > (56 + 8 * MAX_REVIEW_FRAMES).to_i64() || (size - 56) % 8 != 0 {
+        journal.Os.close(fd)
+        fail conflict("Invalid listening copy length")
+    }
+    fd
+}
+
+priv fn verify_invitation(root: str, data: str) -> Reply needs { std.sys.Fs, journal.Os } fails { Error } {
+    let inv = try { std.json.decode<Invitation>(data)? } catch { _ => fail conflict("Invalid invitation receipt") }
+    if !take_hex(inv.request) || inv.request != inv.ulid { fail conflict("Invalid invitation identity") }
+    let row = invited_request(inv.request, text(std.path.join(root, ".bmz/listen-${inv.request}.json"))?)?
+    if row.matched_sha256.is_empty() { return invitation_reply(root, move inv) }
+    let buffer = std.bytes.Bytes.zeroed(65536).into_vec()
+    for i in 0..row.matched_sha256.len() {
+        let fd = matched_file(root, row.ulid, i)?
+        defer journal.Os.close(fd)
+        let hash = std.crypto.Sha256.new()
+        let size = journal.Os.size(fd)
+        let total = 0u64
+        loop {
+            let n = journal.Os.chunk(fd, mut buffer)
+            if n == 0 { break }
+            if n < 0 || total + n.to_u64() > 56 + 8 * MAX_REVIEW_FRAMES { fail conflict("Invalid listening copy") }
+            total += n.to_u64()
+            hash.update(buffer[..n.to_u64()])
+        }
+        if total.to_i64() != size || std.enc.hex_32(hash.finish()) != row.matched_sha256[i] {
+            fail conflict("The matched listening copy was replaced or modified")
+        }
+    }
+    invitation_reply(root, move inv)
+}
+
 // Operation receipts created before blind ordinals may contain private
 // candidate IDs. Never guess whether a numeric choice has been translated:
 // use the original decision to project it, even when the score is broken.
@@ -321,7 +372,7 @@ priv fn feedback_replay(req: Request, move reply: Reply) -> Reply needs { std.sy
         if (try std.json.decode<RequestRecord>(reply.json)) is .Ok(r) {
             hide_preference(mut r)
             reply.json = std.json.encode(r)
-        }
+        } else { return verify_invitation(project_root(req.path)?, reply.json)? }
     } else if req.job is .Answer && !req.pick.is_empty() {
         let a = try { std.json.decode<AnswerRecord>(reply.json)? } catch { _ => fail conflict("invalid answer receipt") }
         let f = feedback(project_root(req.path)?, false, true)?

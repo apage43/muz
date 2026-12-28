@@ -5,6 +5,8 @@ priv enum ChoirAction {
     Voice { index: u64 }
     Phrase { index: u64 }
     Word { index: u64 }
+    Fallback { forward: bool }
+    Source
     Loop
     Follow
     Sing { fresh: bool }
@@ -16,6 +18,7 @@ priv struct Choir {
     phrase: u64 = 0
     word: u64 = 0
     follow: bool = true
+    source_return: Option<u64> = .None
     job: Option<ChoirJob> = .None
 }
 
@@ -78,7 +81,40 @@ priv fn choir_select(mut s: Studio, index: u64) needs { dsp.Math } {
 
 priv fn choir_enter(mut s: Studio) needs { dsp.Math } {
     let index = s.live.voices.find_index({ item => item.track == s.live.selected }) ?? 0
+    if s.choir.source_return.take() == .Some(s.library.generation) && index == s.choir.voice { return }
     choir_select(mut s, index)
+}
+
+// Walk score order, wrapping only after the other voices. Do not advance
+// from the transport frame: overlapping groups can own that same frame.
+priv fn choir_next_fallback(s: Studio, forward: bool) -> Option<(u64, session.ChoirMark)> {
+    let c = s.choir
+    let n = s.live.voices.len()
+    for step in 0..=n {
+        let i = (c.voice + (if forward { step } else { n - step })) % n
+        let marks = s.live.voices[i].fallbacks
+        for k in 0..marks.len() {
+            let m = marks[if forward { k } else { marks.len() - 1 - k }]
+            if step == 0 {
+                if forward && (m.phrase < c.phrase || (m.phrase == c.phrase && m.word <= c.word)) { continue }
+                if !forward && (m.phrase > c.phrase || (m.phrase == c.phrase && m.word >= c.word)) { continue }
+            }
+            return .Some((i, m))
+        }
+    }
+    .None
+}
+
+priv fn choir_source(mut s: Studio) {
+    let c = s.choir
+    let voice = s.live.voices[c.voice]
+    if c.phrase >= voice.phrases.len() { return }
+    let word = voice.phrases[c.phrase].words[c.word]
+    let site = s.live.tracks[voice.track].events[word.event].written
+    if !read_valid(s.live.files, site) { return }
+    s.event = word.event
+    s.choir.source_return = .Some(s.library.generation)
+    expression(mut s, site)
 }
 
 priv fn choir_action(mut s: Studio, move action: ChoirAction)
@@ -101,14 +137,39 @@ priv fn choir_action(mut s: Studio, move action: ChoirAction)
         _ => {}
     }
     if s.choir.voice >= s.live.voices.len() { return }
+    if action is .Source { choir_source(mut s); return }
     if (s.live.requested || session.updating(s.live)) && s.live.history_playing.is_empty() && !claim_transport(mut s) { return }
+    if action is .Fallback(forward) {
+        let .Some((index, mark)) = choir_next_fallback(s, forward) else {
+            s.live.status = "No vocal fallbacks in this score"
+            return
+        }
+        if index != s.choir.voice { choir_select(mut s, index) }
+        s.choir.phrase = mark.phrase
+        s.choir.word = mark.word
+        let voice = s.live.voices[index]
+        let part = voice.phrases[mark.phrase]
+        let word = part.words[mark.word]
+        let at = word.start
+        let event = word.event
+        let reason = if word.default_vowel { "Default vowel" } else if part.control_fallback { "Singer control changed" }
+            else if voice.input.is_empty() { "Singer unavailable · score timing" } else { "Formant preview" }
+        timeline_seek(mut s, at)
+        s.event = event
+        if s.live.frame == at && inspect_connection(s, s.live.selected).is_empty() {
+            s.live.status = "$reason · T opens the written note"
+        }
+        return
+    }
     let parts = s.live.voices[s.choir.voice].phrases
     if action is .Phrase(i) {
         if i >= parts.len() { return }
         s.choir.phrase = i
         s.choir.word = 0
         let at = parts[i].start
+        let event = parts[i].words[0].event
         timeline_seek(mut s, at)
+        s.event = event
         return
     }
     if s.choir.phrase >= parts.len() { return }
@@ -136,6 +197,10 @@ priv fn choir_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Char('['), m, .Choir(.Voice(offset(c.voice, -1, n))))
     v.key(.Char(']'), m, .Choir(.Voice(offset(c.voice, 1, n))))
     let voice = s.live.voices[c.voice]
+    if s.live.voices.any({ item => !item.fallbacks.is_empty() }) {
+        v.key(.Char('n'), m, .Choir(.Fallback(true)))
+        v.key(.Char('n'), ui.Mods { shift: true }, .Choir(.Fallback(false)))
+    }
     if !choir_active(s) && choir_allowed(s, c.voice) {
         v.key(.Char('s'), m, .Choir(.Sing(false)))
         v.key(.Char('r'), m, .Choir(.Sing(true)))
@@ -153,5 +218,5 @@ priv fn choir_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Left, m, .Choir(.Word(offset(c.word, -1, words))))
     v.key(.Right, m, .Choir(.Word(offset(c.word, 1, words))))
     v.key(.Enter, m, .Choir(.Word(c.word)))
-    v.key(.Char('t'), m, .View(.Source))
+    v.key(.Char('t'), m, .Choir(.Source))
 }

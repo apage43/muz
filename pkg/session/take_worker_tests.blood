@@ -42,7 +42,7 @@ track quiet = line -> synth.studio() -> master
         take_current(s)?
         let dir = freeze_folder(p.root, false)?
         defer std.sys.Fs.close_quiet(move dir)
-        let _ = freeze_store(dir, freeze_slot(p, "lead"), digest("different key"), [0.25, 0.5])?
+        let _ = freeze_store(dir, freeze_slot(p, "lead"), digest("different key"), [0.25, 0.5], .None)?
         let replaced: Option<Vec<sound.Cut>> = try take_cuts(p, job.cuts)
         assert replaced.is_none()
         std.sys.write_text(path, "$source\n// edited externally\n")?

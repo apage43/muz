@@ -150,12 +150,12 @@ priv fn review_reasons(req: Request, shape: CacheShape, frames: u64) -> Vec<str>
     if req.profile { reasons.push("profile") }
     if req.interpreted { reasons.push("interpreted") }
     if !req.only.is_empty() { reasons.push("only") }
-    if req.span_end != 0 { reasons.push("frame_range") }
+    if req.span_start != 0 || req.span_end != 0 { reasons.push("frame_range") }
     if req.tail.is_some() { reasons.push("tail_override") }
     if req.rate != RATE { reasons.push("sample_rate") }
     if req.depth != 32 { reasons.push("bit_depth") }
     if req.block != 256 { reasons.push("block_size") }
-    if frames > MAX_FRAMES { reasons.push("duration_limit") }
+    if frames == 0 || frames > MAX_REVIEW_FRAMES { reasons.push("duration_limit") }
     if !shape.covered { reasons.push("unverified_input") }
     if shape.opaque { reasons.push("opaque_processor") }
     if shape.fallback { reasons.push("fallback") }
@@ -174,7 +174,7 @@ priv fn review_advice(reason: str) -> str {
         "sample_rate" => "use 48000 Hz"
         "bit_depth" => "use 32-bit float"
         "block_size" => "use 256-frame blocks"
-        "duration_limit" => "choose at most five minutes"
+        "duration_limit" => "choose a nonempty passage up to ten minutes including release"
         "processor_event_loss" => "processor events were lost"
         _ => reason.replace("_", " ")
     }
@@ -287,7 +287,8 @@ priv fn review_evidence(r: Receipt) -> bool {
     if r.schema != RENDER_SCHEMA || r.cache_claims != "unverified" || !r.reviewable || !r.review_reasons.is_empty() || r.preview || r.profiled ||
             r.interpreted || !r.only.is_empty() || r.tail_override.is_some() || !(r.scope is "full" | "section") ||
             r.lost != 0 || r.files.len() != 1 ||
-            r.frames == 0 || r.frames > MAX_FRAMES || r.end <= r.start || r.end - r.start != r.frames ||
+            r.frames == 0 || r.frames > MAX_REVIEW_FRAMES || r.end <= r.start || r.end - r.start != r.frames ||
+            r.tail_frames > r.frames || r.pre_roll_origin != 0 ||
             r.sample_rate != RATE || r.block_size != 256 || r.channels != 2 || r.bit_depth != 32 ||
             r.format != "f32le" || r.fallback || r.repeatability != "native" ||
             !(r.input_coverage is "complete" | "declared_inputs") || !take_hex(r.realization_sha256) ||
@@ -295,6 +296,10 @@ priv fn review_evidence(r: Receipt) -> bool {
             !take_hex(r.identity.timeline_sha256) || r.identity.audio_build != r.engine ||
             r.engine.is_empty() || r.rig.is_empty() || !take_hex(r.pcm_sha256) || !take_hex(r.file_sha256) ||
             !take_hex(r.wav_blake3) || !take_hex(r.pcm_blake3) { return false }
+    if r.scope == "section" {
+        if r.section.is_empty() || r.sections.len() != 1 || r.sections[0].name != r.section ||
+                r.sections[0].start != r.start || r.sections[0].end != r.end { return false }
+    } else if !r.section.is_empty() || r.start != 0 { return false }
     let .Exact { from_checkpoint } = r.exactness else { return false }
     if from_checkpoint != r.cache.from_checkpoint { return false }
     if from_checkpoint is .Some(frame) {

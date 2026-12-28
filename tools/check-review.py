@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify durable feedback and listening invitations in fresh CLI processes."""
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -63,6 +64,47 @@ def lufs(data):
     threshold = sum(above) / len(above) / 10
     gated = [p for p in above if p >= threshold]
     return -0.691 + 10 * math.log10(sum(gated) / len(gated))
+
+
+def long_invitation(root):
+    # Small mono sources but the matched stereo WAVs together exceed the
+    # 64 MiB metadata journal. Both must be durable on the first success.
+    (root / 'spine.mz').write_text('piece long_pair\nform a:1\ntrack t = note(C4, 1beats) -> synth.studio() -> master\n')
+    for name, hz in [('left.wav', 440), ('right.wav', 660)]:
+        path = root / name
+        tone(path, hz, 8000, 8000)
+        with wave.open(str(path)) as src:
+            second = src.readframes(8000)
+        with wave.open(str(path), 'wb') as dst:
+            dst.setparams((1, 2, 8000, 0, 'NONE', ''))
+            dst.writeframes(second * 90)
+    request = ('request', '--blind', '--unverified', '--op-id', 'long-pair', '--prompt', 'Which line?',
+               '--candidate', 'dry:Original:left.wav', '--candidate', 'other:Variant:right.wav')
+    reply = run(root, *request)
+    assert reply == run(root, *request) and len(reply['files']) == 2
+    root = root.rename(root.with_name('moved'))
+    moved = run(root, *request)
+    assert moved['request'] == reply['request'] and moved['files'] == [str(root / '.bmz' / Path(p).name) for p in reply['files']]
+    text = subprocess.check_output([BMZ, *request, '--no-daemon'], cwd=root, text=True, timeout=15)
+    assert all(p in text for p in moved['files']) and not any(p in text for p in reply['files'])
+    reply = moved
+    key = json.loads((root / '.bmz' / f'listen-{reply["request"]}.json').read_text())
+    hashes = []
+    for path in reply['files']:
+        file = root / path
+        assert file.stat().st_size == 56 + 90 * 48000 * 8
+        with file.open('rb') as f:
+            hashes.append(hashlib.file_digest(f, 'sha256').hexdigest())
+    assert hashes[0] != hashes[1] and hashes == key['record']['matched_sha256']
+    # An idempotent retry must not silently endorse edited or missing audio.
+    path = root / reply['files'][0]
+    path.rename(root / 'spare.wav')
+    run(root, *request, error=4)
+    path.write_bytes(b'not a recording')
+    run(root, *request, error=4)
+    assert path.read_bytes() == b'not a recording'
+    (root / 'spare.wav').replace(path)
+    assert run(root, *request) == reply
 
 
 def qualify(root):
@@ -178,4 +220,8 @@ def qualify(root):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-review-') as directory:
         qualify(Path(directory))
+    with tempfile.TemporaryDirectory(prefix='bmz-review-') as directory:
+        project = Path(directory) / 'original'
+        project.mkdir()
+        long_invitation(project)
     print('Review passed: notes, stable answers, blind receipt policy, gated LUFS and foreign listening copies')

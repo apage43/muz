@@ -50,6 +50,7 @@ pub fn monitor_retire(move routes: MonitorRoutes) needs { output.Linux } {
 priv linear struct MonitorRequest {
     key: MonitorKey, gate: output.KeyPipe, link: output.KeyPipe, opts: sound.Options
     mailbox: Mailbox, graph: Option<PlaybackGraph>
+    paired: bool
 }
 priv struct MonitorFailure { slot: u64, id: u64, message: str }
 
@@ -163,16 +164,19 @@ priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, mo
         }
     }
     let .Some(first) = note.take() else { return false }
-    let .Some(link) = output.monitor_link(mut s.player) else {
+    let opts = live_options(s)
+    plugin_options(s, mut opts)
+    let project = if s.saved is .Some(p) && sound.monitor_limiter(p.rig, opts, []).is_some() {
+        s.monitors.identity
+    } else { 0u64 }
+    let .Some(link) = output.monitor_link(mut s.player, project) else {
         output.key_close(move first.gate)
         return reject_monitor(mut s, MonitorFailure { slot, id, message: "Cannot open monitor output" })
     }
     let mailbox = Mailbox { notes: std.sync.Shared.new(std.sync.Channel.new<Strike>(64)), last: std.sync.Shared.new(std.sync.Atomic.new(id)) }
     let sink = Mailbox { notes: std.sync.Shared.share(mailbox.notes), last: std.sync.Shared.share(mailbox.last) }
-    let opts = live_options(s)
-    plugin_options(s, mut opts)
     let request = MonitorRequest { key: move first.key, gate: move first.gate, link: move link,
-        opts: move opts, mailbox: move sink, graph: s.monitors.graph.take() }
+        paired: project != 0, opts: move opts, mailbox: move sink, graph: s.monitors.graph.take() }
     match q.requests.try_send(move request) {
         .Ok(_) => {
             s.monitors.submitted = true
@@ -229,12 +233,14 @@ priv fn monitor_audio(p: PlaybackGraph, mut request: MonitorRequest, closing: st
     let track = key.track
     let e = sound.monitor_key(p.music, p.rig, track, key.frame, key.pitch, key.velocity, key.id, move opts)?
     defer sound.close(mut e)
+    if request.paired { sound.pair_master(p.rig, mut e) }
     let gates = Vec.new<HeldGate>()
     defer release_keys(mut gates)
     let initial = true
     let last = key.id
     let first_held = true
-    let block = [0f32; 960]
+    let block = [0f32; 1920]
+    let size = if request.paired { 1920u64 } else { 960u64 }
     let credit = 1i32
     while !std.sync.Shared.with(closing, { stop => stop.load(.Acquire) }) {
         if credit == 0 { credit = output.key_credit(request.link); continue }
@@ -264,8 +270,8 @@ priv fn monitor_audio(p: PlaybackGraph, mut request: MonitorRequest, closing: st
             sound.monitor_press(p.music, p.rig, mut e, add.key.pitch, add.key.velocity, add.key.id)?
         }
         if !e.done {
-            sound.monitor_period(p.music, p.rig, mut e, mut block)?
-            if !output.key_publish(request.link, block) { break }
+            sound.monitor_period(p.music, p.rig, mut e, mut block[0..size])?
+            if !output.key_publish(request.link, block[0..size]) { break }
             credit = 0
         }
         if e.done && std.sync.Shared.with(request.mailbox.last, { id =>

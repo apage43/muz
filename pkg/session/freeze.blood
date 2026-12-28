@@ -134,7 +134,7 @@ priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> V
 }
 
 priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec } fails { Error } {
     if strip >= s.strips.len() { fail conflict("Choose a strip to freeze") }
     let .Some(p) = s.saved else { fail conflict("Open a score before freezing") }
     if s.unsaved || s.revision != p.revision { fail conflict("Save or reopen this score before freezing") }
@@ -146,27 +146,37 @@ priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
     let g = freeze_graph(p.music.routing)
     let .Some(target) = g.index.lookup(id) else { fail conflict("No audio route for $id") }
     let slot = freeze_slot(p, id)
+    let scope = if release { [] } else { freeze_scope(g, target) }
+    if !release {
+        if plugin_snapshot(s.plugin_preview).is_some() && freeze_control(g, scope, target, s.plugin_preview.path) {
+            fail conflict("This cut includes a session plug-in preview · restore saved state or record to memory")
+        }
+        capture_guard(p)?
+    }
     try {
         let dir = freeze_folder(p.root, !release)?
         defer std.sys.Fs.close_quiet(move dir)
         std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+        if t.frozen && s.cuts.find_index({ c => c.id == id }) is .Some(index) &&
+                !freeze_owned(dir, slot, s.cuts[index].digest)? {
+            fail conflict("The freeze for $id was replaced · reopen before changing it")
+        }
         if release {
             freeze_remove(dir, slot)?
             s.cuts.retain { c => c.id != id }
             s.status = "Unfrozen · $id is live"
         } else {
-            let scope = freeze_scope(g, target)
             let opts = freeze_options(live_options(s), g, target, scope, id)
             let key = freeze_key(p, opts)
             let pcm = freeze_capture(p, move opts, freeze_space(dir, slot)?)?
-            let checksum = freeze_store(dir, slot, key, pcm)?
+            let checksum = freeze_store(dir, slot, key, pcm, .Some(s))?
             let cut = sound.Cut { id: id.clone(), digest: move checksum, pcm: move pcm }
             if s.cuts.find_index({ c => c.id == id }) is .Some(i) { s.cuts[i] = move cut }
             else {
                 s.cuts.push(move cut)
                 s.cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
             }
-            s.status = "Frozen · $id · level, pan, mute and solo remain live"
+            s.status = "Frozen · $id · ${capture_source(s)} · level, pan, mute and solo remain live"
         }
     } catch {
         std.sys.IoError { kind: .NotFound, .. } if release => {

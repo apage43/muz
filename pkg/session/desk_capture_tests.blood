@@ -1,0 +1,141 @@
+namespace session
+
+priv fn stage_g6b_note(mut s: Desk, first: u64, direct: bool, boundary: str, midi: u64, velocity: f64)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
+    let end = first + roll.PPQ
+    let a = try { sketch.window(s.clock, "line", first, end, direct)? } catch { e => fail invalid(e) }
+    let passage = sketch.Passage { direct, boundary: boundary.clone(), notes: [sketch.Strike { start: first, end, midi, velocity }] }
+    let pad = sketch.resume(a, s.notes[0], passage)
+    let file = s.entry
+    let body = try { sketch.rewrite(pad, s.files[file].text, file)? } catch { e => fail invalid(e) }
+    stage_score(mut s, file, body, "line", "lead", a.occurrence, first, end, move passage)?
+}
+
+test "Lab changes the second degree's pitch; Freeze and the supervised take keep the saved note and live level" {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-capture-pitch")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let source = r#"piece pitched
+meter 1/4
+tempo 120bpm
+form a:1 a:1
+tail 0s
+harmony a = | C |
+part line in a : Poly { score { | ^1:q | } }
+track lead = line -> synth.studio() -> master @ -6dB
+"#
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        assert s.playable && s.tracks[0].events[1].key == 60
+        level(mut s, 0, -18.0)?
+        let before = s.recorder.mix.clone()
+        stage_g6b_note(mut s, roll.PPQ, false, "protect", 67, 0.8)?
+        assert !review(mut s, .Staged) && !s.review.ready && s.status.contains("a#2")
+        assert capture_source(s).contains("excludes B") && s.recorder.mix == before
+        act(mut s, .Loop(1))
+        freeze(mut s, 0, false)?
+        assert review(mut s, .Staged) && s.review.ready && s.review.staged
+        let saved = fresh(s)?
+        let staged = resolve(saved, s.change)?
+        assert staged.music.tracks[0].tones[0].pitch == 60.0 && staged.music.tracks[0].tones[1].pitch == 67.0
+        let a = render(saved, "a#2")?
+        let b = render(staged, "a#2")?
+        let _ = match_level(mut a, mut b)?
+        assert a.pcm != b.pcm && s.review.pcm_a == a.pcm && s.review.pcm_b == b.pcm
+        assert s.heard == .Neither && std.sys.Fs.read_text(path)? == source
+
+        // Cross the actual worker serialization boundary and recompile its
+        // source closure without the editor's compiled plan or draft.
+        let opts = live_options(s)
+        opts.first = s.loop_start; opts.end = s.loop_end; opts.profile = true
+        let expected = collect(saved, opts.clone(), [])?
+        let wrong = collect(staged, opts.clone(), [])?
+        assert expected.peak > 0.0 && expected.pcm != wrong.pcm && expected.pcm != a.pcm
+        assert collect(saved, opts.clone(), s.cuts)?.pcm == expected.pcm
+        let payload = snapshot_audio(s, "bounce", std.json.encode(take_job(s, move opts)))
+        let snap = std.json.decode<SnapshotJob>(payload)?
+        let job = std.json.decode<TakeJob>(snap.extra)?
+        let worker = from_snapshot(book.Snapshot { root: move snap.root, entry: snap.entry, isolated: snap.isolated,
+            files: move snap.files, members: move snap.members, siblings: move snap.siblings, lookups: move snap.lookups }, snap.generation, .None)?
+        assert worker.revision == saved.revision && worker.rig.digest == snap.rig && worker.music.tracks[0].tones[1].pitch == 60.0
+        let cuts = take_cuts(worker, job.cuts)?
+        let remote = take_options(mut job, worker)?
+        assert take_mix(worker, remote, cuts, job.capture) == job.mix
+        let engine = take_engine(worker, move remote, cuts)?
+        defer sound.close(mut engine)
+        let work = TakeWork {}
+        while !engine.done { take_step(worker, cuts, mut work, mut engine)? }
+        assert work.samples == expected.pcm
+        let reopened = open(path)
+        assert reopened.staged && reopened.strips[0].frozen && reopened.cuts[0].digest == s.cuts[0].digest
+        assert !review(mut reopened, .Staged) && reopened.status.contains("a#2")
+
+        let other = "$source// changed outside Desk\n"
+        std.sys.write_text(path, other)?
+        assert !review(mut s, .Fresh) && !s.review.ready
+        assert (try freeze_change(mut s, 0, true)).is_err() && (try save_score(mut s, "")).is_err()
+        assert std.sys.Fs.read_text(path)? == other && s.writing.is_some()
+        std.sys.write_text(path, source)?
+        save_score(mut s, "")?
+        let disk = open(path)
+        assert disk.playable && disk.cuts.is_empty() && disk.files[disk.entry].text.starts_with(source)
+        assert disk.tracks[0].events[0].key == 60 && disk.tracks[0].events[1].key == 67
+        assert disk.strips[0].db == -6.0 && s.strips[0].db == -18.0
+    }
+}
+
+test "a gate-only crossing cannot promise clipping; explicit ring survives a separate reopen with exact velocity" {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-capture-gate")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let source = "piece gates\nmeter 1/4\ntempo 120bpm\nform a:2\npart line in a : Poly = note(C4, 1beats, gate=150%)\ntrack lead = line -> synth.studio() -> master\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        assert s.playable && s.tracks[0].events[0].end > RATE / 2
+        let release = s.tracks[0].events[0].end
+        assert (try stage_g6b_note(mut s, roll.PPQ, false, "protect", 62, 0.625)).is_err()
+        let rejected = try stage_g6b_note(mut s, roll.PPQ, false, "clip", 62, 0.625)
+        assert rejected is .Err(e) && e.message.contains("gate")
+        assert s.writing.is_none() && review_drafts(s, true)?.is_empty() && std.sys.Fs.read_text(path)? == source
+        stage_g6b_note(mut s, roll.PPQ, false, "ring", 62, 0.625)?
+        save_score(mut s, "")?
+        let disk = open(path)
+        assert disk.tracks[0].events.len() == 2 && disk.tracks[0].events[0].end == release
+        let note = disk.tracks[0].events[1]
+        assert note.key == 62 && note.at == roll.PPQ && note.dur == roll.PPQ && note.velocity == 0.625
+        assert std.sys.Fs.read_text(path)?.starts_with(source)
+    }
+}
+
+test "an unsaved Lab uses its in-memory base but a parked draft cannot smuggle a mixer edit into Save" {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-capture-new")?
+        defer temp.close_quiet()
+        let path = temp.join("new.mz")?
+        let source = "piece blank\nmeter 1/4\ntempo 120bpm\nform a:1\npart line in a : Poly { score { | c4:q | } }\ntrack lead = line -> synth.studio() -> master @ -6dB\n"
+        let s = untitled(path, source)?
+        stage_g6b_note(mut s, 0, true, "protect", 67, 0.8)?
+        let .Some(base) = s.saved else { assert false; return }
+        let .Some(draft) = s.writing else { assert false; return }
+        let a = render(base, "a#1")?
+        let b = render(candidate_score(base, draft)?, "a#1")?
+        assert a.end != b.end
+        let size = std.num.max(a.pcm.len(), b.pcm.len())
+        assert review_command(mut s, .Staged)?
+        assert s.review.label_a.contains("Unsaved") && s.review.pcm_a != s.review.pcm_b
+        assert s.review.pcm_a.len() == size && s.review.pcm_b.len() == size
+        for sample in s.review.pcm_a[a.pcm.len()..] { assert sample == 0.0 }
+        for sample in s.review.pcm_b[b.pcm.len()..] { assert sample == 0.0 }
+        assert s.heard == .Neither
+        assert (try freeze_change(mut s, 0, false)).is_err() && !std.sys.Fs.exists(path)?
+        let .Some(d) = s.writing.take() else { assert false; return }
+        d.body = d.body.replace("-6dB", "-24dB")
+        let .Some(p) = s.saved else { assert false; return }
+        d.target = revise(p, s.entry, d.body)?.revision.clone()
+        restore_draft(mut s, move d)
+        assert !review(mut s, .Staged) && (try save_score(mut s, "")).is_err()
+        assert s.unsaved && s.writing.is_some() && !std.sys.Fs.exists(path)?
+    }
+}

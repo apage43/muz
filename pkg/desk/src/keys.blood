@@ -1,7 +1,12 @@
 namespace desk
 
 priv fn keys_play(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
-    if action is .Panic && s.keyboard.replay is .Some(_) { replay_capture(mut s) }
+    if action is .Panic || (action is .Arm && s.keys.armed) {
+        let armed = s.keys.armed && action is .Panic
+        disarm(mut s)
+        s.keys.armed = armed
+        return
+    }
     let now = keys_tick(mut s)
     let events = keys_gesture(mut s.keyboard, mut s.keys, action, now)
     key_events(mut s, move events)
@@ -67,13 +72,11 @@ priv fn keys_action(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.s
 
 // Plain note keys, Tab, Z/X and C/V belong to the physical controller.
 // Modified bindings work just as well with the controller disarmed.
-priv fn keys_keys(mut v: ui.View<Msg>, s: Studio) {
+priv fn keys_live_shortcuts(mut v: ui.View<Msg>, s: Studio) {
     let ctrl = ui.Mods { cmd: true }
-    let shift = ui.Mods { shift: true, cmd: true }
     let alt = ui.Mods { opt: true }
     let m = ui.Mods {}
-    v.key(.Up, m, .Act(.Select(offset(s.live.selected, -1, s.live.tracks.len()))))
-    v.key(.Down, m, .Act(.Select(offset(s.live.selected, 1, s.live.tracks.len()))))
+    v.key(.Char('k'), ui.Mods { cmd: true, shift: true }, .Sketch(.Dock))
     v.key(.Char('e'), ctrl, .Keys(.Arm))
     v.key(.Char('i'), ctrl, .Keys(.Layout))
     v.key(.Char('z'), alt, .Keys(.Octave(-1)))
@@ -86,10 +89,20 @@ priv fn keys_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Char('h'), alt, .Keys(.Chord))
     v.key(.Char('j'), alt, .Keys(.Strike))
     v.key(.F(8), m, .Keys(.Panic))
+    if !s.live.worker_failed { v.key(.Char('r'), ctrl, .Keys(.Replay)) }
+}
+
+priv fn keys_keys(mut v: ui.View<Msg>, s: Studio) {
+    keys_live_shortcuts(mut v, s)
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true, cmd: true }
+    let alt = ui.Mods { opt: true }
+    let m = ui.Mods {}
+    v.key(.Up, m, .Act(.Select(offset(s.live.selected, -1, s.live.tracks.len()))))
+    v.key(.Down, m, .Act(.Select(offset(s.live.selected, 1, s.live.tracks.len()))))
     v.key(.Char('z'), ctrl, .Keys(.History(false)))
     v.key(.Char('z'), shift, .Keys(.History(true)))
     v.key(.Char('g'), ctrl, .Keys(.Grid))
-    v.key(.Char('r'), ctrl, .Keys(.Replay))
     if s.keys.captured.is_empty() { return }
     v.key(.Left, m, .Keys(.Focus(false)))
     v.key(.Right, m, .Keys(.Focus(true)))

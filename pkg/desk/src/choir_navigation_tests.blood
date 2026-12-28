@@ -1,0 +1,51 @@
+namespace desk
+
+test "missing singer profiles leave repeated lyrics navigable across tracks and retain edits and capture" {
+    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-choir-fallback")?
+        defer dir.close_quiet()
+        let path = dir.join("line.mz")?
+        std.sys.write_text(dir.join("vocals.json")?, r#"{"default_backend":"builtin","voices":{"unresolved":{}}}"#)?
+        std.sys.write_text(path, r#"piece line
+meter 4/4
+tempo 120bpm
+form verse:1
+tail 0s
+part melody in verse : Vocal(voice = "unresolved", mode = Melody) {
+    score { | c4:q d4:q e4:q g4:q | }
+    lyrics "home home ~ now"
+}
+track lead = melody -> vocal.synth() -> master
+track echo = melody -> vocal.synth() -> master
+"#)?
+        let s = studio(session.open(path), false)
+        assert s.live.playable && s.live.voices.len() == 2
+        s.page = .Choir
+        choir_enter(mut s)
+        assert s.live.voices[0].input.is_empty() && !choir_allowed(s, 0)
+        assert s.live.voices[0].phrases[0].words.len() == 3 && !s.live.voices[0].phrases[0].words[1].aligned
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let root = ui.key("desk").child("body").child("voices")
+        let .Some(rect) = scene.rect_of(root.child("nextIssue")) else { assert false; return }
+        assert rect.w >= 80.0 && rect.x + rect.w <= 800.0 && geometry_ok(scene)
+        s.pad.dirty = true
+        s.annotation = "retain my draft"
+        s.keys.captured.push(keys.Capture { id: 4, pitch: 65, start: 0, end: 12000 })
+        key_in(mut scene, mut s, .Char('n'))
+        assert s.choir.voice == 1 && s.live.selected == 1 && s.choir.word == 0
+        assert s.pinned.len() == 1 && s.keys.captured[0].pitch == 65
+        key_in(mut scene, mut s, .Right)
+        assert s.live.frame == 24000 && s.event == 1
+        let written = s.live.tracks[1].events[1].written
+        key_in(mut scene, mut s, .Char('t'))
+        assert s.page == .Source && s.link is .Some(link) && link.site == written
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Choir && s.choir.voice == 1 && s.choir.word == 1 && s.live.frame == 24000
+        choir_action(mut s, .Fallback(false))
+        assert s.choir.voice == 1 && s.choir.word == 0 && s.live.frame == 0
+        choir_action(mut s, .Fallback(false))
+        assert s.live.selected == 0 && s.pad.dirty && s.annotation == "retain my draft" && s.keys.captured[0].id == 4
+        assert !s.live.requested && !choir_active(s)
+    }
+}

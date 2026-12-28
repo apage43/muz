@@ -97,11 +97,12 @@ priv fn inspect_side(mut v: ui.View<Msg>, s: Studio, edges: [InspectEdge], curso
                         let active = k == cursor
                         let style = inspect_card_style(mut v, false, if active { ink } else { EDGE })
                         v.col_ix(k, ui.Box { h: .Fixed(card - 3.0), pad: ui.Insets.xy(9.0, 0.0), justify: .Center, style }) { mut v =>
-                            v.on_click(.Inspect(.Select(e.peer)))
-                            v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(e.peer)))
+                            v.on_click(.Inspect(.Hop { incoming, edge: k }))
+                            v.on_key(.Enter, ui.Mods {}, .Inspect(.Hop { incoming, edge: k }))
                             let channels = inspect_channel(x.index.vertices[e.peer])
                             v.row("identity", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                                inspect_fit(mut v, "peer", n.name, cells, pt, INK, ui.FACE_MONO)
+                                if n.group.is_empty() { inspect_fit(mut v, "peer", n.name, cells, pt, INK, ui.FACE_MONO) }
+                                else { inspect_fit(mut v, "peer", "${n.group}/${n.name}", cells, pt, INK, ui.FACE_MONO) }
                                 inspect_cell(mut v, "channel", channels, .Fixed(30.0), 11.0, if active { ink } else { DIM }, ui.FACE_SEMIBOLD)
                             }
                             inspect_line(mut v, "port", inspect_port_name(g, s.node, e, incoming), 11.5, ink, ui.FACE_MEDIUM)
@@ -142,7 +143,9 @@ priv fn inspect_graph(mut v: ui.View<Msg>, s: Studio, width: f32, h: f32) {
         v.col("focus", ui.Box { h: .Fill }) { mut v =>
             v.row("legend", ui.Box { h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
                 let channels = inspect_channel(vertex)
-                label(mut v, "selection", "NODE ${s.node + 1}   /   $channels", 11.5, ACCENT, ui.FACE_SEMIBOLD)
+                let folded = if inspect_folds(x) { x.folded } else { 0u64 }
+                let bank = if folded == 0 { "" } else { "  ·  $folded folded" }
+                label(mut v, "selection", "NODE ${s.node + 1}   /   $channels$bank", 11.5, ACCENT, ui.FACE_SEMIBOLD)
             }
             v.space()
             let style = inspect_card_style(mut v, true, ACCENT)

@@ -6,6 +6,7 @@ priv struct MixPage {
     cue: u64, total: u64, planned: u64, setup_ns: u64
     work: u64 = 0, runtime: u64 = 0, seam: bool = false
     gate: u64 = 0, switched_at: u64 = 0
+    limiter: Option<[f64; 4]> = .None
     pcm: Vec<f32> = [], meters: Vec<f32> = [], stride: u64 = 0, profiles: Vec<u64> = []
 }
 
@@ -53,9 +54,12 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
     let e = sound.prepare_playback(graph.music, graph.rig, opts, graph.cuts, queue.meter)?
     if !request.seek { return render_exact(queue, graph, move e)? }
     defer sound.close(mut e)
-    if e.end - request.start > output.MAX_STREAM {
-        return SetupResult { failure: .Some(conflict("Piece and release exceed ten minutes · choose a shorter passage or use Render")) }
+    if resident_limit(request.start, e.end) is .Some(err) {
+        return SetupResult { failure: .Some(move err) }
     }
+    let limiter = sound.monitor_limiter(graph.rig, opts, graph.cuts)
+    if limiter.is_some() { sound.pair_master(graph.rig, mut e) }
+    let width = if limiter.is_some() { 4u64 } else { 2u64 }
     let began = std.perf.now_ns()
     let cue = e.first
     let seam = opts.end != 0 && cue != request.start
@@ -105,7 +109,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         let base = frames
         let size = target - base + opts.block
         let stride = (base % METER_PERIOD + size + METER_PERIOD - 1) / METER_PERIOD
-        let page = MixPage { cue, total, planned, setup_ns: began - start, pcm: Vec.with_capacity<f32>(size * 2),
+        let page = MixPage { cue, total, planned, setup_ns: began - start, limiter, pcm: Vec.with_capacity<f32>(size * width),
             stride, meters: Vec.filled<f32>(stride * (e.signals.len() - 1), 0.0) }
         while frames < target {
             if sound.setup_cancelled(queue.meter) { return SetupResult {} }
@@ -113,6 +117,10 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 let next = std.sync.Mutex.with(queue.controls, { mut slot => slot.take() })
                 if next is .Some(mask) {
                     if opts.end != 0 && !seam && frames != 0 { return SetupResult { rewire: true } }
+                    // An in-flight feed cannot change its frame layout.
+                    if limiter.is_some() != sound.monitor_limiter(graph.rig, mask.opts, graph.cuts).is_some() {
+                        return SetupResult { rewire: true }
+                    }
                     let before: view sound.Options = if applied is .Some(last) { last } else { opts }
                     if !update_controls(graph, mut e, before, mask.opts)? { return SetupResult { rewire: true } }
                     applied = .Some(move mask.opts)
@@ -138,6 +146,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 repeat.first = request.start
                 page.runtime += std.perf.now_ns() - started
                 let next = sound.prepare_playback(graph.music, graph.rig, repeat, graph.cuts, queue.meter)?
+                if limiter.is_some() { sound.pair_master(graph.rig, mut next) }
                 sound.close(mut e)
                 e = move next
                 started = std.perf.now_ns()
@@ -191,20 +200,19 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
         .None => {
             s.cached_loop = .None
             s.meters.clear()
-            for _ in 0..page.meters.len() / page.stride {
-                s.meters.push(Vec.with_capacity<f32>((page.total + METER_PERIOD - 1) / METER_PERIOD))
-            }
+            for _ in 0..page.meters.len() / page.stride { s.meters.push([]) }
             SeekPass { cue: page.cue, total: page.total, once: s.playback == .Once,
+                master: monitor_master(s.monitors.identity, page.limiter),
                 intro: if page.seam { page.total - (s.loop_end - s.loop_start) } else { 0u64 },
                 setup_ns: page.setup_ns, planned: page.planned, mix: s.recorder.mix.clone(), engine: .None,
-                load: seek_load(s, page.cue, page.total), pcm: Vec.with_capacity<f32>(page.total * 2) }
+                load: seek_load(s, page.cue, page.total) }
         }
     }
     q.inflight = inflight; q.seam = page.seam
     q.total = page.total; q.planned = page.planned
-    let base = q.pcm.len() / 2
+    let base = q.frames
     let slot = base / METER_PERIOD
-    let count = (base % METER_PERIOD + page.pcm.len() / 2 + METER_PERIOD - 1) / METER_PERIOD
+    let count = (base % METER_PERIOD + page.pcm.len() / output.frame_width(q.master) + METER_PERIOD - 1) / METER_PERIOD
     for i in 0..s.meters.len() {
         for k in 0..count {
             let peak = page.meters[i * page.stride + k]
@@ -213,7 +221,7 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
         }
     }
     for i in 0..page.profiles.len() { s.devices[i].live_ns = page.profiles[i] }
-    q.pcm.append_copy(page.pcm)
+    remember_seek(mut q, page.pcm)
     price_audio(mut q, page.work, page.runtime)
     move q
 }
@@ -223,7 +231,7 @@ priv fn deliver_page(mut s: Desk, queue: SetupQueue, move job: Remix, move q: Se
     if q.delivery == .Direct {
         // The original DSP quantum is retained for replay and meters, not
         // submitted a second time by the UI. Ignore an unfinished period.
-        let available = q.pcm.len() / 2 - q.skip
+        let available = q.frames - q.skip
         done = !q.inflight
         q.sent = if done { available } else { available / output.LIVE_FRAMES * output.LIVE_FRAMES }
         q.reusing = false

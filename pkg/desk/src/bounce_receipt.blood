@@ -52,7 +52,7 @@ priv fn bounce_fact(mut v: ui.View<Msg>, id: str, title: str, value: str, ink: u
 }
 
 priv fn bounce_summary(mut v: ui.View<Msg>, take: session.Recording) {
-    let storage = if !take.stored { "Memory only · replaced by the next recording" }
+    let storage = if !take.stored { "Memory only · keep pinned to retain this take during new renders" }
         else if take.hit { "Cache hit · original receipt" } else { "Stored in the listening cache" }
     let peak = std.text.fmt_f64_fixed(take.peak.to_f64(), 3)
     let revision = take.revision[0..std.text.floor_char_boundary(take.revision, std.num.min(take.revision.len(), 10u64))]
@@ -65,7 +65,7 @@ priv fn bounce_summary(mut v: ui.View<Msg>, take: session.Recording) {
     bounce_fact(mut v, "id", "Take ID", "${take.id[0..32]}\n${take.id[32..64]}", BLUE)
     text_block(mut v, "storage", storage, 12.5, if take.stored { MINT } else { AMBER }, ui.FACE_MEDIUM)
     if !take.verified { text_block(mut v, "verify", "Play checks the original audio before loading it.", 12.5, AMBER, ui.FACE_MEDIUM) }
-    else { text_block(mut v, "policy", "Re-render uses this range with the current mix.", 12.5, DIM, ui.FACE_REGULAR) }
+    else { text_block(mut v, "policy", "Play pins this audio. Render again to make a separate take. Update replaces the playback pin.", 12.5, DIM, ui.FACE_REGULAR) }
 }
 
 priv fn bounce_receipt(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
@@ -95,7 +95,7 @@ priv fn bounce_receipt(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) 
             if r.busy { mix_label(mut v, "busy", "Finish or cancel the current job to load a take.", DIM) }
             else {
                 tl_button(mut v, "play", "K  Play recording", 142.0, 30.0, true, .Record(.Play(take.id.clone())))
-                tl_button(mut v, "redo", "F  Re-render current mix", 178.0, 30.0, false, .Record(.Redo))
+                tl_button(mut v, "redo", "F  Render again", 138.0, 30.0, false, .Record(.Redo))
             }
         }
         v.row("pages", ui.Box { h: .Fixed(BOUNCE_HEAD), gap: 6.0, align: .Center }) { mut v =>

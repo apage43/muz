@@ -1,5 +1,8 @@
 namespace session
 
+priv const MAX_TAKE_FRAMES: u64 = output.MAX_STREAM
+priv const TAKE_TOO_LONG: str = "Bounce holds ten minutes including release · record a shorter loop or use Render"
+
 @derive(Copy, Eq)
 pub enum RecordMode { Auto, Live, Bounce }
 
@@ -37,6 +40,9 @@ pub struct Recorder {
     active: str = "", busy: bool = false, progress: f32 = 0.0, notice: str = ""
     stale: bool = false, dropout: bool = false, retry: bool = false
     priv workspace: str = "", priv mix: str = "", priv dir: str = ""
+    // The transport pin is distinct from the browsed row and any background
+    // render. Keep one verified disk performance resident for scrubbing.
+    priv pinned: bool = false, priv original: Vec<f32> = []
     priv request: TakeRequest = TakeRequest { span: TakeSpan {} }
     priv invalidated: bool = false
     priv work: Option<TakeWork> = .None
@@ -89,9 +95,21 @@ priv fn record_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
 
 priv fn record_stop(mut s: Desk) { s.recorder.request.play = false }
 
-pub fn auto_preparing(s: Desk) -> bool {
-    s.recorder.mode == .Auto && s.recorder.busy && s.recorder.request.play
+priv fn record_unpin(mut r: Recorder) {
+    r.pinned = false
+    r.original = []
+    r.active = ""
+    r.stale = false
+    r.retry = false
 }
+
+pub fn record_pinned(s: Desk) -> bool {
+    s.recorder.mode == .Bounce && s.recorder.pinned && !s.recorder.active.is_empty()
+}
+
+pub fn record_preparing(s: Desk) -> bool { s.recorder.busy && s.recorder.request.play }
+
+pub fn auto_preparing(s: Desk) -> bool { s.recorder.mode == .Auto && record_preparing(s) }
 
 pub fn record_waiting(s: Desk) -> bool {
     if s.recorder.work is .Some(w) { return w.stage is .Worker }
@@ -128,6 +146,114 @@ priv fn take_loop(s: Desk) -> TakeSpan {
     if s.playback == .Loop { TakeSpan { first: s.loop_start, end: s.loop_end } } else { TakeSpan {} }
 }
 
+priv fn take_fits(s: Desk, row: Recording) -> bool {
+    let form = s.sections[s.sections.len() - 1].end
+    if row.looped { return row.first + row.frames <= form }
+    // Legacy receipts cannot distinguish a longer score from a longer release.
+    row.frames >= form && (row.form_frames == form || (row.form_frames == 0 && row.revision == s.revision))
+}
+
+priv fn take_position(mut s: Desk, i: u64, at: u64, finished: bool) {
+    let row = s.recorder.history[i]
+    s.loop_start = row.first
+    s.loop_end = if row.looped { row.first + row.frames } else { s.sections[s.sections.len() - 1].end }
+    s.playback = if row.looped { .Loop } else { .Once }
+    position_playhead(mut s, at, finished)
+    for j in 0..s.sections.len() {
+        if s.sections[j].start <= s.frame { s.section = j } else { break }
+    }
+    s.trace = ""
+}
+
+priv fn take_pin(mut r: Recorder, i: u64) {
+    if r.active != r.history[i].id { r.original = [] }
+    r.pinned = true
+    r.active = r.history[i].id.clone()
+    r.stale = r.history[i].stale
+    r.selected = i
+}
+
+// The project bench keeps only audio that cannot be reopened from disk.
+// Ownership moves with the revision; returning does not start playback.
+pub fn park_recordings(mut s: Desk) -> Vec<Recording> {
+    let rows = std.mem.take(mut s.recorder.history)
+    rows.retain({ row => !row.stored })
+    move rows
+}
+
+pub fn restore_recordings(mut s: Desk, move rows: Vec<Recording>) {
+    if rows.is_empty() { return }
+    record_changed(mut s)
+    for row in mut rows { row.stale = row.mix != s.recorder.mix || row.revision != s.revision }
+    for disk in move std.mem.take(mut s.recorder.history) {
+        if !rows.any({ row => row.id == disk.id }) { rows.push(move disk) }
+    }
+    if rows.len() > TAKE_HISTORY {
+        if rows.find_index({ row => row.id == s.recorder.active }) is .Some(i) && i >= TAKE_HISTORY {
+            rows.swap(i, TAKE_HISTORY - 1)
+        }
+        rows.truncate(TAKE_HISTORY)
+    }
+    s.recorder.history = move rows
+}
+
+// A same-project reload can have a new mix or even a different clock. Keep
+// the old identity (including memory-only audio), never translate its PCM.
+priv fn record_carry(mut s: Desk, mut next: Desk) {
+    if !record_pinned(s) {
+        restore_recordings(mut next, park_recordings(mut s))
+        return
+    }
+    let id = s.recorder.active
+    let unlisted = !next.recorder.history.any({ row => row.id == id })
+    let rows = std.mem.take(mut s.recorder.history)
+    rows.retain({ row => !row.stored || (unlisted && row.id == id) })
+    for row in mut rows {
+        if row.stored { row.verified = false; row.hit = false }
+    }
+    next.recorder.mode = .Bounce
+    next.recorder.active = id.clone()
+    next.recorder.pinned = true
+    restore_recordings(mut next, move rows)
+    let .Some(i) = next.recorder.history.find_index({ row => row.id == id }) else {
+        next.status.push(" · pinned recording missing · choose Live or another take")
+        return
+    }
+    take_pin(mut next.recorder, i)
+    if !take_fits(next, next.recorder.history[i]) {
+        next.status.push(" · pinned recording does not fit this form · choose Live or another take")
+        return
+    }
+    take_position(mut next, i, s.frame + s.post_roll, s.frame == s.loop_end)
+    if unlisted && next.recorder.history[i].stored { next.status.push(" · pinned recording not listed · Play to check availability") }
+    else { next.status.push(" · recording pinned · Play checks the original audio") }
+}
+
+// Manual history owns the absolute cue even when paused, at EOF, or waiting
+// for a file check. Do not let a live seek or late pause receipt replace it.
+priv fn record_seek(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Playback) -> bool
+        needs { output.Linux } fails { Error } {
+    if !record_pinned(s) { return false }
+    let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else {
+        fail conflict("Pinned recording missing · choose Live or another take")
+    }
+    let row = s.recorder.history[i]
+    if !take_fits(s, row) || start != row.first || (mode == .Loop) != row.looped ||
+        (row.looped && end != row.first + row.frames) || frame < row.first || frame >= row.first + row.frames {
+        fail conflict("Outside the pinned recording · choose Live or Auto to change range")
+    }
+    if s.review.active || s.comparing { fail conflict("Stop comparison before seeking the pinned recording") }
+    s.pending_pause = false
+    take_position(mut s, i, frame, false)
+    if s.recorder.request.id == s.recorder.active { s.recorder.request.resume = true }
+    if s.requested { take_playback(mut s, i, [], true)? }
+    else {
+        s.status = if record_preparing(s) { "Checking original audio · cue moved" }
+            else { "Recording pinned · Space to play from here" }
+    }
+    true
+}
+
 priv fn take_match(r: Recorder, span: TakeSpan) -> Option<u64> {
     r.history.find_index({ row => !row.stale && row.mix == r.mix && row.first == span.first &&
         (if span.end == 0 { !row.looped } else { row.looped && row.first + row.frames == span.end }) })
@@ -155,6 +281,7 @@ priv fn start_take(mut s: Desk, move req: TakeRequest) {
     s.recorder.notice = if s.recorder.request.id.is_empty() { "Checking recording inputs" } else { "Checking recording identity" }
     s.recorder.work = .Some(TakeWork {})
     if auto_preparing(s) { s.status = "Checking recording · Space to cancel" }
+    else if s.recorder.request.play { s.status = "Preparing recording · Space to pause" }
 }
 
 priv fn take_dismiss(mut r: Recorder) {
@@ -193,6 +320,10 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
             s.recorder.notice = "Recording cancelled · previous takes unchanged"
         }
         .Mode(mode) => {
+            if mode == .Bounce && record_pinned(s) {
+                s.status = "Recording pinned · Update to replace it or choose Live"
+                return
+            }
             record_close(mut s)
             take_dismiss(mut s.recorder)
             s.recorder.mode = mode
@@ -201,8 +332,7 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
                 let req = TakeRequest { span: take_loop(s), play: s.requested || updating(s), resume: true }
                 take_queue(mut s, move req)?
             } else {
-                s.recorder.active = ""
-                s.recorder.stale = false
+                record_unpin(mut s.recorder)
                 s.recorder.notice = if mode == .Live { "Live playback" } else { "Auto · live when possible, verified recording otherwise" }
                 s.status = s.recorder.notice.clone()
                 if !s.history_playing.is_empty() {
@@ -224,8 +354,18 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
         }
         .Play(id) => {
             let .Some(i) = s.recorder.history.find_index({ row => row.id == id }) else { fail conflict("Recording no longer in history") }
+            if !take_fits(s, s.recorder.history[i]) { fail conflict("Recording does not fit this form · choose another take") }
             let span = take_span(s.recorder.history[i])
+            // The previous producer must not reclaim the sink during a slow
+            // verification. Pause the song only, leaving monitored keys up.
+            if s.requested && !output.pause(mut s.player) { refresh(mut s); fail conflict(s.status) }
+            review_leave(mut s)
+            forget_comparison(mut s)
+            s.requested = false; s.playing = false; s.pending_pause = false; s.reconciling = false
+            s.history_playing = ""
             s.recorder.mode = .Bounce
+            take_pin(mut s.recorder, i)
+            take_position(mut s, i, span.first, false)
             take_queue(mut s, TakeRequest { span, play: true, id })?
         }
         .Retry => {
@@ -251,16 +391,36 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
 
 priv fn record_play(mut s: Desk) -> bool
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
-    if s.comparing || s.comparison.is_some() || s.recorder.mode == .Live { return false }
+    if s.comparing || s.recorder.mode == .Live || (s.comparison.is_some() && !record_pinned(s)) { return false }
     if s.recorder.mode == .Auto && s.recorder.busy && !s.recorder.request.play { record_close(mut s) }
-    if s.recorder.busy { s.recorder.request.play = true; return true }
-    if !s.recorder.active.is_empty() && s.recorder.mode == .Bounce {
-        let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else { fail conflict("Active recording is no longer available") }
+    if record_preparing(s) {
+        record_stop(mut s)
+        s.status = "Playback paused · recording continues"
+        return true
+    }
+    if record_pinned(s) || (!s.recorder.busy && !s.recorder.active.is_empty() && s.recorder.mode == .Bounce) {
+        let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else { fail conflict("Pinned recording missing · choose Live or another take") }
         let row = s.recorder.history[i]
-        let req = TakeRequest { span: take_span(row), play: true, id: row.id.clone(), resume: true }
+        if !take_fits(s, row) { fail conflict("Recording does not fit this form · choose Live or another take") }
+        if record_pinned(s) && s.history_playing == row.id {
+            take_playback(mut s, i, [], true)?
+            return true
+        }
+        if s.recorder.busy {
+            if s.recorder.request.id != row.id { fail conflict("Finish or cancel the render to resume the pinned recording") }
+            s.recorder.request.play = true
+            return true
+        }
+        let span = take_span(row)
+        let resume = (s.playback == .Loop) == row.looped &&
+            s.loop_start == row.first && (!row.looped || s.loop_end == row.first + row.frames)
+        let req = TakeRequest { span, play: true, id: row.id.clone(), resume }
+        take_pin(mut s.recorder, i)
+        if !resume { take_position(mut s, i, span.first, false) }
         take_queue(mut s, move req)?
         return true
     }
+    if s.recorder.busy { s.recorder.request.play = true; return true }
     let span = take_loop(s)
     if s.recorder.mode == .Auto && take_match(s.recorder, span).is_none() {
         // Manual history is pinned. Auto Play after an edit must instead

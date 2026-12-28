@@ -62,7 +62,6 @@ priv fn carry_mix(s: Desk, mut next: Desk) fails { Error } {
         let .Some(j) = index.lookup(next.strips[i].id) else { continue }
         let old = s.strips[j]
         if old.kind != next.strips[i].kind { continue }
-        if j == s.selected && i < next.tracks.len() && !next.staged { next.selected = i }
         if captured(next, i, true).is_some() { continue }
         next.strips[i].mute = old.mute
         next.strips[i].solo = old.solo
@@ -80,6 +79,23 @@ priv fn carry_mix(s: Desk, mut next: Desk) fails { Error } {
             next.tracks[i].pan = next.strips[i].pan
         }
     }
+    if same && !s.moves.is_empty() {
+        for old in s.devices {
+            if !old.controls.any({ k => k.changed }) { continue }
+            let .Some(i) = next.devices.find_index({ d => d.path == old.path && d.id == old.id }) else { continue }
+            if captured(next, next.devices[i].strip, false).is_some() { continue }
+            for k in old.controls {
+                if !k.changed { continue }
+                let .Some(j) = next.devices[i].controls.find_index({ v => v.id == k.id }) else { continue }
+                let knob = next.devices[i].controls[j]
+                if knob.fixed || knob.automated || knob.unit != k.unit || knob.stepped != k.stepped ||
+                        k.value < knob.min || k.value > knob.max || k.value == knob.saved { continue }
+                next.devices[i].controls[j].value = k.value
+                next.devices[i].controls[j].changed = true
+                next.moves.push(sound.Change { path: "${old.path}.${k.id}", value: k.value })
+            }
+        }
+    }
     next.moves.sort_by { a, b => std.text.cmp(a.path, b.path) }
     if !next.staged { next.candidate_db = next.strips[next.selected].db }
     project_switches(mut next)?
@@ -87,92 +103,179 @@ priv fn carry_mix(s: Desk, mut next: Desk) fails { Error } {
     next.touched = next.preview
 }
 
-// Build new PCM while the old program still owns the sink. A failed render
-// leaves that program live. A compatible swap never tears down the device.
+// The window snapshots only the inputs to a replacement. Its worker owns
+// the uninstalled graph and can abandon it between bounded render slices.
+// The cue and selected occurrence are deliberately read at commit time.
+pub struct SwitchPlan {
+    next: Desk
+    compatible: bool
+    ready: bool
+    problem: str = ""
+    priv mix: str
+    priv start: u64
+    priv end: u64
+    priv playback: output.Playback
+    priv work: Option<Collection> = .None
+    priv audio: Option<Audio> = .None
+}
+
+priv fn switch_playing(s: Desk) -> bool {
+    !s.worker_failed && !s.review.active && !s.comparing && s.history_playing.is_empty() &&
+        !record_pinned(s) && (s.requested || updating(s))
+}
+
+priv fn plan_switch(s: Desk, move next: Desk, compatible: bool, published: str) -> SwitchPlan needs { dsp.Math } fails { Error } {
+    if next.saved.is_none() { fail conflict(next.status) }
+    next.supervised = s.supervised
+    next.fast_seek = s.fast_seek
+    if !configure(mut next, s.sink, s.midi_source, s.daemon) && published.is_empty() { fail conflict(next.status) }
+    if !published.is_empty() { next.status = published.clone() }
+    let preserve = compatible && s.playable && next.playable
+    let resume = preserve && switch_playing(s)
+    if preserve {
+        carry_mix(s, mut next)?
+        next.playback = s.playback
+        if s.playback == .Loop {
+            next.loop_start = translate(s.clock, next.clock, s.loop_start)
+            next.loop_end = translate(s.clock, next.clock, s.loop_end)
+        }
+        if next.loop_end <= next.loop_start {
+            if published.is_empty() { fail conflict("The new clock cannot represent the current loop") }
+            let section = next.sections[std.num.min(s.section, next.sections.len() - 1)]
+            next.loop_start = section.start
+            next.loop_end = section.end
+            next.status.push(" · playback paused: previous loop no longer fits")
+            resume = false
+        }
+        record_changed(mut next)
+    }
+    SwitchPlan { next, compatible: preserve, ready: !resume, mix: s.recorder.mix.clone(),
+        start: s.loop_start, end: s.loop_end, playback: s.playback }
+}
+
+pub fn prepare_install(s: Desk, move next: Desk, compatible: bool) -> SwitchPlan needs { dsp.Math } fails { Error } {
+    plan_switch(s, move next, compatible, "")?
+}
+
+pub fn install_current(s: Desk, plan: SwitchPlan) -> bool {
+    s.recorder.mix == plan.mix && plan.start == s.loop_start && plan.end == s.loop_end &&
+        plan.playback == s.playback && plan.next.fast_seek == s.fast_seek
+}
+
+pub fn resumes_install(s: Desk, plan: SwitchPlan) -> bool { plan.audio.is_some() && switch_playing(s) }
+
+pub fn cancel_install(mut plan: SwitchPlan) needs { patch.Jit, host.Worker } {
+    if plan.work.take() is .Some(work) { sound.close(mut work.engine) }
+}
+
+priv fn render_slice(mut plan: SwitchPlan) needs { Rendering } fails { Error } {
+    let next = plan.next
+    let .Some(p) = next.saved else { fail conflict("No replacement score") }
+    let work = if plan.work.take() is .Some(w) { move w } else { collect_begin(p, listen_options(next), next.cuts)? }
+    let until = std.perf.now_ns() + 8_000_000
+    while !work.engine.done {
+        try { collect_block(mut work, p, next.cuts)? } catch { e => { sound.close(mut work.engine); fail e } }
+        if std.perf.now_ns() >= until { plan.work = .Some(move work); return }
+    }
+    defer sound.close(mut work.engine)
+    plan.audio = .Some(collect_finish(mut work)?)
+    plan.ready = true
+}
+
+pub fn render_install(mut plan: SwitchPlan) needs { Rendering } {
+    try { render_slice(mut plan)? } catch { e => { plan.problem = e.message.clone(); plan.ready = true } }
+}
+
+priv fn carry_cue(s: Desk, mut next: Desk) needs { dsp.Math } {
+    next.section = std.num.min(s.section, next.sections.len() - 1)
+    if !next.staged {
+        let selected = s.tracks[s.selected].name
+        if next.tracks.find_index({ t => t.name == selected }) is .Some(i) { select_track(mut next, i) }
+    }
+    if s.playback == .Once && s.frame == s.loop_end { next.frame = next.loop_end }
+    else if s.post_roll != 0 && s.playback == .Once {
+        let at = next.loop_end - 1 + s.post_roll
+        let finished = at >= next.loop_end + audio_frame(next.clock.tail)
+        position_playhead(mut next, at, finished)
+    } else {
+        next.frame = std.num.clamp(translate(s.clock, next.clock, s.frame), next.loop_start, next.loop_end - 1)
+    }
+}
+
+// Everything that can reject a graph happens before this point. A subsequent
+// sink failure belongs to the installed score and must not retry a publication.
+pub fn commit_install(mut s: Desk, move plan: SwitchPlan) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } {
+    if s.active { refresh(mut s) }
+    let resume = resumes_install(s, plan)
+    let next = move plan.next
+    let same = s.project == next.project
+    let pinned = record_pinned(s)
+    let failure = s.telemetry.code
+    if plan.compatible { carry_cue(s, mut next) }
+    let keep = same && resume && s.requested && s.active &&
+        next.loop_start == s.loop_start && next.loop_end == s.loop_end &&
+        next.frame == s.frame && next.post_roll == s.post_roll
+    if (!s.history_playing.is_empty() || pinned) && (!same || !next.playable || !pinned) {
+        next.status.push(" · left recording playback · original take unchanged")
+    }
+    if s.recorder.busy { next.status.push(" · unfinished recording cancelled") }
+    cancel_comparison(mut s)
+    if keep {
+        cancel_remix(mut s)
+        next.player = std.mem.replace(mut s.player, output.idle())
+        next.active = true
+        next.requested = true
+        next.origin = s.origin
+        next.telemetry = s.telemetry
+    } else {
+        // Even a compatible sibling must never inherit a paused device,
+        // outstanding producer, queued notes or PCM from the old project.
+        stop(mut s)
+    }
+    record_close(mut s)
+    if same {
+        next.sequence = s.sequence
+        next.consumed_mix = std.mem.take(mut s.consumed_mix)
+        next.consumed_revision = std.mem.take(mut s.consumed_revision)
+        next.consumed_frame = s.consumed_frame
+        next.confirmed_revision = std.mem.take(mut s.confirmed_revision)
+        // Restore points belong to the document, not the audition. External
+        // switches already parked them on the bench for their exact revision.
+        if s.plugin_preview.captures.len() != 0 {
+            next.plugin_preview.captures = std.mem.replace(mut s.plugin_preview.captures, Map.new<str, PluginCapture>())
+        }
+        if next.playable { record_carry(mut s, mut next) }
+    }
+    if s.worker_failed {
+        next.worker_failed = true
+        next.telemetry = output.Status { failed: true, code: failure }
+        next.status.push(" · playback unavailable · R to restart")
+    }
+    s = move next
+    if resume && plan.audio.take() is .Some(a) {
+        let installed = s.status.clone()
+        try { install_mix(mut s, move a, keep, false)? } catch { e => {
+            let code = s.telemetry.code
+            stop(mut s)
+            s.worker_failed = true
+            s.telemetry = output.Status { failed: true, code }
+            s.status = "$installed · playback stopped: ${e.message}"
+        } }
+    }
+}
+
 pub fn install(mut s: Desk, move next: Desk, compatible: bool) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } fails { Error } {
     activate(mut s, move next, compatible, "")?
 }
 
 priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } fails { Error } {
-    next.supervised = s.supervised
-    cancel_comparison(mut s)
-    if next.saved.is_none() { fail conflict(next.status) }
-    if !published.is_empty() {
-        let _ = configure(mut next, s.sink, s.midi_source, s.daemon)
+    let plan = plan_switch(s, move next, compatible, published)?
+    while !plan.ready { render_install(mut plan) }
+    if !plan.problem.is_empty() {
+        if published.is_empty() { fail conflict(plan.problem) }
+        plan.next.status.push(" · playback paused: ${plan.problem}")
     }
-    next.fast_seek = s.fast_seek
-    if s.review.active || s.comparing { stop(mut s) }
-    if !published.is_empty() { next.status = published.clone() }
-    if !s.playable || !next.playable || !compatible {
-        stop(mut s)
-        record_close(mut s)
-        s = move next
-        return
-    }
-    carry_mix(s, mut next)?
-    next.section = std.num.min(s.section, next.sections.len() - 1)
-    next.playback = s.playback
-    if s.playback == .Loop {
-        next.loop_start = translate(s.clock, next.clock, s.loop_start)
-        next.loop_end = translate(s.clock, next.clock, s.loop_end)
-    }
-    if next.loop_end <= next.loop_start {
-        if published.is_empty() { fail conflict("The new clock cannot represent the current loop") }
-        stop(mut s)
-        next.loop_start = next.sections[next.section].start
-        next.loop_end = next.sections[next.section].end
-        next.status.push(" · playback paused: previous loop no longer fits")
-    }
-    let audio: Option<Audio> = .None
-    if !s.history_playing.is_empty() {
-        stop(mut s)
-        next.status.push(" · stopped historical playback, recording unchanged")
-    }
-    record_changed(mut next)
-    if !s.requested && updating(s) {
-        next.remix = .Some(Remix { glide: false, ready: 0 })
-    }
-    if s.requested {
-        try { audio = .Some(audition(next)?) } catch { e => {
-            if published.is_empty() { fail e }
-            stop(mut s)
-            next.status.push(" · playback paused: ${e.message}")
-        } }
-        if s.requested { refresh(mut s) }
-    }
-    next.frame = if s.frame == s.loop_end && s.playback == .Once { next.loop_end }
-        else { std.num.clamp(translate(s.clock, next.clock, s.frame), next.loop_start, next.loop_end - 1) }
-    cancel_remix(mut s)
-    record_close(mut s)
-    next.player = std.mem.replace(mut s.player, output.idle())
-    next.active = s.active
-    next.worker_failed = s.worker_failed
-    next.sequence = s.sequence
-    next.consumed_mix = std.mem.take(mut s.consumed_mix)
-    next.consumed_revision = std.mem.take(mut s.consumed_revision)
-    next.consumed_frame = s.consumed_frame
-    next.confirmed_start = s.confirmed_start; next.confirmed_end = s.confirmed_end
-    next.confirmed_playback = s.confirmed_playback
-    next.confirmed_revision = std.mem.take(mut s.confirmed_revision)
-    next.telemetry = s.telemetry
-    if s.worker_failed { next.status.push(" · playback unavailable · R to restart") }
-    next.origin = s.origin
-    next.requested = s.requested
-    let same_length = next.loop_end - next.loop_start == s.loop_end - s.loop_start
-    s = move next
-    // Once ownership has moved, a device error is not an installation
-    // failure. Never tell a caller to restore the old graph or retry a save.
-    if s.requested && audio.take() is .Some(a) {
-        let installed = s.status.clone()
-        let source: MixSource = if s.preview { .Preview } else { .Live }
-        try { submit(mut s, a, source, same_length, false)? } catch { e => {
-            stop(mut s)
-            s.worker_failed = true
-            s.status = "$installed · playback stopped: ${e.message}"
-            return
-        } }
-        s.meters = std.mem.take(mut a.meters)
-    }
+    commit_install(mut s, move plan)
 }
 
 priv fn changed_lines(path: str, before: str, after: str) -> str {
@@ -198,6 +301,7 @@ priv fn rewrite_file(p: Project, draft: Draft) -> u64 fails { Error } {
 }
 
 priv fn candidate_score(p: Project, d: Draft) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
+    check_draft(p, d)?
     let candidate = revise(p, rewrite_file(p, d)?, d.body)?
     if d.target != candidate.revision { fail conflict("The projection changed · return to Sketch and review it again") }
     candidate
@@ -229,6 +333,7 @@ pub fn stage_score(mut s: Desk, file: u64, body: str, part: str, track_name: str
     let current: Option<Project> = if s.unsaved { .None } else { .Some(fresh(s)?) }
     let .Some(base) = s.saved else { fail conflict("No active score") }
     let p = if current is .Some(opened) { opened } else { base }
+    if file >= p.music.env.sources.len() { fail conflict("Choose a source file for the Sketch rewrite") }
     let path = writable(p, file)?
     if p.music.env.sources[file].text == body { fail conflict("No written changes in this passage") }
     let next = revise(p, file, body)?
@@ -237,6 +342,7 @@ pub fn stage_score(mut s: Desk, file: u64, body: str, part: str, track_name: str
         base: p.revision.clone(), target: next.revision.clone(), path, part: part.clone(), track: track_name.clone(),
         section: if occurrence.is_empty() { "whole form" } else { occurrence.clone() }, start, end, body: body.clone(), passage: .Some(move passage)
     }
+    if s.unsaved { check_draft(p, draft)? }
     let id = if s.unsaved { "" } else { stage_override(p, draft)? }
     show_draft(mut s, move draft, file)
     if !id.is_empty() { s.change = move id }

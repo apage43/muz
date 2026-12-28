@@ -1,7 +1,35 @@
 namespace desk
 
 priv fn inspect_failed(live: session.Desk) -> bool {
-    !live.evidence_path.is_empty() && !live.evidence_text.is_empty()
+    !live.evidence_path.is_empty()
+}
+
+priv fn inspect_current(s: Studio) -> bool {
+    let revision = s.live.devices[s.device].graph.revision
+    revision.is_empty() || revision == s.live.revision
+}
+
+priv fn inspect_connection(s: Studio, strip: u64) -> str {
+    let live = s.live
+    if !live.history_playing.is_empty() || session.record_pinned(live) {
+        if live.recorder.stale { return "Older take" }
+        return if live.history_playing.is_empty() { "Pinned take" } else { "History" }
+    }
+    if live.review.active { return "Review audio" }
+    if live.trial { return "Staged audio" }
+    if strip < live.strips.len() {
+        let t = live.strips[strip]
+        if !t.captured.is_empty() { return "Captured" }
+        if t.frozen { return "Frozen" }
+    }
+    if inspect_failed(live) { return "Last valid" }
+    if s.health.watch.changed { return "Disk changed" }
+    if s.disconnected || live.worker_failed { return "Offline" }
+    if live.telemetry.stale { return "Stale output" }
+    if live.reconciling || live.telemetry.pending || live.telemetry.blending || session.updating(live) { return "Pending" }
+    if live.playing && !live.consumed_revision.is_empty() && live.consumed_revision != live.revision { return "Prior revision" }
+    if live.post_roll != 0 { return "Release" }
+    ""
 }
 
 priv fn inspect_sibling(devices: [session.DeviceView], at: u64, forward: bool) -> u64 {
@@ -34,11 +62,12 @@ priv fn inspect_parameter(d: session.DeviceView, i: u64) -> Option<u64> {
 }
 
 priv fn inspect_definition(d: session.DeviceView) -> roll.Site {
+    if inspect_opaque(d) && d.origin == d.site { return roll.Site {} }
     if d.graph.site.end > d.graph.site.start { d.graph.site } else { d.origin }
 }
 
 priv fn inspect_source_key(mut v: ui.View<Msg>, s: Studio, key: ui.KeyIn, site: roll.Site) {
-    if read_valid(s.live.files, site) { v.key(key, ui.Mods {}, .Expression(site)) }
+    if inspect_current(s) && read_valid(s.live.files, site) { v.key(key, ui.Mods {}, .Expression(site)) }
 }
 
 priv fn inspector_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
@@ -68,6 +97,7 @@ priv fn inspector_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('='), m, .Inspect(.Zoom(1)))
     v.key(.Char('+'), shift, .Inspect(.Zoom(1)))
     v.key(.Char('f'), m, .Inspect(.Zoom(0)))
+    if !x.trail.is_empty() { v.key(.Backspace, m, .Inspect(.Previous)) }
     if x.rows.is_empty() { return }
     let area = desk_body(s, v.height()) - INSPECT_BARS
     let page = inspect_list_rows(if x.list && !x.details { area - inspect_summary_height(area) } else { area }, x.zoom)
@@ -94,12 +124,12 @@ priv fn inspector_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     inspect_source_key(mut v, s, .Enter, n.site)
     inspect_source_key(mut v, s, .Char('h'), n.caller)
     if !x.incoming.is_empty() {
-        v.key(.Left, m, .Inspect(.Select(x.incoming[x.input].peer)))
+        v.key(.Left, m, .Inspect(.Hop { incoming: true, edge: x.input }))
         v.key(.Up, alt, .Inspect(.Port { incoming: true, delta: -1 }))
         v.key(.Down, alt, .Inspect(.Port { incoming: true, delta: 1 }))
     }
     if !x.outgoing.is_empty() {
-        v.key(.Right, m, .Inspect(.Select(x.outgoing[x.consumer].peer)))
+        v.key(.Right, m, .Inspect(.Hop { incoming: false, edge: x.consumer }))
         v.key(.Up, shift, .Inspect(.Port { incoming: false, delta: -1 }))
         v.key(.Down, shift, .Inspect(.Port { incoming: false, delta: 1 }))
     }

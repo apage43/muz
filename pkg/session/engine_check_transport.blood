@@ -94,6 +94,7 @@ priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: En
         defer std.tasks.Task.join_ok(move producer)
         defer monitor_shutdown(queue)
         engine_key(mut s, frozen, pitch, mut r, queue)?
+        if r.profile == "offline" { engine_along(mut s, frozen, pitch, mut r, queue)? }
     }
 }
 
@@ -137,6 +138,62 @@ priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engine
         if st.consumed != frozen.consumed { fail engine_problem("key release advanced the song") }
         if st.periods >= heard + 27 && st.left == 0.0 && st.right == 0.0 { break }
     }
+}
+
+// Use the first sounding passage of the supplied score, not the two paused
+// notes above or a synthesized fixture. One page is enough to cover attack,
+// steady hold and release; inspect both channels of consumed worker output.
+priv fn engine_along(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue)
+        needs { output.Linux, Rendering } fails { Error } {
+    let .Some(p) = s.saved else { fail engine_problem("missing accompaniment") }
+    let opts = sound.Options { first: s.frame, end: s.frame + output.PAGE_FRAMES, live: true, live_seek: true }
+    let master = monitor_master(s.monitors.identity, sound.monitor_limiter(p.rig, opts, []))
+    if master.project == 0 { return }
+    let e = seek_engine(p, move opts, [])?
+    defer sound.close(mut e)
+    sound.pair_master(p.rig, mut e)
+    let pcm = Vec.with_capacity<f32>(4 * output.PAGE_FRAMES)
+    while !e.done {
+        let _ = try { sound.step(p.music, p.rig, mut e, [])? } catch { err => fail export_error(p, err) }
+        pcm.append_copy(e.signals[0].pcm)
+    }
+    let span = EngineLoop { start: frozen.consumed, offset: 0, frames: output.PAGE_FRAMES }
+    let sent = output.seek(mut s.player, pcm, 0, span.frames, true, .Loop, output.LIVE_FRAMES, master)
+    engine_send(mut s.player, sent)?
+    let until = std.perf.now_ns() + ENGINE_TIMEOUT
+    let start = loop {
+        let st = engine_wait(mut s.player, r, until)?
+        if st.pending || !st.playing { continue }
+        engine_cursor(st, span)?
+        break st.consumed
+    }
+    let routes = monitor_routes()
+    defer monitor_retire(move routes)
+    for velocity in [110u64, 0] {
+        perform_key(mut s, pitch, velocity, false, false)
+        loop {
+            if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
+            let st = engine_wait(mut s.player, r, until)?
+            if !st.playing || st.pending { fail engine_problem("key interrupted the accompaniment") }
+            engine_cursor(st, span)?
+            let elapsed = st.consumed - start
+            if elapsed < 12 * ENGINE_PACKET { continue }
+            if velocity != 0 {
+                r.along_left = r.along_left.max(st.left.to_f64())
+                r.along_right = r.along_right.max(st.right.to_f64())
+            } else { r.along_released = r.along_released.max(st.right.to_f64()) }
+            if elapsed >= 18 * ENGINE_PACKET {
+                r.along_frames += elapsed
+                start = st.consumed
+                break
+            }
+        }
+    }
+    let silenced = output.panic(mut s.player)
+    engine_send(mut s.player, silenced)?
+    let done = engine_pause(mut s.player, span, mut r)?
+    r.seeks += 1
+    r.loop_wraps += (done.consumed - span.start) / span.frames
 }
 
 priv fn engine_tally(mut player: output.Player, mut r: EngineReport) needs { output.Linux } fails { Error } {

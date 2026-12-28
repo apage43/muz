@@ -16,8 +16,8 @@ pub struct Review {
     a: str = "", b: str = "", label_a: str = "", label_b: str = "", alignment: str = "", lufs: f64 = 0.0
     frame: u64 = 0, frames: u64 = 0, trial: u64 = 0, guess: str = "", revealed: str = ""
     heard_a: bool = false, heard_b: bool = false, heard_x: bool = false
-    priv owner: str = "", priv hidden_b: bool = false, priv pcm_a: Vec<f32> = [], priv pcm_b: Vec<f32> = []
-    priv played: Vec<PlayedChoice> = [], priv confirmation: str = ""
+    priv owner: str = "", priv start: u64 = 0, priv hidden_b: bool = false, priv pcm_a: Vec<f32> = [], priv pcm_b: Vec<f32> = []
+    priv played: Vec<PlayedChoice> = [], priv confirmation: str = "", priv confirmation_stamp: str = ""
     priv source_a: ReviewSource = ReviewSource {}, priv source_b: ReviewSource = ReviewSource {}
 }
 
@@ -26,7 +26,7 @@ priv fn review_selection(r: Review) -> str {
 }
 
 priv fn review_clear_choice(mut r: Review) {
-    r.choice = ""; r.confirm = false; r.confirmation = ""
+    r.choice = ""; r.confirm = false; r.confirmation = ""; r.confirmation_stamp = ""
 }
 
 priv fn review_leave(mut s: Desk) {
@@ -45,7 +45,7 @@ priv fn review_lost(mut s: Desk) {
 priv fn review_forget(mut r: Review) {
     r.active = false; r.ready = false; r.staged = false; r.hidden_b = false
     r.a = ""; r.b = ""; r.label_a = ""; r.label_b = ""; r.alignment = ""; r.lufs = 0.0
-    r.pcm_a = []; r.pcm_b = []; r.frame = 0; r.frames = 0; r.owner = ""; r.side = ""
+    r.pcm_a = []; r.pcm_b = []; r.frame = 0; r.frames = 0; r.start = 0; r.owner = ""; r.side = ""
     r.source_a = ReviewSource {}; r.source_b = ReviewSource {}
     r.guess = ""; r.revealed = ""; r.heard_a = false; r.heard_b = false; r.heard_x = false
     review_clear_choice(mut r)
@@ -60,6 +60,14 @@ priv fn review_discard(mut s: Desk) needs { output.Linux } {
     review_lost(mut s)
 }
 
+// Replacing audio does not retarget a draft answer to the new occupant
+// of a slot. Confirmation, unlike the choice, never survives replacement.
+priv fn review_replace_pair(mut s: Desk) needs { output.Linux } {
+    let choice = std.mem.take(mut s.review.choice)
+    review_discard(mut s)
+    s.review.choice = move choice
+}
+
 priv fn review_records(mut s: Desk, move f: Feedback) {
     let prior = review_selection(s.review)
     let selected = f.inbox.requests.find_index({ r => r.ulid == prior }) ?? 0u64
@@ -67,7 +75,10 @@ priv fn review_records(mut s: Desk, move f: Feedback) {
     s.review.requests = move f.inbox.requests
     s.review.answers = move f.inbox.answers
     s.review.selected = selected
-    if prior != review_selection(s.review) { review_clear_choice(mut s.review) }
+    if prior != review_selection(s.review) || (!s.review.choice.is_empty() &&
+            !s.review.requests[selected].candidates.any({ c => c.id == s.review.choice })) {
+        review_clear_choice(mut s.review)
+    }
 }
 
 priv fn review_open(mut s: Desk) needs { std.sys.Fs, journal.Os } {
@@ -80,7 +91,7 @@ priv fn review_reload(mut s: Desk) needs { std.sys.Fs, journal.Os, output.Linux 
     let .Some(p) = s.saved else { fail conflict("open a score first") }
     let f = feedback(p.root, true, true)?
     review_records(mut s, move f)
-    if changed_pair(s) { review_discard(mut s) }
+    if changed_pair(s) { review_replace_pair(mut s) }
 }
 
 priv fn changed_pair(s: Desk) -> bool needs { std.sys.Fs } {
@@ -101,12 +112,16 @@ priv fn refresh_choice_credit(mut s: Desk) needs { std.sys.Fs } fails { Error } 
     let r = s.review
     if r.choice.is_empty() || r.selected >= r.requests.len() { return }
     let row = r.requests[r.selected]
-    let .Some(i) = r.played.find_index({ c => c.request == row.ulid && c.id == r.choice }) else { return }
+    let played = r.played.find_index({ c => c.request == row.ulid && c.id == r.choice })
     let .Some(p) = s.saved else { fail conflict("Open a score first") }
     let index = choice_index(row, r.choice)?
-    if r.played[i].source.stamp != review_source_stamp(p.root, row, index) {
+    let stamp = review_source_stamp(p.root, row, index)
+    if played is .Some(i) && r.played[i].source.stamp != stamp {
         let _ = s.review.played.remove(i) ?? return
+    }
+    if s.review.confirmation_stamp != stamp {
         s.review.confirm = false; s.review.confirmation = ""
+        s.review.confirmation_stamp = move stamp
     }
 }
 
@@ -131,7 +146,8 @@ priv fn observe_review(mut r: Review, current: output.Status) {
 }
 
 priv fn review_stale(s: Desk) -> bool {
-    s.review.staged && (s.change != s.review.owner || (!s.staged && s.writing.is_none()))
+    s.review.staged && (s.change != s.review.owner || (!s.staged && s.writing.is_none()) ||
+        s.section >= s.sections.len() || s.sections[s.section].start != s.review.start)
 }
 
 priv fn review_refresh(mut s: Desk, current: output.Status) needs { output.Linux } {
@@ -143,19 +159,32 @@ priv fn review_refresh(mut s: Desk, current: output.Status) needs { output.Linux
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { return }
     if !s.requested && !current.paused { return }
     observe_review(mut s.review, current)
+    if s.review.active && current.paused && !current.pending && !current.failed && !current.stale && !current.blending {
+        s.pending_pause = false
+        s.reconciling = false
+    }
+}
+
+priv fn assign_review_trial(mut r: Review, hidden_b: bool) {
+    r.hidden_b = hidden_b
+    r.trial += 1; r.guess = ""; r.revealed = ""; r.heard_x = false
+    r.confirm = false; r.confirmation = ""; r.confirmation_stamp = ""
 }
 
 priv fn review_trial(mut r: Review) needs { std.sys.Random } fails { Error } {
-    r.hidden_b = draw_side()?
-    r.trial += 1; r.guess = ""; r.revealed = ""; r.heard_x = false
-    r.confirm = false; r.confirmation = ""
+    assign_review_trial(mut r, draw_side()?)
 }
 
 priv fn install_review(mut r: Review, move pair: ListeningPair) needs { std.sys.Random } fails { Error } {
-    review_trial(mut r)?
+    bind_review_pair(mut r, move pair, draw_side()?)
+}
+
+priv fn bind_review_pair(mut r: Review, move pair: ListeningPair, hidden_b: bool) {
+    assign_review_trial(mut r, hidden_b)
     r.ready = true; r.staged = pair.staged; r.owner = move pair.owner
     r.side = "A"; r.a = move pair.a; r.b = move pair.b
     r.label_a = move pair.label_a; r.label_b = move pair.label_b
+    r.start = pair.left.start
     r.frame = 0; r.frames = pair.left.pcm.len() / 2; r.lufs = pair.lufs
     r.pcm_a = move pair.left.pcm; r.pcm_b = move pair.right.pcm
     r.alignment = move pair.alignment
@@ -172,10 +201,17 @@ priv fn install_review(mut r: Review, move pair: ListeningPair) needs { std.sys.
     r.heard_b = !r.staged && already_played(r, r.owner, r.b)
 }
 
-priv fn review_play(mut s: Desk, side: str) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+priv fn review_play(mut s: Desk, side: str, resume: bool = false) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
     if !s.review.ready || review_stale(s) { fail conflict("choose a pair before playing") }
     if !(side is "A" | "B" | "X") { fail conflict("choose A, B or X") }
     if s.worker_failed { fail conflict("restart saved playback first") }
+    // While paused, A/B/X select the next side. Only the transport resumes
+    // the deck, from the cursor acknowledged by the paused output worker.
+    if s.review.active && !s.requested && !resume {
+        s.review.side = side.clone()
+        s.status = "Review · $side paused · Space to resume"
+        return
+    }
     let .Some(silent) = s.silent else { fail conflict("choose an output device first") }
     cancel_remix(mut s)
     record_stop(mut s)
@@ -196,11 +232,26 @@ priv fn review_play(mut s: Desk, side: str) needs { output.Linux, patch.Jit, hos
     s.status = "Review · $side · LUFS matched · ${s.review.alignment}"
 }
 
-priv fn review_resume(mut s: Desk) -> bool needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+priv fn recheck_review(mut s: Desk) needs { std.sys.Fs, journal.Os, output.Linux } fails { Error } {
+    if s.review.staged {
+        try { check_lab(s)? } catch { e => { review_discard(mut s); fail move e } }
+    } else if changed_pair(s) {
+        review_replace_pair(mut s)
+        fail conflict("Listening files changed · reload the pair")
+    }
+}
+
+priv fn review_resume(mut s: Desk) -> bool needs { std.sys.Fs, journal.Os, output.Linux, patch.Jit, host.Worker } fails { Error } {
     if s.worker_failed || !s.review.active || !s.review.ready { return false }
-    if review_stale(s) { review_discard(mut s); return false }
+    if review_stale(s) { review_discard(mut s); fail conflict("Pending edits changed · compare again") }
+    recheck_review(mut s)?
+    if s.pending_pause {
+        refresh(mut s)
+        if !s.review.active { fail conflict(s.status) }
+        if s.pending_pause { fail conflict("Waiting for the pause position · press Space once paused") }
+    }
     let side = s.review.side.clone()
-    review_play(mut s, side)?
+    review_play(mut s, side, true)?
     true
 }
 

@@ -20,6 +20,13 @@ priv fn mix_source(s: Studio) -> roll.Site {
     s.live.strips[s.strip].site
 }
 
+// A rendered take has no per-strip metering, and an implicit master has
+// neither a note owner nor a declaration to reveal.
+priv fn mix_meter_link(live: session.Desk, strip: session.StripView) -> bool {
+    !mix_history(live) && !live.review.active && strip.captured.is_empty() &&
+        (strip.track < live.tracks.len() || read_valid(live.files, strip.site))
+}
+
 priv fn mix_focus(mut s: Studio, d: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
     let i = s.live.devices[d].strip
     if i != s.strip { select_strip(mut s, i) }
@@ -29,7 +36,7 @@ priv fn mix_focus(mut s: Studio, d: u64) needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 priv fn mix_rows(s: Studio) -> Vec<MixRow> {
-    let history = !s.live.history_playing.is_empty()
+    let history = mix_history(s.live)
     if s.console.tab == .Devices { return mix_devices(s.live.strips, s.live.devices, history) }
     mix_strips(s.live.strips, s.live.devices, mix_filter(s), s.console.tab == .List && s.console.cost_order, history)
 }
@@ -184,6 +191,7 @@ priv fn mix_keys(mut v: ui.View<Msg>, s: Studio) {
     if d < s.live.devices.len() { v.key(.Char('p'), m, .Device(d)) }
     let src = mix_source(s)
     if read_valid(s.live.files, src) { v.key(.Char('t'), m, .Expression(src)) }
+    if mix_meter_link(s.live, t) { v.key(.Char('n'), m, .Read(.StripMeter(s.strip))) }
     if s.console.details { v.key(.Backspace, m, .Console(.Details)); return }
     let cut = mix_freeze_target(s.live.strips, s.strip)
     v.key(.Char('f'), m, .Freeze { strip: cut, redo: false })

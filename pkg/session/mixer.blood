@@ -5,7 +5,7 @@ priv fn project_console(mut s: Desk, p: Project) {
     for r in routes {
         let group = if r.kind == "pad" { routes[r.track].id.clone() }
                     else if r.kind == "bus" { "Buses" } else { r.output.clone() }
-        let strip = StripView { id: r.id.clone(), kind: r.kind.clone(), track: r.track, output: r.output.clone(),
+        let strip = StripView { id: r.id.clone(), kind: r.kind.clone(), track: r.track, pad_note: r.note, output: r.output.clone(),
             group, site: r.site, devices: r.devices.clone(), db: r.db, saved_db: r.db, pan: r.pan, saved_pan: r.pan }
         for edge in p.music.routing.edges {
             if edge.from == r.id && edge.kind == "send" { strip.sends.push(edge.to.clone()) }
@@ -37,7 +37,7 @@ priv fn first_automation(p: Project, index: u64, param: u64) -> Option<u64> {
 }
 
 pub fn scheduled(s: Desk, index: u64, param: u64) -> Option<f64> needs { dsp.Math } {
-    if s.review.active || !s.history_playing.is_empty() || !s.evidence_path.is_empty() { return .None }
+    if s.review.active || record_pinned(s) || !s.history_playing.is_empty() || !s.evidence_path.is_empty() { return .None }
     let .Some(p) = s.saved else { return .None }
     let .Some(first) = first_automation(p, index, param) else { return .None }
     if captured(s, s.devices[index].strip, false).is_some() { return .None }
@@ -192,7 +192,7 @@ pub fn mix_ready(s: Desk) -> bool {
         // Once we enter the second chase it is time due, not spare lead.
         // No new samples can appear until the entire history is replayed.
         if q.engine is .Some(e) && e.at < e.first + e.latency { return true }
-        return q.pcm.len() / 2 < render_limit(q, s.telemetry)
+        return q.frames < render_limit(q, s.telemetry)
     }
     true
 }
@@ -283,7 +283,7 @@ priv fn switch_in_place(lead: u64, cue: u64, setup_ns: u64, work: u64, elapsed_n
 
 priv fn retarget_live(q: SeekPass, at: u64) -> bool {
     if !q.inflight || !(q.once || q.seam) { return false }
-    let lead = (q.cue + q.pcm.len() / 2).saturating_sub(at)
+    let lead = (q.cue + q.frames).saturating_sub(at)
     // A device queue and a previous dry hold are not reasons to throw
     // away healthy DSP. Only weigh a restart against a distant backlog.
     if !q.reusing && (lead <= RATE / 4 || lead <= q.guard + RATE / 10) { return true }
@@ -327,6 +327,10 @@ priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Work
     }
     if !s.history_playing.is_empty() {
         s.status = "Still hearing recording ${s.history_playing[0..10]} · choose Live in Record to hear mixer changes"
+        return
+    }
+    if record_pinned(s) {
+        s.status = "Recording pinned · Update or choose Live in Record to hear mixer changes"
         return
     }
     // Only a loop's intro can change in place. Once the repeating traversal
@@ -430,7 +434,7 @@ pub fn switch_group(mut s: Desk, members: [u64], solo: bool) needs { patch.Jit, 
 }
 
 pub fn freeze(mut s: Desk, i: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
     freeze_change(mut s, i, redo)?
     // A cut mutation can change stored channel indices. No running engine
     // may dereference its old indices against that new cut set.

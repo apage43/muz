@@ -7,6 +7,9 @@ priv struct Reader {
     origin: u64 = 0
     follow: bool = false
     meter: Option<u64> = .None
+    pad_note: u64 = std.u64.MAX
+    owner: Option<ReadCursor> = .None
+    empty_line: u64 = 0
     bus: roll.Site = roll.Site {}
     manual: Option<ReadOffset> = .None
     device: Option<u64> = .None
@@ -24,6 +27,9 @@ priv enum ReadAction {
     Origin { index: u64 }
     Step { delta: i64 }
     Meter
+    StripMeter { strip: u64 }
+    Line { line: roll.Site, size: ReadSize }
+    Owner { delta: i64, size: ReadSize }
     Bus { site: roll.Site }
     Track
     Tone { delta: i64 }
@@ -181,7 +187,14 @@ priv fn read_row(mut v: ui.View<Msg>, doc: ReadDoc, start: u64, end: u64, number
     let ink = if doc.tab == .Diff && line.starts_with("+") { MINT }
         else if doc.tab == .Diff && line.starts_with("-") { ROSE }
         else if tokens.is_empty() && read_comment(line) { DIM } else { INK }
-    v.row_ix(number, ui.Box { h: .Fixed(READ_LINE), align: .Center, style: surface(mut v, bg) }) { mut v =>
+    let selectable = doc.count > 0 && !line.is_empty() && !read_comment(line)
+    let style = if selectable { v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })) }) }
+        else { surface(mut v, bg) }
+    v.row_ix(number, ui.Box { h: .Fixed(READ_LINE), align: .Center, style }) { mut v =>
+        if selectable {
+            v.on_click(.Read(.Line { line: roll.Site { file: site.file, start, end }, size }))
+            v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "Trace notes on line $number")
+        }
         v.row("gutter", ui.Box { w: .Fixed(54.0), h: .Fill, align: .Center, style: surface(mut v, gutter) }) { mut v =>
             v.rect("now", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if selected || live { accent } else { gutter }) })
             let st = v.style(ui.Style { color: .Some(rgb(accent)),
@@ -249,7 +262,7 @@ priv fn read_visible(mut v: ui.View<Msg>, doc: ReadDoc, files: [roll.Source], po
     }
     let site = doc.site
     let stamp = ui.Stamp.stamp((pos.top, pos.left, size.rows, size.cols))
-    stamp = ui.Stamp.stamp((stamp, base, first, doc.tab == .Diff))
+    stamp = ui.Stamp.stamp((stamp, base, first, (doc.tab == .Diff, doc.count > 0)))
     stamp = ui.Stamp.stamp((stamp, site.file, site.start, site.end))
     stamp = ui.Stamp.stamp((stamp, ui.Stamp.stamp(doc.text[begin..end])))
     for span in hot {
@@ -294,10 +307,17 @@ priv fn read_page(mut v: ui.View<Msg>, doc: ReadDoc, files: [roll.Source], reade
     v.row("foot", ui.Box { h: .Fixed(READ_FOOT), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
         let column = if pos.left > 0 && (width >= 660.0 || !playing) { "   Col ${pos.left + 1}" } else { "" }
         label(mut v, "number", "$first / $count$column", 11.5, DIM, ui.FACE_MONO)
-        if playing && !hot.is_empty() && doc.tab != .Evidence && doc.tab != .Diff {
+        if reader.empty_line != 0 {
+            mix_label(mut v, "empty-line", "No notes on line ${reader.empty_line}", DIM)
+        } else if reader.owner is .Some(cursor) && doc.tab == .Trace {
+            mix_label(mut v, "owner", if cursor.count > 1 { "N  Next line owner" } else { "One line owner" }, BLUE)
+        } else if doc.count > 0 {
+            let hint = if width >= 640.0 { "Click a note line · repeat to cycle owners" } else { "Click note line to trace" }
+            mix_label(mut v, "hint", hint, DIM)
+        } else { v.space() }
+        if playing && !hot.is_empty() && doc.count > 0 && width >= 720.0 {
             label(mut v, "live", if fallback { "Playing declaration" } else { "Playing notes" }, 12.0, MINT, ui.FACE_SEMIBOLD)
-        } else if width > 640.0 { caption(mut v, "hint", "Alt + arrows to pan") }
-        v.space()
+        }
         button(mut v, "up", "PgUp", false, .Read(.Scroll { size, y: 1 - size.rows.to_i64(), x: 0 }))
         button(mut v, "down", "PgDn", false, .Read(.Scroll { size, y: size.rows.to_i64() - 1, x: 0 }))
         button(mut v, "left", "‹", false, .Read(.Scroll { size, y: 0, x: -12 }))

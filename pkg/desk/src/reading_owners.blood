@@ -1,0 +1,117 @@
+namespace desk
+
+// A line may generate many occurrences in multiple tracks. Keep the instant
+// fixed across clicks, even if playback moves on while the user cycles.
+@derive(Copy)
+priv struct ReadCursor {
+    line: roll.Site
+    frame: u64
+    index: u64 = 0
+    count: u64 = 0
+    sounding: u64 = 0
+}
+
+@derive(Copy)
+priv struct ReadOwner {
+    track: u64
+    event: u64
+    site: roll.Site
+}
+
+priv fn read_on_line(line: roll.Site, site: roll.Site) -> bool {
+    site.file == line.file && site.end > site.start && site.start >= line.start && site.start < line.end
+}
+
+// Match the same origins that the inspector can reveal. Multiple spans on
+// one line (e.g. pitch and duration) must not duplicate the same note.
+priv fn read_note_site(live: session.Desk, track: u64, event: u64, line: roll.Site) -> roll.Site {
+    let lane = live.tracks[track]
+    let hit = lane.events[event]
+    if read_on_line(line, hit.written) { return hit.written }
+    if read_on_line(line, hit.pitch_site) { return hit.pitch_site }
+    for site in live.notes[track][hit.note].inner_calls {
+        if read_on_line(line, site) { return site }
+    }
+    if read_on_line(line, hit.call) { return hit.call }
+    if event < lane.modifiers.len() {
+        for site in lane.modifiers[event] { if read_on_line(line, site) { return site } }
+    }
+    if read_on_line(line, hit.placement) { return hit.placement }
+    roll.Site {}
+}
+
+// Only resolve the reverse direction on activation, never once per painted
+// row or transport refresh. Count in two stable groups without materializing
+// a list of every occurrence of a repeated pattern.
+priv fn read_pick_owner(live: session.Desk, mut cursor: ReadCursor, delta: i64) -> Option<ReadOwner> {
+    let cycling = cursor.count != 0
+    if cycling { cursor.index = read_cycle(cursor.index, delta, cursor.count) }
+    let active = 0u64
+    let written = 0u64
+    let best = std.u64.MAX
+    let choice: Option<ReadOwner> = .None
+    for track in 0..live.tracks.len() {
+        let events = live.tracks[track].events
+        for i in 0..events.len() {
+            let hit = events[i]
+            let sounding = hit.start <= cursor.frame && cursor.frame < hit.end
+            if cycling && sounding != (cursor.index < cursor.sounding) { continue }
+            let site = read_note_site(live, track, i, cursor.line)
+            if site.end == 0 { continue }
+            let slot = if sounding { active } else { written }
+            if sounding { active += 1 } else { written += 1 }
+            let owner = ReadOwner { track, event: i, site }
+            if cycling {
+                let offset = if sounding { 0u64 } else { cursor.sounding }
+                if offset + slot == cursor.index { return .Some(owner) }
+                continue
+            }
+            let distance = if sounding { 0u64 } else if hit.start > cursor.frame { hit.start - cursor.frame }
+                else { cursor.frame - hit.end + 1 }
+            let preferred = if choice is .Some(old) { track == live.selected && old.track != track } else { false }
+            if distance < best || (distance == best && preferred) {
+                best = distance
+                cursor.index = slot
+                choice = .Some(owner)
+            }
+        }
+    }
+    if best > 0 { cursor.index += active }
+    cursor.sounding = active
+    cursor.count = active + written
+    choice
+}
+
+// Keep the clicked row under the pointer. Only pan when the chosen token is
+// outside the viewport, and reveal the row again after a manual scroll away.
+priv fn read_owner_position(doc: ReadDoc, pos: ReadOffset, size: ReadSize, site: roll.Site) -> ReadOffset {
+    let target = ReadDoc { tab: .Trace, path: doc.path, text: doc.text, site }
+    let next = read_position(target, Reader {}, size)
+    let top = read_start(doc.text, site.start)
+    if top >= pos.top && read_back(doc.text, top, size.rows - 1) <= pos.top { next.top = pos.top }
+    let left = read_cells(doc.text[top..site.start])
+    let right = read_cells(doc.text[top..std.num.min(site.end, read_eol(doc.text, site.start))])
+    if left >= pos.left && right <= pos.left + size.cols { next.left = pos.left }
+    next
+}
+
+priv fn read_select_owner(mut s: Studio, line: roll.Site, delta: i64, size: ReadSize) needs { dsp.Math } {
+    let frame = if s.live.playing { read_now(s.live) } else { s.reader.meter ?? read_now(s.live) }
+    let cursor = if s.reader.owner is .Some(previous) && previous.line == line { previous }
+        else { ReadCursor { line, frame } }
+    let .Some(owner) = read_pick_owner(s.live, mut cursor, delta) else {
+        s.reader.empty_line = read_line(s.live.files[line.file].text, line.start)
+        return
+    }
+    let doc = read_document(s, read_trace(s))
+    let pos = read_owner_position(doc, read_position(doc, s.reader, size), size, owner.site)
+    s.link = .None
+    if owner.track != s.live.selected { select_strip(mut s, owner.track) }
+    s.event = owner.event
+    s.reader = Reader { owner: .Some(cursor), manual: .Some(pos) }
+    if cursor.index < cursor.sounding { s.reader.meter = .Some(cursor.frame) }
+    let trace = read_trace(s)
+    for i in 0..trace.stops.len() {
+        if trace.stops[i].site == owner.site { s.reader.origin = i; break }
+    }
+}

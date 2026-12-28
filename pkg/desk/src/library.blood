@@ -14,6 +14,7 @@ priv struct Shelf {
     preview: BrowsePreview = BrowsePreview {}
     error: str = ""
     wheel: f32 = 0.0
+    preparing: u64 = 0
 }
 
 priv fn browse_shortcuts(mut v: ui.View<Msg>) {
@@ -205,6 +206,13 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
         }
         .Submit => browse_submit(mut s)
         .Cancel => {
+            if !s.library.pending.is_empty() && (s.shelf.mode is .Tree | .Picker) {
+                let watching = s.health.watch.open == s.library.generation
+                cancel_open(mut s)
+                if watching { s.health.watch.reload = false; s.health.watch.explicit = false }
+                s.live.status = "Open cancelled · current session unchanged"
+                return
+            }
             if s.shelf.cancel_to_stage { browse_leave(mut s) }
             else if s.shelf.mode != .Tree { browse_enter(mut s, .Tree) }
             else if s.library.query != "" || s.shelf.filter != "" { browse_text(mut s, .Filter, "") }

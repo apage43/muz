@@ -1,5 +1,29 @@
 namespace session
 
+test "a direct feed lost before the next receipt enters recovery and retains the stopped cue" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-feed-lost")?
+        defer dir.close_quiet()
+        let s = untitled(dir.join("feed.mz")?, "piece feed\nform a:2\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        assert configure(mut s, "null", "", "forbidden")
+        act(mut s, .Seek(777))
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer setup_release(move mailbox, move results)
+        let q = SeekPass { cue: 777, total: s.loop_end, once: true, mix: "Live", delivery: .Direct,
+            setup_ns: 0, planned: 0, load: [], engine: .None, inflight: true }
+        s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move q) })
+        s.requested = true; s.active = true
+        let busy = true
+        let result = try accept_setup(mut s, queue, SetupResult { parked: true }, true, mut busy)
+        assert result is .Err(e) && e.message.contains("restart")
+        assert !busy && !s.requested && !s.active && s.worker_failed && s.telemetry.failed
+        act(mut s, .Restart)
+        assert !s.worker_failed && !s.active && !s.requested && s.frame == 777 && s.unsaved
+    }
+}
+
 test "window worker preserves the off-grid loop seam, meter overlaps and exact replacement" {
     provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-window-mix")?
@@ -13,7 +37,7 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
         let probe = SeekProbe {}
         {
             let .Some(p) = s.saved else { assert false; return }
-            while reference.pcm.len() < reference.total * 2 {
+            while reference.frames < reference.total {
                 fill_seek(mut reference, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
             }
         }
@@ -40,7 +64,7 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
                 stream = .Some(accept_page(mut s, stream.take(), move page, !result.last))
                 // Model the transport's submitted prefix, then park and
                 // resume without consuming another packet or restarting DSP.
-                if stream is .Some(q) && !q.reusing && q.pcm.len() >= 6 * output.PAGE_FRAMES {
+                if stream is .Some(q) && !q.reusing && q.frames >= 3 * output.PAGE_FRAMES {
                     let .Some(pass) = stream.take() else { assert false; return }
                     pass.sent = 3 * output.PAGE_FRAMES
                     s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move pass) })
@@ -54,7 +78,7 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
                 if result.last { break }
             }
             let .Some(q) = stream.take() else { assert false; return }
-            assert q.pcm == reference.pcm && s.meters == expected
+            assert q.pages == reference.pages && s.meters == expected
             assert q.total == reference.total && q.reusing && !q.inflight
             cancel_remix(mut s)
             busy = false
@@ -165,7 +189,7 @@ track two = held -> synth.studio() -> master pan = 100%
             let reply = results.recv()?
             let .Some(first) = reply.page.take() else { assert false; return }
             let pass = accept_page(mut s, .None, move first, true)
-            pass.sent = pass.pcm.len() / 2
+            pass.sent = pass.frames
             starting.wiring = false
             s.frame = pass.sent
             starting.seek = .Some(move pass)
@@ -184,13 +208,14 @@ track two = held -> synth.studio() -> master pan = 100%
                     let gate = page.gate; let from = page.switched_at
                     let q = accept_page(mut s, job.seek.take(), move page, !next.last)
                     let base = q.sent
-                    q.sent = q.pcm.len() / 2
+                    q.sent = q.frames
                     s.frame = q.sent
                     if gate != job.gate || base < from { job.seek = .Some(move q); continue }
                     let left = 0.0f32; let right = 0.0f32
-                    for i in base..q.sent {
-                        left = left.max(q.pcm[2 * i].abs())
-                        right = right.max(q.pcm[2 * i + 1].abs())
+                    let pcm = seek_packet(q.pages, mut q.packet, base, q.sent, output.frame_width(q.master))
+                    for i in 0..q.sent - base {
+                        left = left.max(pcm[2 * i].abs())
+                        right = right.max(pcm[2 * i + 1].abs())
                     }
                     assert (left > 0.00001) == (k != 0) && (right > 0.00001) == (k != 2)
                     accept_switch(mut s, mut job, mut q, from)
@@ -259,8 +284,8 @@ track voice = note(C4, 4beats) -> steady() -> master @ 0dB
             let first = results.recv()?
             let .Some(page) = first.page.take() else { assert false; return }
             let q = accept_page(mut s, .None, move page, true)
-            let boundary = q.pcm.len() / 2
-            assert q.seam && boundary < RATE / 10 && q.pcm[0] == 0.5
+            let boundary = q.frames
+            assert q.seam && boundary < RATE / 10 && q.pages[0][0] == 0.5
             q.sent = FIRST_PULL
             s.requested = true
             s.remix = .Some(Remix { seek: .Some(move q), ready: 0, glide: false })
@@ -280,9 +305,10 @@ track voice = note(C4, 4beats) -> steady() -> master @ 0dB
                 if reply.last { break }
             }
             let .Some(pass) = job.seek.take() else { assert false; return }
-            assert pass.pcm[boundary * 2] == 0.5 && pass.pcm[(boundary + 1) * 2] < 0.5
+            let pcm = seek_packet(pass.pages, mut pass.packet, 0, pass.frames, output.frame_width(pass.master))
+            assert pcm[boundary * 2] == 0.5 && pcm[(boundary + 1) * 2] < 0.5
             for frame in boundary + RATE / 50..pass.total {
-                assert pass.pcm[2 * frame] == 0.0 && (pass.pcm[2 * frame + 1] - 0.1255943).abs() < 0.000001
+                assert pcm[2 * frame] == 0.0 && (pcm[2 * frame + 1] - 0.1255943).abs() < 0.000001
             }
             accept_switch(mut s, mut job, mut pass, boundary)
             assert !replay_covers(s, pass, pass.cue)
@@ -292,7 +318,7 @@ track voice = note(C4, 4beats) -> steady() -> master @ 0dB
 
 test "sink demand includes device queue and off-grid skip; a single hold grows reserve only once" {
     let q = SeekPass { cue: 913, skip: 971, total: 20 * RATE, planned: 20 * RATE, once: true, sent: MIN_LEAD,
-        setup_ns: 0, load: [], pcm: [], engine: .None, mix: "" }
+        setup_ns: 0, load: [], engine: .None, mix: "" }
     let now = output.Status { meter_frame: 801, queued: 1920, period: 480, playing: true }
     let before = render_limit(q, now)
     assert before == q.skip + now.meter_frame + now.queued + MIN_LEAD

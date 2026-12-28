@@ -1,0 +1,105 @@
+namespace desk
+
+priv fn review_test_wav(path: str, period: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = waves.wav_header(48000, 16, 19200)
+    bytes.reserve(19200 * 4)
+    for i in 0..19200 {
+        let sample = if i % period < period / 2 { 0x1000u16 } else { 0xf000u16 }
+        bytes.push_u16_le(sample); bytes.push_u16_le(sample)
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn review_scene_fixture(root: str) -> Studio
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec }
+        fails { std.sys.IoError } {
+    let path = std.path.join(root, "song.mz")
+    std.sys.write_text(path, "piece pick\nform a:1\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master\n")?
+    review_test_wav(std.path.join(root, "first.wav"), 96)?
+    review_test_wav(std.path.join(root, "third.wav"), 120)?
+    let s = studio(session.open(path), false)
+    assert session.configure(mut s.live, "null", "", "off")
+    assert session.review(mut s.live, .External { prompt: "Which take?", blind: true,
+        candidates: ["dry:Original:first.wav", "room:Absent:missing.wav", "wet:Changed:third.wav"] })
+    s
+}
+
+test "review snapshot decodes a compatible nonadjacent pair without voting, playing or creating evidence" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-review-scene")?
+        defer dir.close_quiet()
+        let s = review_scene_fixture(dir.path())?
+        defer relay.close(mut s.client)
+        let store = dir.join(".bmz")?
+        let request = dir.join(".bmz/request-${s.live.review.requests[0].ulid}.json")?
+        let before = std.sys.Fs.read_text(request)?
+        let files = std.sys.Fs.list(store)?.len()
+        discussion_scene(mut s, true)
+        let r = s.live.review
+        assert r.ready && r.a == "dry" && r.b == "wet" && r.frames == 19200 && r.lufs.is_finite() && r.lufs < 0.0
+        assert r.alignment.starts_with("Unverified") && review_assignment(r, false, 16) == "File 3"
+        assert r.trial == 1 && r.revealed == "B" && r.guess.is_empty() && r.choice.is_empty() && r.answers.is_empty()
+        assert !r.active && !s.live.requested && r.frame == 0 && !r.heard_a && !r.heard_b && !r.heard_x
+        for narrow in [true, false] {
+            let w = if narrow { 800.0f32 } else { 1240.0f32 }
+            let h = if narrow { 560.0f32 } else { 820.0f32 }
+            let scene = ui.Scene.open<Msg>(512, w, h)
+            draw_fake(mut scene, s)
+            assert geometry_ok(scene)
+            let panel = ui.key("desk").child("body").child("listen").child("decision")
+            let deck = panel.child("deck")
+            let .Some(reveal) = scene.rect_of(deck.child("assignments").child("x")) else { assert false; return }
+            let .Some(fresh) = scene.rect_of(deck.child("trial").child("fresh")) else { assert false; return }
+            let .Some(vote) = scene.rect_of(panel.child("vote").child("preferB")) else { assert false; return }
+            assert reveal.w > 0.0 && reveal.x + reveal.w <= w && reveal.y + reveal.h <= fresh.y
+            assert fresh.w > 0.0 && fresh.x + fresh.w <= w && fresh.y + fresh.h <= vote.y && vote.y + vote.h <= h
+        }
+        assert std.sys.Fs.read_text(request)? == before && std.sys.Fs.list(store)?.len() == files
+        std.sys.Fs.remove(dir.join("third.wav")?)?
+        let other = studio(session.open(dir.join("song.mz")?), false)
+        defer relay.close(mut other.client)
+        assert session.configure(mut other.live, "null", "", "off")
+        discussion_scene(mut other, true)
+        assert !other.live.review.ready && other.live.review.revealed.is_empty() && other.live.review.answers.is_empty()
+        assert other.live.status.starts_with("A/B/X unavailable")
+    }
+}
+
+test "live ABX hides X, follows a swapped recording and requires explicit confirmation again after replacement" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-review-input")?
+        defer dir.close_quiet()
+        let s = review_scene_fixture(dir.path())?
+        defer relay.close(mut s.client)
+        discussion_scene(mut s, false)
+        assert !s.live.review.ready && s.discussion.b == "room"
+        discuss(mut s, .Slot { a: false, id: "wet" })
+        discuss(mut s, .Refresh)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('l'))
+        assert s.live.review.ready && s.live.review.b == "wet" && s.live.review.revealed.is_empty()
+        key_in(mut scene, mut s, .Char('r'))
+        assert (s.live.review.revealed is "A" | "B") && s.live.review.choice.is_empty() && !s.live.review.heard_x
+        key_in(mut scene, mut s, .Char('f'))
+        assert s.live.review.revealed.is_empty() && s.live.review.guess.is_empty()
+        discuss(mut s, .Slot { a: true, id: "wet" })
+        discuss(mut s, .Run(.Vote("B")))
+        assert s.live.review.choice == "wet" && s.discussion.b == "dry"
+        discuss(mut s, .Pair)
+        assert s.live.review.a == "wet" && s.live.review.b == "dry" && s.live.review.choice == "wet"
+        discuss(mut s, .Submit); discuss(mut s, .Submit)
+        assert s.live.review.confirm && s.live.review.answers.is_empty()
+        discuss(mut s, .Text { field: .Comment, value: "Keep the ending" })
+        discuss(mut s, .Confirm)
+        assert !s.live.review.confirm && s.live.review.answers.is_empty()
+        discuss(mut s, .Submit)
+        std.sys.write_text(dir.join("third.wav")?, "new recording")?
+        discuss(mut s, .Confirm)
+        assert !s.live.review.ready && s.live.review.confirm && s.live.review.choice == "wet" && s.live.review.answers.is_empty()
+        discuss(mut s, .Confirm)
+        let again = session.open(dir.join("song.mz")?)
+        assert again.review.answers.len() == 1 && again.review.answers[0].chosen_candidate_id is .Some(id) && id == "wet"
+        assert again.review.answers[0].comment is .Some(text) && text == "Keep the ending"
+    }
+}

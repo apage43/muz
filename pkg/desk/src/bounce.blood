@@ -3,12 +3,13 @@ namespace desk
 priv struct Bounce { page: u64 = 0 }
 
 priv const BOUNCE_TOOLS: f32 = 44.0
+priv const BOUNCE_SOURCE: f32 = 28.0
 priv const BOUNCE_STATUS: f32 = 38.0
 priv const BOUNCE_ROW: f32 = 52.0
 priv const BOUNCE_HEAD: f32 = 40.0
 
 priv fn bounce_rows(height: f32) -> u64 {
-    let h = height - BOUNCE_TOOLS - BOUNCE_STATUS - BOUNCE_HEAD
+    let h = height - BOUNCE_TOOLS - BOUNCE_SOURCE - BOUNCE_STATUS - BOUNCE_HEAD
     std.num.max(1u64, (std.f32.max(0.0, h) / BOUNCE_ROW).to_u64())
 }
 
@@ -21,6 +22,7 @@ priv fn bounce_badge(mut v: ui.View<Msg>, live: session.Desk) {
         else if r.stale { "Mix edited · Update" }
         else if r.dropout { "Dropouts · Bounce" }
         else if !live.history_playing.is_empty() { "Take  ${short_id(live.history_playing)}" }
+        else if session.record_pinned(live) { "Pinned  ${short_id(r.active)}" }
         else { return }
     tl_button(mut v, "recordings", title, 152.0, 28.0, false, .View(.Record))
 }
@@ -82,6 +84,16 @@ priv fn bounce_tools(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
     }
 }
 
+priv fn bounce_disclosure(mut v: ui.View<Msg>, s: Studio) {
+    let source = session.capture_source(s.live)
+    let staged = s.live.writing.is_some()
+    let hint = if staged { " · Hear staged notes in Review → Lab B" }
+        else if s.pad.dirty { " · Sketch notes excluded" } else { "" }
+    v.row("recordSource", ui.Box { h: .Fixed(BOUNCE_SOURCE), pad: ui.Insets.xy(14.0, 0.0), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        mix_label(mut v, "capture", "New renders: $source$hint", if staged || s.pad.dirty { AMBER } else { DIM })
+    }
+}
+
 priv fn bounce_status(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
     let r = live.recorder
     if r.history.is_empty() && !r.busy && !r.retry && !r.dropout && !r.stale && r.notice.is_empty() && live.history_playing.is_empty() { return }
@@ -90,6 +102,7 @@ priv fn bounce_status(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
             let state = if live.playing { "Playing" } else { "Loaded" }
             label(mut v, "playing", "$state  ${short_id(live.history_playing)}", 12.5, MINT, ui.FACE_MEDIUM)
         }
+        else if session.record_pinned(live) { label(mut v, "pin", "Pinned  ${short_id(r.active)}", 12.5, MINT, ui.FACE_MEDIUM) }
         if r.busy {
             mix_label(mut v, "job", r.notice, BLUE)
             let rail = std.f32.min(290.0, width * 0.25)
@@ -100,16 +113,19 @@ priv fn bounce_status(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
             }
             label(mut v, "percent", bounce_percent(r), 13.0, INK, ui.FACE_MONO)
         } else {
-            if r.retry { tl_button(mut v, "retry", "T  Retry", 74.0, 28.0, false, .Record(.Retry)) }
-            if r.stale {
-                mix_label(mut v, "stale", "Mix edited · recording unchanged", AMBER)
+            if r.retry {
+                mix_label(mut v, "error", r.notice, ROSE)
+                tl_button(mut v, "retry", "T  Retry", 74.0, 28.0, false, .Record(.Retry))
+                if r.stale { tl_button(mut v, "update", "U  Update", 90.0, 28.0, false, .Record(.Update)) }
+            } else if r.stale {
+                mix_label(mut v, "stale", "Mix edited · original audio unchanged", AMBER)
                 tl_button(mut v, "update", "U  Update bounce", 135.0, 28.0, false, .Record(.Update))
                 tl_button(mut v, "return", "L  Back to live", 106.0, 28.0, false, .Record(.Mode(.Live)))
             } else if r.dropout {
                 mix_label(mut v, "dropout", "Audio dropouts · try offline playback", AMBER)
                 tl_button(mut v, "use", "B  Use Bounce", 116.0, 28.0, false, .Record(.Mode(.Bounce)))
                 tl_button(mut v, "dismiss", "D  Dismiss", 92.0, 28.0, false, .Record(.Dismiss))
-            } else if !r.notice.is_empty() { mix_label(mut v, "notice", r.notice, if r.retry { ROSE } else { INK }) }
+            } else if !r.notice.is_empty() { mix_label(mut v, "notice", r.notice, INK) }
             else { mix_label(mut v, "hint", "Select a take to inspect its receipt or play the original audio.", DIM) }
         }
     }
@@ -141,7 +157,7 @@ priv fn bounce_row(mut v: ui.View<Msg>, live: session.Desk, i: u64) {
                 label(mut v, "store", state, 11.5, if take.verified && take.stored { DIM } else { AMBER }, ui.FACE_MEDIUM)
                 if take.stale { label(mut v, "stale", "Older mix", 11.5, AMBER, ui.FACE_MEDIUM) }
                 v.space()
-                if active { label(mut v, "active", "Active", 11.5, MINT, ui.FACE_SEMIBOLD) }
+                if active { label(mut v, "active", if session.record_pinned(live) { "Pinned" } else { "Active" }, 11.5, MINT, ui.FACE_SEMIBOLD) }
             }
         }
     }
@@ -184,7 +200,7 @@ priv fn bounce_source(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let total = tl_total(s)
     let looped = live.playback == .Loop
     v.col("source", ui.Box { w: .Fixed(width), gap: 9.0 }) { mut v =>
-        caption(mut v, "scope", "CURRENT MIX    /    ${short_id(live.revision)}")
+        caption(mut v, "scope", "SOURCE    /    ${short_id(live.revision)}")
         text_block(mut v, "piece", live.piece, 18.0, INK, ui.FACE_SEMIBOLD)
         v.describe_heading()
         v.row("length", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -220,12 +236,13 @@ priv fn bounce_source(mut v: ui.View<Msg>, s: Studio, width: f32) {
                 label(mut v, "time", "${bounce_time(live.loop_start)} – ${bounce_time(live.loop_end)}", 12.5, PLAYHEAD, ui.FACE_MONO)
             }
         }
-        text_block(mut v, "store", "Takes are cached for listening, not exported. A memory-only take lasts until the next recording.", 13.0, DIM, ui.FACE_REGULAR)
+        text_block(mut v, "store", "Takes are cached for listening, not exported. Memory-only audio can be evicted when space runs low.", 13.0, DIM, ui.FACE_REGULAR)
     }
 }
 
 priv fn bounce(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
     bounce_tools(mut v, s.live, width)
+    bounce_disclosure(mut v, s)
     bounce_status(mut v, s.live, width)
     let r = s.live.recorder
     let list = std.num.clamp(width * 0.34, 304.0f32, 420.0f32)
@@ -237,8 +254,8 @@ priv fn bounce(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
                 label(mut v, "title", if r.busy { "Preparing recording" } else { "No recordings yet" }, 17.0, INK, ui.FACE_SEMIBOLD)
                 v.describe_heading()
                 let hint = if r.busy { "Completed takes appear here with their receipts." }
-                    else if tl_looped(s) { "Choose Whole piece or Current loop above to record the mix." }
-                    else { "Choose Whole piece above to record the mix, or set a loop in Arrange." }
+                    else if tl_looped(s) { "Choose Render all or Render loop above to record the mix." }
+                    else { "Choose Render all above to record the mix, or set a loop in Arrange." }
                 text_block(mut v, "start", hint, 13.5, DIM, ui.FACE_REGULAR)
             }
             v.scroll("preview", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), style: surface(mut v, BASE) }) { mut v =>
@@ -246,7 +263,7 @@ priv fn bounce(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
             }
         } else {
             bounce_history(mut v, s.live, bounce_rows(height), list)
-            bounce_receipt(mut v, s, detail, height - BOUNCE_TOOLS - BOUNCE_STATUS)
+            bounce_receipt(mut v, s, detail, height - BOUNCE_TOOLS - BOUNCE_SOURCE - BOUNCE_STATUS)
         }
     }
 }

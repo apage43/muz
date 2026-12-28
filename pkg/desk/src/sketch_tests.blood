@@ -57,7 +57,7 @@ test "Sketch selection intersects sustains and the ruler pans without pitching n
     let _ = sk_motion(mut pad, mut pencil, sk_test_point(200.0, 120.0), true, [])
     assert pad.notes[0].selected && !pad.notes[1].selected
     let pivot = sk_test_point(480.0, 55.0)
-    sk_scroll(mut pad, pivot, 0.0, -1.0)
+    sk_scroll(mut pad, mut pencil, pivot, 0.0, -1.0, false)
     assert sk_tick(pad.view, pivot) == 480000 && pad.view.start == 120000
     let original = pad.view
     let _ = sk_press(mut pad, mut pencil, sk_test_point(480.0, -9.0), .Left, [])

@@ -208,6 +208,17 @@ priv fn tl_fold(mut t: Timeline, i: u64, folded: bool) {
     else { t.layout.folded.retain({ item => item != name }) }
 }
 
+priv fn tl_unfold_owner(mut t: Timeline, track: u64) {
+    t.browsing = false
+    if !t.groups[t.lanes[track].visible_group].folded { return }
+    let group = t.lanes[track].group
+    while group != std.u64.MAX {
+        tl_fold(mut t, group, false)
+        group = t.groups[group].parent
+    }
+    tl_reorder(mut t)
+}
+
 priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, output.Linux, session.Rendering } {
     let track = s.live.selected
     if track >= s.live.tracks.len() { return }
@@ -259,12 +270,7 @@ priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, 
         }
         .Reset => { s.timeline.layout.overrides.clear(); s.timeline.group_text = "" }
         .Reveal(i) => {
-            let index = s.timeline.lanes[i].group
-            while index != std.u64.MAX {
-                tl_fold(mut s.timeline, index, false)
-                index = s.timeline.groups[index].parent
-            }
-            tl_reorder(mut s.timeline)
+            tl_unfold_owner(mut s.timeline, i)
             select_strip(mut s, i)
             tl_save_layout(mut s)
             return

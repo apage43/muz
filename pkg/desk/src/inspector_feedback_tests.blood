@@ -1,0 +1,135 @@
+namespace desk
+
+test "banked feedback, duplicate helper operands and sibling callers return to the exact source occurrence" {
+    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-inspector-links")?
+        defer dir.close_quiet()
+        let path = dir.join("spine.mz")?
+        let bank = inspect_bank_source().replace("tap * 0.2", "twice(tap) * 0.2")
+        let text = "piece links\nmeter 4/4\ntempo 120bpm\nform a:1\ntail 0s\nfn twice(a) = a * a\n$bank\n"
+        text.push("part line in a : Poly { score { | c4:q r:h. | } }\nbus dry = [echoes()] -> master\nbus wet = [echoes()] -> master\n")
+        text.push("track one = line -> synth.studio() -> dry\ntrack two = line -> synth.studio() -> wet\n")
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), true)
+        assert s.live.playable && s.page == .Patch
+        inspector_scene(mut s)
+        let first = s.device
+        let second = inspect_sibling(s.live.devices, first, true)
+        assert first != second && s.inspector.folded > 0
+        let tap = s.node
+        let delayed = s.inspector.input
+        assert s.inspector.incoming[delayed].kind == .Delayed
+        let writer = s.inspector.incoming[delayed].peer
+        inspector_action(mut s, .Hop { incoming: true, edge: delayed })
+        assert s.node == writer && s.inspector.outgoing[s.inspector.consumer].peer == tap
+        inspector_action(mut s, .Previous)
+        assert s.node == tap && s.inspector.input == delayed
+        let .Some(nested) = s.live.devices[first].graph.nodes.find_index({ n => n.expression == "a * a" }) else { assert false; return }
+        assert s.inspector.rows.contains(nested)
+        inspector_action(mut s, .Fold)
+        assert !s.inspector.rows.contains(tap) && !s.inspector.rows.contains(nested)
+        inspector_action(mut s, .Fold)
+        assert s.node == tap && s.inspector.rows[s.inspector.cursor] == tap
+
+        let file = s.live.devices[second].site.file
+        read_action(mut s, .Locate { file, device: second })
+        let size = ReadSize { rows: 4, cols: 16 }
+        read_action(mut s, .Scroll { size, y: -1, x: 5 })
+        let .Some(before) = s.reader.manual else { assert false; return }
+        let caller = ui.key("desk").child("body").child("reader").child("details").child("devices").child("go").child("inspect")
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        scene.input_with(mut s, .Focus { id: caller }, studio_draw, enqueue)
+        scene.input_with(mut s, .Key { key: .Char('p') }, studio_draw, enqueue)
+        inspector_remember(mut s, scene.focused())
+        dispatch(mut s)
+        assert s.page == .Patch && s.device == second
+        inspector_action(mut s, .Query("a * a"))
+        inspector_action(mut s, .Step(1))
+        let product = s.node
+        assert s.live.devices[second].graph.nodes[product].group.starts_with("bands[1]/")
+        inspector_action(mut s, .Hop { incoming: true, edge: 1 })
+        assert s.inspector.query.is_empty() && s.inspector.outgoing[s.inspector.consumer].port == 1
+        inspector_action(mut s, .Previous)
+        assert s.node == product && s.inspector.query == "a * a" && s.inspector.input == 1
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('.'))
+        assert s.device == first && s.node == product && s.inspector.query == "a * a"
+        key_in(mut scene, mut s, .Char('h'))
+        let .Some(link) = s.link else { assert false; return }
+        assert s.page == .Source && text[link.site.start..link.site.end] == "twice(tap)"
+        key_in(mut scene, mut s, .Home)
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Patch && s.node == product && s.device == first
+        key_in(mut scene, mut s, .Escape)
+        key_in(mut scene, mut s, .Escape)
+        assert s.page == .Source && s.device == second && s.reader.device == .Some(second)
+        let .Some(after) = s.reader.manual else { assert false; return }
+        assert after.top == before.top && after.left == before.left
+        let .Some(id) = inspector_focus(mut s) else { assert false; return }
+        scene.input_with(mut s, .Focus { id }, studio_draw, enqueue)
+        assert scene.focused() == caller
+        let doc = read_document(s, read_trace(s))
+        assert doc.site == s.live.devices[second].site
+    }
+}
+
+test "automated controls do not borrow an output reading from a historical, displaced, frozen or failed source" {
+    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-inspector-state")?
+        defer dir.close_quiet()
+        let path = dir.join("line.mz")?
+        std.sys.write_text(path, r#"piece controls
+meter 4/4
+tempo 120bpm
+form a:1
+tail 0s
+patch solo(amount: Ratio = 25%) : Instrument {
+    node tone = osc.sine(note.freq)
+    out stereo(tone * amount)
+}
+part line in a : Poly { score { | c4:q r:h. | } }
+track one = line -> solo(amount = 15%) -> master
+track two = line -> solo(amount = 60%) -> master
+automate one.instrument.amount = curve([[0, 50%]])
+"#)?
+        let s = studio(session.open(path), false)
+        assert s.live.playable
+        s.page = .Mix
+        select_strip(mut s, 0)
+        s.console.tab = .Chain
+        s.console.scroll.insert(0, 7.5f32)
+        let device = s.device
+        open_device(mut s, device)
+        assert inspect_schedule(s, 0, "Ratio").contains("50%")
+        s.live.history_playing = "take-before-edits"
+        assert !inspect_schedule(s, 0, "Ratio").contains("50%")
+        s.live.recorder.stale = true
+        assert inspect_schedule(s, 0, "Ratio").contains("Older take")
+        s.live.history_playing = ""
+        s.live.strips[0].captured = "master"
+        assert inspect_schedule(s, 0, "Ratio").contains("Captured")
+        s.live.strips[0].captured = ""
+        s.live.strips[0].frozen = true
+        assert inspect_schedule(s, 0, "Ratio").contains("Frozen")
+        s.live.strips[0].frozen = false
+        s.live.evidence_path = "rejected.mz"
+        s.live.evidence_text = "broken source"
+        assert inspect_schedule(s, 0, "Ratio").contains("Last valid")
+        s.pending = .Some(.Read(.Evidence))
+        dispatch(mut s)
+        assert s.page == .Source && read_document(s, ReadTrace {}).text == "broken source"
+        s.pending = .Some(.Return)
+        dispatch(mut s)
+        assert s.page == .Patch && s.device == device
+        s.live.devices[device].graph.revision = "previous"
+        assert !inspect_current(s) && inspect_schedule(s, 0, "Ratio").contains("Stale graph")
+        let other = inspect_sibling(s.live.devices, device, true)
+        open_device(mut s, other)
+        assert other != device && s.live.devices[other].graph.nodes[s.node].value == 0.6
+        s.pending = .Some(.InspectorBack)
+        dispatch(mut s)
+        assert s.page == .Mix && s.device == device && s.console.scroll.lookup(0) == .Some(7.5f32)
+    }
+}

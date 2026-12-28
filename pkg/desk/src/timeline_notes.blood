@@ -61,9 +61,9 @@ priv fn tl_notes(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, 
     v.stack("notes", ui.Box { w: .Fixed(w), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         let stamp = ui.Stamp.stamp((tl_plot_stamp(s.timeline, c, track, w, h), height, quiet))
         if v.begin_memo("score", stamp) is .Some(group) {
-            v.canvas_static("grid", ui.Size { w, h: height }) { mut g =>
-                tl_lines(mut g, marks, height)
-                if lane.percussion {
+            tl_grid_ticks(mut v, marks, w, height, false)
+            if lane.percussion {
+                v.canvas_static("drums", ui.Size { w, h: height }) { mut g =>
                     for band in 0..3u64 {
                         let y = tl_drum_y(h, band)
                         line(mut g, 0.0, y, w, y, 1.0, EDGE)
@@ -254,7 +254,7 @@ priv fn tl_dynamics(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, windo
         }
         start = stop
     }
-    if track == c.track && c.event < events.len() {
+    if s.timeline.lanes[track].compact && track == c.track && c.event < events.len() {
         let e = events[c.event]
         if visible(c, tl_hit(e)) {
             let note = s.live.notes[track][e.note]

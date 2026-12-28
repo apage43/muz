@@ -1,0 +1,115 @@
+namespace desk
+
+test "stacked controls reveal the focused lane, disappear under a fold and keep the next owner aligned" {
+    let t = Timeline {
+        details: true,
+        groups: [TimelineGroup { name: "room", kind: "Bus", members: [0, 1] }, TimelineGroup { members: [2] }],
+        lanes: [TimelineLane { group: 0, channels: 80, control: 79 },
+            TimelineLane { group: 0, channels: 3, height: 94.0 }, TimelineLane { group: 1, channels: 2 }]
+    }
+    tl_reorder(mut t)
+    let page = tl_layout(t, 0, 138.0)
+    assert page.offset > 0.0 && page.first == 0
+    assert tl_bottom(t, page, 0) - 6.0 == page.offset + page.room
+    assert tl_top(t, page, 1) == tl_bottom(t, page, 0)
+    assert tl_top(t, page, 2) == tl_top(t, page, 1) + 94.0 + 3.0 * page.extra
+    t.lanes[0].compact = true
+    tl_measure_rows(mut t)
+    let one = tl_layout(t, 0, 138.0)
+    assert one.offset == 0.0 && tl_top(t, one, 1) == TL_FOLDER + 56.0 + one.extra
+    t.groups[0].folded = true
+    tl_reorder(mut t)
+    let folded = tl_layout(t, 1, 138.0)
+    assert tl_track(t, 1, 0) == 1 && tl_top(t, folded, 1) == TL_FOLDER + 56.0
+    assert tl_bottom(t, folded, 1) == folded.room + folded.limit
+    t.groups[0].folded = false
+    tl_reorder(mut t)
+    let reopened = tl_layout(t, 1, 138.0)
+    assert tl_height(t, reopened, 1) == 94.0 + 3.0 * reopened.extra
+    assert t.lanes[0].control == 79 && t.lanes[0].compact
+}
+
+test "Arrange stacks real track and shared curves, isolates by label and scrolls to the last expression without seeking" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-curve-bank")?
+        defer tmp.close_quiet()
+        let path = tmp.join("layers.mz")?
+        std.sys.write_text(path, r#"piece layers
+form a:1
+let line = score { | c4:w | }
+part plain in a : Mono = line
+part touch in a : Mono = line.express({pressure: 0.6, brightness: 0.4})
+track dry = plain -> synth.studio() -> master
+track lead = touch -> synth.studio() -> room
+track bass = plain -> synth.studio() -> room
+bus room = [] -> master
+automate lead.pan: -1 -> 1 smooth
+automate lead.gain_db: -12dB -> -4dB
+automate room.pan: 1 -> 0 linear
+automate master.gain_db: 0dB -> -6dB
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable && s.live.auxiliary.len() == 2
+        let frame = s.live.frame
+        tl_curves_scene(mut s)
+        assert s.live.selected == 1 && s.timeline.plots[1].expression.len() == 2
+        let count = s.timeline.lanes[1].channels
+        let body = ui.key("desk").child("body")
+        let lanes = body.child("viewport").child("lanes")
+        let curves = lanes.index(1).child("automation")
+        let large = ui.Scene.open<Msg>(1024, 1240.0, 820.0)
+        draw_fake(mut large, s)
+        let .Some(notes) = large.rect_of(lanes.index(1).child("main").child("notes")) else { assert false; return }
+        let y = notes.y + notes.h
+        for i in 0..count {
+            let .Some(plot) = large.rect_of(curves.index(i).child("plot")) else { assert false; return }
+            assert plot.x == notes.x && plot.w == notes.w && plot.y == y
+            y += plot.h
+        }
+        assert geometry_ok(large)
+        let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let .Some(viewport) = scene.rect_of(lanes) else { assert false; return }
+        let .Some(first) = scene.rect_of(curves.index(0).child("plot")) else { assert false; return }
+        let .Some(second) = scene.rect_of(curves.index(1).child("plot")) else { assert false; return }
+        assert second.y == first.y + first.h && second.y + second.h <= viewport.y + viewport.h
+        assert scene.rect_of(curves.index(count - 1)).is_none()
+        for i in 0..2u64 {
+            let .Some(bus) = scene.rect_of(body.child("auxiliary").index(i).child("plot")) else { assert false; return }
+            assert bus.x == second.x && bus.w == second.w && bus.y + bus.h <= viewport.y
+        }
+        let .Some(button) = scene.rect_of(curves.index(1).child("label").child("stack")) else { assert false; return }
+        let x = button.x + button.w * 0.5
+        let cy = button.y + button.h * 0.5
+        scene.input_with(mut s, .Down { x, y: cy }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y: cy }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert scene.rect_of(curves.index(1)).is_some() && scene.rect_of(curves.index(0)).is_none()
+        key_in(mut scene, mut s, .Char('e'))
+        assert scene.rect_of(curves.index(2)).is_some() && scene.rect_of(curves.index(1)).is_none()
+        scene.input_with(mut s, .Key { key: .Char('D'), mods: ui.Mods { shift: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert scene.rect_of(curves.index(1)).is_some() && scene.rect_of(curves.index(2)).is_some()
+        for _ in 3..count { key_in(mut scene, mut s, .Char('e')) }
+        let .Some(last) = scene.rect_of(curves.index(count - 1).child("plot")) else { assert false; return }
+        assert last.y + last.h <= viewport.y + viewport.h && last.y >= viewport.y + TL_FOLDER
+        scene.input_with(mut s, .Wheel { x: last.x + 15.0, y: last.y + 9.0, dy: -12.0, precise: true }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(moved) = scene.rect_of(curves.index(count - 1).child("plot")) else { assert false; return }
+        assert moved.y == last.y + 12.0 && geometry_ok(scene)
+        let routes = body.child("auxiliary")
+        let .Some(only) = scene.rect_of(routes.index(1).child("label").child("stack")) else { assert false; return }
+        let bx = only.x + only.w * 0.5
+        let by = only.y + only.h * 0.5
+        scene.input_with(mut s, .Down { x: bx, y: by }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x: bx, y: by }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert scene.rect_of(routes.index(1)).is_some() && scene.rect_of(routes.index(0)).is_none()
+        scene.input_with(mut s, .Key { key: .Char('E'), mods: ui.Mods { shift: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert scene.rect_of(routes.index(0)).is_some() && scene.rect_of(routes.index(1)).is_none()
+        assert s.timeline.lanes[1].control == count - 1 && geometry_ok(scene)
+        assert s.live.frame == frame && s.live.selected == 1 && !s.live.staged && !s.live.requested
+    }
+}

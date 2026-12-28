@@ -17,7 +17,7 @@ priv struct InspectVertex {
     audio: bool = false
 }
 
-priv struct InspectGroup { head: u64, members: u64 }
+priv struct InspectGroup { head: u64, last: u64, members: u64, parent: u64 = std.u64.MAX }
 
 priv struct InspectIndex {
     vertices: Vec<InspectVertex> = []
@@ -42,6 +42,26 @@ priv fn inspect_wire(src: InspectVertex, port: str) -> InspectWire {
     }
 }
 
+// A helper inside a mapped element can have a single emitted node (no
+// separate fold) or a whole bank of its own. Resolve the full path, not
+// the expression site shared with the same helper in the next element.
+priv fn inspect_nesting(mut ix: InspectIndex, heads: Map<str, u64>, i: u64, path: str) {
+    let direct = ix.vertices[i].group
+    let parent = std.u64.MAX
+    let end = path.len()
+    while end > 0 {
+        end -= 1
+        if path.byte(end) != '/' { continue }
+        let .Some(head) = heads.lookup(path[0..end]) else { continue }
+        let slot = ix.vertices[head].group
+        if slot == std.u64.MAX || ix.groups[slot].head != head { continue }
+        ix.groups[slot].members += 1
+        if parent == std.u64.MAX { parent = slot }
+    }
+    if direct == std.u64.MAX { ix.vertices[i].group = parent }
+    else { ix.groups[direct].parent = parent }
+}
+
 priv fn inspect_index(g: patch.Graph) -> InspectIndex {
     let ix = InspectIndex { vertices: Vec.with_capacity<InspectVertex>(g.nodes.len()) }
     let heads = Map.new<str, u64>()
@@ -55,7 +75,7 @@ priv fn inspect_index(g: patch.Graph) -> InspectIndex {
             // only when its second member appears.
             if ix.vertices[head].group == std.u64.MAX {
                 ix.vertices[head].group = ix.groups.len()
-                ix.groups.push(InspectGroup { head, members: 1 })
+                ix.groups.push(InspectGroup { head, last: head, members: 1 })
             }
             let slot = ix.vertices[head].group
             ix.vertices[i].group = slot
@@ -64,6 +84,7 @@ priv fn inspect_index(g: patch.Graph) -> InspectIndex {
     }
     for i in 0..g.nodes.len() {
         let n = g.nodes[i]
+        if !n.group.is_empty() { inspect_nesting(mut ix, heads, i, n.group) }
         if n.op == "output" { ix.outputs.push(i) }
         // Only feed-forward signal provenance propagates within the frame.
         // A delay read is a source here, with the memory boundary drawn below.
@@ -150,19 +171,42 @@ priv fn inspect_folds(x: Inspector) -> bool {
     !x.expanded.is_empty() && x.isolate == .All && x.query.trim().is_empty()
 }
 
-priv fn inspect_reveal(mut x: Inspector, selected: u64) {
-    if !inspect_folds(x) { return }
+priv fn inspect_open_groups(mut x: Inspector, selected: u64, remember: bool) -> Vec<u64> {
+    let opened: Vec<u64> = []
+    if !inspect_folds(x) { return opened }
     let group = x.index.vertices[selected].group
-    if group != std.u64.MAX && x.index.groups[group].head != selected { x.expanded[group] = true }
+    while group != std.u64.MAX {
+        if !x.expanded[group] && x.index.groups[group].head != selected {
+            x.expanded[group] = true
+            if remember { opened.push(group) }
+        }
+        group = x.index.groups[group].parent
+    }
+    opened
+}
+
+priv fn inspect_reveal(mut x: Inspector, selected: u64) {
+    let _ = inspect_open_groups(mut x, selected, false)
+}
+
+priv fn inspect_visible_node(x: Inspector, i: u64) -> u64 {
+    let node = i
+    let group = x.index.vertices[i].group
+    while group != std.u64.MAX {
+        if !x.expanded[group] { node = x.index.groups[group].head }
+        group = x.index.groups[group].parent
+    }
+    node
 }
 
 priv fn inspect_group_rows(mut x: Inspector, mut selected: u64) {
-    let group = x.index.vertices[selected].group
-    if group != std.u64.MAX && !x.expanded[group] { selected = x.index.groups[group].head }
+    selected = inspect_visible_node(x, selected)
     x.rows.clear()
+    x.folded = 0
     for i in 0..x.index.vertices.len() {
         let slot = x.index.vertices[i].group
-        if slot != std.u64.MAX && !x.expanded[slot] && x.index.groups[slot].head != i { continue }
+        if inspect_visible_node(x, i) != i { continue }
+        if slot != std.u64.MAX && !x.expanded[slot] { x.folded += 1 }
         if selected == i { x.cursor = x.rows.len() }
         x.rows.push(i)
     }

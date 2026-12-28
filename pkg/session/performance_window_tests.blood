@@ -1,0 +1,77 @@
+namespace session
+
+test "cold 300 and 301 second forms start live and exact, with a late cue and a separate release" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-long-play")?
+        defer tmp.close_quiet()
+        for seconds in [300u64, 301u64] {
+            for tail in [0u64, 1u64] {
+                let source = "piece longplay\nmeter 1/4\ntempo 120bpm\nform solo:${seconds * 2}\ntail ${tail}s\ntrack lead = note(C4) -> synth.studio() -> master\n"
+                let s = untitled(tmp.join("long.mz")?, source)?
+                defer stop(mut s)
+                s.silent = .Some(true)
+                let end = (seconds + tail) * RATE
+                assert s.loop_end == seconds * RATE && s.playback == .Once
+                let q = begin_seek(mut s)?
+                let probe = SeekProbe {}
+                {
+                    let .Some(p) = s.saved else { assert false; return }
+                    while q.frames == 0 { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
+                }
+                assert q.cue == 0 && q.total == end && q.frames < output.PAGE_FRAMES
+                assert q.pages[0].any({ x => x != 0.0 })
+                close_seek(mut q)
+                let cue = s.loop_end - 137
+                s.frame = cue
+                let late = begin_seek(mut s)?
+                assert late.cue == cue && late.total == 137 + tail * RATE && late.repeat.is_none()
+                close_seek(mut late)
+                // Exact starts from the head even at a late cue. Only pump a
+                // bounded prefix here; the full-length buffer is not filled.
+                s.fast_seek = false
+                play_saved(mut s)?
+                mix_pump(mut s)?
+                let .Some(job) = s.remix else { assert false; return }
+                let .Some(pass) = job.pass else { assert false; return }
+                assert pass.engine.first == 0 && pass.engine.end == end && pass.engine.at < RATE && s.frame == cue
+                cancel_remix(mut s)
+                s.fast_seek = true
+                s.playback = .Loop
+                let looped = begin_seek(mut s)?
+                assert looped.cue == cue && looped.intro == 137 && looped.total == 137 + seconds * RATE
+                close_seek(mut looped)
+                let start = s.loop_end - 8192
+                set_range(mut s, start, s.loop_end, cue, .Loop)?
+                s.fast_seek = false
+                play_saved(mut s)?
+                mix_pump(mut s)?
+                let .Some(loop_job) = s.remix else { assert false; return }
+                let .Some(loop_pass) = loop_job.pass else { assert false; return }
+                assert loop_pass.engine.first == start && loop_pass.engine.end == seconds * RATE && s.frame == cue
+            }
+        }
+    }
+}
+
+test "a late cue cannot hide an over-limit release but looping omits it" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-long-release")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("tail.mz")?, "piece boundary\nmeter 1/4\ntempo 120bpm\nform solo:1200\ntail 0.125s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        assert s.loop_end == output.MAX_STREAM
+        s.frame = s.loop_end - 1
+        for fast in [true, false] {
+            s.fast_seek = fast
+            play_saved(mut s)?
+            assert (try mix_pump(mut s)).is_err()
+            assert !s.requested && !updating(s)
+        }
+        s.fast_seek = true
+        s.playback = .Loop
+        let looped = begin_seek(mut s)?
+        defer close_seek(mut looped)
+        assert looped.intro == 1 && looped.total == output.MAX_STREAM + 1 && looped.repeat.is_some()
+    }
+}

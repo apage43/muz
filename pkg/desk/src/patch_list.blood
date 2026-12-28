@@ -11,10 +11,10 @@ priv fn inspect_list_rows(height: f32, zoom: i64) -> u64 {
 }
 
 priv fn inspect_knob_role(k: session.KnobView) -> str {
-    if k.fixed { return "Fixed · compile time" }
+    if k.fixed { return "Fixed" }
     if k.automated { return "Automated" }
-    if k.changed { return "Audition" }
-    "Bound"
+    if k.changed { return "Mix edit" }
+    "Saved"
 }
 
 priv fn inspect_list(mut v: ui.View<Msg>, s: Studio, h: f32, side: bool) {

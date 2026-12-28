@@ -153,6 +153,24 @@ priv fn sketch_mute(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     s.pad.muted = s.live.tracks[i].mute
 }
 
+priv fn keys_visible(s: Studio) -> bool {
+    s.page == .Keys || (s.page == .Sketch && s.keyboard.docked)
+}
+
+priv fn sketch_keys_scene(mut s: Studio, picture: bool) needs { dsp.Math } {
+    s.page = .Sketch
+    s.keyboard.docked = true
+    s.keys.armed = true
+    if !picture { return }
+    // Take a still between key-down and key-up. Exercise the real controller
+    // and its pitch mapping, but never route these attacks to the monitor.
+    let tick = studio_tick(s)
+    s.keyboard.now = tick
+    for code in [30u64, 32, 34] {
+        let _ = keys.input(mut s.keys, keys.Key { code: keys.evdev(code), down: true }, tick)
+    }
+}
+
 priv fn keys_tick(mut s: Studio) -> u64 needs { dsp.Math } {
     let t = studio_tick(s)
     let bpm = if s.live.playable { conductor.bpm(s.live.clock, t) } else { 120.0 }
@@ -185,8 +203,11 @@ priv fn keys_guide(mut s: Studio) needs { dsp.Math } {
 }
 
 priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.Linux, relay.Os, session.Rendering } {
-    if events.any({ e => e.on }) && !claim_transport(mut s) { return }
+    // A glissando, retrigger or new latch can release old voices in the
+    // same batch. Losing the lease must never suppress those releases.
+    let allowed = !events.any({ e => e.on }) || claim_transport(mut s)
     for e in events {
+        if e.on && !allowed { continue }
         let velocity = if e.on { e.velocity } else { 0u64 }
         session.key(mut s.live, e.pitch, velocity, e.preview)
     }
@@ -194,10 +215,17 @@ priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.L
 
 priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.Linux, relay.Os, session.Rendering } {
     let down = ev.kind == 256
-    let blocked = !s.live.playable || s.page != .Keys || (ev.mods & 13) != 0
+    let blocked = !s.live.playable || !keys_visible(s) || s.exit != .Running || (ev.mods & 13) != 0
     if down && (blocked || !s.keys.armed) { return false }
     if !down && s.keys.pressed.is_empty() { return false }
     let input = keys.Key { code: keys.evdev(ev.a.to_u64()), down, repeat: (ev.mods & 16) != 0, blocked }
+    if down && input.code == "Escape" {
+        if !input.repeat {
+            disarm(mut s)
+            if s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
+        }
+        return true
+    }
     let tick = keys_tick(mut s)
     let result = keys.input(mut s.keys, input, tick)
     let consumed = result.handled
@@ -208,21 +236,29 @@ priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.
 @derive(Copy)
 priv struct ReplayHit { at: u64, pitch: u64, velocity: u64 }
 
-priv fn clear_replay(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
-    // Only the preview bank belongs to replay. A live physical note of the
-    // same pitch must survive a second click on Replay.
-    for i in s.replay_index..s.replay.len() {
-        let e = s.replay[i]
-        if e.velocity == 0 { session.key(mut s.live, e.pitch, 0, true) }
+priv fn clear_replay(mut s: Studio) needs { output.Linux, session.Rendering } {
+    // Lift only sounding preview slots, not every future note in a long
+    // capture. Physical keys of the same pitch belong to the live bank.
+    if s.replay_index != 0 && s.replay_index < s.replay.len() {
+        let sounding = [false; 128]
+        for i in 0..s.replay_index {
+            let e = s.replay[i]
+            sounding[e.pitch] = e.velocity != 0
+        }
+        for pitch in 0..sounding.len() {
+            if sounding[pitch] { session.key(mut s.live, pitch, 0, true) }
+        }
     }
     s.replay.clear(); s.replay_index = 0; s.keyboard.replay = .None
 }
 
 priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
-    if !claim_transport(mut s) { return }
     if s.keyboard.replay.is_some() { clear_replay(mut s); return }
+    if s.keys.captured.is_empty() { return }
+    if !claim_transport(mut s) { return }
+    // Replay and click audition share the preview bank, never the live one.
+    if s.preview_end != 0 { stop_preview(mut s) }
     let notes = keys.replay(s.keys)
-    if notes.is_empty() { return }
     for n in notes {
         let pitch = n.pitch.to_u64()
         let velocity = std.num.max(1u64, (n.velocity * 127.0).round().to_u64())
@@ -234,13 +270,15 @@ priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, session.Re
     s.keyboard.replay = .Some(0.0)
 }
 
+priv fn stop_preview(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
+    s.preview_end = 0
+    let off = keys.release_preview(mut s.keys, s.keyboard.now)
+    key_events(mut s, move off)
+}
+
 priv fn update_notes(mut s: Studio, now: u64) needs { output.Linux, relay.Os, session.Rendering } {
     let tick = keys_tick(mut s)
-    if s.preview_end != 0 && now >= s.preview_end {
-        s.preview_end = 0
-        let off = keys.release_preview(mut s.keys, tick)
-        key_events(mut s, move off)
-    }
+    if s.preview_end != 0 && now >= s.preview_end { stop_preview(mut s) }
     if s.keyboard.replay.is_none() { return }
     let elapsed = tick.saturating_sub(s.replay_start)
     while s.replay_index < s.replay.len() {
@@ -265,6 +303,7 @@ priv fn disarm(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering 
 }
 
 priv fn preview_key(mut s: Studio, pitch: u64, velocity: u64) needs { output.Linux, relay.Os, session.Rendering } {
+    if s.keyboard.replay.is_some() { clear_replay(mut s) }
     let now = keys_tick(mut s)
     let events = keys.preview(mut s.keys, pitch, velocity, now)
     key_events(mut s, move events)
@@ -279,8 +318,18 @@ priv fn sketch_preview(mut s: Studio, id: u64) needs { output.Linux, relay.Os, s
     }
 }
 
+// Standalone Keys lands at the start of the passage. The dock can also
+// address a fractional beat without moving the transport or write scope.
+priv fn keys_landing(s: Studio) -> u64 {
+    if !s.keyboard.docked { return s.pad.scope.start }
+    let view = s.pad.view
+    if s.pad.cursor is .Some(c) && c.tick >= view.start && c.tick < view.end { return c.tick }
+    view.start
+}
+
 priv fn transfer_capture(mut s: Studio, clip: bool) needs { output.Linux, relay.Os, session.Rendering } {
-    let at = s.pad.scope.start
+    if s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
+    let at = keys_landing(s)
     let before = s.keys.captured.len()
     if !sketch.transfer(mut s.pad, mut s.keys.captured, at, true, clip) {
         s.live.status = "Nothing moved · select a phrase that fits, or allow clipping"
@@ -288,7 +337,10 @@ priv fn transfer_capture(mut s: Studio, clip: bool) needs { output.Linux, relay.
     }
     let moved = before - s.keys.captured.len()
     keys_reset_history(mut s.keyboard)
-    disarm(mut s)
+    if s.keyboard.docked {
+        if s.keyboard.replay.is_some() { clear_replay(mut s) }
+    } else { disarm(mut s) }
+    sketch.follow(mut s.pad, false)
     s.page = .Sketch
     s.live.status = "Moved $moved · ${s.keys.captured.len()} still in Keys · Ctrl+Z returns the phrase"
 }

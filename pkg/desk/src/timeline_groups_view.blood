@@ -248,7 +248,7 @@ priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: 
                 let stamp = ui.stamp_mix(tl_plot_stamp(s.timeline, c, track, w, h), index)
                 for i in group.members { stamp = ui.stamp_mix(stamp, if s.live.strips[i].audible { 1u64 } else { 0u64 }) }
                 if v.begin_memo("summary", stamp) is .Some(memo) {
-                    v.canvas_static("grid", ui.Size { w, h }) { mut g => tl_lines(mut g, marks, h) }
+                    tl_grid_ticks(mut v, marks, w, h, false)
                     tl_summary(mut v, s, group, c, w, h)
                     v.end_memo(move memo)
                 }

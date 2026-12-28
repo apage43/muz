@@ -86,10 +86,14 @@ test "one complete gate block suffices; integrated matching attenuates only and 
 }
 
 test "a changed or withdrawn pending edit invalidates only its own ABX pair" {
-    let s = Desk { project: ".", review: test_preference(), change: "edit1", staged: true }
+    let s = Desk { project: ".", review: test_preference(), change: "edit1", staged: true,
+        sections: [Section { name: "a", start: 0, end: 48000 }, Section { name: "b", start: 48000, end: 96000 }] }
     assert !review_stale(s)
     s.review.staged = true; s.review.owner = "edit1"
     assert !review_stale(s)
+    s.section = 1
+    assert review_stale(s)
+    s.section = 0
     s.change = "edit2"
     assert review_stale(s)
     s.change = "edit1"; s.staged = false

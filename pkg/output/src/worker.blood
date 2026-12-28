@@ -7,9 +7,10 @@ priv extern service Worker {
     fn accept(mut command: [u64], source: i32) -> i64 = "bmz_output_accept"
     fn request(cursor: u64, loaded: u64, recovery: u64) = "bmz_output_request"
     fn install(id: u64) -> i32 = "bmz_output_install"
-    fn page(id: u64, offset: u64, last: i32) -> i32 = "bmz_output_page"
+    fn page(id: u64, offset: u64, last: i32, width: u64) -> i32 = "bmz_output_page"
     fn retire(id: u64) = "bmz_output_retire"
     fn copy(id: u64, offset: u64, mut dst: [f32]) -> i32 = "bmz_output_copy"
+    fn lane(id: u64, offset: u64, lane: u64, mut dst: [f32]) -> i32 = "bmz_output_lane"
     fn watch(id: u64, lift: i32) -> i32 = "bmz_output_watch"
     fn pull(id: u64, mut dst: [f32]) -> i32 = "bmz_output_pull"
     fn reply(receipt: [u64]) -> i32 = "bmz_output_reply"
@@ -215,7 +216,7 @@ priv fn initial(mut t: Timeline, command: [u64], size: i64) -> bool {
     if mode == KEYS_AUDIBLE || mode == KEYS_SILENT {
         return size == CONTROL && command[2] == 0
     }
-    if (mode != AUDIBLE && mode != SILENT) || size <= 0 || command[2] >= size.to_u64() { return false }
+    if (mode != AUDIBLE && mode != SILENT) || size <= 0 || size.to_u64() > MAX_STREAM || command[2] >= size.to_u64() { return false }
     t.song = Song { playing: true, frames: size.to_u64(), cursor: command[2] }
     true
 }
@@ -229,7 +230,7 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         t.strikes += 1
         if mode == MONITOR_LINK {
             if value != 0 || command.len() != 18 { return false }
-            for word in command[4..] { if word != 0 { return false } }
+            for i in 4..command.len() { if i != 8 && command[i] != 0 { return false } }
             return true
         }
         return take_event(mut voices, command, t.strikes)
@@ -246,7 +247,7 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         if size != CONTROL || value != 0 { return false }
         t.song.playing = false
     } else if mode == PLAY || mode == PLAY_ONCE {
-        if size <= 0 || value >= size.to_u64() { return false }
+        if size <= 0 || size.to_u64() > MAX_STREAM || value >= size.to_u64() { return false }
         t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed,
             mode: if mode == PLAY_ONCE { .Once } else { .Loop } }
     } else if mode == SEEK || mode == SEEK_ONCE || mode == REPLACE_SEEK {
@@ -267,7 +268,8 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         t.song.intro = if playback == .Loop && value != 0 { frames - value } else { 0u64 }
         t.song.in_intro = t.song.intro != 0 && t.song.cursor >= value && (!replace || t.song.elapsed < command[6])
     } else if mode == SWAP {
-        if size <= 0 || t.song.frames == 0 || (t.song.mode == .Loop && size.to_u64() != t.song.frames) || value > 1 { return false }
+        if size <= 0 || size.to_u64() > MAX_STREAM || t.song.frames == 0 ||
+                (t.song.mode == .Loop && size.to_u64() != t.song.frames) || value > 1 { return false }
         t.song.intro = 0; t.song.in_intro = false; t.song.skip = 0
         t.song.cursor = std.num.min(t.song.cursor, size.to_u64())
         set_end(mut t.song, size.to_u64())
@@ -285,17 +287,25 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
 // transition into the loop would restore the old setting on every traversal.
 priv struct Blend {
     old: [f32; 1920] = [0.0; 1920]
+    dry: [f32; 1920] = [0.0; 1920]
+    paired: bool = false
     offset: u64 = 960
+}
+
+// The detector may read a fractional period ahead of the output ramp.
+priv fn glide_lane(old: [f32], offset: u64, mut block: [f32]) {
+    if offset >= 2 * PERIOD { return }
+    for i in 0..std.num.min(block.len() / 2, 2 * PERIOD - offset) {
+        let t = (offset + i).to_f32() / (2 * PERIOD).to_f32()
+        let k = 2 * (offset + i)
+        block[2 * i] = (1.0 - t) * old[k] + t * block[2 * i]
+        block[2 * i + 1] = (1.0 - t) * old[k + 1] + t * block[2 * i + 1]
+    }
 }
 
 priv fn glide_period(mut g: Blend, mut block: [f32]) {
     if g.offset == 2 * PERIOD { return }
-    for i in 0..PERIOD {
-        let t = (g.offset + i).to_f32() / (2 * PERIOD).to_f32()
-        let k = 2 * (g.offset + i)
-        block[2 * i] = (1.0 - t) * g.old[k] + t * block[2 * i]
-        block[2 * i + 1] = (1.0 - t) * g.old[k + 1] + t * block[2 * i + 1]
-    }
+    glide_lane(g.old, g.offset, mut block)
     g.offset += PERIOD
 }
 
@@ -303,20 +313,31 @@ priv fn can_glide(prior: Song, pages: Pages) -> bool {
     prior.playing && !pages.refilling && covers(prior, pages.loaded, 2 * PERIOD)
 }
 
-priv fn glide_start(mut g: Blend, prior: Song, pages: Pages, mut scratch: [f32]) -> bool needs { Worker } {
+priv fn paired_glide(g: Blend, from: SharedMaster, to: SharedMaster) -> bool {
+    from.project != 0 && from.project == to.project && from.values == to.values &&
+        (g.offset == 2 * PERIOD || g.paired)
+}
+
+priv fn glide_start(mut g: Blend, prior: Song, pages: Pages, paired: bool, mut scratch: [f32]) -> bool needs { Worker } {
     let song = prior
     for i in 0..2u64 {
+        if paired {
+            if !read_lane(mut scratch, song, pages, true) { return false }
+            glide_lane(g.dry, g.offset, mut scratch)
+            for j in 0..scratch.len() { g.dry[2 * i * PERIOD + j] = scratch[j] }
+        }
         if !read_period(mut scratch, song, pages) { return false }
         advance(mut song, PERIOD)
         // A second move can arrive halfway through the previous transition.
         glide_period(mut g, mut scratch)
         for j in 0..scratch.len() { g.old[2 * i * PERIOD + j] = scratch[j] }
     }
+    g.paired = paired
     g.offset = 0
     true
 }
 
-priv fn stream() -> u64 needs { Worker } {
+priv fn stream() -> u64 needs { Worker, dsp.Math } {
     let command = [0u64; 18]
     let size = Worker.accept(mut command, 1)
     let t = Timeline {}
@@ -353,6 +374,8 @@ priv fn stream() -> u64 needs { Worker } {
     let pages = Pages {}
     let voices = [LiveVoice {}; 384]
     let links = [0u64; 48]
+    let projects = [0u64; 48]
+    let along = Along {}
     let stats = [0u64; 6]
     let clocked = silent && !loopback
     if clocked { t.deadline = Worker.now() + PERIOD_NS }
@@ -363,7 +386,8 @@ priv fn stream() -> u64 needs { Worker } {
         for _ in 0..256 {
             // The launch PCM also owns its first complete producer block.
             if t.queued == 0 && t.song.playing { break }
-            let next = Worker.accept(mut command, 0)
+            let received = Worker.accept(mut command, 0)
+            let next = packet_frames(command, received, pages)
             if next == 0 { break }
             if next == -1 { return LOST }
             if next == MALFORMED { return PROTOCOL }
@@ -398,6 +422,7 @@ priv fn stream() -> u64 needs { Worker } {
             }
             if command[3] == PANIC {
                 router = Router {}
+                cancel_along(mut along)
                 // Close these before accepting a fresh graph in this same batch.
                 for i in 0..links.len() {
                     if links[i] != 0 { Worker.retire(LINK_BASE + i); links[i] = 0 }
@@ -410,22 +435,28 @@ priv fn stream() -> u64 needs { Worker } {
                 if pages.direct { Worker.retire(RENDER); pages.direct = false }
                 // Capture the outgoing mix before replacing any of its mappings.
                 if t.glide_end != 0 && can_glide(prior, pages) {
-                    if !glide_start(mut blend, prior, pages, mut block) { return PROTOCOL }
-                } else { blend.offset = 2 * PERIOD; t.glide_end = 0 }
+                    let paired = command[3] == REPLACE_SEEK && paired_glide(blend, pages.master, read_master(command))
+                    if !glide_start(mut blend, prior, pages, paired, mut block) { return PROTOCOL }
+                } else { blend.offset = 2 * PERIOD; blend.paired = false; t.glide_end = 0 }
+                if blend.paired { along.prime = true } else { cancel_along(mut along) }
                 if command[3] != PAUSE {
                     // A dry live switch still needs the new producer's recovery lead.
                     pages.refilling = command[3] == REPLACE_SEEK && (pages.refilling ||
                         (pages.ended && !covers(t.song, next.to_u64(), PERIOD)))
                     pages.loaded = 0
                     pages.ended = false
+                    pages.master = SharedMaster {}
                 }
             }
             if command[3] == SEEK || command[3] == SEEK_ONCE || command[3] == REPLACE_SEEK {
+                pages.master = read_master(command)
+                if pages.master.project != 0 { dsp.limiter_restart(mut along.limiter, 48000.0, pages.master.values[2].to_f32()) }
                 if !install_page(mut pages, t.song, next.to_u64(), command[7]) { return PROTOCOL }
             } else if next > 0 || next == PIPE {
                 let id = if command[3] == KEY_STREAM { command[2] / 128 }
                     else if command[3] == MONITOR_LINK { claim_link(mut links, t.strikes) }
                     else { TRANSPORT }
+                if command[3] == MONITOR_LINK { projects[id - LINK_BASE] = command[8] }
                 if Worker.install(id) != 0 { return PROTOCOL }
             } else if command[3] == KEY && command[2] % 128 != 0 {
                 // A Studio retrigger also closes the old gate at this pitch.
@@ -453,7 +484,8 @@ priv fn stream() -> u64 needs { Worker } {
         // only. Controls above take priority, even over already sent PCM.
         if pages.direct && pages.loaded < backing_frames(t.song) {
             for _ in 0..8 {
-                let next = Worker.accept(mut command, 2)
+                let received = Worker.accept(mut command, 2)
+                let next = packet_frames(command, received, pages)
                 if next == 0 || next == -1 { break }
                 if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
                 if pages.loaded == backing_frames(t.song) { Worker.retire(RENDER); break }
@@ -461,11 +493,21 @@ priv fn stream() -> u64 needs { Worker } {
         }
         // A late producer never earns consumption or repeats a short page
         // as if it were a loop. Keep Keys and device servicing independent.
-        let waiting = t.song.playing && !available(t.song, pages)
+        let offset = blend.offset
+        let paired = pages.master.project != 0 && (offset == 2 * PERIOD || blend.paired)
+        let sharing = t.song.playing && paired &&
+            (along.remaining != 0 || matching_link(links, projects, pages.master.project))
+        let ahead = if sharing { dsp.limiter_latency(along.limiter) } else { 0u64 }
+        // A delayed detector cannot borrow audio from a later generation.
+        // If its lead actually runs dry, hold the clock rather than leaking
+        // an independently limited sum for a period just before starvation.
+        let waiting = t.song.playing && (!available(t.song, pages) ||
+            (ahead != 0 && !covers(t.song, pages.loaded, PERIOD + ahead)))
         if waiting {
             // Measure lack of producer progress, not time spent accumulating
             // the refill. Every accepted page resets this watchdog.
             hold(mut t, mut pages)
+            if offset != 2 * PERIOD { t.glide_end += PERIOD }
             if pages.waiting >= 5 * 48000 { return STARVED }
         } else { pages.waiting = 0; pages.refilling = false }
         if t.song.playing {
@@ -477,8 +519,26 @@ priv fn stream() -> u64 needs { Worker } {
         }
         sync_gates(mut voices)
         let playing = t.song.playing
+        let draining = t.song.finished && along.pending != 0
+        let project = if (sharing && playing) || draining { pages.master.project } else { 0u64 }
+        if project != 0 {
+            let live = [0f32; 960]
+            mix_links(mut links, projects, project, true, playing, mut live)
+            let sounding = live[0..].any({ x => x != 0.0 })
+            if draining {
+                solo_period(mut along, pages.master.values, live, sounding, mut block)
+            } else if along.remaining != 0 || sounding {
+                if !along_period(mut along, t.song, pages, blend.dry, offset, live, sounding, mut block) { return PROTOCOL }
+            } else if !remember_gain(mut along, t.song, pages, blend.dry, offset, [], block) {
+                return PROTOCOL
+            }
+        } else if playing && paired {
+            if !remember_gain(mut along, t.song, pages, blend.dry, offset, [], block) { return PROTOCOL }
+        } else {
+            cancel_along(mut along)
+        }
         let _ = mix_keys(mut voices, mut block)
-        mix_links(mut links, mut block)
+        mix_links(mut links, projects, project, false, false, mut block)
         if !mark(mut t, block) { return STALLED }
         // Idle gates, late producers and silent tails are not sink demand.
         let mixed = t.history[t.queued / PERIOD % t.history.len()]
@@ -486,7 +546,9 @@ priv fn stream() -> u64 needs { Worker } {
         if waiting { t.song.playing = true }
         retire_pages(mut pages, t.song)
         if pages.direct && pages.loaded < backing_frames(t.song) {
-            Worker.request(source_frame(t.song), pages.loaded, if pages.refilling { pages.refill } else { 0u64 })
+            let recovery = if pages.refilling { pages.refill } else { 0u64 }
+            let lead = if ahead == 0 { 0u64 } else { (2 + (ahead + PERIOD - 1) / PERIOD) * PERIOD }
+            Worker.request(source_frame(t.song), pages.loaded, std.num.max(recovery, lead))
         }
         if clocked {
             if Worker.until(t.deadline) != 0 { return PACER }
@@ -513,7 +575,7 @@ priv fn stream() -> u64 needs { Worker } {
 }
 
 pub fn main() -> u8 {
-    provide { Worker } {
+    provide { Worker, dsp.Math } {
         if Worker.attach() != 0 { return 2 }
         defer Worker.release()
         let code = stream()

@@ -72,6 +72,7 @@ priv struct Studio {
     patch_link: Option<Jump> = .None
     event: u64 = 0
     pending: Option<Msg> = .None
+    followups: Vec<Msg> = []
     reader: Reader = Reader {}
     timeline: Timeline = Timeline {}
     shelf: Shelf = Shelf {}
@@ -115,7 +116,10 @@ priv fn studio(move live: session.Desk, patch: bool) -> Studio needs { dsp.Math 
 }
 
 priv fn enqueue(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    s.pending = .Some(move msg)
+    // A captured release can also deliver Leave in the same host event.
+    // Never replace the release: it commits the edit and ends the grab.
+    if s.pending.is_some() { s.followups.push(move msg) }
+    else { s.pending = .Some(move msg) }
     move cmds
 }
 
@@ -149,7 +153,14 @@ priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, st
 }
 
 priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
-    let msg = match s.pending.take() { .Some(m) => move m, .None => return }
+    let .Some(msg) = s.pending.take() else { return }
+    handle_message(mut s, move msg)
+    if s.followups.is_empty() { return }
+    s.followups.reverse()
+    while s.followups.try_pop() is .Some(next) { handle_message(mut s, move next) }
+}
+
+priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     let page = s.page
     let selected = s.live.selected
     if page == .Plugin && (msg is .View(_) | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {
@@ -208,7 +219,10 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if (action is .Play | .Compare | .Audition(_) | .Restart) && !claim_transport(mut s) { return }
             let i = s.live.selected
             if action is .Audition(_) { approval_before(mut s, .Level(i)) }
-            if action is .Select(_) { s.timeline.browsing = false }
+            if action is .Select(track) {
+                if track != selected && keys_visible(s) { disarm(mut s) }
+                s.timeline.browsing = false
+            }
             session.act(mut s.live, action)
             if action is .Audition(_) { approval_touch(mut s, .Level(i)) }
             if action is .Revert { s.approval = Approval {} }
@@ -216,11 +230,10 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if action is .Apply(_) && !s.live.staged {
                 cancel_open(mut s)
                 pin_scope(mut s)
-                bind_score(mut s)
+                bind_published(mut s)
                 let _ = relay.release(mut s.client, false)
             }
             if action is .Select(_) | .Loop(_) {
-                if action is .Select(_) { s.timeline.browsing = false }
                 if action is .Select(i) { select_strip(mut s, i) }
                 seek_selection(mut s)
                 if s.page == .Source { session.act(mut s.live, .Trace(s.event)) }
@@ -255,16 +268,10 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         }
         .Receipt(n) => s.bounce.page = n
         .Sketch(action) => sketch_action(mut s, action)
-        .Keys(action) => {
-            keys_action(mut s, action)
-            if action is .Panic { session.quiet(mut s.live) }
-        }
+        .Keys(action) => keys_action(mut s, action)
         .Browse(action) => browse_action(mut s, action)
         .BrowseText { field, value } => browse_text(mut s, field, move value)
-        .Read(action) => {
-            if !(action is .Scroll { .. } | .Edge { .. }) { s.link = .None }
-            read_action(mut s, action)
-        }
+        .Read(action) => read_action(mut s, action)
         .Timeline(action) => timeline_action(mut s, action)
         .GroupText(value) => s.timeline.group_text = move value
         .Annotate(value) => s.annotation = move value
@@ -278,12 +285,14 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         if page == .Review && s.live.review.active { session.stop(mut s.live) }
         if s.page == .Review { discussion_open(mut s) }
         if s.page == .Choir { choir_enter(mut s) }
-        if page == .Keys || page == .Sketch { disarm(mut s) }
+        if page == .Sketch { s.keyboard.docked = false }
+        if page == .Sketch || (page == .Keys && !(s.page == .Sketch && s.keyboard.docked)) { disarm(mut s) }
         if page == .Sketch && s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
         s.timeline.drag = .None
         s.timeline.menu = .Closed
         s.console.drag = .None
-        if s.page == .Mix { s.console.scroll.clear() }
+        if page == .Patch { inspector_leave(mut s) }
+        else if page != .Source && s.page == .Mix { s.console.scroll.clear() }
         if page == .Source && s.link.take() is .Some(link) { s.reader = move link.previous }
         if (page is .Patch | .Plugin) && s.page == .Source && s.link.is_none() { s.link = s.patch_link.take() }
         if !(s.page is .Source | .Patch | .Plugin) { s.patch_link = .None }
@@ -353,23 +362,25 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if !live.playable { return }
     if live.unsaved || live.writing.is_some() || s.pad.dirty { v.key(.Char('s'), ctrl, .Save) }
     if s.page == .Keys { keys_keys(mut v, s); return }
-    view_keys(mut v, m)
-    if s.page == .Review && discussion_keys(mut v, s) { return }
-    if s.page == .Choir { choir_keys(mut v, s); return }
-    v.key(.Char('o'), m, .Reopen)
-    if s.page == .Mix { mix_keys(mut v, s); return }
-    if s.page == .Record { bounce_keys(mut v, s); return }
-    if s.page != .Source && !live.devices.is_empty() { v.key(.Char('p'), m, .View(.Patch)) }
-    if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
-    v.key(.Char('['), m, section_step(live, -1))
-    v.key(.Char(']'), m, section_step(live, 1))
-    if s.page == .Source { return }
+    if s.page != .Sketch || !s.keys.armed {
+        view_keys(mut v, m)
+        if s.page == .Review && discussion_keys(mut v, s) { return }
+        if s.page == .Choir { choir_keys(mut v, s); return }
+        v.key(.Char('o'), m, .Reopen)
+        if s.page == .Mix { mix_keys(mut v, s); return }
+        if s.page == .Record { bounce_keys(mut v, s); return }
+        if s.page != .Source && !live.devices.is_empty() { v.key(.Char('p'), m, .View(.Patch)) }
+        if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
+        v.key(.Char('['), m, section_step(live, -1))
+        v.key(.Char(']'), m, section_step(live, 1))
+    }
     if s.page == .Sketch {
         v.key(.Up, ctrl, .Act(.Select(tl_neighbor(s, -1))))
         v.key(.Down, ctrl, .Act(.Select(tl_neighbor(s, 1))))
         sketch_keys(mut v, s)
         return
     }
+    if s.page == .Source { return }
     v.key(.Up, m, .Act(.Select(tl_neighbor(s, -1))))
     v.key(.Down, m, .Act(.Select(tl_neighbor(s, 1))))
     if s.page == .Arrange { timeline_keys(mut v, s) }

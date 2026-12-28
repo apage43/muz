@@ -13,8 +13,13 @@ priv fn take_decode(task: relay.Task) -> TakeRendered fails { Error } {
 
 priv fn take_validate(s: Desk, result: TakeRendered, count: u64) fails { Error } {
     let span = s.recorder.request.span
-    if result.mix != s.recorder.mix || result.first != span.first || result.frames == 0 || result.frames > MAX_FRAMES ||
-        (span.end != 0 && result.frames != span.end - span.first) || count != 2 * result.frames || !take_hex(result.pcm) {
+    if result.frames > MAX_TAKE_FRAMES { fail conflict(TAKE_TOO_LONG) }
+    let form = s.sections[s.sections.len() - 1].end
+    let planned = form + audio_frame(s.clock.tail)
+    let complete = if span.end != 0 { span.first < span.end && span.end <= form && result.frames == span.end - span.first }
+        else { span.first == 0 && result.frames >= form + take_min_release(s.clock) && result.frames <= planned }
+    if result.mix != s.recorder.mix || result.first != span.first || result.frames == 0 || !complete ||
+        count != 2 * result.frames || !take_hex(result.pcm) {
         fail conflict("Recording worker returned a different mix or incomplete audio · Retry")
     }
     if result.profiles.len() != s.devices.len() { fail conflict("Recording worker returned a different device list") }

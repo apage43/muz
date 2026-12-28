@@ -1,0 +1,138 @@
+namespace session
+
+test "named 300 and 301 second review includes release without admitting arbitrary frame ranges or oversized transfers" {
+    let req = Request { job: .Render, section: "verse#2" }
+    let shape = CacheShape {}
+    let levels = ComparisonLevels { lufs: -18.0, rms_a: 0.1, rms_b: 0.2, peak_a: 0.4, peak_b: 0.6 }
+    let report = ComparisonReport { token: "pair", start: 601 * RATE, levels: .Some(levels) }
+    for seconds in [300u64, 301] {
+        for tail in [0u64, 12000] {
+            let frames = seconds * RATE + tail
+            assert review_reasons(req, shape, frames).is_empty()
+            report.frames = frames
+            let wire = std.json.encode(Reply { text: "", json: std.json.encode(report) })
+            assert comparison_report(wire, 0, "pair", "pair", 4 * frames)?.frames == frames
+            assert (try comparison_report(wire, 0, "pair", "pair", 4 * frames - 2)).is_err()
+        }
+    }
+    assert review_reasons(req, shape, 600 * RATE).is_empty()
+    assert review_reasons(req, shape, 600 * RATE + 1).contains("duration_limit")
+    report.frames = 600 * RATE + 1
+    let long = std.json.encode(Reply { text: "", json: std.json.encode(report) })
+    assert (try comparison_report(long, 0, "pair", "pair", 4 * report.frames)).is_err()
+    report.start = std.u64.MAX - 1; report.frames = 301 * RATE
+    let overflow = std.json.encode(Reply { text: "", json: std.json.encode(report) })
+    assert (try comparison_report(overflow, 0, "pair", "pair", 4 * report.frames)).is_err()
+    req.section = ""; req.span_start = RATE; req.span_end = 302 * RATE
+    assert review_reasons(req, shape, 301 * RATE) == ["frame_range"]
+    assert (try review_audio(waves.Clip { rate: 1, frames: 601, pcm: Vec.filled(1202, 0.25f32) })).is_err()
+}
+
+test "cancelling a long second occurrence and reopening retains the edit and exact feedback frames, never heard credit" {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, Rendering, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-long-review")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = "piece long\nmeter 1/4\ntempo 120bpm\nform verse:602 verse:602\ntail 0.25s\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master @ -12dB\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        level(mut s, 0, -6.0)?
+        let scope = control_review(s, .Level(0), false)?
+        control_stage(mut s, scope, [])?
+        act(mut s, .Loop(1))
+        s.supervised = true
+        let input = comparison_input(s, "listen")?
+        assert input.name == "verse#2" && input.start == 301 * RATE && input.end == 602 * RATE
+        let p = fresh(s)?
+        check_comparison_inputs(p, input)?
+        let opts = options(p, Request { job: .Render, section: input.name.clone() })?
+        assert opts.first == input.start && opts.end == 0
+        assert comparison_extent(input, opts.first, 301 * RATE + 12000)
+        assert !comparison_extent(input, 0, 301 * RATE + 12000)
+        let token = digest(std.json.encode(input))
+        let job = ComparisonJob { input, token, sequence: s.sequence }
+        assert comparison_current(s, job)
+        s.comparing_job = .Some(move job)
+        assert review(mut s, .Stop) && !comparison_pending(s) && s.comparison.is_none() && s.heard == .Neither
+        let req = Request { job: .Note, section: "verse#2", part: "line", body: "ending", span_start: 602 * RATE - 1, span_end: 602 * RATE }
+        let _ = save_note(p, req)?
+        req.section = "verse#1"
+        assert (try anchor(p, req)).is_err()
+        req.section = "verse"
+        assert (try anchor(p, req)).is_err()
+        let again = open(path)
+        assert again.staged && again.change == s.change && again.heard == .Neither && again.comparison.is_none()
+        assert again.review.notes.len() == 1 && again.review.notes[0].section is .Some(name) && name == "verse#2"
+        let .Some(span) = again.review.notes[0].span else { assert false; return }
+        assert span.unit == "frames" && span.start == (602 * RATE - 1).to_i64() && span.end == (602 * RATE).to_i64()
+        assert std.sys.Fs.read_text(path)? == source
+        std.sys.write_text(path, "broken = (\n")?
+        assert list_feedback(tmp.path(), true)?.text.contains("verse#2")
+    }
+}
+
+test "a final-section proof binds occurrence, start, released end and untrimmed stereo duration" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-review-extent")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, "piece last\nmeter 1/4\ntempo 120bpm\nform cue:1 cue:1\ntail 0.25s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        let p = project(path)?
+        let audio = render(p, "cue#2")?
+        let proof = evidence(p, audio, "cue#2", p.revision, "")
+        let input = ComparisonInput { mode: "listen", path: path.clone(), revision: p.revision.clone(), installed: 0, generation: 0,
+            unsaved: false, change: "", staged: true, section: 1, name: "cue#2", start: RATE / 2, end: RATE, last: true }
+        assert proof.frames == 36000 && proof.tail_frames == 12000 && review_evidence(proof) && compared_passage(input, proof)
+        input.last = false
+        assert !compared_passage(input, proof)
+        input.last = true
+        proof.tail_frames -= 1
+        assert !compared_passage(input, proof)
+        proof.tail_frames += 1; proof.section = "cue#1"
+        assert !review_evidence(proof) && !compared_passage(input, proof)
+        proof.section = "cue#2"; proof.scope = "frames"
+        assert !review_evidence(proof) && !compared_passage(input, proof)
+    }
+}
+
+test "blind listening reopens anonymous slots and rejects a replaced or aliased recording even on operation replay" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-sealed-review")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, "piece slots\nform line:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        std.sys.Fs.write(tmp.join("dry.wav")?, wav(review_test_audio(true)?).into_vec())?
+        std.sys.Fs.write(tmp.join("wet.wav")?, wav(review_test_audio(false)?).into_vec())?
+        let req = Request { job: .Request, path: path.clone(), operation: "listen-once", blind: true, unverified: true,
+            prompt: "Choose", candidates: ["2:Private dry:dry.wav", "1:Private wet:wet.wav"] }
+        let contender = project(path)?
+        assert begin_request(mut contender, req)?.is_none()
+        let reply = request(req)?
+        let inv = std.json.decode<Invitation>(reply.json)?
+        assert !inv.aligned && !reply.json.contains("Private") && !reply.json.contains("dry.wav")
+        let history = feedback(tmp.path(), false, true)?
+        let row = history.inbox.requests[0]
+        let p = project(path)?
+        let pair = select_review_pair(p, row, 0, 1)?
+        assert pair.label_a == "Candidate 1" && pair.label_b == "Candidate 2" && pair.left.pcm != pair.right.pcm
+        assert pair.a == row.candidates[0].id && pair.b == row.candidates[1].id
+        assert request(req)?.json == reply.json
+        let original = std.sys.Fs.read(inv.files[0])?
+        std.sys.Fs.write(inv.files[0], std.sys.Fs.read(inv.files[1])?)?
+        assert (try request(req)).is_err() && (try select_review_pair(p, row, 0, 1)).is_err()
+        // This contender passed begin_request before the winner committed.
+        let lost = try create_request(mut contender, req)
+        assert lost is .Err(e) && e.message.contains("replaced or modified")
+        std.sys.Fs.write(inv.files[0], original)?
+        std.sys.Fs.remove(tmp.join("dry.wav")?)?
+        assert request(req)?.json == reply.json
+        let alias = tmp.join("original.wav")?
+        std.sys.Fs.write(alias, original)?
+        std.sys.Fs.remove(inv.files[0])?
+        std.sys.Fs.symlink(alias, inv.files[0])?
+        assert (try request(req)).is_err() && (try select_review_pair(p, row, 0, 1)).is_err()
+        assert recover(tmp.path())? == p.generation && std.sys.Fs.lstat(inv.files[0])?.kind == .Symlink
+        let public = list_feedback(tmp.path(), false)?
+        assert public.text.contains("Candidate 1") && !public.json.contains("Private")
+    }
+}

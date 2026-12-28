@@ -83,7 +83,8 @@ priv fn begin_request(mut p: Project, req: Request) -> Option<Reply> needs { jou
     .None
 }
 
-priv fn commit_edit(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate: Option<view Project>, result: str)
+priv fn commit_edit(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate: Option<view Project>, result: str,
+        copies: journal.ListeningCopies = journal.ListeningCopies {})
         -> journal.Outcome needs { journal.Os } fails { Error } {
     if candidate is .Some(next) {
         if next.root != p.root || next.music.env.sources.len() != p.music.env.sources.len() { fail conflict("Proposal changed the project membership") }
@@ -101,7 +102,7 @@ priv fn commit_edit(p: Project, op: str, mut edits: Vec<journal.Edit>, candidate
         user.result = result.clone()
         if !op.starts_with("apply:") { name = "command:${digest(user.id)}:${digest(op)}" }
     }
-    try { journal.publish_guarded(p.root, name, p.generation, edits, guards(p), user)? }
+    try { journal.publish_guarded(p.root, name, p.generation, edits, guards(p), user, copies)? }
     catch { e => fail conflict("${e.path}: ${e.reason} · source and proposal retained for review") }
 }
 

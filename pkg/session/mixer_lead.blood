@@ -59,7 +59,7 @@ priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64) {
     let window = std.num.min(q.work, frames + RATE / 3)
     let cost = ns.to_f64() * RATE.to_f64() / 1_000_000_000.0
     q.ratio += (cost - q.ratio * frames.to_f64()) / window.to_f64()
-    let at = q.pcm.len() / 2
+    let at = q.frames
     // A decaying tail is a poor proxy for four seconds of held voices
     // at the loop head. Include the cost of the whole passage here.
     let seam = q.repeat.is_some() || q.seam

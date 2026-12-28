@@ -72,6 +72,7 @@ priv fn keys_held(held: Vec<keys.Capture>, now: u64, limit: u64) -> str {
         if i < limit { names.push("  ${keys.note_name(held[i].pitch)}") }
     }
     if held.len() > limit { names.push("  +${held.len() - limit}") }
+    if now == first { return names }
     "$names   ·   ${keys_beats(now - first)} q"
 }
 
@@ -104,6 +105,9 @@ priv fn keys_performance_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let wide = width >= 1020.0
     v.row("performance", ui.Box { h: .Fixed(42.0), gap: if wide { 8.0 } else { 5.0 }, align: .Center }) { mut v =>
         keys_control(mut v, "arm", if state.armed { "Keys armed" } else { "Arm keys" }, state.armed, true, .Arm)
+        if !s.keyboard.docked {
+            button(mut v, "dock", if wide { "Sketch + Keys" } else { "+ Sketch" }, false, .Sketch(.Dock))
+        }
         keys_control(mut v, "layout", if state.iso { "Isomorphic" } else { "Piano" }, false, true, .Layout)
         v.space()
         keys_control(mut v, "lower", "−", false, state.octave > -1, .Octave(-1))
@@ -116,6 +120,42 @@ priv fn keys_performance_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         keys_control(mut v, "sustain", "Sustain", state.sustain, true, .Sustain)
         keys_control(mut v, "latch", "Latch", state.latch, true, .Latch)
         keys_control(mut v, "panic", if wide { "Panic   F8" } else { "Panic" }, false, true, .Panic)
+    }
+}
+
+// The compact dock shares one line with roll actions. Keep the full
+// capture editor on Keys; here the visible target and the move must agree.
+priv fn sk_keyboard(mut v: ui.View<Msg>, s: Studio, width: f32, bed: f32, compact: bool, held: Vec<keys.Capture>) {
+    let count = s.keys.captured.len()
+    let selected = keys.selected(s.keys)
+    let at = keys_landing(s)
+    let plan = keys.summary(s.keys.captured, at, s.pad.scope.end)
+    let clipped = plan.clipped > 0
+    let replay = s.keyboard.replay.is_some()
+    v.col("keyboard", ui.Box { h: .Fixed(bed + 82.0), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("phrase", ui.Box { h: .Fixed(40.0), gap: 5.0, align: .Center }) { mut v =>
+            if compact && s.pad.view.start < s.pad.view.end { sk_detail_controls(mut v, s, width, true) }
+            let info = if !held.is_empty() { keys_held(held, s.keyboard.now, if width >= 1050.0 { 6 } else { 3 }) }
+                else if compact && s.pad.view.start < s.pad.view.end { sk_detail(s.pad, s.pencil, width, true) }
+                else if s.keys.armed { "Play letters or click below · release to capture" }
+                else { "Click below or arm Keys with Ctrl+E" }
+            text_block(mut v, "held", info, 12.5, if held.is_empty() { DIM } else { MINT }, ui.FACE_MEDIUM)
+            if !compact && width >= 1000.0 {
+                keys_control(mut v, "scale", "Scale", s.keyboard.scale && s.keys.guide.scale != 0, s.keys.guide.scale != 0, .Scale)
+                let chord = !s.keys.guide.intervals.is_empty()
+                keys_control(mut v, "chord", "Chord", s.keyboard.chord && chord, chord, .Chord)
+                keys_control(mut v, "strike", if chord { "Latch chord" } else { "Latch C major" }, false, true, .Strike)
+            }
+            let capture = if selected > 0 { "Capture  $selected / $count" } else { "Capture  $count" }
+            label(mut v, "capture", capture, 12.5, if selected > 0 { LIME } else { INK }, ui.FACE_MEDIUM)
+            if plan.skipped > 0 { label(mut v, "stay", "${plan.skipped} stay", 12.5, AMBER, ui.FACE_MEDIUM) }
+            keys_control(mut v, "play", if replay { "Stop replay" } else { "Replay" }, replay, count > 0 || replay, .Replay)
+            let target = if at == s.pad.view.start { "left edge" } else { "cursor" }
+            let verb = if clipped { "Clip" } else { "Move" }
+            keys_control(mut v, "move", "$verb ${plan.count} to $target", !clipped && plan.count > 0, plan.count > 0, .Move(clipped))
+        }
+        keys_bed(mut v, s, width - 24.0, bed)
+        keys_performance_bar(mut v, s, width)
     }
 }
 

@@ -1,0 +1,169 @@
+namespace desk
+
+test "a reverse ruler window and precise pan keep the passage and its musical grid independent" {
+    let start = 17u64
+    let pad = sketch.open(sketch.Scope { part: "line", start, end: start + roll.PPQ }, [])
+    let pencil = Pencil {}
+    let from = SketchPoint { mods: ui.Mods { shift: true }, ..sk_test_point(600.0, -5.0) }
+    let to = sk_test_point(120.0, 92.0)
+    let full = pad.view
+    let _ = sk_press(mut pad, mut pencil, from, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, to, false, [])
+    sk_cancel(mut pad, mut pencil)
+    assert pad.view == full && !pad.dirty
+    let _ = sk_press(mut pad, mut pencil, from, .Left, [])
+    let _ = sk_motion(mut pad, mut pencil, to, true, [])
+    assert pad.view.start == start + roll.PPQ / 8 && pad.view.end == start + roll.PPQ * 5 / 8
+    assert pad.view.low == full.low && pad.view.high == full.high
+    sk_scroll(mut pad, mut pencil, to, 0.5, 0.0, true)
+    assert pad.view.start == start + 120250 && pad.view.end == start + 600250
+    let gutter = sk_test_point(-9.0, 150.0)
+    sk_scroll(mut pad, mut pencil, gutter, 0.0, 4.0, true)
+    assert pad.view.low == full.low
+    sk_scroll(mut pad, mut pencil, gutter, 0.0, 6.0, true)
+    assert pad.view.low + 1 == full.low
+    assert pad.scope.start == start && pad.scope.end == full.end && !pad.dirty
+    let _ = sk_insert(mut pad, false, false)
+    assert pad.notes[0].start == start + roll.PPQ / 4 && sketch.undo(mut pad) && !pad.dirty
+}
+
+test "Sketch plus Keys still has an editable roll and held computer chord without opening output" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-sketch-dock")?
+        defer dir.close_quiet()
+        let dest = dir.join("draft.mz")?
+        let src = catalog.new_piece(2, 4, 4, 120, "lead")?
+        for width in [800.0f32, 1240.0f32] {
+            let height = if width == 800.0 { 560.0f32 } else { 820.0f32 }
+            let s = studio(session.untitled(dest, src)?, false)
+            defer relay.close(mut s.client)
+            sketch_keys_scene(mut s, true)
+            let held = keys.held(s.keys, s.keyboard.now)
+            assert held.len() == 3 && held[0].pitch == 60 && held[1].pitch == 64 && held[2].pitch == 67
+            assert s.keys.captured.is_empty() && !s.pad.dirty && s.client.transport == 0 && !s.live.active
+            s.pencil.listen = false
+            let scene = ui.Scene.open<Msg>(512, width, height)
+            draw_fake(mut scene, s)
+            let body = ui.key("desk").child("body")
+            let keyboard = body.child("keyboard")
+            let .Some(roll_rect) = scene.rect_of(body.child("sketch-roll")) else { assert false; return }
+            let .Some(bed) = scene.rect_of(keyboard.child("bed")) else { assert false; return }
+            let .Some(panic) = scene.rect_of(keyboard.child("performance").child("panic")) else { assert false; return }
+            let .Some(toggle) = scene.rect_of(body.child("sketch-scope").child("dock")) else { assert false; return }
+            assert geometry_ok(scene) && roll_rect.h > 120.0 && roll_rect.y + roll_rect.h <= bed.y
+            assert bed.h >= 80.0 && bed.y + bed.h <= panic.y && panic.y + panic.h <= height - DESK_STATUS
+            assert panic.x + panic.w <= width && toggle.x + toggle.w <= width && toggle.w > 20.0
+            // Draw against a still-held chord; a live C must not commandeer
+            // the same pitch's written note or claim the audition channel.
+            let x = roll_rect.x + SK_KEYS + (roll_rect.w - SK_KEYS) / 2.0
+            assert s.pad.draw && s.pad.notes.is_empty()
+            let row = sk_row(s.pad.view, roll_rect.h - SK_RULER)
+            let y = roll_rect.y + SK_RULER + ((s.pad.view.high - 60).to_f32() + 0.5) * row
+            scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+            dispatch(mut s)
+            assert s.pencil.stroke is .Some(stroke) && stroke.tool is .Draw
+            scene.invalidate()
+            draw_fake(mut scene, s)
+            scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+            dispatch(mut s)
+            assert s.pad.notes.len() == 1
+            assert s.pad.notes[0].midi == 60
+            assert s.keys.voices.len() == 3
+            let tick = s.pad.notes[0].start
+            key_in(mut scene, mut s, .Right)
+            assert s.pad.notes[0].start == tick + s.pad.grid && s.keys.pressed.len() == 3
+            let cx = toggle.x + toggle.w / 2.0
+            let cy = toggle.y + toggle.h / 2.0
+            scene.input_with(mut s, .Down { x: cx, y: cy }, studio_draw, enqueue)
+            scene.input_with(mut s, .Up { x: cx, y: cy }, studio_draw, enqueue)
+            dispatch(mut s)
+            assert s.page == .Sketch && !keys_visible(s) && !s.keys.armed && s.keys.voices.is_empty()
+            assert s.keys.captured.len() == 3 && !s.live.active && s.client.transport == 0 && !std.sys.Fs.exists(dest)?
+        }
+    }
+}
+
+test "docked transfer and undo leave the other physical owners live through sustain, panic and page exit" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-sketch-owners")?
+        defer dir.close_quiet()
+        let s = studio(session.untitled(dir.join("draft.mz")?, catalog.new_piece(2, 4, 4, 120, "lead")?)?, false)
+        defer relay.close(mut s.client)
+        sketch_keys_scene(mut s, true)
+        s.pencil.listen = false
+        let d = ui.engine.HostEvent { kind: 256, a: 32, b: 0, mods: 0, t_ns: 1 }
+        assert !physical(mut s, ui.engine.HostEvent { mods: 1, ..d })
+        assert physical(mut s, ui.engine.HostEvent { kind: 257, mods: 1, ..d })
+        assert s.keys.captured.len() == 1 && s.keys.captured[0].pitch == 64
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        let ctrl = ui.Mods { cmd: true }
+        let both = ui.Mods { cmd: true, shift: true }
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Right)
+        sk_modified(mut scene, mut s, .Enter, both)
+        assert s.pad.notes[0].start == s.pad.grid && s.pad.notes[0].midi == 64 && s.keys.captured.is_empty()
+        assert s.keys.armed && s.keys.pressed.len() == 2
+        sk_modified(mut scene, mut s, .Char('z'), ctrl)
+        assert s.pad.notes.is_empty() && s.keys.captured.len() == 1 && s.keys.captured[0].pitch == 64
+        assert physical(mut s, ui.engine.HostEvent { a: 15, ..d })
+        assert physical(mut s, ui.engine.HostEvent { kind: 257, a: 30, ..d })
+        assert s.keys.sustain && s.keys.voices.len() == 2 && s.keys.captured.len() == 1
+        key_in(mut scene, mut s, .F(8))
+        assert !s.keys.sustain && s.keys.voices.is_empty() && s.keys.pressed.is_empty() && s.keys.armed
+        assert s.keys.captured.len() == 3 && !physical(mut s, ui.engine.HostEvent { kind: 257, a: 34, ..d })
+        assert physical(mut s, ui.engine.HostEvent { a: 1, ..d })
+        assert !s.keys.armed && keys_visible(s)
+        sk_modified(mut scene, mut s, .Char('6'), ctrl)
+        assert s.page == .Keys && !s.keyboard.docked
+        sk_modified(mut scene, mut s, .Char('e'), ctrl)
+        let _ = keys.input(mut s.keys, keys.Key { code: "A", down: true }, s.keyboard.now)
+        sk_modified(mut scene, mut s, .Char('k'), both)
+        assert s.page == .Sketch && s.keys.armed && s.keys.voices.len() == 1
+        sk_modified(mut scene, mut s, .Char('k'), ctrl)
+        assert s.page == .Library && !s.keys.armed && !s.keyboard.docked && s.keys.voices.is_empty()
+        assert !physical(mut s, d) && s.keys.captured.len() == 4 && !s.live.active && s.client.transport == 0
+    }
+}
+
+test "a docked bar edit preserves a gate-only entry through Ring and a fresh reopen" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-sketch-ring")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        let src = "piece held\nmeter 1/4\ntempo 120bpm\nform a:2\npart line in a : Poly = note(C4, 1beats, gate=150%)\ntrack lead = line -> synth.studio() -> master\n"
+        std.sys.write_text(path, src)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        session.act(mut s.live, .Range { start: 24000, end: 48000 })
+        sketch_scope(mut s, 2)
+        sketch_keys_scene(mut s, false)
+        draw_pitch(mut s, 0, 67)
+        assert (try stage_pad(mut s)).is_err() && s.pad.dirty && s.pad.gated_entry
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let row = ui.key("desk").child("body").child("keyboard").child("phrase")
+        let .Some(ring) = scene.rect_of(row.child("ring")) else { assert false; return }
+        assert scene.rect_of(row.child("trim")).is_none() && geometry_ok(scene)
+        trace_click(mut scene, mut s, ring.x + ring.w / 2.0, ring.y + ring.h / 2.0)
+        assert s.pad.boundary == "ring" && std.sys.Fs.read_text(path)? == src
+        stage_pad(mut s)?
+        request_save(mut s)
+        let disk = session.open(path)
+        assert disk.tracks[0].events.len() == 2 && disk.tracks[0].events[0].end == 36000
+        assert disk.tracks[0].events[1].key == 67 && disk.tracks[0].events[1].start == 24000
+    }
+}
+
+test "leaving the keybed releases only the pointer's share of a computer key" {
+    let state = keys.State { armed: true }
+    let k = Keyboard {}
+    let caps = keys.layout(state, 880.0, 120.0)
+    let press = keys.input(mut state, keys.Key { code: "A", down: true }, 10)
+    let _ = keys_gesture(mut k, mut state, .Pointer { index: .Some(0), down: true }, 20)
+    let .Some(leave) = keys_bed_input(k, caps, keys_pointer_event(.Leave, -1.0, 0.0)) else { assert false; return }
+    let pointer = keys_gesture(mut k, mut state, leave, 30)
+    assert !k.mouse && pointer.is_empty() && state.pressed.len() == 1 && state.captured.is_empty()
+    let up = keys.input(mut state, keys.Key { code: "A", down: false }, 40)
+    assert up.events.len() == 1 && up.events[0].id == press.events[0].id && !up.events[0].on
+    assert state.voices.is_empty() && state.captured[0].start == 10 && state.captured[0].end == 40
+}

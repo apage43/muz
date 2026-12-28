@@ -57,6 +57,31 @@ priv fn pinned_events(mut h: std.hash.Blake3, pattern: roll.Pattern, pad: sketch
 
 priv struct Projection { file: u64, body: str, precondition: str, impact: Vec<str> }
 
+// A new or parked score can have no journal record to re-project. Its body
+// must still be exactly the notation that these gestures and this scope own.
+priv fn check_draft(p: Project, d: Draft) fails { Error } {
+    if d.base != p.revision { fail conflict("Sketch belongs to a different revision · stage the passage again") }
+    let projection = override_projection(p, d)?
+    if projection.body != d.body { fail conflict("Sketch projection changed · review the exact text again") }
+}
+
+// The score language clips a crossed written duration, not a gate that
+// rings on past a shorter value. Do not offer a clip the compiler cannot
+// honor. Use the performer's voicing gate, including shared chord members.
+priv fn protect_gate(m: score.Score, pattern: roll.Pattern, a: sketch.Scope, boundary: str) fails { Error } {
+    if a.start == 0 || boundary == "ring" { return }
+    let .Some(atoms) = m.writing.get_view(a.part) else { return }
+    for i in 0..pattern.notes.len() {
+        let n = pattern.notes[i]
+        if n.at >= a.start { break }
+        let event = atoms[i]
+        if n.muted || event.gate <= 1.0 || event.dur > a.start - n.at { continue }
+        if (event.dur.to_f64() * event.gate).round() > (a.start - n.at).to_f64() {
+            fail conflict("A gate rings past the start of ${a.part} · let it ring or include its attack; clip only shortens crossing written notes")
+        }
+    }
+}
+
 priv fn override_projection(p: Project, d: Draft) -> Projection fails { Error } {
     let .Some(saved) = d.passage else { fail conflict("Missing Sketch gestures · stage the passage again") }
     let env = p.music.env
@@ -80,6 +105,7 @@ priv fn override_projection(p: Project, d: Draft) -> Projection fails { Error } 
     if !impact.contains(d.track) { fail conflict("${d.track} no longer plays ${d.part}") }
     owners.sort(); impact.sort()
     let pattern = score_pattern(p.music, d.part)?
+    protect_gate(p.music, pattern, a, saved.boundary)?
     let pad = sketch.resume(a, pattern.notes, saved)
     let body = try { sketch.rewrite(pad, env.sources[file].text, file)? } catch { e => fail conflict("${e.code} · ${e.message}") }
     if body == env.sources[file].text { fail conflict("No written changes remain in ${d.part}") }

@@ -1,8 +1,5 @@
 namespace output
 
-// A loop may need both its first partial traversal and the entire loop.
-priv fn stream_limit(mode: Playback) -> u64 { if mode == .Once { MAX_STREAM } else { MAX_STREAM / 2 } }
-
 // Unroll only the first partial traversal. Subsequent loops read a single
 // continuous performance from the loop head, never splice at the seek cue.
 priv fn span(offset: u64, frames: u64, mode: Playback) -> u64 {
@@ -26,11 +23,14 @@ priv fn valid_chunk(at: u64, end: u64, count: u64, refill: u64) -> bool {
 }
 
 priv fn valid_start(offset: u64, frames: u64, mode: Playback, count: u64, refill: u64) -> bool {
-    offset < frames && frames <= stream_limit(mode) && valid_chunk(0, span(offset, frames, mode), count, refill)
+    // Validate the selection before subtracting the cue or adding the
+    // intro. The backing is at most 2 * MAX_STREAM - 1 frames.
+    offset < frames && frames <= MAX_STREAM && valid_chunk(0, span(offset, frames, mode), count, refill)
 }
 
 priv fn page_options(command: [u64]) -> bool {
     if command.len() < 8 || (command[3] != REPLACE_SEEK && (command[5] != 0 || command[6] != 0)) { return false }
+    if command[3] != MORE && command.len() > 8 && command[8] != 0 { return master_options(command) }
     for word in command[8..] { if word != 0 { return false } }
     true
 }
@@ -43,6 +43,7 @@ priv fn source_frame(song: Song) -> u64 {
 priv fn backing_frames(song: Song) -> u64 { song.intro + song.frames - song.skip }
 
 priv struct Pages {
+    master: SharedMaster = SharedMaster {}
     loaded: u64 = 0
     retired: u64 = 0
     high: u64 = 0
@@ -91,7 +92,7 @@ priv fn end_pages(mut pages: Pages, t: Timeline, command: [u64], size: i64) -> b
 priv fn install_page(mut pages: Pages, song: Song, frames: u64, refill: u64) -> bool needs { Worker } {
     let index = pages.loaded / PAGE_FRAMES
     let last = pages.loaded + frames == backing_frames(song)
-    if Worker.page(TRANSPORT + 1 + index, pages.loaded % PAGE_FRAMES, if last { 1 } else { 0 }) != 0 { return false }
+    if Worker.page(TRANSPORT + 1 + index, pages.loaded % PAGE_FRAMES, if last { 1 } else { 0 }, frame_width(pages.master)) != 0 { return false }
     if pages.loaded == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
     pages.refill = refill
     pages.waiting = 0
@@ -134,6 +135,10 @@ priv fn retire_pages(mut pages: Pages, song: Song) needs { Worker } {
 }
 
 priv fn read_period(mut block: [f32], song: Song, pages: Pages) -> bool needs { Worker } {
+    read_lane(mut block, song, pages, false)
+}
+
+priv fn read_lane(mut block: [f32], song: Song, pages: Pages, dry: bool) -> bool needs { Worker } {
     // A glide may read one period beyond a short outgoing performance.
     if !song.playing { std.slice.fill(mut block, 0f32); return true }
     if pages.loaded == 0 { return period(mut block, song.cursor, song.frames, song.mode) }
@@ -143,7 +148,10 @@ priv fn read_period(mut block: [f32], song: Song, pages: Pages) -> bool needs { 
     while filled < PERIOD {
         let offset = at % PAGE_FRAMES
         let n = std.num.min(PERIOD - filled, std.num.min(end - at, PAGE_FRAMES - offset))
-        if Worker.copy(TRANSPORT + 1 + at / PAGE_FRAMES, offset * 2, mut block[filled * 2..(filled + n) * 2]) != 0 { return false }
+        let id = TRANSPORT + 1 + at / PAGE_FRAMES
+        if pages.master.project == 0 {
+            if Worker.copy(id, offset * 2, mut block[filled * 2..(filled + n) * 2]) != 0 { return false }
+        } else if Worker.lane(id, offset, flag(dry), mut block[filled * 2..(filled + n) * 2]) != 0 { return false }
         filled += n
         at += n
         if at == end {

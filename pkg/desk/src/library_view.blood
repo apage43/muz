@@ -161,7 +161,11 @@ priv fn browse_details(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, 
         if lib.pending != "" {
             label(mut v, "loading", "OPENING…", 11.5, BLUE, ui.FACE_SEMIBOLD)
             browse_path(mut v, "pending", lib.pending, room, INK)
-            text_block(mut v, "tip", "Keep browsing while this score loads.", 13.0, DIM, ui.FACE_MEDIUM)
+            let tip = if s.shelf.preparing != 0 { "Preparing audio · the current score stays open." } else { "Keep browsing while this score loads." }
+            text_block(mut v, "tip", tip, 13.0, DIM, ui.FACE_MEDIUM)
+            browse_button(mut v, "cancel-open", "Esc  Cancel open", false, .Cancel)
+        } else if !s.shelf.error.is_empty() && (ids.is_empty() || !lib.failures.contains(lib.index.nodes[ids[cursor]].path)) {
+            text_block(mut v, "open-error", s.shelf.error, 13.0, ROSE, ui.FACE_MEDIUM)
         }
         if !ids.is_empty() {
             let n = lib.index.nodes[ids[cursor]]

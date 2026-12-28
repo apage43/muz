@@ -45,11 +45,26 @@ priv fn tl_grid(clock: conductor.Clock, c: Camera, w: f32) -> Vec<TimelineLine> 
     marks
 }
 
-priv fn tl_lines(mut g: ui.canvas.Ctx, marks: [TimelineLine], h: f32) {
-    for m in marks {
-        let ink = if m.weight == .Section { EDGE } else { HAIRLINE }
-        let width = match m.weight { .Section => 1.25f32, .Bar => 1.0f32, .Beat => 0.55f32 }
-        line(mut g, m.x, 0.0, m.x, h, width, ink)
+// Hundreds of short sections may all survive the stride. Keep their true
+// boundaries on the ruler, notes and controls without overflowing a canvas.
+priv fn tl_grid_ticks(mut v: ui.View<Msg>, marks: [TimelineLine], w: f32, h: f32, ruler: bool) {
+    let start = 0u64
+    while start < marks.len() {
+        let end = std.num.min(marks.len(), start + ui.canvas.CTX_STROKES)
+        v.canvas_static("ticks-$start", ui.Size { w, h }) { mut g =>
+            for i in start..end {
+                let m = marks[i]
+                if ruler {
+                    let y = match m.weight { .Section => 21.0f32, .Bar => 30.0f32, .Beat => 35.0f32 }
+                    line(mut g, m.x, y, m.x, 39.0, 1.0, EDGE)
+                } else {
+                    let ink = if m.weight == .Section { EDGE } else { HAIRLINE }
+                    let width = match m.weight { .Section => 1.25f32, .Bar => 1.0f32, .Beat => 0.55f32 }
+                    line(mut g, m.x, 0.0, m.x, h, width, ink)
+                }
+            }
+        }
+        start = end
     }
 }
 
@@ -299,12 +314,9 @@ priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [Time
         }
         v.stack("tape", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true }) }) { mut v =>
             tl_harmony(mut v, clock, part, c, w, at)
+            tl_grid_ticks(mut v, marks, w, TL_SCALE, true)
             v.canvas_static("grid", ui.Size { w, h: TL_SCALE }) { mut g =>
                 line(mut g, 0.0, 21.0, w, 21.0, 1.0, HAIRLINE)
-                for mark in marks {
-                    let y = match mark.weight { .Section => 21.0f32, .Bar => 30.0f32, .Beat => 35.0f32 }
-                    line(mut g, mark.x, y, mark.x, 39.0, 1.0, EDGE)
-                }
                 let span = tl_loop(s)
                 let color = if tl_looped(s) || s.timeline.drag is .Some(_) { MINT } else { EDGE }
                 let a = frame_x(c, w, span.start)

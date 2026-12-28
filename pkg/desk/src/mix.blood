@@ -126,8 +126,11 @@ priv fn mix_tools(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, page
         if s.console.tab == .List {
             tl_button(mut v, "sort", if s.console.cost_order { "By cost" } else { "Routing" }, 77.0, 26.0, s.console.cost_order, .Console(.Sort))
         }
-        if width >= 1020.0 && s.console.tab == .Strips {
-            mix_label(mut v, "hint", "Level / peak in dB   ·   Shift fine   ·   Double-click resets", DIM)
+        if s.console.tab == .Strips {
+            let hint = if mix_history(s.live) { "Stereo output only" }
+                else if width >= 1020.0 { "Trace: click meter or N   ·   Shift fine   ·   Double-click fader resets" }
+                else { "Trace: click meter or N" }
+            mix_label(mut v, "hint", hint, DIM)
         } else if width >= 1150.0 { mix_label(mut v, "groupName", t.group, DIM) }
         else { v.space() }
         mix_pager(mut v, pos, rows.len(), page)
@@ -136,9 +139,9 @@ priv fn mix_tools(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, page
 
 priv fn mix_note(s: Studio) -> str {
     let t = s.live.strips[s.strip]
+    if mix_history(s.live) { return "Recorded take · strip readings are not live" }
     if !t.captured.is_empty() { return "Captured by ${t.captured} · unfreeze that bus to edit this strip" }
     if t.frozen { return "Frozen chain · level, pan, mute and solo stay live. Unfreeze to edit processors." }
-    if !s.live.history_playing.is_empty() { return "Playing history · strip readings are not live" }
     if s.console.tab == .Devices || s.console.tab == .Chain {
         let d = mix_device(s)
         if d < s.live.devices.len() {
@@ -166,7 +169,13 @@ priv fn mix_footer(mut v: ui.View<Msg>, s: Studio) {
             mix_label(mut v, "route", flow_route(s.live.strips, i), LIME)
             tl_button(mut v, "details", if s.console.details { "Close" } else { "Details" }, 66.0, 26.0, s.console.details, .Console(.Details))
             if read_valid(s.live.files, src) { tl_button(mut v, "source", "Source", 65.0, 26.0, false, .Expression(src)) }
-            if cut.frozen || (!mix_master(cut) && cut.freeze_reason.is_empty()) {
+            let can_freeze = cut.frozen || (!mix_master(cut) && cut.freeze_reason.is_empty())
+            if can_freeze || s.console.tab == .List {
+                let source = session.capture_source(s.live)
+                label(mut v, "capture", if can_freeze { source } else { "Freeze: $source" }, 12.0,
+                    if s.live.staged || s.live.writing.is_some() { AMBER } else { DIM }, ui.FACE_MEDIUM)
+            }
+            if can_freeze {
                 let edit = s.console.tab == .Chain && cut.frozen
                 let text = if edit { "Unfreeze & edit" } else if i != freeze { "Unfreeze bus" } else if cut.frozen { "Unfreeze" } else { "Freeze" }
                 tl_button(mut v, "freeze", text, if edit { 125.0f32 } else { 98.0f32 }, 26.0, cut.frozen, .Freeze { strip: freeze, redo: false })
@@ -202,6 +211,7 @@ priv fn mix_details(mut v: ui.View<Msg>, s: Studio) {
             }
         }
         text_block(mut v, "keys1", "Tab switches views. Arrows navigate, Enter opens a chain or follows an edge, P inspects, T opens source, B opens Record.", 12.5, DIM, ui.FACE_MEDIUM)
+        text_block(mut v, "trace", "Click a meter or press N to trace a strip at the playhead. Bus meters open their declaration.", 12.5, DIM, ui.FACE_MEDIUM)
         text_block(mut v, "keys2", "− / = level, comma / period pan. In Chain use left / right for knobs, − / = adjusts. Shift for fine changes. Double-click restores the source value.", 12.5, DIM, ui.FACE_MEDIUM)
         text_block(mut v, "keys3", "A all, U tracks, J buses, Y selected group, Q list order. M mute, Alt+S solo, F freeze, Shift+F refreeze. H closes details.", 12.5, DIM, ui.FACE_MEDIUM)
     }

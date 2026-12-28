@@ -168,8 +168,8 @@ priv fn inspect_scene_test(mut s: Studio, width: f32, height: f32) needs { dsp.M
             let y = link.y + link.h * 0.5
             scene.input_with(mut s, .Down { x, y }, inspect_scene_draw, enqueue)
             scene.input_with(mut s, .Up { x, y }, inspect_scene_draw, enqueue)
-            let .Some(.Inspect(.Select(peer))) = s.pending.take() else { assert false; return }
-            assert peer == s.live.devices[s.device].graph.nodes[s.node].inputs[0]
+            let .Some(.Inspect(.Hop { incoming, edge })) = s.pending.take() else { assert false; return }
+            assert incoming && s.inspector.incoming[edge].peer == s.live.devices[s.device].graph.nodes[s.node].inputs[0]
         }
         inspector_action(mut s, .List)
     }

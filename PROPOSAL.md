@@ -18,11 +18,17 @@ bmz desk --library --root examples
 
 **Ctrl+N** opens a blank form. Choose a new `.mz` path, part, length, meter and tempo. In **6 Keys**, play the white keys with **A S D F** and the black keys with **W E**. **Z/X** change octave, **Tab** sustains, **F8** silences held notes. **Ctrl+I** changes layout. Capture works with playback stopped. Drag across the attacks to keep, replay with **Ctrl+R**, and use **Ctrl+Enter** to move the selection to Sketch. **Ctrl+Z** there returns the notes to Keys.
 
-Keys uses the selected instrument, its effects and its route. Overlapping keys on the same track and mix share voices and effects; releasing a preview doesn't release the same pitch held on the keyboard. A missing device is reported, not replaced with a different instrument. Live audition is mixed alongside score playback, not injected into the score's running effects.
+To play against the editable roll, open **5 Sketch → + Keys** or press **Ctrl+Shift+K** in Sketch or Keys. **Ctrl+E** arms or disarms the keyboard. While docked, **Ctrl+Shift+Enter** transfers captured notes; **Ctrl+Enter** still stages the roll. Disarm to use ordinary letter shortcuts.
+
+Keys uses the selected instrument, its effects and its route. Overlapping keys on the same track and mix share voices and effects; releasing a preview doesn't release the same pitch held on the keyboard. A missing device is reported, not replaced with a different instrument. During Fast playback, a static, single `fx.limiter` on an eligible master can limit the score and live keys together. Other graphs mix the processed audition alongside playback. Live keys aren’t written into a score render.
 
 In **5 Sketch**, draw, move or resize notes. Choose a whole part, section occurrence or whole-bar loop. **G** cycles grids, **H** cycles guides, **Alt** bypasses snapping. With Keys disarmed, **Tab/Shift+Tab** select notes, the arrows move them, **Shift+Left/Right** resize and **Shift+Up/Down** adjust velocity. **Esc** frees the cursor; **I** inserts there. Use **Ctrl+Up/Down** for tracks. **Ctrl+Enter** stages a rewrite for **4 Review**. Read the diff, optionally attach a note, then save. Changing the draft after staging requires another review. Nothing is written on first creation. **Library → Split into parts** checks the performance before publishing a new directory and leaves the standalone file intact.
 
+**Shift-drag** the Sketch ruler to zoom without changing the rewrite scope. Incoming notes are protected until you choose **Ring** (**Alt+R**) to let them finish or **Trim** (**Alt+B**) to cut them at the boundary. Select the same option again to restore protection. If only the gate crosses the boundary, there’s no written note to trim: choose Ring or include the earlier attack.
+
 **Ctrl+K** searches the library; **Ctrl+backtick** switches back. Use **Ctrl+1** through **Ctrl+9** while the keyboard is armed, **Ctrl+0** for Vocals. Unpublished Sketch buffers and captures stay with their target and revision in the running window, not on disk. A failed open shows source evidence without replacing the playing score. Use **2 Source** for written notes, call sites, imported modules and pending diffs.
+
+Switching between versions or parts of the same project with compatible bars and sections carries the cue and loop across. Unrelated projects and incompatible forms start paused with a fresh range. Returning to a piece restores its own unsaved work, not the other piece’s selection.
 
 Use **Collapse all** (**Alt+Left**) and **Expand all** (**Alt+Right**) for Library folders, Arrange bus groups and Patch banks. Library filters have temporary folds; clear the filter to return to your folders as you left them.
 
@@ -83,9 +89,13 @@ In **2 Source**, choose Piece or Modules. The file panel names the selected devi
 
 **Esc** leaves the inspector. **1** opens Arrange, **T** traces a note and **[** and **]** switch occurrences. In **3 Mix**, select a strip with **Up/Down**. On this piece, start on Reed and move down twice to Air. **K** opens its chain, **P** inspects the selected device and **T** opens its source. **X** returns to strips, **G** follows routing, **I** lists routes and **D** ranks devices by cost. **F** freezes or unfreezes the cut; **Shift+F** refreshes it. The cut’s gain, pan, mute and solo stay live. Unfreeze to edit captured inputs.
 
+Click a strip meter or press **N** in Mix to trace the sound at the playhead. Rests and buses lead to a declaration rather than a guessed note. Click a note line in Source to select what it produced. For a line shared by multiple notes, click again or press **N** to step through them.
+
+In the patch inspector, **Backspace** retraces a connection. **Esc** returns to the caller. In **Vocals** (**Ctrl+0**), **N / Shift+N** step between syllables and **T** opens the source. When a singer is unavailable, use the written timing rather than assuming a recording was made.
+
 Use the wheel to browse **Strips**, **Flow list** or **Devices** without changing the selection. In **Mix → Graph**, scroll over a column or use its up/down buttons to browse other strips while the highlighted route to Master stays pinned. Click a strip to follow its path, or **Chain** for its devices. On wide windows, toggle **Side panel** for the device list.
 
-In **Arrange** or **Mix**, click **M** to mute (rose) or **S** to solo (amber). Click again to release. Multiple solos play together. A switch in Auto moves playback off a recorded take and onto the live mix. An explicitly selected recording stays unchanged: choose **8 Record → Live** to hear your changes.
+In **Arrange** or **Mix**, click **M** to mute (rose) or **S** to solo (amber). Click again to release. Multiple solos play together. A switch in Auto moves playback off a recorded take and onto the live mix. An explicitly selected recording stays unchanged, even when stopped or seeking. Choose **8 Record → Live** to hear your changes, or **Auto** to follow matching takes. Leave a pinned recording before using **Compare** so the comparison loop cannot replace its cue.
 
 Drag the **BMZ title or blank space beside it** to move the window. Desk opens at the beginning with Loop off. **Play** or **Space** plays once through the last note and its release, then stops; press it again there to replay. During a release the cursor stays at the right edge. **Home** or the start button returns to the beginning. **First note** skips a long lead-in.
 
@@ -93,7 +103,9 @@ Play and seek default to **Fast**. On a new cue Desk catches up at most four sec
 
 While starting, Desk shows elapsed time and the current work: loading plug-ins, preparing patches and routes, pre-roll, buffering, then starting output. **Space** cancels. Fast playback starts with about 40 ms of audio on light scores. Desk measures how fast the graph runs and keeps more audio ahead for demanding passages, up to four seconds under sustained load. This is separate from seek pre-roll and device latency. **9 Health** shows the current lead and the share of real time used by DSP. If the producer falls behind, **Refilling** holds the playhead, builds a reserve of up to two seconds, then continues at the next frame. For uninterrupted listening on pieces that run slower than real time, render a take in **8 Record**.
 
-**Pause**, **Stop**, **Home** and replay at the end reuse the open piece’s prepared audio. If you restart before preparation reaches the end, the same renderer continues after the buffered audio. Desk retains one performance in memory (up to five minutes of score, ten minutes including releases); changing the score, sound, mix, loop or seek mode invalidates it. Closing the piece releases it.
+**Pause**, **Stop**, **Home** and replay at the end reuse the open piece’s prepared audio. If you restart before preparation reaches the end, the same renderer continues after the buffered audio. Changing the score, sound, mix, loop or seek mode invalidates the prepared performance. Closing the piece releases it.
+
+Desk playback, recordings and review passages support up to **ten minutes including release**. Seeking near the end does not shorten the selected passage. For a longer piece, choose a shorter loop or named section, or use `bmz render` for a full export. An arbitrary frame range can be exported but cannot approve a change.
 
 In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
 
@@ -107,7 +119,9 @@ Use **Sort by** (**Alt+S**) independently. For example, sort by first note, then
 
 Click a folder heading to fold that level. **G** toggles the nearest folder; **Alt+Left** collapses all groups and **Alt+Right** expands them. Click a stripe in a folded row to reveal that track. **Mute bus** and **Solo bus** control an entire bus. **Mute tracks** and **Solo tracks** affect only the listed tracks. **M** and **J** target the folded group or the individual track when expanded.
 
-Pitch rises up the lane. Curved notes show bends, slides and vibrato; thickness and brightness follow expression. **D** opens Curves. Click a lane label or press **E** to cycle the selected track through velocity, automation, MIDI controllers and note expression. **Shift+E** cycles bus automation. **5 Sketch** keeps the performed shapes visible while you select, move and resize notes.
+Pitch rises up the lane. Curved notes show bends, slides and vibrato; thickness and brightness follow expression. **D** opens Curves. See velocity, automation, MIDI controllers and note expression together. **Only** isolates one lane; **All** restores the stack. **Shift+D** toggles between them. **E** steps through the selected track’s channels. Scroll the separate bus lanes or press **Shift+E** to step through them. **5 Sketch** keeps the performed shapes visible while you select, move and resize notes.
+
+Click a strip meter in **3 Mix** or press **N** to trace what was sounding at that frame. In Source, **Shift+Left/Right** steps through simultaneous tones. Click a source line, then use **N** or **Shift+N** to cycle the notes that came from it. **M** pins the current meter position again.
 
 **Space** starts or pauses playback. While **Preparing** is visible you can navigate, change the loop or press **Space** again to cancel. On the Reed strip, press **=** six times for +3 dB, then **S** to review a local edit or **L** to review the shared binding. Check the affected controls before staging. **V** discards live adjustments instead. In **4 Review**, press **C** to hear the staged passage; once it starts, **C** switches to the saved one. After both have played through an audible output, **Shift+A** approves the level change across the whole piece, not just this passage. **O** reopens. Staging alone never changes the score.
 
@@ -123,7 +137,9 @@ Desk and the CLI reuse compiled patch code across launches. This does not reuse 
 
 ### Finish a record
 
-**8 Record** offers Auto, Live and Bounce. **Auto** uses a matching verified take or starts live. A slow piece may need a longer buffer, but ordinary Play never creates an exact recording. **Space** cancels preparation. **L** selects Live to bypass recordings. **J** records the loop, **W** the whole piece, **X** cancels. Select a take with **Up/Down**, **K** to play that recording, **F** to re-render it. Changing a fader does not replace a historical take. **U** updates a stale mix. Recordings and their original receipts live under the user cache in `bmz/bounces`; unsaved pieces keep recordings in memory.
+**8 Record** offers Auto, Live and Bounce. **Auto** uses a matching verified take or starts live. Ordinary Play never creates an exact recording. **Space** cancels preparation. **J** records the loop, **W** the whole piece, **X** cancels. Browse with **Up/Down** and press **K** to play that specific take. Seeking within it, pausing, or adjusting a fader keeps that recording selected. **U** updates a stale mix, **F** re-renders, and **L** returns to Live. Recordings and their original receipts live under the user cache in `bmz/bounces`; unsaved pieces keep recordings in memory.
+
+**Which notes will I hear?** A new recording or freeze uses the saved score (the in-memory base for an unsaved piece) with live mixer settings, **not** pending note edits. Select the edited section and open **4 Review → Lab** (**Alt+L** from Edits) to compare **A** (base) with **B** (staged), without live adjustments or freezes. Save the change before recording it. Lab is a listening test, not approval.
 
 In **Live** playback, drag level, pan or an editable device parameter to hear it as you move. Continuous controls glide over 20 ms; stepped controls switch directly. Desk keeps the running instruments and effects when possible. Audio already rendered or queued at the device plays first. If a change needs a new graph or a new loop traversal, **Updating** appears during the handoff. Written automation and exports keep their scheduled boundaries.
 
@@ -170,6 +186,8 @@ bmz check . --inventory --json
 ```
 
 Retry a lost reply with the **same** `--op-id` and arguments. Use `--expected-revision` to bind a write to the reviewed revision. In **4 Review**, visit Drafts, Listen, Notes, Ask or Answers. Blind picks use the public candidate number, not the hidden source ID. Play a pair before voting; a guess about X is not a vote. Foreign recordings without compatible receipts need explicit `--unverified` for blind listening. A duration match alone does not establish alignment.
+
+In **Listen**, assign the two slots and press **L** to load. **A**, **B** and **X** switch at the current position; **Space** pauses or resumes. **R** reveals X, **F** starts a fresh trial. Voting on an unheard candidate requires a separate confirmation. The `review-abx` image scene shows a revealed example using real attachments; it does not play, vote or mark a candidate heard.
 
 **9 Health** shows device, transport, costs and jobs. **E** switches between live four-second pre-roll and exact replay. **D** runs diagnostics, **G** includes audio, **C** cancels. **Shift+T** stops playback and releases transport; **Shift+E** releases editing without deleting pending work. After a session loss use **Shift+R** to reconnect. Prefer `bmz daemon restart .` when idle. In Desk, **Shift+D** then **Shift+Y** interrupts everyone’s jobs and restarts the supervisor.
 

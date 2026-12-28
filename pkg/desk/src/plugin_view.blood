@@ -16,7 +16,7 @@ priv fn plugin_header(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             inspect_line(mut v, "path", d.path, 11.5, BLUE, ui.FACE_MONO)
         }
         if session.captured(s.live, d.strip, false).is_some() { label(mut v, "freeze", "FROZEN", 11.5, AMBER, ui.FACE_SEMIBOLD) }
-        if !s.live.history_playing.is_empty() { label(mut v, "take", "HISTORY", 11.5, AMBER, ui.FACE_SEMIBOLD) }
+        if session.record_pinned(s.live) || !s.live.history_playing.is_empty() { label(mut v, "take", "HISTORY", 11.5, AMBER, ui.FACE_SEMIBOLD) }
         if inspect_failed(s.live) { inspect_button(mut v, "failed", "Last valid · Error", false, .Read(.Evidence)) }
         if wide { caption(mut v, "type", "EXTERNAL INTERFACE") }
         caption(mut v, "revision", short_id(s.live.revision))
@@ -130,7 +130,7 @@ priv fn plugin_source_view(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             let route = if strip.output.is_empty() { "" } else { "   ›   ${strip.output}" }
             text_block(mut v, "strip", "${strip.kind}   /   ${strip.id}$route$side", 12.5, BLUE, ui.FACE_MEDIUM)
         }
-        if session.captured(s.live, d.strip, false).is_some() || !s.live.history_playing.is_empty() {
+        if session.captured(s.live, d.strip, false).is_some() || session.record_pinned(s.live) || !s.live.history_playing.is_empty() {
             text_block(mut v, "static", "Frozen or historical audio · this interface does not describe a live reading from that recording.", 12.5, AMBER, ui.FACE_MEDIUM)
         }
         if s.live.plugin_preview.captures.get_view(d.path) is .Some(saved) && !saved.written.is_empty() {

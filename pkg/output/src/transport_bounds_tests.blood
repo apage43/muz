@@ -1,0 +1,46 @@
+namespace output
+
+test "a 301-second loop can feed its last off-grid period past the ten-minute backing cursor" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let frames = 301u64 * 48000
+    assert update(mut t, mut voices, page_packet(2, 1, SEEK, frames, 1920), 480)
+    let end = 2 * frames - 1
+    let at = end / PERIOD * PERIOD
+    advance(mut t.song, at)
+    assert at > MAX_STREAM && source_frame(t.song) == at && backing_frames(t.song) == end
+    let pages = Pages { loaded: at, refill: 1920, direct: true }
+    assert !available(t.song, pages)
+    let w = Writer { channel: Channel {}, ticket: 2, sent: at, cue: 1, limit: span(1, frames, .Loop), once: false, partial: [] }
+    assert producer_demand(w, [at, at, 1920], 1920) == .Some(end)
+    assert producer_demand(w, [end + 1, at, 1920], 1920).is_none()
+    assert producer_demand(w, [at, at + 1, 1920], 1920).is_none()
+    let more = page_packet(2, at, MORE, 0, 1920)
+    assert !accepts_page(pages, t, more, PERIOD.to_i64())
+    assert accepts_page(pages, t, more, (end - at).to_i64())
+    pages.loaded = end
+    assert available(t.song, pages)
+    advance(mut t.song, end - at)
+    assert t.song.cursor == 0 && source_frame(t.song) == frames - 1
+    advance(mut t.song, frames)
+    assert t.song.cursor == 0 && source_frame(t.song) == frames - 1
+}
+
+test "resident and paged commands bound the selection, not the length left from the cue" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let too_long = MAX_STREAM + 1
+    assert !initial(mut t, [WIRE, 1, 0, SILENT], too_long.to_i64())
+    assert initial(mut t, [WIRE, 1, MAX_STREAM - 1, SILENT], MAX_STREAM.to_i64())
+    assert !update(mut t, mut voices, [WIRE, 2, MAX_STREAM, PLAY_ONCE], too_long.to_i64())
+    assert update(mut t, mut voices, [WIRE, 2, MAX_STREAM - 1, PLAY_ONCE], MAX_STREAM.to_i64())
+    assert !update(mut t, mut voices, [WIRE, 3, 0, SWAP], too_long.to_i64())
+    assert !update(mut t, mut voices, page_packet(3, MAX_STREAM, SEEK_ONCE, too_long, 0), 1)
+    assert update(mut t, mut voices, page_packet(3, MAX_STREAM - 1, SEEK_ONCE, MAX_STREAM, 0), 1)
+    assert backing_frames(t.song) == 1
+    assert !update(mut t, mut voices, page_packet(4, 1, SEEK, std.u64.MAX, 960), 480)
+    assert update(mut t, mut voices, page_packet(4, 0, SEEK, MAX_STREAM, 960), 480)
+    assert backing_frames(t.song) == MAX_STREAM
+    assert update(mut t, mut voices, page_packet(5, 1, SEEK, MAX_STREAM, 960), 480)
+    assert backing_frames(t.song) == 2 * MAX_STREAM - 1
+}

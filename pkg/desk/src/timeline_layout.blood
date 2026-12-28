@@ -45,26 +45,35 @@ priv fn tl_track(t: Timeline, selected: u64, row: u64) -> u64 {
     if row == t.lanes[selected].row { selected } else { t.order[row] }
 }
 
-priv const TL_CURVE: f32 = 34.0
+priv fn tl_curve_height(room: f32) -> f32 { if room < 220.0 { 26.0 } else { 34.0 } }
 priv const TL_RAIL: f32 = 14.0
 
-// The order is immutable between grouping and resize edits. Index the
-// minimum row tops once; Curves adds the same height to every visible row.
+priv fn tl_curve_count(t: Timeline, track: u64) -> u64 {
+    let lane = t.lanes[track]
+    if t.groups[lane.visible_group].folded { 0 } else if lane.compact { 1 } else { lane.channels }
+}
+
+// Keep independent prefixes for note rows and control stacks. Switching
+// Curves or resizing the viewport doesn't rebuild the projection.
 priv fn tl_measure_rows(mut t: Timeline) {
     let top = 0.0f32
     let slot = 0u64
+    let curves = 0u64
     let previous = std.u64.MAX
     for k in 0..t.order.len() {
         let i = t.order[k]
         if tl_header_space(t, i, previous) > 0.0 { top += TL_FOLDER; slot += 1 }
         t.lanes[i].top = top
         t.lanes[i].slot = slot
+        t.lanes[i].curve_start = curves
+        curves += tl_curve_count(t, i)
         top += t.lanes[i].height.max(56.0)
         slot += 1
         previous = i
     }
     t.content = top
     t.slots = slot
+    t.curves = curves
 }
 
 @derive(Copy)
@@ -83,15 +92,17 @@ priv struct TimelineLayout {
 
 priv fn tl_height(t: Timeline, layout: TimelineLayout, track: u64) -> f32 {
     let lane = t.lanes[t.order[t.lanes[track].row]]
-    if lane.height > 0.0 { return lane.height + layout.extra }
-    let h = layout.base + layout.extra
+    let controls = tl_curve_count(t, track).to_f32() * layout.extra
+    if lane.height > 0.0 { return lane.height + controls }
+    let h = layout.base + controls
     if lane.vocal { h += layout.lyrics }
     if track == layout.stretch { h += layout.remainder }
     h
 }
 
 priv fn tl_top(t: Timeline, page: TimelineLayout, row: u64) -> f32 {
-    t.lanes[t.order[row]].top + page.extra * row.to_f32()
+    let lane = t.lanes[t.order[row]]
+    lane.top + page.extra * lane.curve_start.to_f32()
 }
 
 priv fn tl_bottom(t: Timeline, page: TimelineLayout, row: u64) -> f32 {
@@ -99,10 +110,10 @@ priv fn tl_bottom(t: Timeline, page: TimelineLayout, row: u64) -> f32 {
 }
 
 priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
-    let extra = if t.details { TL_CURVE } else { 0.0f32 }
+    let extra = if t.details { tl_curve_height(room) } else { 0.0f32 }
     let count = t.order.len()
     let page = TimelineLayout { stretch: selected, first: 0, last: count, room, extra }
-    let spare = room - t.content - extra * count.to_f32()
+    let spare = room - t.content - extra * t.curves.to_f32()
     if spare < 0.0 {
         page.limit = -spare
         let y = t.scroll_y.clamp(0.0, page.limit)
@@ -110,8 +121,21 @@ priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
         // owns the viewport even while the transport follows the playhead.
         if !t.browsing {
             let row = t.lanes[selected].row
-            let start = tl_top(t, page, row) - tl_header_space(t, selected, std.u64.MAX)
-            y = y.max(tl_bottom(t, page, row) - room).min(start)
+            let top = tl_top(t, page, row)
+            let start = top - tl_header_space(t, selected, std.u64.MAX)
+            let end = tl_bottom(t, page, row)
+            if end - start <= room {
+                y = y.max(end - room).min(start)
+            } else {
+                // A single owner can be taller than the entire pane. Reveal
+                // the chosen control, not just the top of its note row.
+                let lane = t.lanes[selected]
+                y = start
+                if t.details && tl_curve_count(t, selected) != 0 {
+                    let through = if lane.compact { 1u64 } else { lane.control + 1 }
+                    y = y.max(top + lane.height.max(56.0) - 6.0 + through.to_f32() * extra - room)
+                }
+            }
         }
         page.offset = y
         let end = count

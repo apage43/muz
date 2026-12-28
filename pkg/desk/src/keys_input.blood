@@ -36,6 +36,7 @@ priv fn keys_bed_input(k: Keyboard, caps: Vec<keys.Cap>, e: ui.InputEvent) -> Op
             let index = keys.hit(caps, e.x, e.y)
             if index == k.mouse_index { .None } else { .Some(.Pointer { index, down: true }) }
         }
+        .Leave if k.mouse => .Some(.Pointer { index: .None, down: false })
         .Up { button: .Left } | .Cancel => .Some(.Pointer { index: .None, down: false })
         _ => .None
     }
@@ -58,17 +59,10 @@ priv fn keys_gesture(mut k: Keyboard, mut state: keys.State, action: KeysAction,
             keys.set_latch(mut state, on, now)
         }
         .Strike => keys.trigger_chord(mut state, 0, now)
-        .Arm => {
-            let on = !state.armed
-            if !on { k.mouse = false }
-            keys.arm(mut state, on, now)
-        }
-        .Panic => {
-            k.mouse = false
-            keys.panic(mut state, now)
-        }
+        .Arm => keys.arm(mut state, true, now)
         .Layout => {
             k.mouse = false
+            k.mouse_index = .None
             let iso = !state.iso
             keys.set_iso(mut state, iso, now)
         }

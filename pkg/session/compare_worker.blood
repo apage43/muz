@@ -6,7 +6,7 @@ namespace session
 priv struct ComparisonInput {
     mode: str, path: str, revision: str, installed: u64, generation: u64
     unsaved: bool, change: str, staged: bool, section: u64
-    name: str = "", start: u64 = 0, end: u64 = 0
+    name: str = "", start: u64 = 0, end: u64 = 0, last: bool = false
     ack_whole_piece: bool = false
     draft: Option<Draft> = .None, row: Option<RequestRecord> = .None
     a: u64 = 0, b: u64 = 0, stamp: str = "", ask: Option<Request> = .None
@@ -31,10 +31,14 @@ priv fn comparison_input(s: Desk, mode: str) -> ComparisonInput needs { journal.
     if s.section < s.sections.len() {
         let part = s.sections[s.section]
         input.name = part.name.clone(); input.start = part.start; input.end = part.end
+        input.last = s.section + 1 == s.sections.len()
     }
     if mode is "listen" | "lab" | "verify" {
         if s.change.is_empty() || (!s.staged && s.writing.is_none()) || s.section >= s.sections.len() {
             fail conflict("Stage a change to compare")
+        }
+        if input.end <= input.start || input.end - input.start > MAX_REVIEW_FRAMES {
+            fail conflict("Choose a nonempty section up to ten minutes including release")
         }
         if s.writing is .Some(d) {
             if mode != "lab" { fail conflict("Save or discard the pending score rewrite first") }
@@ -55,7 +59,7 @@ priv fn attachment_stamp(root: str, row: RequestRecord, a: u64, b: u64) -> str n
     "$left:$right"
 }
 
-priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.sys.Fs, journal.Os } fails { Error } {
+priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.sys.Fs, journal.Os, dsp.Math } fails { Error } {
     if p.revision != input.revision { fail conflict("Score changed · compare again") }
     if !input.unsaved {
         try { journal.check_base(p.root, input.generation, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
@@ -64,10 +68,18 @@ priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.
         if input.stamp != attachment_stamp(p.root, row, input.a, input.b)? { fail conflict("Listening files changed · reload the pair") }
     }
     if !(input.mode is "listen" | "lab" | "verify") { return }
-    if input.draft is .Some(d) && digest(std.json.encode(d)) == input.change { return }
+    let clock = p.music.env.clock
+    if input.section >= clock.sections.len() { fail conflict("Selection changed · compare again") }
+    let occ = clock.sections[input.section]
+    if occ.id != input.name || input.last != (occ.end == clock.end) ||
+            conductor.frame(clock, occ.start, RATE) != input.start || conductor.frame(clock, occ.end, RATE) != input.end {
+        fail conflict("Selection changed · compare again")
+    }
+    if input.unsaved && input.draft is .Some(d) && digest(std.json.encode(d)) == input.change { return }
     for id in std.text.split_views(input.change, ",") {
         if !pending(p.root, id)? { fail conflict("Pending edits changed · compare again") }
         let change = load_change(p.root, id)?
+        if input.mode == "lab" && change.rewrite is .Some(r) { require_lab_section(input, r.draft)? }
         if change.base != input.revision { fail conflict("Pending edits need rebasing") }
         if input.draft is .Some(d) && change.target != d.target { fail conflict("Pending rewrite changed · compare again") }
     }

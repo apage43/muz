@@ -1,0 +1,234 @@
+namespace output
+
+test "paired pages reject truncated stereo, non-finite parameters and mid-stream layout changes" {
+    let pages = Pages {}
+    let words = page_packet(2, 0, SEEK_ONCE, 2227, 960)
+    let master = SharedMaster { project: 27, values: [-6.0, 4.0, 20.0, 0.0] }
+    write_master(mut words, master)
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let short = packet_frames(words, 959, pages)
+    assert short == MALFORMED && !update(mut t, mut voices, words, short)
+    words[10] = std.f64.NAN.to_bits()
+    assert !update(mut t, mut voices, words, 480)
+    words[10] = 4.0f64.to_bits()
+    words[11] = 20.01f64.to_bits()
+    assert !update(mut t, mut voices, words, 480)
+    write_master(mut words, master)
+    assert update(mut t, mut voices, words, packet_frames(words, 960, pages))
+    pages.master = read_master(words)
+    pages.loaded = 480; pages.refill = 960
+    let more = page_packet(2, 480, MORE, 0, 960)
+    assert accepts_page(pages, t, more, packet_frames(more, 960, pages))
+    assert !accepts_page(pages, t, more, packet_frames(more, 961, pages))
+    write_master(mut more, master)
+    assert !accepts_page(pages, t, more, 480)
+}
+
+test "a restarted monitor limiter has no stale delayed strike or attenuation, even after changing latency" {
+    provide { dsp.Math } {
+        let d = dsp.limiter_new(48000.0, 20.0)
+        let params = [-6.0f64, 60.0, 20.0, 0.0]
+        for i in 0..1200 { let _ = dsp.limiter_tick(mut d, 48000.0, params, 8.0, -4.0) }
+        for ms in [0.0f64, 2.0, 20.0] {
+            params[2] = ms
+            dsp.limiter_restart(mut d, 48000.0, ms.to_f32())
+            let latency = (ms * 48.0).to_u64()
+            for i in 0..latency + 2 {
+                let x = if i == 0 { 0.25f32 } else { 0.0f32 }
+                let (l, r) = dsp.limiter_tick(mut d, 48000.0, params, x, -x)
+                if i == latency { assert l == 0.25 && r == -0.25 }
+                else { assert l == 0.0 && r == 0.0 }
+            }
+        }
+    }
+}
+
+test "a soft strike does not lift a quiet backing already ducked by a transient before the cue" {
+    provide { dsp.Math } {
+        for ms in [0.0f64, 2.0, 20.0] {
+            let params = [-6.0f64, 2000.0, ms, 3.0]
+            let prior = dsp.limiter_new(48000.0, ms.to_f32())
+            let shared = dsp.limiter_new(48000.0, ms.to_f32())
+            let _ = dsp.limiter_tick(mut prior, 48000.0, params, 8.0, 0.0)
+            for _ in 0..2400 { let _ = dsp.limiter_tick(mut prior, 48000.0, params, 0.125, 0.0) }
+            for _ in 0..dsp.limiter_latency(shared) {
+                let _ = dsp.limiter_tick(mut shared, 48000.0, params, 0.125, 0.0)
+            }
+            let (wet, _) = dsp.limiter_tick(mut prior, 48000.0, params, 0.125, 0.0)
+            let (l, r) = dsp.limiter_tick(mut shared, 48000.0, params, 0.125, 0.03125)
+            assert wet > 0.0 && wet < 0.025 && l > 0.125
+            let (joined, _) = dsp.limiter_join(mut shared, 0.125, wet, l, r)
+            assert (joined - wet).abs() < 0.000001
+            for i in 0..1200 {
+                let (expected, _) = dsp.limiter_tick(mut prior, 48000.0, params, 0.125, 0.0)
+                let (score, key) = dsp.limiter_tick(mut shared, 48000.0, params, 0.125, 0.03125)
+                assert (score - expected).abs() < 0.000001
+                if i >= dsp.limiter_latency(shared) { assert key == score * 0.25 }
+            }
+        }
+    }
+}
+
+test "Once hands the exact delayed attack and following solo return to the sink once each" {
+    provide { dsp.Math } {
+        for ms in [0.0f64, 2.0, 13.25, 20.0] {
+            let p = [-6.020599913279624f64, 100.0, ms, 0.0]
+            let a = Along {}
+            dsp.limiter_restart(mut a.limiter, 48000.0, ms.to_f32())
+            let delay = dsp.limiter_latency(a.limiter)
+            let live = [0f32; 960]
+            let block = [0f32; 960]
+            let dry = [0f32; 960]
+            let t = Timeline { song: Song { playing: true, mode: .Once, frames: PERIOD } }
+            let start = 0u64
+            while start < delay {
+                if start == 0 { for i in 0..PERIOD { dry[2 * i] = 0.2 } }
+                else { std.slice.fill(mut dry, 0f32) }
+                let n = std.num.min(delay - start, PERIOD)
+                prime_input(mut a, p, dry, start, n)
+                start += n
+            }
+            for period in 0..6u64 {
+                for i in 0..PERIOD {
+                    let frame = period * PERIOD + i
+                    live[2 * i + 1] = if period < 3 { (frame + 1).to_f32() / 8192.0 } else { 0.0 }
+                }
+                if period == 0 {
+                    for i in 0..PERIOD { dry[2 * i] = if i + delay < PERIOD { 0.2 } else { 0.0 } }
+                    limit_period(mut a, p, dry, live, mut block)
+                    finish_along(mut a, p, live, true)
+                } else if a.pending != 0 {
+                    solo_period(mut a, p, live, period < 3, mut block)
+                } else { block = live }
+                for i in 0..PERIOD {
+                    let frame = period * PERIOD + i
+                    let expected = if frame >= delay && frame - delay < 3 * PERIOD {
+                        (frame - delay + 1).to_f32() / 8192.0
+                    } else { 0.0f32 }
+                    assert block[2 * i + 1] == expected
+                    assert block[2 * i] == (if period == 0 { 0.2f32 } else { 0.0f32 })
+                }
+                assert mark(mut t, block)
+                accepted(mut t, 0)
+                assert t.song.finished && t.song.cursor == PERIOD && t.song.elapsed == PERIOD
+            }
+            assert a.pending == 0
+        }
+    }
+}
+
+test "a compatible glide limits the ramped dry score with every already accepted key" {
+    provide { dsp.Math } {
+        for ms in [0.0f64, 2.0, 13.25, 20.0] {
+            let master = SharedMaster { project: 37, values: [-6.020599913279624, 4.0, ms, 0.0] }
+            let g = Blend {}
+            assert paired_glide(g, master, master)
+            let changed = master
+            changed.values[1] = 50.0
+            assert !paired_glide(g, master, changed)
+            let a = Along {}
+            dsp.limiter_restart(mut a.limiter, 48000.0, ms.to_f32())
+            let delay = dsp.limiter_latency(a.limiter)
+            let live = [0f32; 960]
+            let block = [0f32; 960]
+            for i in 0..2 * PERIOD { g.dry[2 * i] = 0.8 }
+            for i in 0..PERIOD { live[2 * i] = 0.14; live[2 * i + 1] = 0.07 }
+            for _ in 0..2 { queue_keys(mut a, live, true) }
+            let start = 0u64
+            while start < delay {
+                let dry = [0f32; 960]
+                for i in 0..PERIOD { dry[2 * i] = 0.7 }
+                glide_lane(g.dry, start, mut dry)
+                let n = std.num.min(delay - start, PERIOD)
+                prime_input(mut a, master.values, dry, start, n)
+                start += n
+            }
+            for period in 0..3u64 {
+                let dry = [0f32; 960]
+                for i in 0..PERIOD { dry[2 * i] = 0.7 }
+                glide_lane(g.dry, period * PERIOD + delay, mut dry)
+                limit_period(mut a, master.values, dry, live, mut block)
+                for i in 0..PERIOD {
+                    let phase = std.num.min(2 * PERIOD, period * PERIOD + i).to_f32() / 960.0
+                    let left = block[2 * i]
+                    let right = block[2 * i + 1]
+                    assert left <= 0.500001 && right > 0.03
+                    assert (left * 0.07 - right * (0.94 - phase * 0.1)).abs() < 1e-6
+                }
+            }
+        }
+    }
+}
+
+test "silent entry never borrows gain from a subsequent score-only attack" {
+    provide { dsp.Math } {
+        for ms in [0.0f64, 2.0, 13.25, 20.0] {
+            let p = [-6.020599913279624f64, 100.0, ms, 0.0]
+            let a = Along {}
+            dsp.limiter_restart(mut a.limiter, 48000.0, ms.to_f32())
+            let delay = dsp.limiter_latency(a.limiter)
+            let dry = [0f32; 960]
+            let live = [0f32; 960]
+            let block = [0f32; 960]
+            for i in 0..PERIOD { live[2 * i] = -0.35 }
+            for _ in 0..delay { let _ = dsp.limiter_tick(mut a.limiter, 48000.0, p, 0.0, 0.0) }
+            for period in 0..6u64 {
+                if period == 2 { for i in 0..PERIOD { dry[2 * i] = 0.75 } }
+                for i in 0..PERIOD { block[2 * i] = if period * PERIOD + i >= 2 * PERIOD + delay { 0.5 } else { 0.0 } }
+                limit_period(mut a, p, dry, live, mut block)
+                for i in 0..PERIOD {
+                    let frame = period * PERIOD + i
+                    let expected = if frame < delay { 0.0f32 } else if frame < delay + 2 * PERIOD { -0.35f32 } else { 0.4f32 }
+                    assert (block[2 * i] - expected).abs() < 1e-6
+                }
+            }
+        }
+    }
+}
+
+test "gain observed before a silent gap releases during the gap and still ducks a soft key" {
+    provide { dsp.Math } {
+        for ms in [0.0f64, 2.0, 20.0] {
+            let p = [-6.020599913279624f64, 100.0, ms, 0.0]
+            let a = Along { prior: GainHistory { dry: 1.0, wet: 0.25, quiet: 4800 } }
+            dsp.limiter_restart(mut a.limiter, 48000.0, ms.to_f32())
+            let delay = dsp.limiter_latency(a.limiter)
+            let dry = [0f32; 960]
+            let live = [0.125f32; 960]
+            let block = [0f32; 960]
+            for _ in 0..delay { let _ = dsp.limiter_tick(mut a.limiter, 48000.0, p, 0.0, 0.0) }
+            for _ in 0..delay / PERIOD + 1 { limit_period(mut a, p, dry, live, mut block) }
+            let first = block[2 * (delay % PERIOD)]
+            let expected = 0.125f32 * (1.0 - 0.75 * dsp.Math.exp(-(4801 + delay).to_f32() / 4800.0))
+            assert (first - expected).abs() < 1e-5
+        }
+    }
+}
+
+test "panic or a new transport cancels the outstanding monitor delay before a fresh attack" {
+    provide { Worker, dsp.Math } {
+        for ms in [0.0f64, 2.0, 20.0] {
+            let pages = Pages { master: SharedMaster { project: 37, values: [-6.020599913279624, 100.0, ms, 0.0] } }
+            let a = Along {}
+            dsp.limiter_restart(mut a.limiter, 48000.0, ms.to_f32())
+            let delay = dsp.limiter_latency(a.limiter)
+            let block = [0f32; 960]
+            let live = [8f32; 960]
+            // Zero score is the padding beyond a finite backing.
+            assert along_period(mut a, Song {}, pages, [], 2 * PERIOD, live, true, mut block)
+            cancel_along(mut a)
+            std.slice.fill(mut live, 0f32)
+            live[1] = 0.125
+            for period in 0..3u64 {
+                assert along_period(mut a, Song {}, pages, [], 2 * PERIOD, live, period == 0, mut block)
+                for i in 0..PERIOD {
+                    assert block[2 * i] == 0.0
+                    let expected = if period * PERIOD + i == delay { 0.125f32 } else { 0.0f32 }
+                    assert block[2 * i + 1] == expected
+                }
+                live[1] = 0.0
+            }
+        }
+    }
+}

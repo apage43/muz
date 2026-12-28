@@ -32,7 +32,7 @@ priv fn nav_tab(mut v: ui.View<Msg>, id: str, name: str, shortcut: str, active: 
 }
 
 priv fn ctrl_tabs(s: Studio) -> bool {
-    !s.live.playable || (s.page is .Library | .Control | .Patch | .Plugin | .Keys)
+    !s.live.playable || (s.page is .Library | .Control | .Patch | .Plugin | .Keys) || (s.page == .Sketch && s.keys.armed)
 }
 
 priv fn header(mut v: ui.View<Msg>, s: Studio, width: f32) {
@@ -136,11 +136,13 @@ priv fn desk_minutes(frames: u64) -> str {
 priv fn output_state(live: session.Desk, updating: bool, wide: bool) -> str {
     if live.worker_failed { "Offline" }
     else if live.telemetry.stale { "No receipt" }
+    else if live.review.active { "Review · ${live.review.side}" }
     else if updating { "Updating mix" }
     else if live.reconciling || live.telemetry.pending || live.telemetry.blending { session.mix_wait(live) }
     else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
     else if live.frame == live.loop_end && live.loop_end != 0 && !live.requested { "Finished" }
     else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
+    else if session.record_pinned(live) { "Pinned ${short_id(live.recorder.active)}" }
     else if live.preview { if live.requested { "Audition" } else { "Live mix" } }
     else if live.trial { "Staged" } else if live.unsaved { "New" } else { "Saved" }
 }
@@ -180,7 +182,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
     let bar = conductor.bar(live.clock, "", tick)
     let beat = 1 + (tick - bar.start) / (4 * roll.PPQ / bar.den)
     let tempo = conductor.bpm(live.clock, tick).round().to_u64()
-    let pending = (session.updating(live) && !session.streaming(live)) || session.auto_preparing(live)
+    let pending = (session.updating(live) && !session.streaming(live)) || session.record_preparing(live)
     let wide = width >= 1110.0
     let looped = tl_looped(s)
     let total = tl_total(s)
@@ -218,7 +220,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
         else if width >= 1060.0 || live.sink == "null" {
             label(mut v, "sink", mix_abbrev(live.output_name, if wide { 24u64 } else { 15u64 }), 12.5, DIM, ui.FACE_MEDIUM)
         }
-        if width >= 945.0 {
+        if width >= 945.0 && !(live.review.active && live.review.revealed.is_empty()) {
             v.canvas_static("stereo", ui.Size { w: 81.0, h: 17.0 }) { mut g =>
                 peak_segments(mut g, 2.0, live.left)
                 peak_segments(mut g, 10.0, live.right)
@@ -256,7 +258,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         if width >= 1180.0 && !live.revision.is_empty() && !live.unsaved {
             label(mut v, "revision", "rev ${short_id(live.revision)}", 11.5, DIM, ui.FACE_MONO)
         }
-        if width > 1070.0 && live.playable && s.page != .Record && !session.auto_preparing(live) { bounce_badge(mut v, live) }
+        if width > 1070.0 && live.playable && s.page != .Record && !session.record_preparing(live) { bounce_badge(mut v, live) }
         if live.playable { button(mut v, "choir", if width > 980.0 { "Ctrl 0   Vocals" } else { "Vocals" }, s.page == .Choir, .View(.Choir)) }
         let state = if s.disconnected { "Offline" } else if live.worker_failed { "Recovery" } else { "Health" }
         button(mut v, "health", if ctrl_tabs(s) { "Ctrl 9   $state" } else { "9   $state" }, s.page == .Health, .View(.Health))

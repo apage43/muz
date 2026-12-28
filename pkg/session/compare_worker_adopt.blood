@@ -4,6 +4,7 @@ namespace session
 // playback can accrue output credit. Loading or verifying never grants it.
 priv fn play_comparison(mut s: Desk, move pair: Pair, generation: u64)
         needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    require_live_comparison(s)?
     let next_trial = !s.comparing || !s.trial
     if next_trial { submit(mut s, pair.staged, .StagedB, true, false)? }
     else { submit(mut s, pair.saved, .SavedA, true, false)? }
@@ -19,14 +20,18 @@ priv fn accept_listen(mut s: Desk, move audio: ListeningPair, generation: u64)
     play_comparison(mut s, Pair { saved: move audio.left, staged: move audio.right, receipt }, generation)?
 }
 
+priv fn require_live_comparison(s: Desk) fails { Error } {
+    if record_pinned(s) { fail conflict("Recording pinned · choose Auto or Live in Record before comparing") }
+}
+
 priv fn listen(mut s: Desk)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } fails { Error } {
     if comparison_pending(s) { cancel_comparison(mut s); return }
+    require_live_comparison(s)?
     if s.worker_failed { fail conflict("Restart playback first · draft retained") }
     let input = comparison_input(s, "listen")?
     if s.comparison.take() is .Some(pair) {
-        if s.review_generation == input.generation && pair.receipt.base == input.revision &&
-                pair.receipt.change == input.change && pair.receipt.section == input.name {
+        if s.review_generation == input.generation && compared_passage(input, pair.receipt) {
             let .Some(saved) = s.saved else { fail conflict("Open a score first") }
             check_comparison_inputs(saved, input)?
             play_comparison(mut s, move pair, input.generation)?
@@ -53,7 +58,7 @@ priv fn verify_comparison(mut s: Desk, acknowledged: bool) needs { journal.Os, r
 priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: ComparisonInput, move check: Receipt)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } fails { Error } {
     let .Some(pair) = s.comparison else { fail conflict("Compare the staged passage before applying") }
-    if pair.receipt.section != input.name || pair.receipt.change != input.change || pair.receipt.base != input.revision {
+    if !compared_passage(input, pair.receipt) {
         fail conflict("The heard passage no longer matches the selection")
     }
     let p = fresh(s)?
@@ -70,8 +75,9 @@ priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: Compari
 }
 
 priv fn accept_review(mut s: Desk, move pair: ListeningPair) needs { std.sys.Random } fails { Error } {
+    if pair.staged { label_lab(s, mut pair) }
     install_review(mut s.review, move pair)?
-    s.status = if s.review.staged { "Saved vs pending · LUFS matched · local trial only" }
+    s.status = if s.review.staged { "A vs B · LUFS matched · local trial only" }
         else { "Pair ready · LUFS matched · ${s.review.alignment}" }
 }
 
@@ -108,6 +114,7 @@ priv fn comparison_current(s: Desk, job: ComparisonJob) -> bool {
     let .Some(p) = s.saved else { return false }
     if p.generation != job.input.installed { return false }
     if job.input.mode == "invite" { return true }
+    if job.input.mode == "listen" && record_pinned(s) { return false }
     if (job.input.mode is "listen" | "verify") && s.sequence != job.sequence { return false }
     // The complete row and draft are compared at delivery, not serialized
     // once per UI tick during a long offline render.

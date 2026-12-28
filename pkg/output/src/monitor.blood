@@ -1,0 +1,236 @@
+namespace output
+
+// A nonzero identity belongs to one loaded Desk, not to a transport ticket.
+// Paired PCM is [master L/R, aligned input L/R]; the ordinary master stays
+// authoritative outside live overlap, including every seek and replay.
+@derive(Copy)
+pub struct SharedMaster {
+    project: u64 = 0
+    values: [f64; 4] = [0.0; 4]
+}
+
+pub fn frame_width(master: SharedMaster) -> u64 { if master.project == 0 { 2 } else { 4 } }
+
+priv fn write_master(mut words: [u64], master: SharedMaster) {
+    if master.project == 0 { return }
+    words[8] = master.project
+    for i in 0..4 { words[9 + i] = master.values[i].to_bits() }
+}
+
+priv fn read_master(words: [u64]) -> SharedMaster {
+    let m = SharedMaster { project: words[8] }
+    for i in 0..4 { m.values[i] = std.f64.from_bits(words[9 + i]) }
+    m
+}
+
+priv fn master_options(words: [u64]) -> bool {
+    if words.len() != 18 { return false }
+    for word in words[13..] { if word != 0 { return false } }
+    let master = read_master(words)
+    for d in device.CATALOGUE {
+        if d.id != "fx.limiter" { continue }
+        for i in 0..4 {
+            let x = master.values[i]
+            if !x.is_finite() || x < d.params[i].min || x > d.params[i].max { return false }
+        }
+        return true
+    }
+    false
+}
+
+// The native mapping API reports stereo pairs. Validate alignment before
+// any arithmetic on song frames, including direct producer continuations.
+priv fn packet_frames(words: [u64], pairs: i64, pages: Pages) -> i64 {
+    if pairs <= 0 { return pairs }
+    let mode = words[3]
+    let paired = if mode == MORE { pages.master.project != 0 }
+        else { (mode == SEEK || mode == SEEK_ONCE || mode == REPLACE_SEEK) && words[8] != 0 }
+    if !paired { return pairs }
+    if pairs % 2 != 0 { return MALFORMED }
+    pairs / 2
+}
+
+priv struct GainHistory {
+    dry: f32 = 0.0
+    wet: f32 = 0.0
+    quiet: u64 = 0
+}
+
+priv struct Along {
+    limiter: dsp.Limiter = dsp.limiter_new(48000.0, 20.0)
+    remaining: u64 = 0
+    prime: bool = true
+    prior: GainHistory = GainHistory {}
+    // Only the delayed live input survives a compatible mix change. The
+    // backing in the detector's delay line belongs to the old mapping.
+    keys: [f32; 1920] = [0.0; 1920]
+    pending: u64 = 0
+}
+
+priv fn cancel_along(mut a: Along) {
+    a.remaining = 0
+    a.pending = 0
+    a.prime = true
+    a.prior = GainHistory {}
+}
+
+// Observe the last actual output before entry, not the first backing note
+// that happens to sound after a key. A silent interval ages that reduction.
+// One tapped pair suffices, even when the period crosses a page or loop.
+priv fn remember_gain(mut a: Along, song: Song, pages: Pages, old: [f32], offset: u64, live: [f32], block: [f32])
+        -> bool needs { Worker } {
+    let i = PERIOD
+    while i > 0 {
+        i -= 1
+        let j = 2 * i
+        let channel = if block[j].abs() >= block[j + 1].abs() { 0u64 } else { 1u64 }
+        let wet = block[j + channel]
+        if wet.abs() < 1e-12 || !wet.is_finite() { continue }
+        let at = song
+        advance(mut at, i)
+        let pair = [0f32; 2]
+        if at.playing {
+            let frame = source_frame(at)
+            if Worker.lane(TRANSPORT + 1 + frame / PAGE_FRAMES, frame % PAGE_FRAMES, 1, mut pair) != 0 { return false }
+        }
+        glide_lane(old, offset + i, mut pair)
+        let dry = pair[channel]
+        if live.len() != 0 {
+            let delay = dsp.limiter_latency(a.limiter)
+            if i >= delay { dry += live[2 * (i - delay) + channel] }
+            else if i < a.pending { dry += a.keys[j + channel] }
+        }
+        a.prior = GainHistory { dry, wet, quiet: PERIOD - 1 - i }
+        return true
+    }
+    a.prior.quiet += PERIOD
+    true
+}
+
+priv fn restore_gain(mut a: Along, p: [f64]) needs { dsp.Math } {
+    let prior = a.prior
+    if prior.dry == 0.0 { return }
+    let wet = prior.wet.abs()
+    if prior.quiet != 0 {
+        let full = prior.dry.abs() * dsp.Math.pow(10.0, p[3].to_f32() * 0.05)
+        let released = -dsp.Math.expm1(-prior.quiet.to_f32() / (48.0 * p[1].to_f32()))
+        wet += (full - wet) * released
+    }
+    let _ = dsp.limiter_join(mut a.limiter, prior.dry, wet, 0.0, 0.0)
+}
+
+priv fn queue_keys(mut a: Along, live: [f32], sounding: bool) {
+    let delay = dsp.limiter_latency(a.limiter)
+    if delay == 0 { return }
+    let n = std.num.min(delay, PERIOD)
+    let keep = delay - n
+    if keep != 0 {
+        if a.pending > PERIOD { std.slice.copy_within(mut a.keys, 0, 2 * PERIOD, 2 * keep) }
+        else { std.slice.fill(mut a.keys[0..2 * keep], 0f32) }
+    }
+    for i in 0..2 * n { a.keys[2 * keep + i] = live[2 * (PERIOD - n) + i] }
+    a.pending = if sounding { delay } else { a.pending.saturating_sub(PERIOD) }
+}
+
+// Once has finished. No more page reads or song progress: flush only the
+// accepted keys, then shift the ordinary wet return by the same delay until
+// a silent gap. This also handles a handoff in the middle of a period.
+priv fn solo_period(mut a: Along, p: [f64], live: [f32], sounding: bool, mut block: [f32]) needs { dsp.Math } {
+    let delay = dsp.limiter_latency(a.limiter)
+    if a.remaining != 0 {
+        for i in 0..delay {
+            let (l, r) = dsp.limiter_tick(mut a.limiter, 48000.0, p, 0.0, 0.0)
+            a.keys[2 * i] = l; a.keys[2 * i + 1] = r
+        }
+        a.remaining = 0
+    }
+    let n = 2 * std.num.min(delay, PERIOD)
+    for j in 0..n { block[j] = a.keys[j] }
+    for j in n..block.len() { block[j] = live[j - n] }
+    queue_keys(mut a, live, sounding)
+}
+
+priv fn prime_input(mut a: Along, p: [f64], dry: [f32], start: u64, count: u64) needs { dsp.Math } {
+    for i in 0..count {
+        let j = 2 * i
+        let left = dry[j]
+        let right = dry[j + 1]
+        if start + i < a.pending {
+            left += a.keys[2 * start + j]
+            right += a.keys[2 * start + j + 1]
+        }
+        let _ = dsp.limiter_tick(mut a.limiter, 48000.0, p, left, right)
+    }
+}
+
+priv fn limit_period(mut a: Along, p: [f64], dry: [f32], live: [f32], mut block: [f32]) needs { dsp.Math } {
+    if a.prime {
+        // With no lookahead there were no priming ticks to set input trim.
+        if dsp.limiter_latency(a.limiter) == 0 && a.prior.dry != 0.0 {
+            let _ = dsp.limiter_tick(mut a.limiter, 48000.0, p, 0.0, 0.0)
+        }
+        restore_gain(mut a, p)
+        a.prime = false
+    }
+    for i in 0..PERIOD {
+        let j = 2 * i
+        let (l, r) = dsp.limiter_tick(mut a.limiter, 48000.0, p, dry[j] + live[j], dry[j + 1] + live[j + 1])
+        block[j] = l; block[j + 1] = r
+    }
+}
+
+// Only the score can be read ahead. Rebuild its first delay line on entry
+// or a compatible glide, then feed one combined future frame per output.
+priv fn along_period(mut a: Along, song: Song, pages: Pages, old: [f32], offset: u64, live: [f32], sounding: bool,
+        mut block: [f32]) -> bool needs { Worker, dsp.Math } {
+    let p = pages.master.values
+    let ahead = song
+    let dry = [0f32; 960]
+    let delay = dsp.limiter_latency(a.limiter)
+    // At the very first frame of a chased cue there may be no previous
+    // tap. A quiet window can still prove inherited reduction: the cubic
+    // interpolator's weights have an absolute sum of at most 1.25. Never
+    // seed from a new peak, or wait for a later note to become observable.
+    let channel = if block[0].abs() >= block[1].abs() { 0u64 } else { 1u64 }
+    let quiet = 0.0f32
+    let source = 0.0f32
+    if a.prime && offset >= 2 * PERIOD && a.prior.dry == 0.0 && a.prior.quiet == 0 && block[channel].abs() >= 1e-12 {
+        quiet = 0.8 * dsp.Math.pow(10.0, (p[0].to_f32().min(0.0) - p[3].to_f32()) * 0.05)
+    }
+    if a.prime {
+        dsp.limiter_reset(mut a.limiter)
+        let start = 0u64
+        while start < delay {
+            if !read_lane(mut dry, ahead, pages, true) { return false }
+            glide_lane(old, offset + start, mut dry)
+            let n = std.num.min(delay - start, PERIOD)
+            if quiet > 0.0 {
+                if start == 0 { source = dry[channel] }
+                if dry[0..2 * n].any({ x => x.abs() >= quiet }) { quiet = 0.0 }
+            }
+            prime_input(mut a, p, dry, start, n)
+            advance(mut ahead, n)
+            start += n
+        }
+    } else { advance(mut ahead, delay) }
+    if !read_lane(mut dry, ahead, pages, true) { return false }
+    glide_lane(old, offset + delay, mut dry)
+    if quiet > 0.0 && dry[0].abs() < quiet && dry[1].abs() < quiet {
+        if delay == 0 { source = dry[channel] }
+        a.prior = GainHistory { dry: source, wet: block[channel] }
+    }
+    limit_period(mut a, p, dry, live, mut block)
+    if !remember_gain(mut a, song, pages, old, offset, live, block) { return false }
+    finish_along(mut a, p, live, sounding)
+    true
+}
+
+priv fn finish_along(mut a: Along, p: [f64], live: [f32], sounding: bool) {
+    if sounding || a.pending != 0 { queue_keys(mut a, live, sounding) }
+    // A missing link packet contributes silence, not a repeated note. Keep
+    // the detector running through the delay and ten release time constants.
+    let delay = dsp.limiter_latency(a.limiter)
+    if sounding { a.remaining = delay + (p[1] * 480.0).ceil().to_u64() }
+    else { a.remaining = a.remaining.saturating_sub(PERIOD) }
+    a.prime = a.remaining == 0
+}

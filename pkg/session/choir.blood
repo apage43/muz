@@ -8,6 +8,7 @@ pub struct ChoirWord {
     start: u64
     end: u64
     aligned: bool = false
+    default_vowel: bool = false
 }
 
 pub struct ChoirPhrase {
@@ -15,23 +16,29 @@ pub struct ChoirPhrase {
     start: u64 = std.u64.MAX
     end: u64 = 0
     cached: bool = false
+    control_fallback: bool = false
     words: Vec<ChoirWord> = []
 }
+
+@derive(Copy)
+pub struct ChoirMark { phrase: u64, word: u64 }
 
 pub struct ChoirVoice {
     track: u64
     vocal: bool = false
     external: bool = false
+    unavailable: bool = false
     preview: bool = false
     input: str = ""
     take: str = ""
     hits: u64 = 0
     phrases: Vec<ChoirPhrase> = []
+    fallbacks: Vec<ChoirMark> = []
 }
 
 priv fn choir_words(plan: perform.Plan, events: Map<u64, u64>, lyrics: Map<u64, u64>,
         phrase: singer.PhraseInfo, cached: bool) -> ChoirPhrase {
-    let row = ChoirPhrase { group: phrase.group, cached }
+    let row = ChoirPhrase { group: phrase.group, cached, control_fallback: cached && phrase.fallback.is_some() }
     let seen = Map.new<u64, u64>()
     let alignment = Map.new<u64, u64>()
     if cached {
@@ -42,6 +49,7 @@ priv fn choir_words(plan: perform.Plan, events: Map<u64, u64>, lyrics: Map<u64, 
         let .Some(event) = events.lookup(note.tone_id) else { continue }
         let syllable = lyrics.lookup(note.tone_id)
         let timing = alignment.lookup(i)
+        let default_vowel = timing is .Some(k) && phrase.alignment[k].default_vowel
         // Only add the signed padding offset once. Clamping it before the
         // addition shifts a singer at bar one by the entire lead-in.
         let a = if timing is .Some(k) { phrase.alignment[k].start_us.to_f64() / 1000000.0 } else { note.onset_s }
@@ -54,11 +62,12 @@ priv fn choir_words(plan: perform.Plan, events: Map<u64, u64>, lyrics: Map<u64, 
             row.words[j].start = std.num.min(row.words[j].start, start)
             row.words[j].end = std.num.max(row.words[j].end, end)
             row.words[j].aligned = row.words[j].aligned && timing.is_some()
+            row.words[j].default_vowel = row.words[j].default_vowel || default_vowel
             continue
         }
         let text = if syllable is .Some(k) { plan.syllables[k].text.clone() } else { "(vowel)" }
         if syllable is .Some(k) { seen.insert(k, row.words.len()) }
-        row.words.push(ChoirWord { text, event, start, end, aligned: timing.is_some() })
+        row.words.push(ChoirWord { text, event, start, end, aligned: timing.is_some(), default_vowel })
     }
     row.words.sort_by { a, b => a.start.cmp(b.start) }
     row
@@ -77,18 +86,44 @@ priv fn choir_written(plan: perform.Plan, events: Map<u64, u64>) -> ChoirPhrase 
         row.end = std.num.max(row.end, end)
         row.words.push(ChoirWord { text: syllable.text.clone(), event, start, end })
     }
+    if plan.syllables.is_empty() && plan.instrument == "vocal.synth" {
+        for i in 0..plan.tones.len() {
+            let start = audio_frame(plan.tones[i].onset)
+            let end = audio_frame(plan.tones[i].release)
+            row.start = std.num.min(row.start, start)
+            row.end = std.num.max(row.end, end)
+            row.words.push(ChoirWord { text: "(vowel)", event: i, start, end })
+        }
+    }
     row.words.sort_by { a, b => a.start.cmp(b.start) }
     row
+}
+
+// A substituted phrase has one stop, not one per note. Aligned default
+// vowels are per syllable, including when only a slurred note fell back.
+priv fn choir_marks(mut voice: ChoirVoice) {
+    for i in 0..voice.phrases.len() {
+        let part = voice.phrases[i]
+        let changed = part.control_fallback || (voice.preview && !part.cached)
+        for j in 0..part.words.len() {
+            if (j == 0 && changed) || part.words[j].default_vowel {
+                voice.fallbacks.push(ChoirMark { phrase: i, word: j })
+            }
+        }
+    }
 }
 
 // Called by cached_singing while it still owns the exact phrases, hits and
 // timing records that were mixed. A second cache scan could describe a take
 // finished in another process after this score's live audio was prepared.
 priv fn choir_loaded(mut p: Project, track: u64, audio: singer.Audio) {
+    // A failed profile lookup has no singer phrases. Let choir_voices
+    // recover the performed line instead of installing an empty voice.
+    if audio.loaded.phrases.is_empty() && audio.input_key.is_empty() { return }
     let plan = p.music.tracks[track]
     let external = audio.realization is "preview" | "external"
     let voice = ChoirVoice { track, vocal: true, external, preview: audio.realization == "preview",
-        input: audio.input_key.clone() }
+        unavailable: audio.loaded.status is "missing" | "unavailable", input: audio.input_key.clone() }
     if audio.realization == "external" { voice.take = audio.key.clone() }
     let events = Map.new<u64, u64>()
     let lyrics = Map.new<u64, u64>()
@@ -103,6 +138,7 @@ priv fn choir_loaded(mut p: Project, track: u64, audio: singer.Audio) {
         voice.phrases.push(move row)
     }
     voice.phrases.sort_by { a, b => a.start.cmp(b.start) }
+    choir_marks(mut voice)
     p.voices.push(move voice)
 }
 
@@ -115,13 +151,16 @@ priv fn choir_voices(mut p: Project) -> Vec<ChoirVoice> {
         let plan = p.music.tracks[track]
         let vocal = plan.instrument == "vocal.synth"
         if !vocal && plan.syllables.is_empty() { continue }
-        let voice = ChoirVoice { track, vocal, preview: vocal }
-        if !plan.syllables.is_empty() {
+        let voice = ChoirVoice { track, vocal, preview: vocal, unavailable: vocal }
+        if !plan.syllables.is_empty() || (vocal && !plan.tones.is_empty()) {
             let events = Map.new<u64, u64>()
-            for i in 0..plan.tones.len() { events.insert(plan.tones[i].id, i) }
+            if !plan.syllables.is_empty() {
+                for i in 0..plan.tones.len() { events.insert(plan.tones[i].id, i) }
+            }
             let row = choir_written(plan, events)
             if !row.words.is_empty() { voice.phrases.push(move row) }
         }
+        choir_marks(mut voice)
         result.push(move voice)
     }
     result.sort_by { a, b => a.track.cmp(b.track) }
@@ -130,7 +169,8 @@ priv fn choir_voices(mut p: Project) -> Vec<ChoirVoice> {
 
 pub fn choir_can_replace(s: Desk) -> bool {
     s.playable && !s.unsaved && !s.staged && s.writing.is_none() && !s.recorder.busy &&
-        !s.worker_failed && !adjusted(s) && s.history_playing.is_empty() && !s.trial
+        !s.worker_failed && !adjusted(s) && s.history_playing.is_empty() && !record_pinned(s) &&
+        !s.trial && !s.review.active && !s.review.ready && !comparison_pending(s)
 }
 
 pub fn choir_keeps_cuts(live: Desk, next: Desk) -> bool {

@@ -1,6 +1,6 @@
 namespace desk
 
-priv const USAGE: str = "Usage: bmz desk [PROJECT] [--library] [--root DIR]… [--change ID[,ID...]] [--size WxH] [--silent] [--midi-in [SOURCE]] [--daemon | --no-daemon]\n  [--scene NAME] [--check-render PNG | --check-engine [--period 480|512] [--json]]\nScenes: default, auto-lanes, playing-meters, mix-view, signal-flow, flow-devices, signal-flow-graph, sketch-keys, review-abx, source-view, switcher, patch, health, vocals, record, review, keys, sketch, library.\nHardware MIDI cannot be combined with silent, engine or image checks."
+priv const USAGE: str = "Usage: bmz desk [PROJECT] [--library] [--root DIR]… [--change ID[,ID...]] [--size WxH] [--silent] [--midi-in [SOURCE]] [--daemon | --no-daemon]\n  [--scene NAME] [--check-render PNG | --check-engine [--period 480|512] [--json]]\nScenes: default, auto-lanes, playing-meters, mix-view, signal-flow, flow-devices, signal-flow-graph, sketch-keys, review-abx, source-view, switcher, patch, patch-inspector, health, vocals, record, review, keys, sketch, library.\nHardware MIDI cannot be combined with silent, engine or image checks."
 
 priv struct Args {
     dense: bool = false
@@ -69,7 +69,7 @@ priv fn parse_args(args: Vec<str>) -> Option<Args> {
                 if opts.period != 480 && opts.period != 512 { return .None }
             } else {
                 if !(value is "default" | "auto-lanes" | "playing-meters" | "mix-view" | "signal-flow" | "flow-devices" | "signal-flow-graph" |
-                    "sketch-keys" | "review-abx" | "source-view" | "switcher" | "patch" | "health" | "vocals" | "record" | "review" | "keys" | "sketch" | "library") { return .None }
+                    "sketch-keys" | "review-abx" | "source-view" | "switcher" | "patch" | "patch-inspector" | "health" | "vocals" | "record" | "review" | "keys" | "sketch" | "library") { return .None }
                 opts.scene = move value
             }
         }

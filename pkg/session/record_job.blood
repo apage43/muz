@@ -1,7 +1,24 @@
 namespace session
 
+// An implicit tail ends only after half a second of quiet, or at its
+// planning bound if that arrives first. An explicit tail is never trimmed.
+priv fn take_min_release(clock: conductor.Clock) -> u64 {
+    let frames = audio_frame(clock.tail)
+    if clock.tail_explicit { frames } else { std.num.min(frames, RATE / 2) }
+}
+
 priv fn take_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
         needs { Rendering } fails { Error } {
+    // An automatic release may settle before its planning bound; reject only
+    // a known overrun here, then enforce the same limit on emitted samples.
+    let clock = p.music.env.clock
+    let form = conductor.frame(clock, clock.end, RATE)
+    if opts.end != 0 {
+        if opts.first >= opts.end || opts.end > form { fail conflict("Recording loop no longer fits this form") }
+        if opts.end - opts.first > MAX_TAKE_FRAMES { fail conflict(TAKE_TOO_LONG) }
+    } else if form > MAX_TAKE_FRAMES || take_min_release(clock) > MAX_TAKE_FRAMES - form {
+        fail conflict(TAKE_TOO_LONG)
+    }
     let e = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { err => fail invalid(err) }
     sound.report_unanswered(mut e, p.music, p.rig)
     move e
@@ -18,7 +35,7 @@ priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, Rendering } fails
     plugin_options(s, mut opts)
     opts.live = !opts.plugin_path.is_empty()
     let engine = take_engine(p, move opts, s.cuts)?
-    w.samples.reserve(2 * std.num.min(MAX_FRAMES, engine.end.saturating_sub(engine.first)))
+    w.samples.reserve(2 * std.num.min(MAX_TAKE_FRAMES, engine.end.saturating_sub(engine.first)))
     w.engine = .Some(move engine)
     w.stage = .Render
 }
@@ -41,7 +58,11 @@ priv fn take_check(mut s: Desk, mut w: TakeWork)
     if found is .Some(i) {
         w.index = i
         w.stage = .Load
-        if r.history[i].stored { w.samples.reserve(r.history[i].frames * 2) }
+        if r.history[i].stored {
+            let frames = r.history[i].frames
+            if pinned && r.active == r.request.id { s.recorder.original = [] }
+            w.samples.reserve(frames * 2)
+        }
         s.recorder.notice = "Verifying original audio"
         return
     }
@@ -50,29 +71,31 @@ priv fn take_check(mut s: Desk, mut w: TakeWork)
     s.recorder.notice = "Rendering exact mix"
 }
 
-priv fn take_playback(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux } fails { Error } {
+priv fn take_offset(s: Desk, row: Recording, resume: bool) -> u64 fails { Error } {
+    if !resume || s.frame == s.loop_end { return 0 }
+    let at = s.frame + s.post_roll
+    if at < row.first || at >= row.first + row.frames { fail conflict("Cue is outside this recording · seek within the take") }
+    at - row.first
+}
+
+priv fn take_playback(mut s: Desk, i: u64, samples: [f32], resume: bool) needs { output.Linux } fails { Error } {
     if s.worker_failed { fail conflict("Restart playback before playing a recording") }
     let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
-    let row = s.recorder.history[i]
-    let first = row.first
-    let end = first + row.frames
-    let id = row.id.clone()
-    let at = s.frame + s.post_roll
-    let offset = if s.recorder.request.resume && s.frame != s.loop_end && at >= first && at < end { at - first } else { 0u64 }
     review_leave(mut s)
+    let row = s.recorder.history[i]
+    if !row.verified || !take_fits(s, row) { fail conflict("Original recording unavailable or incompatible · choose Live or another take") }
+    let first = row.first
+    let id = row.id.clone()
+    let offset = take_offset(s, row, resume)?
+    let audio = if !row.stored { row.samples[0..] } else if !samples.is_empty() { samples }
+        else if s.recorder.active == id { s.recorder.original[0..] } else { fail conflict("Verify the original recording before playback") }
+    if audio.len() != 2 * row.frames { fail conflict("Original audio missing · play the recording again to verify it") }
     let mode: output.Playback = if row.looped { .Loop } else { .Once }
-    let ok = if row.stored { output.play(mut s.player, samples, offset, silent, mode) }
-        else { output.play(mut s.player, row.samples, offset, silent, mode) }
+    let ok = output.play(mut s.player, audio, offset, silent, mode)
     if !ok { refresh(mut s); fail conflict(s.status) }
     s.origin = first
-    s.loop_start = first
     s.meter_offset = 0
-    s.loop_end = if row.looped { end } else { s.sections[s.sections.len() - 1].end }
-    position_playhead(mut s, first + offset, false)
-    s.playback = mode
-    for j in 0..s.sections.len() {
-        if s.sections[j].start <= s.frame && s.frame < s.sections[j].end { s.section = j; break }
-    }
+    take_position(mut s, i, first + offset, false)
     s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
     s.preview = false; s.trial = false; s.comparing = false
     s.history_playing = move id
@@ -85,15 +108,23 @@ priv fn take_playback(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux 
     s.status = "Recording ${s.history_playing[0..12]} · original audio"
 }
 
-priv fn take_activate(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux } fails { Error } {
-    s.recorder.selected = i
+priv fn take_activate(mut s: Desk, i: u64, mut samples: Vec<f32>) needs { output.Linux } fails { Error } {
+    if record_pinned(s) {
+        if s.recorder.history.find_index({ row => row.id == s.recorder.active }) is .Some(pin) { s.recorder.selected = pin }
+    } else { s.recorder.selected = i }
     if s.recorder.request.play && !s.comparing {
         // If only the sink fails, Retry must not perform the piece again.
         s.recorder.request.id = s.recorder.history[i].id.clone()
-        take_playback(mut s, i, samples)?
+        let resume = s.recorder.request.resume
+        take_playback(mut s, i, samples, resume)?
+        if s.recorder.mode == .Bounce {
+            take_pin(mut s.recorder, i)
+            s.recorder.original = std.mem.take(mut samples)
+            return
+        }
     }
     // Finishing a job is not permission to replace another playing take.
-    if s.history_playing.is_empty() || s.history_playing == s.recorder.history[i].id {
+    if !record_pinned(s) && (s.history_playing.is_empty() || s.history_playing == s.recorder.history[i].id) {
         s.recorder.active = s.recorder.history[i].id.clone()
         s.recorder.stale = s.recorder.history[i].stale
     }
@@ -105,9 +136,7 @@ priv fn take_current(s: Desk) needs { journal.Os } fails { Error } {
     if s.revision != p.revision || s.recorder.mix != take_mix(p, live_options(s), s.cuts, take_capture(s)) {
         fail conflict("Mix changed during recording · Retry to use the new mix")
     }
-    if !s.unsaved {
-        try { journal.check_sources(p.root, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
-    }
+    if !s.unsaved { capture_guard(p)? }
 }
 
 priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, journal.Os, relay.Os, Rendering, output.Linux } fails { Error } {
@@ -150,7 +179,7 @@ priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, jour
     s.recorder.history[i].verified = true
     s.recorder.history[i].hit = true
     s.recorder.notice = "Original recording · receipt unchanged"
-    take_activate(mut s, i, w.samples)?
+    take_activate(mut s, i, mut w.samples)?
     true
 }
 
@@ -171,8 +200,9 @@ priv fn take_step(p: Project, cuts: [sound.Cut], mut w: TakeWork, mut e: sound.E
         if e.done { break }
         let n = try { sound.step(p.music, p.rig, mut e, cuts)? } catch { err => fail invalid(err) }
         if n > 0 {
-            if w.frames + n > MAX_FRAMES { fail conflict("Desk playback holds five minutes · record a smaller loop or use Render") }
+            if n > MAX_TAKE_FRAMES - w.frames { fail conflict(TAKE_TOO_LONG) }
             let pcm = e.signals[0].pcm
+            if pcm.len() != 2 * n { fail conflict("Recording requires a complete stereo mix") }
             take_measure(pcm, mut w.peak, mut w.bytes, mut w.hash)?
             w.frames += n
             w.samples.append_copy(pcm)
@@ -212,6 +242,7 @@ priv fn take_receipt(mut s: Desk, mut w: TakeWork, move result: TakeRendered) ne
     let proof = TakeProof { workspace: s.recorder.workspace.clone(), piece: s.piece.clone(), revision: p.revision.clone(),
         engine: p.engine.clone(), rig: p.rig.digest.clone(), mix: s.recorder.mix.clone(), rate: RATE, block: w.block,
         first: result.first, frames: result.frames, looped: req.span.end != 0, latency: result.latency, capture: take_capture(s),
+        form_frames: s.sections[s.sections.len() - 1].end,
         created_ns: std.sys.Clock.wall().ns.to_u64(), pcm_blake3: result.pcm.clone(), peak: w.peak }
     let opts = live_options(s)
     proof.muted = std.mem.take(mut opts.muted)
@@ -239,7 +270,7 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
     if w.write.is_none() && !w.memory {
         let dir = take_dir(take_base(), true) ?? ""
         if !dir.is_empty() {
-            w.write = take_reserve(dir, s.recorder.workspace, row) ?? .None
+            w.write = take_reserve(dir, s.recorder.workspace, row, s.recorder.active) ?? .None
             s.recorder.dir = move dir
         }
     }
@@ -273,14 +304,14 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
         s.recorder.notice = if take_capture(s).is_some() { "Memory only · includes session plug-in capture" }
             else if s.unsaved { "Memory only · unsaved score" } else { "Memory only · render again to keep in history" }
     }
-    // Keep newest memory-only takes within the same five-minute budget.
-    // A currently playing historical take always survives a background job.
-    let keep = s.history_playing.clone()
+    // Keep the bounded set of newest memory-only takes plus the transport
+    // owner, even if Stop has released its output worker.
+    let keep = if record_pinned(s) { s.recorder.active.clone() } else { s.history_playing.clone() }
     s.recorder.history.retain({ old => old.id != row.id })
     s.recorder.history.push(move row)
     let i = s.recorder.history.len() - 1
     while i > 0 { s.recorder.history.swap(i, i - 1); i -= 1 }
-    let left = MAX_FRAMES
+    let left = MAX_TAKE_FRAMES
     let retained = 0u64
     for j in 0..s.recorder.history.len() {
         let old = s.recorder.history[j]
@@ -296,7 +327,7 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
         if s.recorder.history[TAKE_HISTORY].id == keep { s.recorder.history.swap(TAKE_HISTORY, TAKE_HISTORY - 1) }
         s.recorder.history.truncate(TAKE_HISTORY)
     }
-    take_activate(mut s, 0, w.samples)?
+    take_activate(mut s, 0, mut w.samples)?
     true
 }
 

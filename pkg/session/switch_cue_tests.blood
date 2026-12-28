@@ -1,0 +1,141 @@
+namespace session
+
+// Exercise the same output failure/receipt path without launching an external
+// worker or depending on callback timing in a package test.
+priv fn lose_transport(mut s: Desk) needs { output.Linux } {
+    assert !output.play(mut s.player, [], 0, true, .Once)
+    refresh(mut s)
+    assert s.worker_failed && !s.requested && !s.active
+}
+
+test "output recovery honors a newer stopped cue, loop and release instead of the last live receipt" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-recover-position")?
+        defer dir.close_quiet()
+        let path = dir.join("score.mz")?
+        let s = untitled(path, "piece cue\nform a:1 b:1\ntail 1s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        assert configure(mut s, "null", "", "forbidden")
+        s.requested = true
+        submitted(mut s, "Live")
+        confirm_output(mut s, output.Status { playing: true, frame: 711 })
+        s.requested = false
+        let later = s.sections[1].start + 317
+        act(mut s, .Seek(later))
+        // An unrelated file at the intended destination does not own this Desk.
+        std.sys.write_text(path, "not this score\n")?
+        lose_transport(mut s)
+        act(mut s, .Restart)
+        assert s.unsaved && !s.worker_failed && !s.requested && !s.active && s.frame == later
+        assert s.section == 1 && s.consumed_frame == 711 && cue_revision(s) == s.revision
+        act(mut s, .Range { start: later, end: later + 2303 })
+        act(mut s, .Seek(later + 177))
+        lose_transport(mut s)
+        act(mut s, .Restart)
+        assert !s.worker_failed && s.playback == .Loop && s.loop_start == later && s.loop_end == later + 2303
+        assert s.frame == later + 177 && !updating(s) && !s.active
+        act(mut s, .Unloop)
+        let end = s.loop_end
+        position_playhead(mut s, end + 97, false)
+        lose_transport(mut s)
+        act(mut s, .Restart)
+        assert s.frame == end - 1 && s.post_roll == 98 && s.playback == .Once
+        assert std.sys.Fs.read_text(path)? == "not this score\n"
+    }
+}
+
+test "a pinned memory take and its absolute cue survive sink loss and a same-project tempo edit only" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-recover-pin")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        let score = "piece loop\ntempo 120bpm\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n"
+        let s = untitled(path, score)?
+        assert configure(mut s, "null", "", "forbidden")
+        act(mut s, .Range { start: 317, end: 2413 })
+        record_command(mut s, .Loop)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let id = s.recorder.history[0].id.clone()
+        let proof = s.recorder.history[0].receipt.clone()
+        record_command(mut s, .Play(id.clone()))?
+        record_command(mut s, .Cancel)?
+        act(mut s, .Seek(1309))
+        lose_transport(mut s)
+        act(mut s, .Restart)
+        assert !s.worker_failed && record_pinned(s) && s.recorder.active == id && s.frame == 1309
+        let other = score.replace("120bpm", "60bpm")
+        install(mut s, resume_blank(path, other)?, true)?
+        assert record_pinned(s) && s.recorder.active == id && s.recorder.stale && !s.active && !updating(s)
+        assert s.loop_start == 317 && s.loop_end == 2413 && s.frame == 1309
+        assert s.recorder.history[s.recorder.selected].receipt == proof && !s.recorder.history[s.recorder.selected].samples.is_empty()
+        install(mut s, untitled(dir.join("other.mz")?, other)?, true)?
+        assert !record_pinned(s) && s.recorder.active.is_empty() && s.recorder.history.is_empty() && !s.active
+    }
+}
+
+test "compatible replacement renders the destination only and commits the latest pause without an old player" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-switch-project")?
+        defer dir.close_quiet()
+        let src = "piece test\ntempo 120bpm\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n"
+        let s = untitled(dir.join("first.mz")?, src)?
+        let other = dir.join("second.mz")?
+        assert configure(mut s, "null", "", "forbidden")
+        act(mut s, .Range { start: 319, end: 2413 })
+        level(mut s, 0, -28.0)?
+        let old = audition(s)?
+        let stream = output.stream_generation(s.player)
+        s.requested = true
+        submitted(mut s, "Live")
+        confirm_output(mut s, output.Status { playing: true, frame: 450 })
+        let plan = prepare_install(s, untitled(other, src.replace("C4", "G5"))?, true)?
+        while !plan.ready { render_install(mut plan) }
+        assert plan.problem.is_empty() && resumes_install(s, plan)
+        let .Some(audio) = plan.audio else { assert false; return }
+        assert audio.peak > old.peak && audio.pcm != old.pcm && audio.pcm == audition(plan.next)?.pcm
+        act(mut s, .Stop)
+        act(mut s, .Seek(1901))
+        assert install_current(s, plan) && !resumes_install(s, plan)
+        commit_install(mut s, move plan)
+        assert s.project == other && s.frame == 1901 && s.loop_start == 319 && s.loop_end == 2413
+        assert !s.active && !s.requested && !updating(s) && output.stream_generation(s.player) != stream
+        assert s.consumed_mix.is_empty() && s.consumed_revision.is_empty() && cue_revision(s).is_empty()
+        assert s.moves.is_empty() && s.tracks[0].events[0].key == 79
+    }
+}
+
+test "verified Apply keeps a document's snapshots without reviving the old audition or comparison" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-apply-snapshot")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        let source = "piece trial\nform a:1\ntail 0s\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master @ -12dB\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        let client = relay.client()
+        defer relay.close(mut client)
+        assert relay.connect(mut client, path, "forbidden", "desk").is_empty()
+        assert relay.acquire(mut client, false).is_empty()
+        level(mut s, 0, -6.0)?
+        let scope = control_review(s, .Level(0), false)?
+        control_stage(mut s, scope, [])?
+        let listen = comparison_input(s, "listen")?
+        let pair = render_comparison(fresh(s)?, listen)?
+        let .Some(receipt) = pair.receipt.take() else { assert false; return }
+        s.comparison = .Some(Pair { saved: move pair.left, staged: move pair.right, receipt })
+        let verify = comparison_input(s, "verify")?
+        let result = comparison_worker(fresh(s)?, std.json.encode(verify))?
+        let report = std.json.decode<ComparisonReport>(result.json)?
+        let .Some(proof) = report.receipt.take() else { assert false; return }
+        s.plugin_preview.captures.insert("lead.fx", plugin_capture("Clap", "room", [42, 17]))
+        s.plugin_preview.path = "lead.fx"
+        approve_comparison(mut s, mut client, verify, move proof)?
+        assert s.tracks[0].db == -6.0 && std.sys.Fs.read_text(path)? != source && !s.staged
+        assert s.comparison.is_none() && !s.review.ready && s.plugin_preview.path.is_empty()
+        let .Some(capture) = s.plugin_preview.captures.get_view("lead.fx") else { assert false; return }
+        assert capture.bytes == [42u8, 17u8] && capture.written.is_empty() && listen_options(s).plugin_state.is_empty()
+        install(mut s, open(path), false)?
+        assert s.plugin_preview.captures.contains("lead.fx")
+        install(mut s, untitled(dir.join("other.mz")?, source)?, true)?
+        assert s.plugin_preview.captures.len() == 0
+    }
+}

@@ -5,7 +5,7 @@ namespace desk
 priv fn choir_allowed(s: Studio, index: u64) -> bool {
     if index >= s.live.voices.len() || !s.library.pending.is_empty() { return false }
     let voice = s.live.voices[index]
-    voice.external && !voice.input.is_empty() && !voice.phrases.is_empty() &&
+    voice.external && !voice.unavailable && !voice.input.is_empty() && !voice.phrases.is_empty() &&
         session.captured(s.live, voice.track, false).is_none() && !s.live.unsaved
 }
 
@@ -56,8 +56,12 @@ priv fn choir_same(live: session.Desk, job: ChoirJob) -> bool {
 }
 
 priv fn choir_safe(s: Studio, job: ChoirJob) -> bool {
-    s.page == .Choir && s.live.project == job.project && choir_same(s.live, job) &&
-        !s.pad.dirty && s.pinned.len() == 0 && session.choir_can_replace(s.live)
+    s.page == .Choir && s.choir.voice == job.voice && s.live.project == job.project && choir_same(s.live, job) &&
+        !s.disconnected && !s.health.watch.changed && s.live.evidence_path.is_empty() &&
+        !s.pad.dirty && s.pinned.len() == 0 && s.pencil.stroke.is_none() && s.annotation.is_empty() &&
+        s.keys.captured.is_empty() && s.keys.voices.is_empty() && s.keys.midi.is_empty() && s.keyboard.replay.is_none() &&
+        !plugin_active(s) && !session.editor_dirty(s.plugin.editor) && s.live.plugin_preview.captures.len() == 0 &&
+        !discussion_pending(s) && session.choir_can_replace(s.live)
 }
 
 priv fn choir_tick(mut s: Studio, now: u64) -> bool

@@ -93,6 +93,10 @@ priv fn mix_cost(d: session.DeviceView, live: bool) -> MixCost {
     else { MixCost { ns: d.offline_ns } }
 }
 
+priv fn mix_history(live: session.Desk) -> bool {
+    !live.history_playing.is_empty() || session.record_pinned(live)
+}
+
 priv fn mix_measuring(t: session.StripView, history: bool) -> bool {
     !history && !t.frozen && t.captured.is_empty()
 }

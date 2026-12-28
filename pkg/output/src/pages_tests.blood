@@ -50,7 +50,7 @@ test "interactive packets respect the mapping grid, not the seek cue or the loop
     // One chased frame, then a loop slightly longer than a page.
     assert !update(mut t, mut voices, page_packet(2, 24482, SEEK, 24483, 960), 481)
     assert !update(mut t, mut voices, page_packet(2, 24482, SEEK, 24483, 961), 480)
-    assert !update(mut t, mut voices, page_packet(2, 0, SEEK, MAX_STREAM / 2 + 1, 960), 480)
+    assert !update(mut t, mut voices, page_packet(2, 0, SEEK, MAX_STREAM + 1, 960), 480)
     assert update(mut t, mut voices, page_packet(2, 24482, SEEK, 24483, 960), 480)
     let pages = Pages { loaded: 480, refill: 960 }
     advance(mut t.song, 480)

@@ -53,9 +53,6 @@ pub struct Desk {
     consumed_frame: u64 = 0
     reconciling: bool = false
     priv sequence: u64 = 0
-    priv confirmed_start: u64 = 0
-    priv confirmed_end: u64 = 0
-    priv confirmed_playback: output.Playback = .Once
     priv confirmed_revision: str = ""
     priv cached_loop: Option<Audio> = .None
     priv replay: Option<SeekPass> = .None
@@ -368,12 +365,13 @@ priv fn refresh(mut s: Desk) needs { output.Linux } {
     }
     if current.failed {
         review_lost(mut s)
+        record_stop(mut s)
         s.pending_pause = false
         s.requested = false
         s.worker_failed = true
         forget_comparison(mut s)
         let retained = if s.staged || s.writing.is_some() || s.unsaved { " · draft retained" } else { "" }
-        s.status = "${output.describe(current.code)}$retained · R to restart"
+        s.status = "${output.describe(current.code)}$retained · Ctrl+R to restart"
     } else if s.playing && current.heard && s.comparing {
         if s.trial { s.heard = if s.heard is .Saved | .Both { .Both } else { .Staged } }
         else { s.heard = if s.heard is .Staged | .Both { .Both } else { .Saved } }
@@ -444,6 +442,7 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     if end <= start || end > s.sections[s.sections.len() - 1].end || frame < start || frame >= end {
         fail conflict("Select a nonempty loop inside the form")
     }
+    if record_seek(mut s, start, end, frame, mode)? { return }
     let resume = (s.requested || updating(s)) && (s.history_playing.is_empty() ||
         (s.recorder.mode == .Auto && !s.recorder.stale))
     if !s.history_playing.is_empty() || mode != s.playback || start != s.loop_start || end != s.loop_end { s.recorder.active = "" }
@@ -471,7 +470,7 @@ priv fn decide(mut s: Desk, action: Action)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, Rendering, relay.Os, waves.Codec } fails { Error } {
     if action is .Refresh {
         refresh(mut s)
-        if !s.requested && s.telemetry.finished && s.frame == s.loop_end && updating(s) { cancel_remix(mut s) }
+        if s.worker_failed || (!s.requested && s.telemetry.finished && s.frame == s.loop_end && updating(s)) { cancel_remix(mut s) }
         return
     }
     if action is .Stop | .Play | .Audition(_) | .Revert | .Seek(_) | .Restart | .Unloop | .Loop(_) | .Range { .. } { cancel_comparison(mut s) }
@@ -480,7 +479,11 @@ priv fn decide(mut s: Desk, action: Action)
         record_command(mut s, .Cancel)?
         if action is .Play { return }
     }
-    if action is .Stop { suspend_live(mut s, true); s.status = "Stopped"; return }
+    if action is .Stop {
+        suspend_live(mut s, true)
+        s.status = if record_pinned(s) { "Stopped · recording pinned" } else { "Stopped" }
+        return
+    }
     if !s.playable { return }
     if action is .Play && !s.requested && updating(s) {
         cancel_remix(mut s)
@@ -528,8 +531,10 @@ priv fn decide(mut s: Desk, action: Action)
         .Audition(db) => {
             let i = s.selected
             level(mut s, i, db)?
-            if !s.requested && !updating(s) && s.history_playing.is_empty() && db != s.tracks[i].db { play_saved(mut s)? }
-            if s.history_playing.is_empty() { s.status = "Audition · ${s.tracks[i].name} $db dB · V returns to saved" }
+            if s.history_playing.is_empty() && !record_pinned(s) {
+                if !s.requested && !updating(s) && db != s.tracks[i].db { play_saved(mut s)? }
+                s.status = "Audition · ${s.tracks[i].name} $db dB · V returns to saved"
+            }
         }
         .Stage | .StageLinked | .Compare | .Apply(_) => {
             if s.writing.is_some() { fail conflict("Save or discard the pending score rewrite before staging a mix change") }

@@ -1,0 +1,146 @@
+namespace desk
+
+// One action per side of the label. Only keeps exactly this channel; All
+// restores the stack. The name selects a channel, or cycles in compact mode.
+priv fn tl_curve_label(mut v: ui.View<Msg>, name: str, count: u64, active: bool, compact: bool,
+        pick: TimelineAction, toggle: TimelineAction, hint: str) {
+    let multiple = count > 1
+    let space = LABEL - (if multiple { 60.0f32 } else { 20.0f32 })
+    v.row("label", ui.Box { w: .Fixed(LABEL), h: .Fill, align: .Center, gap: 3.0, pad: ui.Insets.xy(5.0, 0.0),
+            style: surface(mut v, if active { ACTIVE } else { PLANE }) }) { mut v =>
+        v.row("pick", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0),
+                style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+            v.on_click(.Timeline(pick))
+            v.on_key(.Enter, ui.Mods {}, .Timeline(pick))
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, hint)
+            tl_field(mut v, "name", name, space, 11.5, if active { LIME } else { BLUE }, ui.FACE_MEDIUM)
+        }
+        if multiple {
+            tl_button(mut v, "stack", if compact { "All" } else { "Only" }, 37.0, 22.0, compact, .Timeline(toggle))
+            v.on_key(.Enter, ui.Mods {}, .Timeline(toggle))
+            v.describe(0, if compact { "Show all $count lanes" } else { "Show only $name" })
+        }
+    }
+}
+
+priv fn tl_curve_grid(mut v: ui.View<Msg>, marks: [TimelineLine], w: f32, h: f32) {
+    tl_grid_ticks(mut v, marks, w, h, false)
+    v.canvas_static("grid", ui.Size { w, h }) { mut g =>
+        line(mut g, 0.0, 0.5, w, 0.5, 1.0, EDGE)
+    }
+}
+
+priv fn tl_control_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, index: u64,
+        window: TimelineRange, w: f32, page: TimelineLayout, marks: [TimelineLine]) needs { dsp.Math } {
+    let lane = s.timeline.lanes[track]
+    let plots = s.timeline.plots[track]
+    let t = s.live.tracks[track]
+    let name = if index == 0 { "Velocity" }
+        else if index <= t.automation.len() { t.automation[index - 1].name.clone() }
+        else { "Note · ${plots.expression[index - 1 - t.automation.len()].name}" }
+    let label = if lane.compact { "${index + 1}/${lane.channels}  ›  $name" } else { name.clone() }
+    let active = track == c.track && index == lane.control
+    let next = if lane.compact { (index + 1) % lane.channels } else { index }
+    let h = page.extra
+    v.row_ix(index, ui.Box { h: .Fixed(h) }) { mut v =>
+        tl_curve_label(mut v, label, lane.channels, active, lane.compact,
+            .Control { track, index: next, compact: lane.compact }, .Control { track, index, compact: !lane.compact },
+            "${t.name} · $name · E next · Shift+D stack or isolate")
+        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            let stamp = ui.Stamp.stamp((tl_plot_stamp(s.timeline, c, track, w, h), index, lane.compact))
+            if v.begin_memo("curve", stamp) is .Some(group) {
+                tl_curve_grid(mut v, marks, w, h)
+                if index == 0 { tl_dynamics(mut v, s, c, track, window, w, h) }
+                else if index <= t.automation.len() {
+                    tl_curve(mut v, s.live.clock, c, t.automation[index - 1], w, h, plots.scales[index - 1])
+                } else {
+                    tl_note_channel(mut v, s, c, track, window, plots.expression[index - 1 - t.automation.len()], w, h)
+                }
+                v.end_memo(move group)
+            }
+            v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }
+        }
+        v.on_input() { move e =>
+            if e.kind is .Down { button: .Left, .. } { .Send(.Timeline(.Seek(tl_pixel(c, w, e.x)))) }
+            else { tl_scroll(c, page, w, e.x, e) }
+        }
+    }
+}
+
+// A dense controller bank may itself be larger than the viewport. Reserve
+// its full extent in the owning row, but emit only intersecting plots.
+priv fn tl_control_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, window: TimelineRange,
+        w: f32, height: f32, page: TimelineLayout, marks: [TimelineLine]) needs { dsp.Math } {
+    let lane = s.timeline.lanes[track]
+    let first = 0u64
+    let last = tl_curve_count(s.timeline, track)
+    if page.limit > 0.0 {
+        let top = tl_bottom(s.timeline, page, lane.row) - 6.0 - height
+        first = std.num.min(last, ((page.offset - top).max(0.0) / page.extra).floor().to_u64())
+        last = std.num.min(last, ((page.offset + page.room - top).max(0.0) / page.extra).ceil().to_u64())
+    }
+    let pad = ui.Insets { top: first.to_f32() * page.extra }
+    v.col("automation", ui.Box { h: .Fixed(height), pad, style: surface(mut v, PANEL) }) { mut v =>
+        for i in first..last {
+            let index = if lane.compact { lane.control } else { i }
+            tl_control_row(mut v, s, c, track, index, window, w, page, marks)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AuxPage { first: u64 = 0, rows: u64 = 0, height: f32 = 0.0 }
+
+// Shared routes stay separate from the tracks. Pin at most a third of the
+// available pane, paging the bank independently with the wheel or Shift+E.
+priv fn tl_aux_page(t: Timeline, room: f32) -> AuxPage {
+    if !t.details || t.auxiliary.is_empty() { return AuxPage {} }
+    let h = tl_curve_height(room)
+    let count = t.auxiliary.len()
+    let capacity = if t.aux_compact { 1u64 } else { (room / (3.0 * h)).max(1.0).floor().to_u64() }
+    let rows = std.num.min(count, capacity)
+    let first = std.num.min(t.aux_index / rows * rows, count - rows)
+    AuxPage { first, rows, height: h * rows.to_f32() }
+}
+
+priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, page: TimelineLayout,
+        bank: AuxPage, marks: [TimelineLine]) needs { dsp.Math } {
+    if bank.rows == 0 { return }
+    let h = bank.height / bank.rows.to_f32()
+    let count = s.live.auxiliary.len()
+    let compact = s.timeline.aux_compact
+    let selected = s.timeline.aux_index
+    v.col("auxiliary", ui.Box { h: .Fixed(bank.height), style: surface(mut v, PANEL) }) { mut v =>
+        for i in bank.first..bank.first + bank.rows {
+            let lane = s.live.auxiliary[i]
+            let name = if count == 1 { "Bus · ${lane.name}" } else { "${i + 1}/$count  ${lane.name}" }
+            let next = if compact || i == selected { (i + 1) % count } else { i }
+            v.row_ix(i, ui.Box { h: .Fixed(h) }) { mut v =>
+                tl_curve_label(mut v, name, count, i == selected, compact,
+                    .Auxiliary { index: next, compact }, .Auxiliary { index: i, compact: !compact },
+                    "Bus automation · ${lane.name} · Shift+E next")
+                v.stack("plot", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    let source = ui.Stamp.stamp((s.timeline.projection, c.left, c.span, i))
+                    if v.begin_memo("automation", ui.Stamp.stamp((source, w, h))) is .Some(group) {
+                        tl_curve_grid(mut v, marks, w, h)
+                        tl_curve(mut v, s.live.clock, c, lane, w, h, s.timeline.auxiliary[i])
+                        v.end_memo(move group)
+                    }
+                    v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }
+                }
+                v.on_input() { move e =>
+                    if e.kind is .Down { button: .Left, .. } { .Send(.Timeline(.Seek(tl_pixel(c, w, e.x)))) }
+                    else { .Pass }
+                }
+            }
+        }
+    }
+    v.on_input() { move e =>
+        if e.kind is .Wheel { dx, dy, .. } && !e.mods.ctrl && !e.mods.cmd && !e.mods.shift &&
+                dy != 0.0 && dy.abs() >= dx.abs() && count > bank.rows {
+            let step = bank.rows.to_i64()
+            let index = offset(selected, if dy < 0.0 { -step } else { step }, count)
+            .Send(.Timeline(.Auxiliary { index, compact }))
+        } else { tl_scroll(c, page, w, e.x - LABEL, e) }
+    }
+}

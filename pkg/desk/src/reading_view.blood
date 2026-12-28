@@ -26,6 +26,7 @@ priv fn read_performance(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace) needs
         return
     }
     let lane = live.tracks[live.selected]
+    if mix_history(live) { read_metric(mut v, "take", "Score only · no note data from the take", AMBER) }
     let bar = conductor.bar(live.clock, lane.part, trace.tick)
     let tempo = std.text.fmt_f64_fixed(conductor.bpm(live.clock, trace.tick), 1)
     if trace.event >= lane.events.len() {
@@ -38,6 +39,7 @@ priv fn read_performance(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace) needs
         let length = (hit.end - hit.start).to_f64() / 48.0
         let velocity = std.text.fmt_f64_fixed(hit.velocity * 100.0, 1)
         read_fact(mut v, "pitch", "Note", "MIDI ${hit.key} · voice ${hit.voice} · $velocity%", MINT)
+        if s.reader.meter.is_some() { read_fact(mut v, "instant", "Pinned", "Frame ${trace.frame}", BLUE) }
         read_fact(mut v, "written", "Written", "${hit.at} + ${hit.dur} ticks", INK)
         read_fact(mut v, "played", "Played", "${hit.start}–${hit.end} fr", INK)
         read_fact(mut v, "delay", "Timing", "Δ ${std.text.fmt_f64_fixed(delay, 2)} ms · ${std.text.fmt_f64_fixed(length, 1)} ms long", INK)
@@ -63,13 +65,17 @@ priv fn read_performance(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace) needs
     }
 }
 
-priv fn read_inspector(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace, width: f32, height: f32) needs { dsp.Math } {
+priv fn read_inspector(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace, size: ReadSize, width: f32, height: f32) needs { dsp.Math } {
     let live = s.live
     let track = live.selected < live.tracks.len()
     let bus = read_valid(live.files, s.reader.bus)
-    let title = if bus { "Bus declaration" } else if track { read_tail(live.tracks[live.selected].name, ((width - 92.0) / 9.0).to_u64()) } else { "Source trace" }
+    let pad = s.reader.pad_note != std.u64.MAX && s.strip < live.strips.len()
+    let title = if bus { "Bus declaration" } else if track {
+        let name: view str = if pad { live.strips[s.strip].id } else { live.tracks[live.selected].name }
+        read_tail(name, ((width - 92.0) / 9.0).to_u64())
+    } else { "Source trace" }
     v.row("identity", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
-        if track && !bus { caption(mut v, "kind", "TRACK") }
+        if track && !bus { caption(mut v, "kind", if pad { "PAD" } else { "TRACK" }) }
         label(mut v, "name", title, 14.0, INK, ui.FACE_MONO)
         v.describe_heading()
     }
@@ -96,6 +102,14 @@ priv fn read_inspector(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace, width: 
         }
     }
     let room = height - 32.0 - (if track { 36.0f32 } else { 0.0f32 }) - (if multi { 36.0f32 } else { 0.0f32 })
+    if s.reader.owner is .Some(cursor) && cursor.count > 1 {
+        v.row("owners", ui.Box { h: .Fixed(34.0), gap: 4.0, align: .Center }) { mut v =>
+            mix_label(mut v, "position", "Owner ${cursor.index + 1} / ${cursor.count}", BLUE)
+            tl_button(mut v, "before", "‹ Owner", 64.0, 27.0, false, .Read(.Owner { delta: -1, size }))
+            tl_button(mut v, "after", "Owner ›", 64.0, 27.0, false, .Read(.Owner { delta: 1, size }))
+        }
+        room -= 34.0
+    }
     let metrics = std.num.clamp(room * 0.40, 86.0f32, 207.0f32)
     let inset = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(HAIRLINE)), border_w: 1.0, radius: 4.0 })
     v.scroll("performance", ui.Box { h: .Fixed(metrics), gap: 3.0, pad: ui.Insets.xy(9.0, 8.0), style: inset }) { mut v =>
@@ -222,7 +236,7 @@ priv fn read_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs
             }
         }
         v.col("details", ui.Box { h: .Fill, w: .Fixed(side), pad: ui.Insets.xy(10.0, 5.0), style: surface(mut v, PLANE) }) { mut v =>
-            if doc.tab == .Trace { read_inspector(mut v, s, trace, side, height - READ_TABS - 10.0) }
+            if doc.tab == .Trace { read_inspector(mut v, s, trace, size, side, height - READ_TABS - 10.0) }
             else { read_index(mut v, s, doc, side) }
         }
     }

@@ -220,6 +220,17 @@ def decision(root):
 
     request = ('request', '.', '--blind', '--prompt', 'Which balance?',
                '--candidate', 'A:Original:saved.wav', '--candidate', 'B:Adjusted:trial.wav')
+    # Individual receipts fit the reader, but both delivery diagnostics
+    # together cannot fit in one sealed listening record.
+    before = {p: p.read_bytes() for p in (root / 'saved.wav.receipt.json', root / 'trial.wav.receipt.json')}
+    for path, data in before.items():
+        receipt = json.loads(data)
+        receipt['cache']['issue'] = 'd' * (2 * 1024 * 1024)
+        path.write_text(json.dumps(receipt))
+    assert 'review record limit' in run(root, *request, error=4)['error']['message']
+    assert not list((root / '.bmz').glob('listen-*')) and not run(root, 'request')['requests']
+    for path, data in before.items():
+        path.write_bytes(data)
     invite = run(root, *request)
     assert invite['aligned'] and invite['section'] == LOOP
     copies = [(root / path).read_bytes() for path in invite['files']]

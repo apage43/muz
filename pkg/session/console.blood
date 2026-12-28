@@ -8,6 +8,7 @@ pub struct StripView {
     output: str = ""
     group: str = ""
     track: u64 = std.u64.MAX
+    pad_note: u64 = std.u64.MAX
     site: roll.Site = roll.Site {}
     devices: Vec<u64> = []
     sends: Vec<str> = []

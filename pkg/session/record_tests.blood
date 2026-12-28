@@ -14,11 +14,11 @@ test "Desk take publication is atomic, verifies audio by identity and preserves 
             mix: digest("mix"), rate: RATE, block: 256, first: 1234, frames: data.len() / 2, looped: true, latency: 4,
             created_ns: 12345678901, pcm_blake3: digest(bytes), peak: 0.5 }
         let row = take_row(proof, std.json.encode(proof))
-        let cancelled = take_reserve(dir, workspace, row)?.get()?
+        let cancelled = take_reserve(dir, workspace, row, "")?.get()?
         assert !take_publish(mut cancelled, row, data, mut bytes)?
         take_abort(cancelled)
         assert !std.sys.Fs.exists(cancelled.path)? && take_history(dir, workspace)?.is_empty()
-        let write = take_reserve(dir, workspace, row)?.get()?
+        let write = take_reserve(dir, workspace, row, "")?.get()?
         assert !take_publish(mut write, row, data, mut bytes)?
         assert take_history(dir, workspace)?.is_empty()
         assert take_publish(mut write, row, data, mut bytes)?
@@ -45,7 +45,8 @@ test "Desk take publication is atomic, verifies audio by identity and preserves 
         assert replaced.is_none() && samples.is_empty()
         let unrelated = std.path.join(dir, "user.take")
         std.sys.write_text(unrelated, "untouched")?
-        assert take_room(dir, 1, 32)? && !std.sys.Fs.exists(write.target)?
+        assert !take_room(dir, 1, 32, row.id)? && std.sys.Fs.exists(write.target)?
+        assert take_room(dir, 1, 32, "")? && !std.sys.Fs.exists(write.target)?
         assert std.sys.Fs.read_text(unrelated)? == "untouched"
     }
 }

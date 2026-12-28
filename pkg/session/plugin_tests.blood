@@ -53,3 +53,16 @@ test "closing an editor invalidates pending previews even when the next instance
         assert e.active && !editor_dirty(e) && !adjusted(s) && take_capture(s).is_none()
     }
 }
+
+test "a late plugin restore cannot replace a historical recording or its paused cue" {
+    provide { output.Linux, patch.Jit, host.Worker } {
+        let s = Desk { project: "", frame: 17291, recorder: Recorder { mode: .Bounce, pinned: true, active: "first" } }
+        s.plugin_preview.path = "lead.fx"
+        assert !plugin_listen(mut s, 0, false)
+        assert record_pinned(s) && s.recorder.active == "first" && s.frame == 17291
+        assert s.plugin_preview.path == "lead.fx"
+        record_unpin(mut s.recorder)
+        assert plugin_listen(mut s, 0, false)
+        assert s.plugin_preview.path.is_empty() && s.recorder.mode == .Live
+    }
+}

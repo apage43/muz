@@ -11,6 +11,9 @@ priv struct TimelineLane {
     height: f32 = 0.0
     vocal: bool = false
     control: u64 = 0
+    channels: u64 = 1
+    compact: bool = false
+    curve_start: u64 = 0
 }
 
 priv struct Timeline {
@@ -29,6 +32,7 @@ priv struct Timeline {
     browsing: bool = false
     content: f32 = 0.0
     slots: u64 = 0
+    curves: u64 = 0
     layout: TrackLayout = TrackLayout {}
     layout_owner: str = ""
     layout_path: str = ""
@@ -43,6 +47,7 @@ priv struct Timeline {
     plots: Vec<TimelinePlots> = []
     auxiliary: Vec<TimelineScale> = []
     aux_index: u64 = 0
+    aux_compact: bool = false
     order: Vec<u64> = []
 }
 
@@ -66,9 +71,9 @@ priv enum TimelineAction {
     FoldAll { expand: bool }
     Group { action: GroupAction }
     Details
-    Control { track: u64 }
-    Auxiliary
-    ResizeStart { height: f32 }
+    Control { track: u64, index: u64, compact: bool }
+    Auxiliary { index: u64, compact: bool }
+    ResizeStart { height: f32, offset: f32 }
     Resize { track: u64, height: f32 }
     Trace { track: u64, event: u64 }
 }
@@ -80,6 +85,7 @@ priv fn timeline_bind(mut s: Studio) {
     s.timeline.plots.clear()
     s.timeline.auxiliary.clear()
     s.timeline.aux_index = 0
+    s.timeline.aux_compact = false
     for a in s.live.auxiliary { s.timeline.auxiliary.push(tl_curve_axis(a)) }
     s.timeline.drag = .None
     s.timeline.first_note = std.u64.MAX
@@ -88,10 +94,24 @@ priv fn timeline_bind(mut s: Studio) {
         if !events.is_empty() { s.timeline.first_note = std.num.min(s.timeline.first_note, events[0].start) }
         let plots = tl_plots(s.live.tracks[i], s.live.notes[i])
         let family = tl_family(s.live.tracks[i], plots.vocal)
-        s.timeline.lanes.push(TimelineLane { group: 0, family, vocal: plots.vocal })
+        s.timeline.lanes.push(TimelineLane { group: 0, family, vocal: plots.vocal, channels: tl_channels(plots) })
         s.timeline.plots.push(move plots)
     }
     tl_group_tracks(mut s.timeline, s.live)
+}
+
+// The scene visits a real owner, including channels far below the initial
+// viewport. Reveal its ancestry in memory only; don't save a layout or seek.
+priv fn tl_curves_scene(mut s: Studio) needs { dsp.Math } {
+    s.timeline.details = true
+    if s.timeline.lanes.is_empty() { return }
+    let track = s.live.selected
+    for i in 0..s.timeline.lanes.len() {
+        if s.timeline.lanes[i].channels > s.timeline.lanes[track].channels { track = i }
+    }
+    tl_unfold_owner(mut s.timeline, track)
+    if s.timeline.lanes[track].channels > 1 { s.timeline.lanes[track].control = 1 }
+    select_strip(mut s, track)
 }
 
 priv fn tl_grouped(t: Timeline) -> bool { t.groups.any({ g => g.members.len() > 1 }) }
@@ -193,6 +213,7 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             let folded = !s.timeline.groups[group].folded
             tl_fold(mut s.timeline, group, folded)
             tl_reorder(mut s.timeline)
+            if s.timeline.groups[group].members.contains(s.live.selected) { s.timeline.browsing = false }
             tl_save_layout(mut s)
         }
         .FoldAll(expand) => {
@@ -201,15 +222,29 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             tl_reorder(mut s.timeline)
             tl_save_layout(mut s)
         }
-        .Details => s.timeline.details = !s.timeline.details
-        .Control(track) => {
-            let channels = tl_channels(s.timeline.plots[track])
-            s.timeline.lanes[track].control = (s.timeline.lanes[track].control + 1) % channels
+        .Details => {
+            s.timeline.details = !s.timeline.details
+            s.timeline.browsing = false
         }
-        .Auxiliary => {
-            s.timeline.aux_index = offset(s.timeline.aux_index, 1, s.timeline.auxiliary.len())
+        .Control { track, index, compact } => {
+            if track != s.live.selected { select_strip(mut s, track) }
+            s.timeline.details = true
+            s.timeline.browsing = false
+            s.timeline.lanes[track].control = index
+            if s.timeline.lanes[track].compact != compact {
+                s.timeline.lanes[track].compact = compact
+                tl_measure_rows(mut s.timeline)
+            }
         }
-        .ResizeStart(height) => s.timeline.resize_origin = height
+        .Auxiliary { index, compact } => {
+            s.timeline.aux_index = index
+            s.timeline.aux_compact = compact
+        }
+        .ResizeStart { height, offset } => {
+            s.timeline.resize_origin = height
+            s.timeline.browsing = true
+            s.timeline.scroll_y = offset
+        }
         .Resize { track, height } => {
             s.timeline.lanes[track].height = std.f32.clamp(height, 56.0, 400.0)
             tl_measure_rows(mut s.timeline)
@@ -247,13 +282,23 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('i'), m, .Timeline(.Edge(true)))
     v.key(.Char('k'), m, .Timeline(.Edge(false)))
     v.key(.Char('r'), ctrl, .Read(.Meter))
+    if !s.live.tracks.is_empty() || !s.live.auxiliary.is_empty() {
+        v.key(.Char('d'), m, .Timeline(.Details))
+    }
+    if s.timeline.details && s.timeline.auxiliary.len() > 1 {
+        let index = (s.timeline.aux_index + 1) % s.timeline.auxiliary.len()
+        v.key(.Char('E'), shift, .Timeline(.Auxiliary { index, compact: s.timeline.aux_compact }))
+    }
     if s.live.tracks.is_empty() { return }
     let i = s.live.selected
     let lane = s.timeline.lanes[i]
     let h = if lane.height == 0.0 { 84.0f32 } else { lane.height }
-    v.key(.Char('d'), m, .Timeline(.Details))
-    v.key(.Char('e'), m, .Timeline(.Control(i)))
-    if s.timeline.details && s.timeline.auxiliary.len() > 1 { v.key(.Char('e'), shift, .Timeline(.Auxiliary)) }
+    if !s.timeline.groups[lane.visible_group].folded {
+        v.key(.Char('e'), m, .Timeline(.Control { track: i, index: (lane.control + 1) % lane.channels, compact: lane.compact }))
+        if s.timeline.details && lane.channels > 1 {
+            v.key(.Char('D'), shift, .Timeline(.Control { track: i, index: lane.control, compact: !lane.compact }))
+        }
+    }
     v.key(.Char('G'), shift, .Timeline(.Group(.Editor)))
     v.key(.Char('g'), ctrl, .Timeline(.Group(.Menu(.Group))))
     v.key(.Char('s'), ui.Mods { opt: true }, .Timeline(.Group(.Menu(.Sort))))

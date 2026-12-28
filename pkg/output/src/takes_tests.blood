@@ -45,7 +45,7 @@ test "panic, disconnect and stop invalidate graph identity even without a transp
     provide { Linux } {
         let p = idle()
         let first = stream_generation(p)
-        assert first != 0 && monitor_link(mut p).is_none()
+        assert first != 0 && monitor_link(mut p, 0).is_none()
         assert panic(mut p)
         let next = stream_generation(p)
         assert next != 0 && next != first

@@ -88,7 +88,7 @@ priv fn mix_chain(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32, page: u
                         label(mut v, "index", two(j + 1), 12.0, DIM, ui.FACE_MEDIUM)
                         v.col("device", ui.Box { h: .Fill, justify: .Center }) { mut v =>
                             mix_text(mut v, "name", dev.id, 13.5, if focus { LIME } else { INK }, ui.FACE_SEMIBOLD)
-                            let cost = mix_cost(dev, mix_measuring(t, !s.live.history_playing.is_empty()))
+                            let cost = mix_cost(dev, mix_measuring(t, mix_history(s.live)))
                             let tag = if dev.replay.is_empty() { "" } else { "   ·   Needs replay" }
                             mix_text(mut v, "stats", "${flow_cost(cost)}$tag", 11.5, if tag.is_empty() { DIM } else { ROSE }, ui.FACE_MEDIUM)
                         }

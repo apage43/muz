@@ -153,12 +153,12 @@ priv fn discussion_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
             button(mut v, "listen", if wide && !r.requests.is_empty() { "Listen  ${r.requests.len()}" } else { "Listen" }, tab == .Listen, .Discuss(.Tab(.Listen)))
             button(mut v, "answers", if wide && !r.answers.is_empty() { "Answers  ${r.answers.len()}" } else { "Answers" }, tab == .Answers, .Discuss(.Tab(.Answers)))
             button(mut v, "notes", if wide && !r.notes.is_empty() { "Notes  ${r.notes.len()}" } else { "Notes" }, tab == .Notes, .Discuss(.Tab(.Notes)))
-            if s.live.staged || s.live.writing.is_some() { button(mut v, "lab", "Edit ABX", tab == .Lab, .Discuss(.Tab(.Lab))) }
+            if s.live.staged || s.live.writing.is_some() { button(mut v, "lab", if wide { "Lab · Alt+L" } else { "Lab" }, tab == .Lab, .Discuss(.Tab(.Lab))) }
             v.space()
             button(mut v, "ask", "New request", tab == .Ask, .Discuss(.Tab(.Ask)))
             button(mut v, "reload", "Refresh", false, .Discuss(.Refresh))
         } else {
-            if s.live.writing.is_some() { button(mut v, "lab", "Edit ABX", tab == .Lab, .Discuss(.Tab(.Lab))) }
+            if s.live.writing.is_some() { button(mut v, "lab", "Lab · Alt+L", tab == .Lab, .Discuss(.Tab(.Lab))) }
             text_block(mut v, "unsaved", "Save the new score to share notes and listening requests.", 13.0, DIM, ui.FACE_MEDIUM)
         }
     }

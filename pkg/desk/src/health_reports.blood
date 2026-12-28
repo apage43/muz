@@ -2,7 +2,7 @@ namespace desk
 
 priv fn health_nodes(s: Studio) -> Vec<MixRow> {
     let l = s.live
-    let history = !l.history_playing.is_empty() || l.review.active || l.trial || l.worker_failed ||
+    let history = session.record_pinned(l) || !l.history_playing.is_empty() || l.review.active || l.trial || l.worker_failed ||
         !l.evidence_path.is_empty() || l.telemetry.stale || l.telemetry.pending || l.telemetry.blending || s.health.watch.changed
     mix_devices(l.strips, l.devices, history)
 }

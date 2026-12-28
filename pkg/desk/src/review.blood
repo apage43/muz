@@ -11,7 +11,7 @@ priv enum Discuss {
     Refresh
     Archive { page: u64 }
     Focus { index: u64 }
-    Slot { a: bool, index: u64 }
+    Slot { a: bool, id: str }
     Pair
     Run { cmd: session.ReviewAction }
     Text { field: ReviewField, value: str }
@@ -20,6 +20,7 @@ priv enum Discuss {
     Blind
     External
     Submit
+    Confirm
     History
     Inspect { index: u64 }
     Include
@@ -41,9 +42,17 @@ priv struct Discussion {
     question: Question = Question {}
     note: str = ""
     comments: Map<str, str> = Map.new<str, str>()
-    a: Option<u64> = .None
-    b: Option<u64> = .None
+    slot_owner: str = ""
+    a: str = ""
+    b: str = ""
+    snapshot: bool = false
     drafts: DraftList = DraftList {}
+}
+
+priv fn take_discussion_drafts(mut d: Discussion) -> Discussion {
+    let old = std.mem.replace(mut d, Discussion {})
+    Discussion { question: move old.question, note: move old.note, comments: move old.comments,
+        drafts: DraftList { included: move old.drafts.included } }
 }
 
 priv fn discussion_tick(mut s: Studio) -> bool
@@ -59,7 +68,7 @@ priv fn discussion_tick(mut s: Studio) -> bool
         .Applied => {
             cancel_open(mut s)
             pin_scope(mut s)
-            bind_score(mut s)
+            bind_published(mut s)
             let _ = relay.release(mut s.client, false)
         }
         .Created => {
@@ -71,31 +80,41 @@ priv fn discussion_tick(mut s: Studio) -> bool
     true
 }
 
-// Slots are a prospective assignment. Voting and playback always address the
-// installed pair, never these indices, even when loading a replacement fails.
+// Prospective slots belong to a request and a recording, not the visible
+// row number. Resolve positions only when submitting a pair to the worker.
+priv fn review_index(q: session.RequestRecord, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    q.candidates.find_index({ c => c.id == id && c.audio_path.is_some() })
+}
+
 priv fn review_slots(mut d: Discussion, r: session.Review) {
-    d.a = .None; d.b = .None
-    if r.selected >= r.requests.len() { return }
-    let rows = r.requests[r.selected].candidates
-    if r.ready && !r.staged {
-        d.a = rows.find_index({ c => c.id == r.a })
-        d.b = rows.find_index({ c => c.id == r.b })
+    if r.selected >= r.requests.len() {
+        d.slot_owner = ""; d.a = ""; d.b = ""
         return
     }
-    for i in 0..rows.len() {
-        if rows[i].audio_path.is_none() { continue }
-        if d.a.is_none() { d.a = .Some(i) }
-        else { d.b = .Some(i); break }
+    let q = r.requests[r.selected]
+    if d.slot_owner == q.ulid && (!d.a.is_empty() || !d.b.is_empty()) {
+        if review_index(q, d.a).is_none() { d.a = "" }
+        if review_index(q, d.b).is_none() { d.b = "" }
+        return
+    }
+    d.slot_owner = q.ulid.clone()
+    if r.ready && !r.staged { d.a = r.a.clone(); d.b = r.b.clone(); return }
+    d.a = ""; d.b = ""
+    for c in q.candidates {
+        if c.audio_path.is_none() { continue }
+        if d.a.is_empty() { d.a = c.id.clone() }
+        else { d.b = c.id.clone(); break }
     }
 }
 
-priv fn review_slot(mut d: Discussion, a: bool, index: u64) {
+priv fn review_slot(mut d: Discussion, a: bool, move id: str) {
     if a {
-        if d.b == .Some(index) { d.b = d.a }
-        d.a = .Some(index)
+        if d.b == id { d.b = std.mem.take(mut d.a) }
+        d.a = move id
     } else {
-        if d.a == .Some(index) { d.a = d.b }
-        d.b = .Some(index)
+        if d.a == id { d.a = std.mem.take(mut d.b) }
+        d.b = move id
     }
 }
 
@@ -126,6 +145,7 @@ priv fn review_text(mut s: Studio, field: ReviewField, move value: str) {
         .Prompt => s.discussion.question.prompt = move value
         .Candidate(i) => s.discussion.question.candidates[i] = move value
         .Comment => {
+            s.live.review.confirm = false
             let r = s.live.review
             if r.selected < r.requests.len() {
                 let id = r.requests[r.selected].ulid
@@ -154,25 +174,44 @@ priv fn discussion_open(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.
     if s.discussion.tab == .Drafts { review_draft_list(mut s) }
 }
 
-// Inspection may select slots, but must not decode user recordings, render
-// a candidate, invoke processors or mint an X assignment.
-priv fn discussion_scene(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+// Prefer the newest blind invitation, but don't let a missing attachment
+// eclipse a usable pair. Live windows require the ordinary Load and Reveal
+// actions; only a noninteractive render can seed an already revealed X.
+priv fn discussion_scene(mut s: Studio, snapshot: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     s.page = .Review
     s.discussion.tab = .Listen
-    discussion_reload(mut s)
-    for i in 0..s.live.review.requests.len() {
-        let count = 0u64
-        for c in s.live.review.requests[i].candidates { if c.audio_path.is_some() { count += 1 } }
-        if count < 2 { continue }
-        if !session.review(mut s.live, .Focus(i)) { return }
-        review_slots(mut s.discussion, s.live.review)
-        return
+    s.discussion.snapshot = snapshot
+    let count = s.live.review.requests.len()
+    for blind in [true, false] {
+        for offset in 0..count {
+            let i = count - offset - 1
+            if s.live.review.requests[i].blind != blind { continue }
+            let rows = s.live.review.requests[i].candidates.len()
+            let focused = false
+            for a in 0..rows {
+                if s.live.review.requests[i].candidates[a].audio_path.is_none() { continue }
+                for b in a + 1..rows {
+                    if s.live.review.requests[i].candidates[b].audio_path.is_none() { continue }
+                    if !focused {
+                        if !session.review(mut s.live, .Focus(i)) { return }
+                        focused = true
+                    }
+                    if snapshot && !session.review_scene_pair(mut s.live, a, b) { continue }
+                    review_slots(mut s.discussion, s.live.review)
+                    if !snapshot { s.live.status = "A/B/X · L to load the selected pair · X stays hidden until you guess or reveal" }
+                    return
+                }
+            }
+        }
     }
+    review_slots(mut s.discussion, s.live.review)
+    s.live.status = "A/B/X unavailable · attach two compatible recordings to a listening request"
 }
 
-priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+priv fn discussion_submit(mut s: Studio, confirmed: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.disconnected { s.live.status = "Reconnect before adding feedback"; return }
     if session.comparison_pending(s.live) { s.live.status = "Finish or cancel the current job before sending"; return }
+    if confirmed && s.discussion.tab != .Listen { return }
     match s.discussion.tab {
         .Notes => {
             let body = s.discussion.note.clone()
@@ -195,6 +234,8 @@ priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sy
         .Listen => {
             let i = s.live.review.selected
             if i >= s.live.review.requests.len() { return }
+            // Repeating the send shortcut cannot confirm an unheard choice.
+            if confirmed != s.live.review.confirm { return }
             let id = s.live.review.requests[i].ulid.clone()
             let text = review_comment(s.discussion, id).to_owned()
             if session.review(mut s.live, .Send(move text)) { let _ = s.discussion.comments.remove(id) }
@@ -231,9 +272,13 @@ priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys
                 review_slots(mut s.discussion, s.live.review)
             }
         }
-        .Slot { a, index } => review_slot(mut s.discussion, a, index)
+        .Slot { a, id } => review_slot(mut s.discussion, a, move id)
         .Pair => {
-            if s.discussion.a is .Some(a) && s.discussion.b is .Some(b) {
+            let r = s.live.review
+            if r.selected >= r.requests.len() { return }
+            let q = r.requests[r.selected]
+            if q.ulid == s.discussion.slot_owner && review_index(q, s.discussion.a) is .Some(a) &&
+                    review_index(q, s.discussion.b) is .Some(b) {
                 let _ = session.review(mut s.live, .Pair { a, b })
             }
         }
@@ -246,7 +291,8 @@ priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys
         .Remove(i) => { let _ = s.discussion.question.candidates.remove(i) ?? return }
         .Blind => s.discussion.question.blind = !s.discussion.question.blind
         .External => s.discussion.question.external = !s.discussion.question.external
-        .Submit => discussion_submit(mut s)
+        .Submit => discussion_submit(mut s, false)
+        .Confirm => discussion_submit(mut s, true)
         .History => {
             s.discussion.drafts.history = !s.discussion.drafts.history
             review_draft_list(mut s)
@@ -264,6 +310,9 @@ priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
         v.key(.Char('c'), ui.Mods {}, .Discuss(.Run(.Stop)))
         return true
     }
+    if s.discussion.tab == .Edits && (s.live.staged || s.live.writing.is_some()) {
+        v.key(.Char('l'), ui.Mods { opt: true }, .Discuss(.Tab(.Lab)))
+    }
     if s.live.unsaved && s.discussion.tab != .Lab { return false }
     let m = ui.Mods {}
     let tab = s.discussion.tab
@@ -280,11 +329,11 @@ priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
     v.key(.Char('o'), m, .Reopen)
     // Scene fields own plain text/Space and editing chords before scope keys.
     // Never bind Enter globally: it activates the tab-focused control.
-    if tab is .Notes | .Ask | .Listen { v.key(.Enter, ui.Mods { cmd: true }, .Discuss(.Submit)) }
+    if (tab is .Notes | .Ask) || (tab == .Listen && !r.confirm) { v.key(.Enter, ui.Mods { cmd: true }, .Discuss(.Submit)) }
     if tab == .Listen {
         if r.selected > 0 { v.key(.PageUp, m, .Discuss(.Focus(r.selected - 1))) }
         if r.selected + 1 < r.requests.len() { v.key(.PageDown, m, .Discuss(.Focus(r.selected + 1))) }
-        if s.discussion.a.is_some() && s.discussion.b.is_some() { v.key(.Char('l'), m, .Discuss(.Pair)) }
+        if !s.discussion.a.is_empty() && !s.discussion.b.is_empty() { v.key(.Char('l'), m, .Discuss(.Pair)) }
     }
     if tab == .Drafts {
         let d = s.discussion.drafts
@@ -298,6 +347,13 @@ priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
         v.key(.Char('b'), m, .Discuss(.Run(.Play("B"))))
         v.key(.Char('x'), m, .Discuss(.Run(.Play("X"))))
         v.key(.Char('f'), m, .Discuss(.Run(.Fresh)))
+        if r.revealed.is_empty() {
+            v.key(.Char('r'), m, .Discuss(.Run(.Reveal)))
+            if r.heard_x {
+                v.key(.Char('a'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("A"))))
+                v.key(.Char('b'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("B"))))
+            }
+        }
     }
     true
 }

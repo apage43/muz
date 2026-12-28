@@ -21,6 +21,7 @@ priv enum SketchTool {
     Move { note: sketch.Note }
     Edge { note: sketch.Note }
     Pan
+    Window
     Piano
 }
 
@@ -37,6 +38,8 @@ priv struct Pencil {
     stroke: Option<SketchStroke> = .None
     hover: Option<SketchPoint> = .None
     listen: bool = true
+    wheel: f32 = 0.0
+    pitch_zoom: bool = false
     ink: Map<u64, SketchInk> = Map.new<u64, SketchInk>()
     joined: Vec<session.ContourPoint> = []
 }
@@ -144,10 +147,12 @@ priv fn sketch_reset(mut p: Pencil, mode: u64) {
     p.mode = mode
     p.stroke = .None
     p.hover = .None
+    p.wheel = 0.0
 }
 
 @derive(Copy)
 priv enum SketchAction {
+    Dock
     Scope { mode: u64 }
     Grid
     Guide
@@ -165,14 +170,15 @@ priv enum SketchAction {
     Listen
     Preview
     Mute
-    Boundary
+    Trim
+    Ring
     Stage
     Fit
     Zoom { inward: bool }
     Pan { horizontal: i64, pitches: i64 }
     Press { point: SketchPoint, button: ui.Button }
     Motion { point: SketchPoint, finish: bool }
-    Scroll { point: SketchPoint, dx: f32, dy: f32 }
+    Scroll { point: SketchPoint, dx: f32, dy: f32, precise: bool }
     Leave
     Cancel
 }
@@ -231,17 +237,41 @@ priv fn sk_pan(mut pad: sketch.Sketch, view: sketch.View, ticks: i64, pitches: i
     sketch.pan(mut pad, start, low)
 }
 
-priv fn sk_scroll(mut pad: sketch.Sketch, pt: SketchPoint, dx: f32, dy: f32) {
+priv fn sk_scroll(mut pad: sketch.Sketch, mut pencil: Pencil, pt: SketchPoint, dx: f32, dy: f32, precise: bool) {
     let view = pad.view
+    let span = view.end - view.start
     if pt.mods.shift || dx.abs() > dy.abs() {
         let direction = if dx.abs() > dy.abs() { dx } else { dy }
-        let step = std.num.max(1u64, (view.end - view.start) / 8).to_i64()
-        sk_pan(mut pad, view, if direction > 0.0 { step } else { -step }, 0)
-    } else if pt.mods.cmd || pt.mods.ctrl {
-        sk_pitch_zoom(mut pad, sk_midi(view, pt), dy < 0.0)
-    } else if pt.x < 0.0 {
-        sk_pan(mut pad, view, 0, if dy > 0.0 { -2 } else { 2 })
-    } else { sk_zoom(mut pad, sk_tick(view, pt), dy < 0.0) }
+        pencil.wheel = 0.0
+        let step = std.num.max(1u64, span / 8).to_i64()
+        let ticks = if precise { (direction.to_f64() / pt.width.to_f64() * span.to_f64()).round().to_i64() }
+            else if direction > 0.0 { step } else { -step }
+        sk_pan(mut pad, view, ticks, 0)
+        return
+    }
+    let pitch = pt.mods.cmd || pt.mods.ctrl
+    if !pitch && pt.x >= 0.0 {
+        pencil.wheel = 0.0
+        let tick = sk_tick(view, pt)
+        if precise {
+            let factor = 1.0 + (dy.to_f64() / 240.0).clamp(-0.5, 0.5)
+            sketch.zoom(mut pad, tick, (span.to_f64() * factor).round().to_u64())
+        } else { sk_zoom(mut pad, tick, dy < 0.0) }
+        return
+    }
+    // Pitch rows are integral. Don't turn every trackpad pixel into two
+    // semitones or a whole zoom step, and don't lose fractional movement.
+    let steps = if dy < 0.0 { -1i64 } else { 1i64 }
+    if precise {
+        if pencil.pitch_zoom != pitch { pencil.wheel = 0.0; pencil.pitch_zoom = pitch }
+        let unit = if pitch { 42.0f32 } else { sk_row(view, pt.height).max(7.0) }
+        pencil.wheel += dy
+        steps = (pencil.wheel / unit).to_i64()
+        pencil.wheel -= steps.to_f32() * unit
+        if steps == 0 { return }
+    } else { pencil.wheel = 0.0 }
+    if pitch { sk_pitch_zoom(mut pad, sk_midi(view, pt), steps < 0) }
+    else { sk_pan(mut pad, view, 0, if precise { -steps } else { -2 * steps }) }
 }
 
 priv fn sk_moved(stroke: SketchStroke) -> bool {

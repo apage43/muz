@@ -17,6 +17,12 @@ priv struct Inspector {
     index: InspectIndex = InspectIndex {}
     query: str = ""
     focus: Option<ui.Id> = .None
+    caller: Option<u64> = .None
+    caller_focus: Option<ui.Id> = .None
+    source_focus: Option<ui.Id> = .None
+    reader: Reader = Reader {}
+    trail: Vec<InspectVisit> = []
+    folded: u64 = 0
     list: bool = false
     details: bool = false
     zoom: i64 = 0
@@ -32,6 +38,14 @@ priv struct Inspector {
     path: Vec<bool> = []
 }
 
+priv struct InspectVisit {
+    node: u64
+    input: u64
+    consumer: u64
+    query: str = ""
+    opened: Vec<u64> = []
+}
+
 @derive(Copy, Eq)
 priv enum InspectPath { All, Upstream, Downstream }
 
@@ -40,6 +54,8 @@ priv enum InspectAction {
     Blur
     Query { text: str }
     Select { index: u64 }
+    Hop { incoming: bool, edge: u64 }
+    Previous
     Step { delta: i64 }
     Isolate { direction: InspectPath }
     Port { incoming: bool, delta: i64 }
@@ -58,22 +74,69 @@ priv fn inspect_patch(g: patch.Graph) -> Inspector {
 
 priv fn inspector_open(mut s: Studio, index: u64) {
     if index >= s.live.devices.len() { return }
-    s.device = index
     let d = s.live.devices[index]
-    if inspect_opaque(d) {
-        s.node = 0
-        s.inspector = Inspector {}
-    } else {
-        s.node = initial_node(d.graph)
-        s.inspector = inspect_patch(d.graph)
+    let entering = s.page != .Patch
+    let origin = if s.page == .Source { s.reader.device ?? s.device } else { s.device }
+    let caller: Option<u64> = if entering { .Some(origin) } else { s.inspector.caller }
+    let focus = s.inspector.caller_focus
+    let reader = if entering { s.reader } else { s.inspector.reader }
+    let x = if inspect_opaque(d) { Inspector {} } else { inspect_patch(d.graph) }
+    let node = initial_node(d.graph)
+    if s.page == .Mix && s.console.tab == .Chain && s.device == index && s.console.control < d.controls.len() {
+        let control = s.console.control
+        if inspect_opaque(d) { node = control }
+        else if d.graph.nodes.find_index({ n => n.parameter == control.to_i64() }) is .Some(i) { node = i }
+    } else if !entering && s.device < s.live.devices.len() && !inspect_opaque(d) {
+        let old = s.live.devices[s.device].graph
+        // Compare the same mapped occurrence across callers, never just
+        // another node sharing its source span. Rebuild the edges either way.
+        if old.site == d.graph.site && s.node < old.nodes.len() {
+            let n = old.nodes[s.node]
+            if d.graph.nodes.find_index({ other => other.site == n.site && other.group == n.group &&
+                    other.name == n.name && other.op == n.op }) is .Some(i) {
+                node = i
+                x.query = std.mem.take(mut s.inspector.query)
+                x.list = s.inspector.list
+                x.details = s.inspector.details
+                x.zoom = s.inspector.zoom
+            }
+        }
     }
-    inspect_filter(mut s.inspector, d, mut s.node)
+    x.caller = caller
+    x.caller_focus = focus
+    x.reader = reader
+    inspect_reveal(mut x, node)
+    inspect_filter(mut x, d, mut node)
+    s.device = index
+    s.node = node
+    s.inspector = move x
+}
+
+// The real scene owns keyboard focus. Save the invoking control, not the
+// first button on the destination page. Temporary source links nest inside
+// the caller's own reader and mix-bank state.
+priv fn inspector_remember(mut s: Studio, focused: ui.Id) {
+    if s.page == .Patch {
+        if s.pending is .Some(.Expression(_)) | .Some(.Read(.Evidence)) { s.inspector.source_focus = .Some(focused) }
+    } else if s.pending is .Some(.Device(_)) | .Some(.View(.Patch)) { s.inspector.caller_focus = .Some(focused) }
+}
+
+priv fn inspector_leave(mut s: Studio) {
+    if s.page == .Source {
+        if s.link is .Some(link) && link.back == .Patch { return }
+        if s.reader.tab == .Evidence && s.inspector.reader.tab != .Evidence {
+            s.link = .Some(Jump { previous: s.inspector.reader, back: .Patch, site: roll.Site {} })
+            return
+        }
+    }
+    if s.inspector.caller is .Some(i) { s.device = i }
+    if s.page == s.patch_return { s.inspector.focus = s.inspector.caller_focus.take() }
 }
 
 priv fn inspector_focus(mut s: Studio) -> Option<ui.Id> {
-    let target = s.inspector.focus.take()
-    if s.page != .Patch { return .None }
-    target
+    if s.inspector.focus.take() is .Some(id) { return .Some(id) }
+    if s.page == .Patch { return s.inspector.source_focus.take() }
+    .None
 }
 
 priv fn inspector_escape(mut s: Studio) -> bool {
@@ -97,17 +160,56 @@ priv fn inspector_action(mut s: Studio, move action: InspectAction) {
 
 priv fn inspect_fold(mut x: Inspector, mut selected: u64, all: Option<bool>) {
     if !inspect_folds(x) { return }
+    x.trail.clear()
+    let before = selected
     if all is .Some(expand) {
         for open in mut x.expanded { open = expand }
     } else {
         let group = x.index.vertices[selected].group
         if group == std.u64.MAX { return }
         x.expanded[group] = !x.expanded[group]
+        if x.expanded[group] { selected = x.index.groups[group].last }
+        else { x.index.groups[group].last = selected }
     }
-    let before = selected
     inspect_group_rows(mut x, mut selected)
     // Keep the chosen input and consumer when folding unrelated banks.
     if selected != before { inspect_peers(mut x, selected) }
+}
+
+// Keep only the changed filter/fold plus port ordinals per hop. Copying a
+// graph or rebuilding it for every trip around a feedback loop is costly.
+priv fn inspect_hop(mut x: Inspector, d: session.DeviceView, mut selected: u64, incoming: bool, edge: u64) {
+    let e = if incoming { x.incoming[edge] } else { x.outgoing[edge] }
+    let from = selected
+    let visit = InspectVisit { node: from, input: if incoming { edge } else { x.input },
+        consumer: if incoming { x.consumer } else { edge } }
+    let row = x.rows.find_index({ i => i == e.peer })
+    if row.is_none() {
+        visit.query = std.mem.take(mut x.query)
+        visit.opened = inspect_open_groups(mut x, e.peer, true)
+    }
+    if x.trail.len() == 64 { let _ = try x.trail.remove(0) }
+    x.trail.push(move visit)
+    selected = e.peer
+    if row is .Some(k) {
+        x.cursor = k
+        inspect_peers(mut x, selected)
+    } else {
+        inspect_filter(mut x, d, mut selected)
+    }
+    // Reverse navigation follows the very same socket, even for x*x and
+    // a writer that both consumes a read and returns delayed memory to it.
+    if incoming {
+        for k in 0..x.outgoing.len() {
+            let back = x.outgoing[k]
+            if back.peer == from && back.port == e.port && back.kind == e.kind { x.consumer = k; break }
+        }
+    } else {
+        for k in 0..x.incoming.len() {
+            let back = x.incoming[k]
+            if back.peer == from && back.port == e.port && back.kind == e.kind { x.input = k; break }
+        }
+    }
 }
 
 priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u64, move action: InspectAction) {
@@ -115,6 +217,7 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
         .Search => x.focus = .Some(ui.key("desk").child("body").child("patch").child("tools").child("search"))
         .Blur => x.focus = .Some(ui.Id.none())
         .Query(text) => {
+            x.trail.clear()
             let searching = !x.query.trim().is_empty()
             x.query = move text
             if searching { inspect_reveal(mut x, selected) }
@@ -129,7 +232,18 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
             selected = x.rows[x.cursor]
             inspect_peers(mut x, selected)
         }
+        .Hop { incoming, edge } => inspect_hop(mut x, d, mut selected, incoming, edge)
+        .Previous => {
+            let visit = x.trail.pop() ?? return
+            if !visit.query.is_empty() { x.query = move visit.query }
+            for group in visit.opened { x.expanded[group] = false }
+            selected = visit.node
+            inspect_filter(mut x, d, mut selected)
+            x.input = visit.input
+            x.consumer = visit.consumer
+        }
         .Select(index) => {
+            x.trail.clear()
             if x.rows.contains(index) {
                 selected = index
                 for k in 0..x.rows.len() { if x.rows[k] == selected { x.cursor = k; break } }
@@ -148,6 +262,7 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
         }
         .Isolate(direction) => {
             if inspect_opaque(d) { return }
+            x.trail.clear()
             x.isolate = if direction == x.isolate { InspectPath.All } else { direction }
             x.anchor = selected
             x.path = inspect_path(x.index, x.anchor, x.isolate)
@@ -161,5 +276,28 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
             if incoming && !x.incoming.is_empty() { x.input = offset(x.input, delta, x.incoming.len()) }
             if !incoming && !x.outgoing.is_empty() { x.consumer = offset(x.consumer, delta, x.outgoing.len()) }
         }
+    }
+}
+
+// Render the actual delayed edge of a score, with unrelated banks still
+// folded. A score without feedback keeps its ordinary patch selection.
+priv fn inspector_scene(mut s: Studio) {
+    let best = 0u64
+    let device = s.device
+    let node = 0u64
+    for i in 0..s.live.devices.len() {
+        let d = s.live.devices[i]
+        for j in 0..d.graph.nodes.len() {
+            let n = d.graph.nodes[j]
+            if n.feedback.is_empty() { continue }
+            let rank = (if d.definition { 1u64 } else { 3u64 }) + (if n.group.is_empty() { 0u64 } else { 1u64 })
+            if rank > best { best = rank; device = i; node = j }
+        }
+    }
+    if best == 0 { return }
+    open_device(mut s, device)
+    inspector_action(mut s, .Select(node))
+    for i in 0..s.inspector.incoming.len() {
+        if s.inspector.incoming[i].kind == .Delayed { s.inspector.input = i; break }
     }
 }

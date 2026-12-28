@@ -12,6 +12,7 @@ priv struct SeekPass {
     cue: u64
     total: u64
     once: bool
+    master: output.SharedMaster = output.SharedMaster {}
     sent: u64 = 0
     skip: u64 = 0
     reusing: bool = false
@@ -33,9 +34,46 @@ priv struct SeekPass {
     seam: bool = false
     intro: u64 = 0
     load: Vec<u64>
-    pcm: Vec<f32>
+    frames: u64 = 0
+    pages: Vec<Vec<f32>> = []
+    packet: Vec<f32> = []
     engine: Option<sound.Engine>
     repeat: Option<sound.Options> = .None
+}
+
+// Allocate replay history as it arrives. A cold chase must not reserve
+// two traversals up front, or relocate that entire prefix on the UI thread.
+priv fn remember_seek(mut q: SeekPass, pcm: [f32]) {
+    let page = output.PAGE_FRAMES
+    let width = output.frame_width(q.master)
+    let at = 0u64
+    while at < pcm.len() {
+        let offset = q.frames % page
+        if offset == 0 {
+            q.pages.push(Vec.with_capacity<f32>(width * std.num.min(page, q.total - q.frames)))
+        }
+        let count = std.num.min(pcm.len() - at, width * (page - offset))
+        q.pages[q.frames / page].items.copy_from_slice(width * offset, pcm, at, count)
+        q.frames += count / width
+        at += count
+    }
+}
+
+// Each outbound packet fits one output page. An off-grid resume shifts
+// that grid relative to history, so only a crossing needs a scratch copy.
+priv fn seek_packet(pages: [Vec<f32>], mut packet: Vec<f32>, first: u64, end: u64, width: u64) -> [f32] {
+    if first == end { return packet[0..0] }
+    let page = output.PAGE_FRAMES
+    let i = first / page
+    let from = width * (first % page)
+    let through = from + width * (end - first)
+    if through <= width * page { return pages[i][from..through] }
+    packet.clear()
+    packet.reserve(through - from)
+    let head = width * page - from
+    packet.items.copy_from_slice(0, pages[i], from, head)
+    packet.items.copy_from_slice(head, pages[i + 1], 0, through - width * page)
+    packet[0..packet.len()]
 }
 
 priv fn seek_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
@@ -82,10 +120,7 @@ priv fn seek_load(s: Desk, cue: u64, total: u64) -> Vec<u64> {
 }
 
 priv fn seek_options(s: Desk) -> sound.Options fails { Error } {
-    let length = s.loop_end.saturating_sub(s.loop_start)
-    if length == 0 || length > MAX_FRAMES {
-        fail Error { message: "select a nonempty passage up to five minutes for in-memory playback or review", code: 3 }
-    }
+    if resident_limit(s.loop_start, s.loop_end) is .Some(err) { fail move err }
     let cue = if s.frame >= s.loop_start && s.frame < s.loop_end { s.frame + s.post_roll } else { s.loop_start }
     let opts = listen_options(s)
     opts.first = cue
@@ -104,21 +139,25 @@ priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move op
         -> SeekPass needs { patch.Jit, host.Worker } fails { Error } {
     let length = s.loop_end - s.loop_start
     let cue = engine.first
+    let master = if s.saved is .Some(p) {
+        monitor_master(s.monitors.identity, sound.monitor_limiter(p.rig, opts, s.cuts))
+    } else { output.SharedMaster {} }
+    if master.project != 0 && s.saved is .Some(p) { sound.pair_master(p.rig, mut engine) }
     opts.first = s.loop_start
     let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(move opts) } else { .None }
-    if engine.end - s.loop_start > output.MAX_STREAM {
+    if resident_limit(s.loop_start, engine.end) is .Some(err) {
         sound.close(mut engine)
-        fail conflict("Piece and release exceed ten minutes · choose a shorter passage or use Render")
+        fail move err
     }
     let total = engine.end - cue + (if repeat.is_some() { length } else { 0u64 })
     let planned = total + (engine.first - engine.at) + engine.latency
     if repeat.is_some() { planned += std.num.min(s.loop_start, 4 * RATE) + engine.latency }
     s.cached_loop = .None
     s.meters.clear()
-    for _ in 1..engine.signals.len() { s.meters.push(Vec.with_capacity<f32>((total + METER_PERIOD - 1) / METER_PERIOD)) }
-    SeekPass { cue, total, once: s.playback == .Once, setup_ns, planned,
+    for _ in 1..engine.signals.len() { s.meters.push([]) }
+    SeekPass { cue, total, master, once: s.playback == .Once, setup_ns, planned,
         intro: if repeat.is_some() { total - length } else { 0u64 },
-        mix: s.recorder.mix.clone(), load: seek_load(s, cue, total), pcm: Vec.with_capacity<f32>(total * 2),
+        mix: s.recorder.mix.clone(), load: seek_load(s, cue, total),
         engine: .Some(move engine), repeat: move repeat }
 }
 
@@ -146,12 +185,12 @@ priv fn replay_covers(s: Desk, q: SeekPass, at: u64) -> bool {
     // The loop intro is a separate performance from its full traversal.
     // Only the same cue can reuse both without changing the wrap point.
     if !q.once { return at == q.cue && q.valid_from == 0 }
-    at >= q.cue + q.valid_from && at - q.cue < q.pcm.len() / 2
+    at >= q.cue + q.valid_from && at - q.cue < q.frames
 }
 
 priv fn queued_audio(q: SeekPass) -> bool {
     let need = if q.sent == 0 { std.num.max(q.required, q.guard) } else { output.LIVE_FRAMES }
-    q.pcm.len() / 2 >= std.num.min(q.total, q.skip + q.sent + need)
+    q.frames >= std.num.min(q.total, q.skip + q.sent + need)
 }
 
 // Never restart a processor at a page boundary. In particular, preserve
@@ -161,15 +200,16 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     let began = std.perf.now_ns()
     let frames = 0u64
     let runtime = 0u64
-    let target = 2 * std.num.min(q.total, (q.pcm.len() / 2 / FIRST_PULL + 1) * FIRST_PULL)
+    let target = std.num.min(q.total, (q.frames / FIRST_PULL + 1) * FIRST_PULL)
     for _ in 0..128 {
-        if q.pcm.len() >= target { break }
+        if q.frames >= target { break }
         let e = match q.engine.take() {
             .Some(engine) => move engine
             .None => {
                 let .Some(opts) = q.repeat.take() else { fail conflict("Incomplete live seek") }
                 let start = if probe.active { std.perf.now_ns() } else { 0u64 }
                 let repeat = seek_engine(p, move opts, cuts)?
+                if q.master.project != 0 { sound.pair_master(p.rig, mut repeat) }
                 if probe.active { probe.repeat_setup_ns = std.perf.now_ns() - start; probe.node_ns = 0 }
                 move repeat
             }
@@ -184,17 +224,17 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
         if q.once && e.done && e.end < q.cue + q.total {
             q.planned -= q.cue + q.total - e.end
             q.total = e.end - q.cue
-            target = 2 * q.total
+            target = q.total
         }
         if n > 0 {
-            let at = q.pcm.len() / 2
-            q.pcm.append_copy(e.signals[0].pcm)
+            let at = q.frames
+            remember_seek(mut q, e.signals[0].pcm)
             for i in 0..meters.len() { append_meter(mut meters[i], at, e.signals[i + 1].pcm) }
         }
         let took = std.perf.now_ns() - step
         runtime += took
         if probe.active { seek_step(mut probe, e, before, n, took) }
-        if e.done || q.pcm.len() >= target {
+        if e.done || q.frames >= target {
             for i in 0..devices.len() { devices[i].live_ns = e.profiles[i].ns }
         }
         if e.done { sound.close(mut e) } else { q.engine = .Some(move e) }
@@ -203,14 +243,15 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     if frames != 0 { price_audio(mut q, frames, runtime) }
 }
 
-priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe, glide: bool, refill: u64) needs { output.Linux } fails { Error } {
+priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe, glide: bool,
+                  refill: u64, master: output.SharedMaster) needs { output.Linux } fails { Error } {
     let frames = if s.playback == .Once { cue + total - s.loop_start } else { s.loop_end - s.loop_start }
     if at == 0 {
         let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
         let replace = s.requested && !s.review.active && s.origin == s.loop_start
         review_leave(mut s)
-        let ok = if replace { output.replace_seek(mut s.player, pcm, cue - s.loop_start, frames, glide, refill) }
-            else { output.seek(mut s.player, pcm, cue - s.loop_start, frames, silent, s.playback, refill) }
+        let ok = if replace { output.replace_seek(mut s.player, pcm, cue - s.loop_start, frames, glide, refill, master) }
+            else { output.seek(mut s.player, pcm, cue - s.loop_start, frames, silent, s.playback, refill, master) }
         if !ok {
             refresh(mut s)
             fail conflict(s.status)
@@ -225,11 +266,14 @@ priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut pr
         let action = if s.playback == .Loop { "Looping" } else { "Playing once" }
         s.status = if s.post_roll != 0 { "Playing release · Space to pause" }
             else if chased { "$action · four-second pre-roll · Space to pause" } else { "$action · Space to pause" }
-    } else if !output.feed(mut s.player, pcm, at, frames, refill) {
+    } else if !output.feed(mut s.player, pcm, at, frames, refill, master) {
         refresh(mut s)
         fail conflict(s.status)
     }
-    if probe.active { for x in pcm { probe.samples.push(x) } }
+    if probe.active {
+        let width = output.frame_width(master)
+        for i in 0..pcm.len() / width { probe.samples.push(pcm[i * width]); probe.samples.push(pcm[i * width + 1]) }
+    }
 }
 
 priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bool) -> bool
@@ -247,7 +291,7 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: boo
 priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bool) -> bool needs { output.Linux } fails { Error } {
     let page = output.PAGE_FRAMES
     let unit = output.LIVE_FRAMES
-    let frames = q.pcm.len() / 2
+    let frames = q.frames
     if q.sent == 0 {
         let ready = frames - q.skip
         // The loop stress probe announces a deliberate producer blackout.
@@ -280,7 +324,8 @@ priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bo
         let whole = if frames == q.total { available } else { available / unit * unit }
         if whole == 0 { break }
         let end = first + std.num.min(whole, page - q.sent % page)
-        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, q.pcm[first * 2..end * 2], mut probe, glide, refill)?
+        let pcm = seek_packet(q.pages, mut q.packet, first, end, output.frame_width(q.master))
+        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, pcm, mut probe, glide, refill, q.master)?
         if q.sent == 0 {
             s.meter_offset = q.skip
             if q.valid_from > q.skip { s.switch_frame = q.valid_from - q.skip }

@@ -28,10 +28,12 @@ priv fn relinquish(mut s: Studio, transport: bool) needs { relay.Os, output.Linu
 }
 
 priv fn disconnect(mut s: Studio) needs { std.sys.Fs, relay.Os, output.Linux, session.Rendering } {
+    cancel_open(mut s)
     health_close(mut s); choir_close(mut s)
     session.cancel_comparison(mut s.live)
     session.record_close(mut s.live)
     disarm(mut s)
+    s.keyboard.docked = false
     session.disconnected(mut s.live)
     s.plugin.confirm = .None
     if plugin_active(s) {

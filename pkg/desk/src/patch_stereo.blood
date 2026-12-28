@@ -7,7 +7,7 @@ priv fn inspect_stereo(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let columns = std.num.max(1u64, (room / (139.0 + 13.0 * x.zoom.to_f32())).to_u64())
     v.col("stereo", ui.Box { h: .Fixed(128.0), pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, style: surface(mut v, PANEL) }) { mut v =>
         v.row("legend", ui.Box { h: .Fixed(18.0), align: .Center, gap: 10.0 }) { mut v =>
-            caption(mut v, "title", "AUDIO TRACE")
+            caption(mut v, "title", "SCORE PATH")
             inspect_line(mut v, "hint", "One branch per output   ·   Select a node to inspect its ports", 11.5, DIM, ui.FACE_MEDIUM)
         }
         for row in 0..x.index.rails.len() {
@@ -38,7 +38,8 @@ priv fn inspect_stereo(mut v: ui.View<Msg>, s: Studio, width: f32) {
                         v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(index)))
                         inspect_fit(mut v, "name", n.name, cells, pt, ink, ui.FACE_MONO)
                         let tone = if active { BLUE } else { DIM }
-                        if n.slot >= 0 { inspect_line(mut v, "role", "State ${n.slot}", 11.5, tone, ui.FACE_MEDIUM) }
+                        if n.op == "delay.read" { inspect_line(mut v, "role", "Memory ${n.slot}", 11.5, tone, ui.FACE_MEDIUM) }
+                        else if n.slot >= 0 { inspect_line(mut v, "role", "State ${n.slot}", 11.5, tone, ui.FACE_MEDIUM) }
                         else { inspect_fit(mut v, "role", n.op, cells, 11.5, tone, ui.FACE_MEDIUM) }
                     }
                 }

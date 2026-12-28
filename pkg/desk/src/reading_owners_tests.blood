@@ -1,0 +1,143 @@
+namespace desk
+
+priv fn trace_click(mut scene: ui.Scene<Msg>, mut s: Studio, x: f32, y: f32)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+    scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+    scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+    dispatch(mut s)
+    scene.invalidate()
+    draw_fake(mut scene, s)
+}
+
+test "strip meter pins its own chord, leaves the fader alone and navigates both sides of a rest" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-meter")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, r#"piece meters
+tempo 120bpm
+form a:1
+part line in a : Poly { score { | [c4 e4]:q r:q d4:q r:q | } }
+track lead = line -> synth.studio() -> master
+track answer = line -> synth.studio() -> master @ -8dB
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable && s.live.tracks[1].events.len() == 3
+        let a = s.live.tracks[1].events[0]
+        let b = s.live.tracks[1].events[1]
+        let onset = std.num.max(a.start, b.start) + 1
+        let gap = std.num.max(a.end, b.end)
+        for size in [(800.0f32, 560.0f32), (1240.0f32, 820.0f32)] {
+            s.page = .Mix
+            select_strip(mut s, 0)
+            s.live.frame = onset
+            let scene = ui.Scene.open<Msg>(512, size.0, size.1)
+            draw_fake(mut scene, s)
+            let body = ui.key("desk").child("body")
+            let .Some(rail) = scene.rect_of(body.child("strips").index(1).child("level")) else { assert false; return }
+            trace_click(mut scene, mut s, rail.x + 78.0, rail.y + rail.h * 0.5)
+            assert s.page == .Source && s.strip == 1 && s.live.selected == 1 && s.reader.meter == .Some(onset)
+            assert s.live.strips[1].db == -8.0 && s.console.drag.is_none() && !s.live.requested
+            let first = read_trace(s)
+            assert first.tones.len() == 2 && first.frame == onset && geometry_ok(scene)
+            let .Some(next) = scene.rect_of(body.child("reader").child("details").child("tones").child("after")) else { assert false; return }
+            s.live.frame = gap
+            trace_click(mut scene, mut s, next.x + 4.0, next.y + 4.0)
+            let second = read_trace(s)
+            assert second.frame == onset && first.event != second.event && second.tones.len() == 2
+            key_in(mut scene, mut s, .Char('m'))
+            let rest = read_trace(s)
+            assert rest.frame == gap && rest.tones.is_empty() && rest.stops[rest.selected].title == "Track"
+            assert s.event == 3 && s.live.frame == gap
+            key_in(mut scene, mut s, .Left)
+            assert s.event == 1
+            key_in(mut scene, mut s, .Char('m'))
+            key_in(mut scene, mut s, .Right)
+            assert s.event == 2 && s.live.frame == gap
+        }
+    }
+}
+
+test "clicking a scrolled source row cycles sounding owners before written ones across tracks without seeking" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-line-owner")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let text = "piece owners\ntempo 120bpm\nform a:1\n"
+        for _ in 0..20u64 { text.push("// lead-in\n") }
+        text.push("part line in a : Poly { score {\n  | [c4 e4]:q r:q d4:q r:q |\n} }\n")
+        text.push("track lead = line -> synth.studio() -> master\ntrack answer = line -> synth.studio() -> master\n")
+        for _ in 0..20u64 { text.push("// ending\n") }
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable
+        let late = s.live.tracks[0].events[2]
+        let early = s.live.tracks[0].events[0]
+        let start = read_start(text, late.written.start)
+        let top = read_back(text, start, 2)
+        read_action(mut s, .Tab(.Piece))
+        s.reader.manual = .Some(ReadOffset { top })
+        s.live.frame = late.start + 1
+        s.live.playing = true
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let root = ui.key("desk").child("body").child("reader")
+        let .Some(viewport) = scene.rect_of(root.child("document").child("page").child("source")) else { assert false; return }
+        let x = viewport.x + 88.0
+        let y = viewport.y + 2.5 * READ_LINE
+        trace_click(mut scene, mut s, x, y)
+        let .Some(cursor) = s.reader.owner else { assert false; return }
+        assert s.reader.tab == .Trace && cursor.sounding == 2 && cursor.count == 6
+        assert s.live.selected == 0 && s.event == 2 && s.reader.manual is .Some(offset) && offset.top == top
+        s.live.frame = early.start + 1
+        trace_click(mut scene, mut s, x, y)
+        assert s.live.selected == 1 && s.event == 2 && s.reader.meter == .Some(late.start + 1)
+        key_in(mut scene, mut s, .Char('n'))
+        let doc = read_document(s, read_trace(s))
+        assert s.live.selected == 0 && s.event == 0 && doc.site == early.written && s.reader.meter.is_none()
+        assert geometry_ok(scene) && s.live.playing && s.live.frame == early.start + 1
+        let .Some(prev) = scene.rect_of(root.child("details").child("owners").child("before")) else { assert false; return }
+        trace_click(mut scene, mut s, prev.x + 5.0, prev.y + 5.0)
+        assert s.live.selected == 1 && s.event == 2 && s.reader.manual is .Some(current) && current.top == top
+        s.live.playing = false
+    }
+}
+
+test "pad meters filter sibling keys and keep a held note after a later attack releases" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pad-meter")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, r#"piece pad_trace
+tempo 120bpm
+form a:1
+patch ping() : Instrument { out stereo(note.pressure) }
+let held = score { | c4:h. r:q | }
+let short = score { | r:q e4:q r:h | }
+part line in a : Poly = stack(held, short)
+track lead = line -> synth.studio() -> master
+track split = line -> kit({low: {source: ping(), midi_note: 60}, high: {source: ping(), midi_note: 64}}) -> master
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable
+        let .Some(low) = s.live.strips.find_index({ t => t.pad_note == 60 }) else { assert false; return }
+        let .Some(high) = s.live.strips.find_index({ t => t.pad_note == 64 }) else { assert false; return }
+        let hit = s.live.tracks[1].events[1]
+        s.live.frame = hit.start + 1
+        read_action(mut s, .StripMeter(high))
+        assert s.live.selected == 1 && s.strip == high && s.event == 1 && read_trace(s).tones.len() == 1
+        s.live.frame = hit.end
+        read_action(mut s, .StripMeter(high))
+        assert read_trace(s).tones.is_empty()
+        read_action(mut s, .StripMeter(low))
+        assert s.strip == low && s.event == 0 && read_trace(s).tones.len() == 1
+        s.live.frame = s.live.loop_end - 1
+        s.live.post_roll = 15
+        read_action(mut s, .StripMeter(low))
+        let tail = read_trace(s)
+        assert tail.frame == s.live.loop_end + 14 && tail.tones.is_empty()
+    }
+}

@@ -95,7 +95,7 @@ pub shareable extern service Linux {
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a0000000010
+priv const WIRE: u64 = 0x424d5a0000000011
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -119,6 +119,8 @@ pub const PAGE_FRAMES: u64 = 24000
 // The clocked full-song driver queues consecutive 10 ms packets, not
 // competing live edits. Bound that lead separately from interactive changes.
 pub const PACED_PACKETS: u64 = 8
+// One 48 kHz selection, including any release. A chased loop can also
+// carry a first partial traversal; that is not a second selectable range.
 pub const MAX_STREAM: u64 = 1200 * PAGE_FRAMES
 priv const BAD_LOOP: u64 = 1
 priv const SPAWN: u64 = 2
@@ -137,7 +139,7 @@ priv const CONFIG: u64 = 14
 priv const STARVED: u64 = 15
 pub fn describe(code: u64) -> str {
     if code == 0 { return "" }
-    if code == BAD_LOOP { return "Expected a nonempty stereo loop of the same length" }
+    if code == BAD_LOOP { return "Expected nonempty stereo audio up to ten minutes · loop replacements must match length" }
     if code == SPAWN { return "Cannot launch bmz-output beside the application" }
     if code == SUBMIT { return "Could not send audio or controls to bmz-output" }
     if code == LOST { return "Playback worker exited" }
@@ -232,7 +234,7 @@ pub fn start(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool n
 /// poll() acknowledges consumption. Never reconnect a failed worker here.
 pub fn play(mut p: Player, samples: [f32], offset: u64, silent: bool, mode: Playback) -> bool needs { Linux } {
     if poll(mut p).failed { return false }
-    if samples.len() == 0 || samples.len() % 2 != 0 { return disconnect(mut p, BAD_LOOP) }
+    if samples.is_empty() || samples.len() % 2 != 0 || samples.len() > 2 * MAX_STREAM { return disconnect(mut p, BAD_LOOP) }
     let frames = samples.len() / 2
     let origin = offset % frames
     p.mode = mode
@@ -255,9 +257,11 @@ priv fn page_packet(ticket: u64, at: u64, mode: u64, frames: u64, refill: u64) -
 
 /// A zero refill selects complete pages. Otherwise, send multiples of
 /// LIVE_FRAMES up to each page boundary, except for the final fragment.
-pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: bool, mode: Playback, refill: u64) -> bool needs { Linux } {
+pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: bool, mode: Playback, refill: u64,
+            master: SharedMaster) -> bool needs { Linux } {
     if poll(mut p).failed { return false }
-    if samples.len() % 2 != 0 || !valid_start(offset, frames, mode, samples.len() / 2, refill) {
+    let width = frame_width(master)
+    if samples.len() % width != 0 || !valid_start(offset, frames, mode, samples.len() / width, refill) {
         return disconnect(mut p, BAD_LOOP)
     }
     // The launch packet reserves all spare words for device selection.
@@ -267,16 +271,21 @@ pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: boo
     p.mode = mode
     p.state.paused = false
     let kind = if mode == .Loop { SEEK } else { SEEK_ONCE }
-    send_transport(mut p, samples, page_packet(p.requested + 1, offset, kind, frames, refill))
+    let command = page_packet(p.requested + 1, offset, kind, frames, refill)
+    write_master(mut command, master)
+    send_transport(mut p, samples, command)
 }
 
 /// Change a running mix without seeking the transport. The first page starts
 /// at offset; feed subsequent pages in that backing's coordinates, as for seek.
-pub fn replace_seek(mut p: Player, samples: [f32], offset: u64, frames: u64, glide: bool, refill: u64) -> bool needs { Linux } {
+pub fn replace_seek(mut p: Player, samples: [f32], offset: u64, frames: u64, glide: bool, refill: u64,
+                    master: SharedMaster) -> bool needs { Linux } {
     if poll(mut p).failed || !p.state.active || p.state.paused || p.frames == 0 { return false }
-    if (p.mode == .Loop && frames != p.frames) || samples.len() % 2 != 0 ||
-            !valid_start(offset, frames, p.mode, samples.len() / 2, refill) { return disconnect(mut p, BAD_LOOP) }
+    let width = frame_width(master)
+    if (p.mode == .Loop && frames != p.frames) || samples.len() % width != 0 ||
+            !valid_start(offset, frames, p.mode, samples.len() / width, refill) { return disconnect(mut p, BAD_LOOP) }
     let command = page_packet(p.requested + 1, offset, REPLACE_SEEK, frames, refill)
+    write_master(mut command, master)
     command[5] = flag(glide)
     // The worker can cross a whole short loop while a request is in flight.
     // A pending transport has no confirmed cursor in its own coordinates yet.
@@ -293,9 +302,10 @@ pub fn replace_seek(mut p: Player, samples: [f32], offset: u64, frames: u64, gli
 // A quiet automatic release may settle before the upper bound in SEEK_ONCE.
 // Announce that endpoint with the page containing it, even on a full page.
 // Interactive feeds can adjust the recovery target even during a dry hold.
-pub fn feed(mut p: Player, samples: [f32], at: u64, frames: u64, refill: u64) -> bool needs { Linux } {
+pub fn feed(mut p: Player, samples: [f32], at: u64, frames: u64, refill: u64, master: SharedMaster) -> bool needs { Linux } {
     if poll(mut p).failed || !p.state.active || p.state.paused { return false }
-    if samples.is_empty() || samples.len() % 2 != 0 || samples.len() / 2 > PAGE_FRAMES - at % PAGE_FRAMES ||
+    let width = frame_width(master)
+    if samples.is_empty() || samples.len() % width != 0 || samples.len() / width > PAGE_FRAMES - at % PAGE_FRAMES ||
             !valid_refill(refill) { return disconnect(mut p, BAD_LOOP) }
     let words = page_packet(p.requested, at, MORE, 0, refill)
     if frames != p.frames {
@@ -326,7 +336,7 @@ pub fn pause(mut p: Player) -> bool needs { Linux } {
 pub fn replace(mut p: Player, samples: [f32], glide: bool) -> bool needs { Linux } {
     let _ = poll(mut p)
     if p.channel.socket < 0 { return false }
-    if p.frames == 0 || samples.is_empty() || samples.len() % 2 != 0 ||
+    if p.frames == 0 || samples.is_empty() || samples.len() % 2 != 0 || samples.len() > 2 * MAX_STREAM ||
             (p.mode == .Loop && samples.len() != p.frames * 2) { return disconnect(mut p, BAD_LOOP) }
     p.frames = samples.len() / 2
     enqueue(mut p, samples, SWAP, if glide { 1 } else { 0 })

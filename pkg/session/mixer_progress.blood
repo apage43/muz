@@ -6,7 +6,7 @@ pub fn startup_tick(mut s: Desk) {
     if s.playing || s.worker_failed { s.starting = 0; return }
     if s.requested { return }
     if s.remix is .Some(job) { s.starting = job.started; return }
-    if s.recorder.busy && s.recorder.request.play && s.recorder.work is .Some(w) {
+    if record_preparing(s) && s.recorder.work is .Some(w) {
         s.starting = w.began
         return
     }
@@ -16,7 +16,7 @@ pub fn startup_tick(mut s: Desk) {
 pub fn starting(s: Desk) -> bool {
     if s.worker_failed || s.playing { return false }
     if s.requested { return s.starting != 0 }
-    updating(s) || (s.recorder.busy && s.recorder.request.play)
+    updating(s) || record_preparing(s)
 }
 
 pub fn startup_tenths(s: Desk) -> u64 {
@@ -63,7 +63,7 @@ pub fn refill_progress(s: Desk) -> str {
     }
     if q.inflight && job.render_end == 0 { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
     let at = q.skip + now.meter_frame
-    let lead = startup_ms((q.pcm.len() / 2).saturating_sub(at))
+    let lead = startup_ms(q.frames.saturating_sub(at))
     let target = startup_ms(std.num.min(refill_target(q), q.total.saturating_sub(at)))
     "Refilling · $lead / $target"
 }
@@ -115,11 +115,11 @@ priv fn preparation(s: Desk, job: Remix) -> (str, str) {
         return (stage, detail)
     }
     if job.seek is .Some(q) {
-        if q.reusing { return ("Resuming audio", "${startup_ms((q.pcm.len() / 2).saturating_sub(q.skip))} ready") }
+        if q.reusing { return ("Resuming audio", "${startup_ms(q.frames.saturating_sub(q.skip))} ready") }
         if q.engine is .Some(e) && e.at < e.first + e.latency {
             return ("Chase · Pre-roll", "${startup_ms(e.first + e.latency - e.at)} left")
         }
-        let lead = startup_ms(q.pcm.len() / 2)
+        let lead = startup_ms(q.frames)
         let target = startup_ms(std.num.min(q.total, q.required))
         return ("Chase · Buffering", "$lead / ~$target")
     }

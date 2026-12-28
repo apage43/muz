@@ -4,7 +4,7 @@ priv fn sk_black(midi: u64) -> bool {
     match midi % 12 { 1 | 3 | 6 | 8 | 10 => true, _ => false }
 }
 
-priv fn sk_keybed<M>(mut v: ui.View<M>, pad: sketch.Sketch, size: ui.Size, focus: u64, pitch: u64) {
+priv fn sk_keybed<M>(mut v: ui.View<M>, pad: sketch.Sketch, size: ui.Size, focus: u64, pitch: u64, held: [keys.Capture]) {
     let view = pad.view
     let h = sk_row(view, size.h)
     let rows = view.high - view.low + 1
@@ -20,6 +20,15 @@ priv fn sk_keybed<M>(mut v: ui.View<M>, pad: sketch.Sketch, size: ui.Size, focus
                 if black || pitch == midi {
                     let inset = if pitch == midi { 5.0f32 } else { 14.0f32 }
                     line(mut g, SK_KEYS - inset, y, SK_KEYS - 1.0, y, weight, if pitch == midi { ACCENT } else { EDGE })
+                }
+            }
+        }
+        if !held.is_empty() {
+            v.canvas_static("held", ui.Size { w: SK_KEYS, h: size.h }) { mut g =>
+                for note in held {
+                    if note.pitch < view.low || note.pitch > view.high { continue }
+                    let y = ((view.high - note.pitch).to_f32() + 0.5) * h
+                    line(mut g, SK_KEYS - 12.0, y, SK_KEYS - 1.0, y, (h - 1.0).max(1.0), MINT)
                 }
             }
         }
@@ -54,13 +63,17 @@ priv fn sk_ruler<M>(mut v: ui.View<M>, pad: sketch.Sketch, width: f32) {
             if bars[i] >= view.end { break }
             if bars[i + 1] <= view.start { continue }
             let x = sk_x(view, width, bars[i])
-            if x < last || x + 58.0 > width { continue }
-            v.row_ix(i, ui.Box { w: .Fixed(x + 58.0 - last), align: .Center, justify: .End }) { mut v =>
-                v.row("index", ui.Box { w: .Fixed(58.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    label(mut v, "bar", two(pad.scope.global_first + i), 11.5, if bars[i] < view.start { DIM } else { INK }, ui.FACE_MONO)
+            let partial = bars[i] < view.start
+            let room = if partial { 126.0f32 } else { 58.0f32 }
+            if x < last || x + room > width { continue }
+            let name = two(pad.scope.global_first + i)
+            if partial { name.push(" +${keys_beats(view.start - bars[i])} q") }
+            v.row_ix(i, ui.Box { w: .Fixed(x + room - last), align: .Center, justify: .End }) { mut v =>
+                v.row("index", ui.Box { w: .Fixed(room), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    label(mut v, "bar", name, 11.5, if partial { DIM } else { INK }, ui.FACE_MONO)
                 }
             }
-            last = x + 58.0
+            last = x + room
         }
         if bars.len() < 2 { caption(mut v, "tick", "  Tick ${view.start}") }
     }
@@ -258,7 +271,7 @@ priv fn sk_marquee(mut g: ui.canvas.Ctx, size: ui.Size, stroke: SketchStroke) {
 }
 
 priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, width: f32, height: f32,
-        playhead: u64, ink: [session.ContourPoint]) {
+        playhead: u64, ink: [session.ContourPoint], held: [keys.Capture]) {
     let size = ui.Size { w: width - SK_KEYS, h: height - SK_RULER }
     let view = pad.view
     let focus = std.num.clamp(playhead, view.start, view.end - 1)
@@ -275,7 +288,7 @@ priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, widt
             v.row("legend", ui.Box { h: .Fixed(SK_RULER), pad: ui.Insets.xy(8.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
                 caption(mut v, "unit", "Bar")
             }
-            sk_keybed(mut v, pad, size, focus, pitch)
+            sk_keybed(mut v, pad, size, focus, pitch, held)
         }
         v.col("roll", ui.Box.fixed(size.w, height)) { mut v =>
             sk_ruler(mut v, pad, size.w)
@@ -290,6 +303,16 @@ priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, widt
                 if pencil.stroke is .Some(stroke) {
                     if stroke.tool is .Box {
                         v.canvas_static("marquee", size) { mut g => sk_marquee(mut g, size, stroke) }
+                    } else if stroke.tool is .Window {
+                        v.canvas_static("window", size) { mut g =>
+                            let a = stroke.from.x.clamp(0.0, size.w)
+                            let b = stroke.to.x.clamp(0.0, size.w)
+                            g.set_alpha(0.18)
+                            line(mut g, a.min(b), size.h / 2.0, a.max(b), size.h / 2.0, size.h, MINT)
+                            g.set_alpha(1.0)
+                            line(mut g, a, 0.0, a, size.h, 1.5, MINT)
+                            line(mut g, b, 0.0, b, size.h, 1.5, MINT)
+                        }
                     } else {
                         let preview = sk_ghost(pad, stroke)
                         sk_notes(mut v, view, size, preview, "draft", false, true, pencil, ink)

@@ -25,8 +25,9 @@ pub fn read_snapshot() -> str needs { Os } {
     std.bytes.to_str(bytes) ?? ""
 }
 
-// A five-minute stereo bounce at 48 kHz, or two for an A/B review.
-priv const TAKE_SAMPLES: u64 = 28800000
+// Sparse sealed output: one ten-minute stereo take for Bounce, two for A/B.
+// The worker can only write this many samples; the receiver checks the actual count.
+priv const TAKE_SAMPLES: u64 = 10 * 60 * 48000 * 2
 priv const MAX_STATE: u64 = 268435456
 
 priv fn sample_limit(label: str) -> u64 {

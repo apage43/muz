@@ -24,7 +24,7 @@ priv fn inspect_owner(g: patch.Graph, n: patch.Node) -> str {
     }
     if n.op == "literal" { return "Constant" }
     if n.fixed { return "Fixed · compile time" }
-    if n.automated { return "Automated · scheduled" }
+    if n.automated { return "Score automation" }
     if n.overridden { return "Bound · caller override" }
     if n.parameter >= 0 { return "Definition default" }
     if n.op == "output" { return "Output port" }
@@ -33,10 +33,12 @@ priv fn inspect_owner(g: patch.Graph, n: patch.Node) -> str {
 }
 
 priv fn inspect_schedule(s: Studio, slot: u64, unit: str) -> str needs { dsp.Math } {
+    let state = if !inspect_current(s) { "Stale graph" } else { inspect_connection(s, s.live.devices[s.device].strip) }
+    if !state.is_empty() { return "$state · score lane only" }
     if session.scheduled(s.live, s.device, slot) is .Some(value) {
-        return "Scheduled ${inspect_value(value, unit)} at frame ${s.live.frame}"
+        return "Score lane   ${inspect_value(value, unit)} at frame ${s.live.frame}"
     }
-    "Automated · schedule unavailable"
+    "No lane value at frame ${s.live.frame}"
 }
 
 priv fn inspect_fact(s: Studio, d: session.DeviceView, n: patch.Node) -> str needs { dsp.Math } {
@@ -47,7 +49,7 @@ priv fn inspect_fact(s: Studio, d: session.DeviceView, n: patch.Node) -> str nee
         let fact = "$base     /     $source   ${inspect_value(n.value, n.unit)}"
         let slot = n.parameter.to_u64()
         if slot < d.controls.len() && d.controls[slot].changed {
-            fact = "$fact     /     Audition   ${inspect_value(d.controls[slot].value, n.unit)}"
+            fact = "$fact     /     Mix edit   ${inspect_value(d.controls[slot].value, n.unit)}"
         }
         if n.automated { return "$fact     /     ${inspect_schedule(s, slot, n.unit)}" }
         return fact
@@ -65,9 +67,11 @@ priv fn inspect_list_port(mut v: ui.View<Msg>, g: patch.Graph, selected: u64, ed
     let id = if incoming { "input" } else { "consumer" }
     let style = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(ACTIVE)), radius: 2.0 })
     v.row(id, ui.Box { h: .Fill, align: .Center, style }) { mut v =>
-        v.on_click(.Inspect(.Select(e.peer)))
-        v.on_key(.Enter, ui.Mods {}, .Inspect(.Select(e.peer)))
-        inspect_line(mut v, "port", "$title ${pos + 1}/${edges.len()}   ${g.nodes[e.peer].name}   ·   $role", 12.0, inspect_ink(e.kind), ui.FACE_MEDIUM)
+        v.on_click(.Inspect(.Hop { incoming, edge: pos }))
+        v.on_key(.Enter, ui.Mods {}, .Inspect(.Hop { incoming, edge: pos }))
+        let peer = g.nodes[e.peer]
+        let group = if peer.group.is_empty() { "" } else { "${peer.group}/" }
+        inspect_line(mut v, "port", "$title ${pos + 1}/${edges.len()}   $role   ·   $group${peer.name}", 12.0, inspect_ink(e.kind), ui.FACE_MEDIUM)
     }
 }
 
@@ -89,7 +93,7 @@ priv fn inspect_summary(mut v: ui.View<Msg>, s: Studio, h: f32) needs { dsp.Math
         } else if !n.group.is_empty() {
             inspect_line(mut v, "group", n.group, 12.0, MINT, ui.FACE_MONO)
         }
-        if read_valid(s.live.files, site) {
+        if inspect_current(s) && read_valid(s.live.files, site) {
             let file = s.live.files[site.file]
             let path = std.path.file_name(file.path) ?? file.path.clone()
             let line_no = read_line(file.text, site.start)
@@ -107,15 +111,27 @@ priv fn inspect_context(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView) {
         let strip = s.live.strips[d.strip]
         let to = if strip.output == "" { "" } else { " › ${strip.output}" }
         text_block(mut v, "route", "${strip.kind}   ${strip.id}$to", 13.0, BLUE, ui.FACE_MEDIUM)
-        if strip.frozen || !strip.captured.is_empty() {
-            text_block(mut v, "freeze", "Frozen · captured audio, not a live processor. ${strip.captured}", 13.0, AMBER, ui.FACE_MEDIUM)
+        if !strip.captured.is_empty() {
+            text_block(mut v, "freeze", "Captured by ${strip.captured} · release the outer freeze in Mix to hear edits.", 13.0, AMBER, ui.FACE_MEDIUM)
+        } else if strip.frozen {
+            text_block(mut v, "freeze", "Frozen · captured audio, not a live processor.", 13.0, AMBER, ui.FACE_MEDIUM)
         }
     }
-    if !s.live.history_playing.is_empty() {
-        text_block(mut v, "history", "Historical playback: ${s.live.history_playing}. Values describe the score, not this recording.", 13.0, AMBER, ui.FACE_MEDIUM)
+    if !s.live.history_playing.is_empty() || session.record_pinned(s.live) {
+        let id = if !s.live.history_playing.is_empty() { s.live.history_playing } else { s.live.recorder.active }
+        let state = if s.live.recorder.stale { "Older mix" } else if s.live.history_playing.is_empty() { "Pinned" } else { "History" }
+        text_block(mut v, "history", "$state · ${short_id(id)}. Values describe the score, not this recording.", 13.0, AMBER, ui.FACE_MEDIUM)
+    } else if !d.definition {
+        let state = inspect_connection(s, d.strip)
+        if !state.is_empty() {
+            text_block(mut v, "connection", "$state · values are not output readings.", 13.0, AMBER, ui.FACE_MEDIUM)
+        }
     }
     if inspect_failed(s.live) {
         text_block(mut v, "failed", "Last valid graph · failed source: ${s.live.evidence_path}", 13.0, ROSE, ui.FACE_MEDIUM)
+    }
+    if !inspect_current(s) {
+        text_block(mut v, "stale", "Graph and score revisions differ · source jumps and scheduled values unavailable.", 13.0, ROSE, ui.FACE_MEDIUM)
     }
     let revision = if d.graph.revision.is_empty() { s.live.revision } else { d.graph.revision }
     text_block(mut v, "revision", "Revision   $revision", 12.0, DIM, ui.FACE_MONO)
@@ -130,7 +146,8 @@ priv fn inspect_interface(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView)
     if s.inspector.rows.is_empty() { caption(mut v, "none", "No matching controls"); return }
     let k = d.controls[s.node]
     let value = inspect_value(k.value, k.unit)
-    text_block(mut v, "parameter", "${k.id}   $value   /   ${inspect_knob_role(k)}", 15.0, LIME, ui.FACE_MONO)
+    let role = if k.automated { "Saved base · automated" } else { inspect_knob_role(k) }
+    text_block(mut v, "parameter", "${k.id}   $value   /   $role", 15.0, LIME, ui.FACE_MONO)
     if k.changed { text_block(mut v, "saved", "Saved   ${inspect_value(k.saved, k.unit)}", 12.5, MINT, ui.FACE_MEDIUM) }
     text_block(mut v, "range", "Range   ${inspect_value(k.min, k.unit)} – ${inspect_value(k.max, k.unit)}", 12.5, DIM, ui.FACE_MEDIUM)
     if k.automated { text_block(mut v, "schedule", inspect_schedule(s, s.node, k.unit), 13.0, MINT, ui.FACE_MEDIUM) }
@@ -161,7 +178,7 @@ priv fn inspect_details(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
             }
             if !n.group.is_empty() { text_block(mut v, "group", n.group, 13.0, MINT, ui.FACE_MONO) }
             if !n.origin.is_empty() { text_block(mut v, "origin", n.origin, 12.5, DIM, ui.FACE_MONO) }
-            if read_valid(s.live.files, n.site) {
+            if inspect_current(s) && read_valid(s.live.files, n.site) {
                 let src = s.live.files[n.site.file]
                 text_block(mut v, "site", "${src.path}   /   bytes ${n.site.start}–${n.site.end}", 12.5, DIM, ui.FACE_MONO)
                 text_block(mut v, "expression", src.text[n.site.start..n.site.end], 13.0, BLUE, ui.FACE_MONO)
@@ -171,7 +188,7 @@ priv fn inspect_details(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         v.rect("readingRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
         caption(mut v, "reading", "READ ONLY   /   Score values, not measured signals")
         if !inspect_opaque(d) {
-            text_block(mut v, "navigation", "Up / Down  nodes    Left / Right  follow port    Alt + Up / Down  input    Shift + Up / Down  consumer    L / Alt+R  outputs", 12.5, DIM, ui.FACE_MEDIUM)
+            text_block(mut v, "navigation", "Up / Down  nodes    Left / Right  follow port    Backspace  previous node    Alt + Up / Down  input    Shift + Up / Down  consumer    L / Alt+R  outputs", 12.5, DIM, ui.FACE_MEDIUM)
             if inspect_folds(s.inspector) {
                 text_block(mut v, "folds", "B  toggle group    Alt + Left  collapse all    Alt + Right  expand all", 12.5, DIM, ui.FACE_MEDIUM)
             }

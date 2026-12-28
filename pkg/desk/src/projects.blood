@@ -2,24 +2,59 @@ namespace desk
 
 // The loader owns no window or device. Results carry the request epoch; a
 // newer choice always wins even if the user opens the same path twice.
+priv struct Preparing {
+    ticket: u64
+    plan: session.SwitchPlan
+    edges: Vec<u64>
+    signature: str
+}
+
 priv enum Load {
     Piece { ticket: u64, path: str }
+    Render { replacement: Preparing }
+    Cancel
     Roots { ticket: u64, primary: str, roots: Vec<str> }
     Watch { ticket: u64, path: str, previous: session.SourceWatch, force: bool }
 }
 priv enum Loaded {
     Piece { ticket: u64, live: session.Desk }
+    Prepared { replacement: Preparing }
     Roots { ticket: u64, index: catalog.Index }
     Watch { ticket: u64, result: session.SourceWatch }
 }
 
 priv fn loader(inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>, move env: std.sys.EnvMap)
-        needs { dsp.Math, std.sys.Fs, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } {
+        needs { std.sys.Fs, std.sys.Process, journal.Os, waves.Codec, session.Rendering } {
     provide { std.sys.Env.Fixed(move env) } {
+        let rendering: Option<Preparing> = .None
+        defer { if rendering.take() is .Some(old) { session.cancel_install(mut old.plan) } }
         loop {
-            let job = inbox.recv() ?? break
+            let job = if rendering.is_none() { inbox.recv() ?? break } else {
+                if inbox.is_closed() { break }
+                match inbox.try_recv() {
+                    .Ok(item) => move item
+                    .Err(_) => {
+                        let .Some(active) = rendering.take() else { break }
+                        session.render_install(mut active.plan)
+                        if !active.plan.ready { rendering = .Some(move active) }
+                        else if !active.plan.next.unsaved && session.rescan(active.plan.next.project, session.empty_watch(), true).key !=
+                                session.installed_sources(active.plan.next) {
+                            // Disk advanced while the new audio was rendering.
+                            // Re-enter normal load/error handling under the same ticket.
+                            let live = session.open(active.plan.next.project)
+                            if outbox.send(.Piece { ticket: active.ticket, live }) is .Err(_) { break }
+                        } else if outbox.send(.Prepared(move active)) is .Err(_) { break }
+                        continue
+                    }
+                }
+            }
+            if job is .Piece { .. } | .Render(_) | .Cancel {
+                if rendering.take() is .Some(old) { session.cancel_install(mut old.plan) }
+            }
             let result = match move job {
                 .Piece { ticket, path } => Loaded.Piece { ticket, live: session.open(path) }
+                .Render(replacement) => { rendering = .Some(move replacement); continue }
+                .Cancel => continue
                 .Roots { ticket, primary, roots } => Loaded.Roots { ticket, index: catalog.scan(primary, roots) }
                 .Watch { ticket, path, previous, force } => Loaded.Watch { ticket, result: session.rescan(path, move previous, force) }
             }
@@ -39,15 +74,38 @@ priv struct Bench {
     staged: Option<session.Draft>
     decision: str
     note: str
+    discussion: Discussion
+    captures: Map<str, session.PluginCapture>
+    recordings: Vec<session.Recording>
 }
 
-priv fn remember(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
+priv fn written_work(d: Discussion, captures: Map<str, session.PluginCapture>) -> bool {
+    if !d.note.is_empty() || d.comments.len() != 0 || !d.question.prompt.is_empty() ||
+            d.question.candidates.any({ text => !text.is_empty() }) { return true }
+    for c in captures.values_view() { if c.written.is_empty() { return true } }
+    false
+}
+
+priv fn pending_notes(s: Studio) -> bool {
+    written_work(s.discussion, s.live.plugin_preview.captures) || s.live.recorder.history.any({ row => !row.stored })
+}
+
+priv fn bench_dirty(b: Bench) -> bool {
+    !b.blank.is_empty() || b.buffers.len() != 0 || b.staged.is_some() || !b.keys.captured.is_empty() ||
+        !b.note.is_empty() || !b.recordings.is_empty() || written_work(b.discussion, b.captures)
+}
+
+priv fn remember(mut s: Studio, leaving: bool) needs { output.Linux, relay.Os, session.Rendering } {
     if !s.live.playable { return }
     disarm(mut s)
+    s.keyboard.docked = false
     pin_scope(mut s)
     let blank = if s.live.unsaved { s.live.files[s.live.entry].text.clone() } else { "" }
     let bench = Bench {
         blank, mode: s.pencil.mode,
+        discussion: take_discussion_drafts(mut s.discussion),
+        captures: std.mem.replace(mut s.live.plugin_preview.captures, Map.new<str, session.PluginCapture>()),
+        recordings: if leaving { session.park_recordings(mut s.live) } else { [] },
         buffers: std.mem.replace(mut s.pinned, Map.new<str, sketch.Sketch>()),
         timeline: std.mem.replace(mut s.timeline, Timeline {}), keyboard: std.mem.replace(mut s.keyboard, Keyboard {}),
         keys: std.mem.replace(mut s.keys, keys.State {}), clock: std.mem.replace(mut s.capture_clock, keys.Clock {}),
@@ -76,6 +134,14 @@ priv fn bind_score(mut s: Studio) needs { dsp.Math } {
     keys_guide(mut s)
 }
 
+// A local Save or Apply consumes the reviewed change, not the user's other
+// drafts. As on a bench restore, never reinstate a comparison or its slots.
+priv fn bind_published(mut s: Studio) needs { dsp.Math } {
+    let drafts = take_discussion_drafts(mut s.discussion)
+    bind_score(mut s)
+    s.discussion = move drafts
+}
+
 priv fn restore(mut s: Studio) needs { dsp.Math } {
     s.pencil = Pencil {}
     if !s.live.playable { bind_score(mut s); return }
@@ -84,7 +150,7 @@ priv fn restore(mut s: Studio) needs { dsp.Math } {
     if versions.len() != 0 {
         if previous.is_none() {
             for b in versions.values_view() {
-                if b.buffers.len() != 0 || b.staged.is_some() || !b.keys.captured.is_empty() {
+                if bench_dirty(b) {
                     s.live.status = "Source changed · earlier drafts and captures kept with their original revision"
                     break
                 }
@@ -102,6 +168,9 @@ priv fn restore(mut s: Studio) needs { dsp.Math } {
             s.pinned = std.mem.replace(mut b.buffers, Map.new<str, sketch.Sketch>())
             s.annotation = std.mem.take(mut b.note)
             bind_score(mut s)
+            s.discussion = move b.discussion
+            s.live.plugin_preview.captures = move b.captures
+            session.restore_recordings(mut s.live, move b.recordings)
             s.timeline = std.mem.replace(mut b.timeline, Timeline {})
             s.timeline.drag = .None
             match b.staged.take() {
@@ -139,24 +208,40 @@ priv fn completed(mut lib: catalog.Library, ticket: u64, live: session.Desk) -> 
 
 priv fn cancel_open(mut s: Studio) {
     s.load = .None
+    if s.health.watch.open != 0 {
+        if s.health.watch.open == s.library.generation { s.health.watch.reload = true }
+        s.health.watch.open = 0
+    }
     catalog.cancel(mut s.library)
 }
 
 priv fn rejected(mut s: Studio, ticket: u64, error: str) {
+    if s.library.pending == s.live.project {
+        s.health.watch.problem = error.clone()
+        s.health.watch.reload = false
+        s.health.watch.open = 0
+    }
     let _ = catalog.finish_form(mut s.library, ticket, error, [], "")
     s.shelf.error = error.clone()
     s.live.status = if s.live.playable { "$error · still on ${s.live.project}" } else { error.clone() }
 }
 
+priv fn accepts_open(mut s: Studio, ticket: u64, next: session.Desk) -> bool {
+    if ticket != s.library.generation || s.library.pending.is_empty() { return false }
+    if next.project != s.library.pending {
+        rejected(mut s, ticket, "Loader returned a different project · open it again")
+        return false
+    }
+    health_accept(mut s, ticket) && choir_accept(mut s, ticket, next)
+}
+
 priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.sys.Fs, output.Linux, relay.Os, session.Rendering } {
-    if ticket != s.library.generation || s.library.pending.is_empty() { return }
-    if !health_accept(mut s, ticket) { return }
-    if !choir_accept(mut s, ticket, next) { return }
-    let monitoring = s.page == .Health && s.health.watch.open == ticket
+    if !accepts_open(mut s, ticket, next) { return }
     let edges = bar_edges(next)
     let signature = form(next)
     let verdict = catalog.decision(s.library, ticket, load_error(next), edges, signature)
     if verdict == "failed" {
+        if s.page is .Keys | .Sketch { disarm(mut s); s.keyboard.docked = false }
         s.link = .None
         s.patch_link = .None
         s.live.evidence_path = std.mem.take(mut next.evidence_path)
@@ -165,12 +250,61 @@ priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.s
         read_action(mut s, .Evidence)
         return
     }
-    let compatible = verdict == "preserve"
+    let compatible = verdict == "preserve" && s.library.active == s.live.project
+    let plan = try { session.prepare_install(s.live, move next, compatible)? } catch { e => {
+        rejected(mut s, ticket, e.message)
+        return
+    } }
+    if !plan.ready && s.managed {
+        s.shelf.preparing = ticket
+        s.live.status = "Preparing replacement audio · current score remains open"
+        s.load = .Some(.Render(Preparing { ticket, plan, edges, signature }))
+        return
+    }
+    while !plan.ready { session.render_install(mut plan) }
+    finish_open(mut s, Preparing { ticket, plan, edges, signature })
+}
+
+priv fn prepared(mut s: Studio, move job: Preparing) needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+    let ticket = job.ticket
+    if s.shelf.preparing == ticket { s.shelf.preparing = 0 }
+    if !accepts_open(mut s, ticket, job.plan.next) { return }
+    // A loop or mixer change supersedes the prepared samples, not the
+    // user's choice of score. A seek alone needs no new render.
+    if !session.install_current(s.live, job.plan) ||
+            catalog.decision(s.library, ticket, "", job.edges, job.signature) != "preserve" {
+        if job.plan.next.unsaved {
+            // A parked blank owns its source, not its intended filename.
+            // Start clean: the rejected graph already has the old mix.
+            let next = job.plan.next
+            let live = try { session.resume_blank(next.project, next.files[next.entry].text)? } catch { e => {
+                rejected(mut s, ticket, e.message); return
+            } }
+            adopt(mut s, ticket, move live)
+            return
+        }
+        s.load = .Some(.Piece { ticket, path: s.library.pending.clone() })
+        s.live.status = "Rechecking replacement against the new passage and mix"
+        return
+    }
+    finish_open(mut s, move job)
+}
+
+priv fn finish_open(mut s: Studio, move job: Preparing) needs { std.sys.Fs, output.Linux, relay.Os, session.Rendering } {
+    let ticket = job.ticket
+    if !job.plan.problem.is_empty() { rejected(mut s, ticket, job.plan.problem); return }
+    if s.client.id != 0 && !relay.alive(s.client) { disconnect(mut s); return }
+    let next = job.plan.next
+    let compatible = job.plan.compatible
+    let monitoring = s.page == .Health && s.live.project == next.project
     if s.disconnected && s.live.project == next.project {
         rejected(mut s, ticket, "Session lost · reconnect in Health before reloading")
         return
     }
-    if s.page == .Plugin && !plugin_leave(mut s) { rejected(mut s, ticket, "Capture or discard plugin edits first"); return }
+    if (s.page == .Plugin || plugin_active(s) || session.editor_dirty(s.plugin.editor)) && !plugin_leave(mut s) {
+        rejected(mut s, ticket, "Capture or discard plugin edits first")
+        return
+    }
     let incoming = relay.client()
     let switching = s.live.project != next.project || s.client.id == 0
     if switching {
@@ -179,37 +313,36 @@ priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.s
         if !error.is_empty() { rejected(mut s, ticket, error); return }
         if incoming.root == s.client.root && s.client.id != 0 {
             relay.close(mut incoming); switching = false
-        } else if compatible && (s.live.active || s.live.requested || session.updating(s.live)) {
+        } else if compatible && session.resumes_install(s.live, job.plan) {
             let occupied = relay.acquire(mut incoming, true)
             if !occupied.is_empty() { relay.close(mut incoming); rejected(mut s, ticket, occupied); return }
         }
     }
-    let _ = session.configure(mut next, s.live.sink, s.live.midi_source, s.live.daemon)
     let camera = s.timeline.camera
     let follow = s.timeline.follow
     let snap = s.timeline.snap
     let time = if compatible && s.live.playable { conductor.frame_tick(s.live.clock, camera.left, 48000) } else { 0u64 }
     let right = if compatible && s.live.playable { conductor.frame_tick(s.live.clock, camera.left + camera.span, 48000) } else { 0u64 }
-    remember(mut s)
-    try { session.install(mut s.live, move next, compatible)? } catch { e => {
-        relay.close(mut incoming)
-        restore(mut s)
-        rejected(mut s, ticket, e.message)
-        return
-    } }
+    let leaving = s.live.project != next.project || !next.playable
+    remember(mut s, leaving)
+    if !choir_awaiting(s, ticket) { choir_close(mut s) }
+    session.commit_install(mut s.live, move job.plan)
     if switching {
         relay.close(mut s.client)
         s.client = move incoming
         s.disconnected = false
     }
-    if !s.live.active { start_input(mut s) }
-    let _ = catalog.finish_form(mut s.library, ticket, "", edges, signature)
+    let _ = catalog.finish_form(mut s.library, ticket, "", job.edges, job.signature)
+    health_installed(mut s)
     s.shelf.error = ""
     let stay = s.page == .Library && s.library.moved
     s.page = if stay { .Library } else { .Arrange }
     s.shelf.back = .Arrange
     s.shelf.filter = s.library.query.clone()
+    let notice = if s.live.worker_failed || session.record_pinned(s.live) { s.live.status.clone() } else { "" }
     restore(mut s)
+    if !notice.is_empty() && notice != s.live.status { s.live.status.push(" · $notice") }
+    if !s.live.active && !s.live.worker_failed { start_input(mut s) }
     if compatible && s.live.playable {
         s.timeline.camera = camera
         s.timeline.camera.left = conductor.frame(s.live.clock, time, 48000)
@@ -239,6 +372,7 @@ priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, 
     // read-only dependency outside this project's publication boundary.
     let target = new_path(path)
     if s.live.unsaved && s.live.project == target { cancel_open(mut s); s.page = .Arrange; return }
+    cancel_open(mut s)
     let ticket = catalog.begin(mut s.library, target)
     s.shelf.error = ""
     if s.benches.get_view(target) is .Some(versions) && versions.get_view("") is .Some(bench) {
@@ -266,9 +400,10 @@ priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, 
     let name = new_path(path)
     if name == s.live.project || s.benches.contains(name) { s.shelf.error = "A draft already owns this name · return to it or choose another"; return }
     let live = try { session.untitled(name, source)? } catch { e => { s.shelf.error = e.message.clone(); return } }
+    cancel_open(mut s)
     let ticket = catalog.begin(mut s.library, name)
     adopt(mut s, ticket, move live)
-    if s.live.unsaved { s.page = .Keys; s.keys.armed = true; s.shelf.mode = .Tree }
+    if s.live.unsaved && s.live.project == name { s.page = .Keys; s.keys.armed = true; s.shelf.mode = .Tree }
 }
 
 priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
@@ -296,7 +431,7 @@ priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     if scope_name(s.pad.scope) == published { s.pad = empty_pad() }
     else { let _ = s.pinned.remove(published); pin_scope(mut s) }
     s.annotation = ""; s.shelf.error = ""
-    bind_score(mut s)
+    bind_published(mut s)
     s.page = .Arrange
     let label = s.live.status.clone()
     request_root(mut s, old)
@@ -312,12 +447,26 @@ priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env,
     let dest = new_path(path)
     if s.benches.contains(dest) { s.shelf.error = "A draft already owns this destination"; return }
     if !claim_edit(mut s) { return }
-    remember(mut s)
+    // A failed split leaves the original recorder usable, including its
+    // disk rows, selection and any in-flight job indexing those rows.
+    let original = s.live.project.clone()
+    let revision = s.live.revision.clone()
+    let history = std.mem.take(mut s.live.recorder.history)
+    remember(mut s, false)
     try { session.split_score(mut s.live, dest, files)? } catch { e => {
+        s.live.recorder.history = move history
         restore(mut s)
         s.shelf.error = e.message.clone(); s.live.status = e.message.clone()
         return
     } }
+    history.retain({ row => !row.stored })
+    if !history.is_empty() && s.benches.remove(original) is .Some(versions) {
+        if versions.remove(revision) is .Some(bench) {
+            bench.recordings = move history
+            versions.insert(move revision, move bench)
+        }
+        s.benches.insert(move original, move versions)
+    }
     disconnect(mut s)
     let attached = if s.managed { connect_project(mut s) } else {
         let error = relay.connect(mut s.client, s.live.project, "forbidden", "desk")
@@ -337,7 +486,12 @@ priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env,
     s.live.status = label
 }
 
-priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>) -> bool needs { std.sys.Fs, output.Linux, relay.Os, session.Rendering } {
+priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>) -> bool
+        needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+    if s.shelf.preparing != 0 && (s.shelf.preparing != s.library.generation || s.library.pending.is_empty()) {
+        let _ = inbox.send(.Cancel)
+        s.shelf.preparing = 0
+    }
     match s.load.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
     match s.scan.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
     match s.health.watch.queue.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
@@ -350,6 +504,7 @@ priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.
                 if !(item is .Watch { .. }) { changed = true }
                 match move item {
                     .Piece { ticket, live } => adopt(mut s, ticket, move live)
+                    .Prepared(open) => prepared(mut s, move open)
                     .Watch { ticket, result } => {
                         if health_scanned(mut s, ticket, move result) { changed = true }
                     }

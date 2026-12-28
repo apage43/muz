@@ -68,17 +68,20 @@ priv fn plugin_options(s: Desk, mut opts: sound.Options) {
     }
 }
 
-priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) needs { patch.Jit, output.Linux, host.Worker } {
+// The isolated host can finish loading after the user has selected a take.
+// The snapshot is still usable; that does not give it the transport.
+priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) -> bool needs { patch.Jit, output.Linux, host.Worker } {
+    if record_pinned(s) || record_preparing(s) || s.worker_failed || s.comparing || s.review.active { return false }
     stop(mut s)
     forget_comparison(mut s)
     s.plugin_preview.editing = .None
     s.plugin_preview.before = ""
     s.plugin_preview.path = if use_capture { s.devices[index].path.clone() } else { "" }
     s.recorder.mode = .Live
-    s.recorder.active = ""
-    s.recorder.stale = false
+    record_unpin(mut s.recorder)
     s.preview = adjusted(s)
     record_changed(mut s)
+    true
 }
 
 priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
@@ -90,7 +93,7 @@ priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
     // Rebuild on the ordinary setup worker and crossfade at the consumed
     // playhead. Never stop the transport or mark this audition as a take.
     mix_changed(mut s, .Glide)?
-    if s.history_playing.is_empty() {
+    if !record_pinned(s) && s.history_playing.is_empty() {
         s.status = if updating(s) { "Editor change · live mix requested" } else { "Editor change · Space auditions the live mix" }
     }
 }

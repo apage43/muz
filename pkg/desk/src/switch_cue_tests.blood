@@ -1,0 +1,251 @@
+namespace desk
+
+test "watch replacement discards rendered samples for an older loop and keeps the latest paused seek" {
+    provide { std.sys.Host, session.Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-watch-loop")?
+        defer dir.close_quiet()
+        let path = dir.join("lead.mz")?
+        let score = catalog.new_piece(2, 4, 4, 120, "lead")?
+        std.sys.write_text(path, score)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        defer session.stop(mut s.live)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        load_now(mut s, path)
+        s.managed = true
+        let prior = s.live.revision.clone()
+        session.act(mut s.live, .Range { start: 317, end: 2711 })
+        session.act(mut s.live, .Play)
+        assert session.updating(s.live)
+        std.sys.write_text(path, "$score\n// incoming revision\n")?
+        let _ = health_tick(mut s, 0)
+        assert health_deliver_scan(mut s) && health_tick(mut s, 1)
+        let .Some(.Piece { ticket, .. }) = s.load.take() else { assert false; return }
+        adopt(mut s, ticket, session.open(path))
+        let .Some(request) = s.load.take() else { assert false; return }
+        assert request is .Render(_)
+        let inbox = std.sync.Channel.new<Load>(0)
+        let outbox = std.sync.Channel.new<Loaded>(0)
+        defer std.sync.Channel.release(move inbox)
+        defer std.sync.Channel.release(move outbox)
+        let env = std.sys.Env.snapshot()
+        scope(max_concurrency = 2) {
+            let task = fork { loader(inbox, outbox, env.clone()) }
+            defer std.tasks.Task.join_ok(move task)
+            defer std.sync.Channel.close(inbox)
+            defer std.sync.Channel.close(outbox)
+            let _ = inbox.send(move request)
+            session.act(mut s.live, .Range { start: 3151, end: 7003 })
+            session.act(mut s.live, .Stop)
+            let .Prepared(job) = outbox.recv()? else { assert false; return }
+            prepared(mut s, move job)
+        }
+        assert s.live.revision == prior && s.library.pending == path && !s.live.requested
+        let .Some(.Piece { ticket: current, .. }) = s.load.take() else { assert false; return }
+        session.act(mut s.live, .Seek(5009))
+        adopt(mut s, current, session.open(path))
+        assert s.live.revision != prior && !s.live.active && !session.updating(s.live)
+        assert s.live.frame == 5009 && s.live.loop_start == 3151 && s.live.loop_end == 7003 && s.live.playback == .Loop
+        let _ = health_tick(mut s, 2)
+        let _ = health_deliver_scan(mut s)
+        let _ = health_tick(mut s, 3)
+        assert !s.health.watch.changed && s.load.is_none() && s.library.pending.is_empty()
+    }
+}
+
+test "a failed replacement and a wrong loader identity cannot consume a draft or its operator state" {
+    provide { std.sys.Host, session.Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-switch-refusal")?
+        defer dir.close_quiet()
+        let first = dir.join("one.mz")?
+        let other = dir.join("two.mz")?
+        let score = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(first, score)?
+        std.sys.write_text(other, score.replace("r:w", "c4:w").replace("synth.studio()", "plugin(\"./missing.clap\")"))?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        defer session.stop(mut s.live)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        let index = catalog.Index {}
+        for path in [first.clone(), other.clone()] {
+            index.nodes.push(catalog.Node { path: path.clone(), label: path.clone(), search: path.clone(), project: dir.path().clone(), kind: "playable" })
+        }
+        s.library = catalog.browse(move index)
+        load_now(mut s, first)
+        draw_pitch(mut s, 0, 67)
+        s.discussion.note = "Keep this question"
+        s.annotation = "Review the entrance"
+        session.act(mut s.live, .Play)
+        let ticket = catalog.begin(mut s.library, other)
+        adopt(mut s, ticket, session.open(first))
+        assert s.library.active == first && s.library.failures.contains(other) && s.library.pending.is_empty()
+        load_now(mut s, other)
+        assert s.live.project == first && s.library.previous.is_empty() && s.shelf.error.contains("missing.clap")
+        assert session.updating(s.live) && s.pad.dirty && s.pad.notes[0].midi == 67 && s.benches.len() == 0
+        assert s.discussion.note == "Keep this question" && s.annotation == "Review the entrance"
+        std.sys.write_text(other, "part broken (\n")?
+        s.page = .Sketch
+        s.keyboard.docked = true
+        s.keys.armed = true
+        load_now(mut s, other)
+        assert s.page == .Source && !s.keyboard.docked && !s.keys.armed && s.live.evidence_path == other
+        assert s.live.project == first && s.pad.dirty && session.updating(s.live)
+        browse_enter(mut s, .Tree)
+        request_open(mut s, other)
+        let .Some(.Piece { ticket: late, .. }) = s.load.take() else { assert false; return }
+        browse_action(mut s, .Cancel)
+        std.sys.write_text(other, score)?
+        adopt(mut s, late, session.open(other))
+        assert s.library.pending.is_empty() && s.live.project == first && s.pad.dirty && s.page == .Library
+    }
+}
+
+test "same-window output recovery and a switch round trip retain the unsaved score, proposal, review text and capture" {
+    provide { std.sys.Host, session.Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-switch-drafts")?
+        defer dir.close_quiet()
+        let blank = dir.join("draft.mz")?
+        let other = dir.join("elsewhere.mz")?
+        std.sys.write_text(other, catalog.new_piece(1, 4, 4, 120, "lead")?)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        request_new(mut s, blank, 1, 4, 4, 120, "lead")
+        draw_pitch(mut s, 0, 64)
+        stage_pad(mut s)?
+        let decision = s.live.change.clone()
+        s.annotation = "Don't discard"
+        s.discussion.question.prompt = "Shorter last note?"
+        s.keys.captured.push(keys.Capture { id: 11, pitch: 71, start: 10, end: 240000 })
+        session.act(mut s.live, .Range { start: 207, end: 9011 })
+        session.record_command(mut s.live, .Loop)?
+        while s.live.recorder.busy { session.record_pump(mut s.live)? }
+        let recorded = s.live.recorder.history[0].id.clone()
+        session.act(mut s.live, .Seek(511))
+        // Session's output-failure test supplies the failed receipt. This
+        // boundary exercises the window's recovery action and lease.
+        s.live.worker_failed = true
+        s.page = .Health
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let pane = ui.key("desk").child("body").child("monitor").child("details")
+        let .Some(button) = scene.rect_of(pane.child("recovery").child("recover")) else { assert false; return }
+        assert button.y + button.h <= 560.0 - DESK_STATUS && button.x + button.w <= 800.0
+        trace_click(mut scene, mut s, button.x + button.w / 2.0, button.y + button.h / 2.0)
+        assert !s.live.worker_failed && !s.live.active && !s.live.requested && s.live.frame == 511
+        assert s.live.writing.is_some() && s.live.change == decision && s.pad.dirty && s.keys.captured[0].pitch == 71
+        s.keyboard.docked = true
+        load_now(mut s, other)
+        assert s.live.project == other && !s.keyboard.docked && !s.keys.armed && !s.pad.dirty
+        assert s.live.recorder.history.is_empty()
+        assert s.discussion.question.prompt.is_empty() && s.annotation.is_empty() && s.keys.captured.is_empty() && unsaved_work(s)
+        load_now(mut s, blank)
+        assert s.live.unsaved && s.live.writing.is_some() && s.live.change == decision && !s.keyboard.docked
+        assert s.pad.dirty && s.pad.notes[0].midi == 64 && s.annotation == "Don't discard"
+        assert s.live.recorder.history[0].id == recorded && !s.live.recorder.history[0].stored
+        session.record_command(mut s.live, .Play(recorded.clone()))?
+        session.act(mut s.live, .Stop)
+        while s.live.recorder.busy { session.record_pump(mut s.live)? }
+        assert session.record_pinned(s.live) && s.live.recorder.history[0].hit
+        assert s.keys.captured[0].pitch == 71 && s.discussion.question.prompt == "Shorter last note?"
+        assert !std.sys.Fs.exists(blank)? && !s.live.active
+    }
+}
+
+test "a managed retry keeps the parked blank and its work even when a sibling writer claims the path" {
+    provide { std.sys.Host, session.Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-blank-retry")?
+        defer dir.close_quiet()
+        let blank = dir.join("draft.mz")?
+        let other = dir.join("playing.mz")?
+        let source = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(other, source.replace("r:w", "c4:w"))?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        defer session.stop(mut s.live)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        request_new(mut s, blank, 1, 4, 4, 120, "lead")
+        draw_pitch(mut s, 0, 64)
+        stage_pad(mut s)?
+        let change = s.live.change.clone()
+        s.annotation = "hold the entrance"
+        s.keys.captured.push(keys.Capture { id: 11, pitch: 71, start: 10, end: 240000 })
+        load_now(mut s, other)
+        let foreign = source.replace("r:w", "g5:w")
+        std.sys.write_text(blank, foreign)?
+        let index = catalog.Index {}
+        for path in [blank.clone(), other.clone()] {
+            index.nodes.push(catalog.Node { path: path.clone(), label: path.clone(), search: path.clone(), project: dir.path().clone(), kind: "playable" })
+        }
+        catalog.refresh(mut s.library, move index)
+        s.managed = true
+        session.act(mut s.live, .Range { start: 317, end: 2711 })
+        session.act(mut s.live, .Play)
+        request_open(mut s, blank)
+        let .Some(.Render(first)) = s.load.take() else { assert false; return }
+        let ticket = first.ticket
+        session.act(mut s.live, .Range { start: 3151, end: 7003 })
+        session.act(mut s.live, .Mute(0))
+        while !first.plan.ready { session.render_install(mut first.plan) }
+        prepared(mut s, move first)
+        assert s.live.project == other && s.library.pending == blank && s.library.generation == ticket
+        let .Some(.Render(retry)) = s.load.take() else { assert false; return }
+        assert retry.ticket == ticket && retry.plan.next.unsaved
+        while !retry.plan.ready { session.render_install(mut retry.plan) }
+        session.act(mut s.live, .Stop)
+        session.act(mut s.live, .Seek(5009))
+        prepared(mut s, move retry)
+        assert s.live.project == blank && s.live.unsaved && s.live.files[s.live.entry].text == source
+        assert s.live.frame == 5009 && s.live.loop_start == 3151 && s.live.loop_end == 7003 && s.live.tracks[0].mute
+        assert s.pad.dirty && s.pad.notes[0].midi == 64 && s.live.writing.is_some() && s.live.change == change
+        assert s.annotation == "hold the entrance" && s.keys.captured[0].pitch == 71
+        request_save(mut s)
+        assert s.live.unsaved && s.live.writing.is_some() && std.sys.Fs.read_text(blank)? == foreign
+    }
+}
+
+test "saving a restored passage keeps review drafts and unwritten snapshots, not obsolete comparisons" {
+    provide { std.sys.Host, session.Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-save-restore")?
+        defer dir.close_quiet()
+        let path = dir.join("score.mz")?
+        let other = dir.join("other.mz")?
+        let source = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(path, source.replace("r:w", "c4:q r:h."))?
+        std.sys.write_text(other, source)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        load_now(mut s, path)
+        s.discussion.note = "Keep this thought"
+        s.discussion.comments.insert("request", "More room")
+        s.discussion.question = Question { prompt: "Which take?", candidates: ["dry", "wet"], blind: true }
+        s.live.plugin_preview.captures.insert("lead.fx", session.PluginCapture {
+            format: "Clap", class_id: "room", identity: "capture", bytes: [42, 17] })
+        draw_pitch(mut s, 1, 64)
+        stage_pad(mut s)?
+        s.annotation = "Publish this note only"
+        load_now(mut s, other)
+        assert s.discussion.note.is_empty() && s.live.plugin_preview.captures.len() == 0
+        load_now(mut s, path)
+        assert s.live.writing.is_some() && session.review(mut s.live, .Staged) && s.live.review.ready
+        s.discussion.tab = .Lab
+        request_save(mut s)
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("e4:q") && s.live.writing.is_none() && !s.pad.dirty && s.annotation.is_empty()
+        assert !s.live.review.ready && !s.live.review.staged && s.discussion.tab == .Edits
+        assert s.discussion.note == "Keep this thought" && review_comment(s.discussion, "request") == "More room"
+        assert s.discussion.question.prompt == "Which take?" && s.discussion.question.blind && s.discussion.question.candidates[1] == "wet"
+        // An external form change is a different revision, not a local publication.
+        std.sys.write_text(path, catalog.new_piece(2, 4, 4, 120, "lead")?)?
+        load_now(mut s, path)
+        assert s.discussion.note.is_empty() && s.live.plugin_preview.captures.len() == 0 && unsaved_work(s)
+        std.sys.write_text(path, saved)?
+        load_now(mut s, path)
+        assert s.discussion.note == "Keep this thought"
+        let .Some(capture) = s.live.plugin_preview.captures.get_view("lead.fx") else { assert false; return }
+        assert capture.bytes == [42u8, 17u8] && capture.written.is_empty()
+        s.discussion = Discussion {}
+        assert pending_notes(s) && !request_close(mut s) && s.exit == .Confirm
+    }
+}

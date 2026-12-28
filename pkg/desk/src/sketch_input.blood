@@ -62,6 +62,7 @@ priv fn sk_press(mut pad: sketch.Sketch, mut pencil: Pencil, point: SketchPoint,
     let tick = sk_tick(view, point)
     let stroke = SketchStroke { from: point, to: point, view, tool: .Pan }
     if button == .Middle || point.y < 0.0 {
+        if button == .Left && point.mods.shift && point.x >= 0.0 { stroke.tool = .Window }
         pencil.stroke = .Some(stroke)
         return .None
     }
@@ -107,6 +108,15 @@ priv fn sk_motion(mut pad: sketch.Sketch, mut pencil: Pencil, point: SketchPoint
         let midi = sk_midi(stroke.view, point)
         if midi != sk_midi(stroke.view, previous) && !finish { return .Pitch(midi) }
     } else if stroke.tool is .Pan { sk_pan_stroke(mut pad, stroke) }
+    else if stroke.tool is .Window {
+        // Only the camera changes. The complete-bar edit scope, cursor,
+        // snap origin, transport selection and undo history are untouched.
+        if finish && (point.x - stroke.from.x).abs() >= 2.0 {
+            let a = sk_tick(stroke.view, stroke.from)
+            let b = sk_tick(stroke.view, point)
+            if a != b { pad.view = sketch.View { start: std.num.min(a, b), end: std.num.max(a, b), ..stroke.view } }
+        }
+    }
     else if finish {
         let id = sk_release(mut pad, stroke, pencil, ink)
         if pencil.listen && id != 0 { return .Attack(id) }
@@ -127,7 +137,7 @@ priv fn sk_input(e: ui.InputEvent) -> Option<SketchAction> {
         .Down { button, .. } => .Some(.Press { point, button })
         .Move => .Some(.Motion { point, finish: false })
         .Up { .. } => .Some(.Motion { point, finish: true })
-        .Wheel { dx, dy, .. } if dx != 0.0 || dy != 0.0 => .Some(.Scroll { point, dx, dy })
+        .Wheel { dx, dy, precise } if dx != 0.0 || dy != 0.0 => .Some(.Scroll { point, dx, dy, precise })
         .Leave => .Some(.Leave)
         .Cancel => .Some(.Cancel)
         _ => .None

@@ -3,7 +3,6 @@ namespace desk
 priv struct ReadTrace {
     stops: Vec<ReadStop> = []
     tones: Vec<u64> = []
-    sounding: Vec<u64> = []
     event: u64 = std.u64.MAX
     frame: u64 = 0
     tone: u64 = 0
@@ -13,13 +12,22 @@ priv struct ReadTrace {
     bus: roll.Site = roll.Site {}
 }
 
+// refresh projects the consumed sink position onto the score. During a
+// release the cursor stays on the last score frame; the rest is post_roll.
+// The last recovery checkpoint can instead belong to a prior seek or take.
+priv fn read_now(live: session.Desk) -> u64 { live.frame + live.post_roll }
+
+priv fn read_active(hit: session.Hit, frame: u64, pad: u64) -> bool {
+    hit.start <= frame && frame < hit.end && (pad == std.u64.MAX || hit.key == pad.to_i32())
+}
+
 // A meter freezes an instant, rather than the next attack. A sustained note
 // may have started many events earlier, including in a previous section.
-priv fn read_tones(events: [session.Hit], frame: u64) -> Vec<u64> {
+priv fn read_tones(events: [session.Hit], frame: u64, pad: u64) -> Vec<u64> {
     let active: Vec<u64> = []
     let range = tl_window(events, Camera { left: frame, span: 1 })
     for i in range.start..range.end {
-        if events[i].start <= frame && frame < events[i].end { active.push(i) }
+        if read_active(events[i], frame, pad) { active.push(i) }
     }
     active
 }
@@ -39,20 +47,19 @@ priv fn read_trace(s: Studio) -> ReadTrace needs { dsp.Math } {
     let events = lane.events
     trace.track = if read_valid(files, lane.site) { lane.site } else { read_decl(files, "track", lane.name, roll.Site {}) }
     trace.bus = if read_valid(files, lane.bus) { lane.bus } else { read_decl(files, "bus", lane.output, roll.Site {}) }
-    let following = reader.follow && live.playing
+    let following = reader.follow && live.playing && !mix_history(live)
     let exact = !following && reader.meter.is_none() && s.event < events.len()
-    trace.frame = if following { live.frame } else if reader.meter is .Some(frame) { frame }
-        else if exact { events[s.event].start } else { live.frame }
+    trace.frame = if following { read_now(live) } else if reader.meter is .Some(frame) { frame }
+        else if exact { events[s.event].start } else { read_now(live) }
     let inspect = exact || following || reader.meter.is_some()
     if inspect {
-        trace.tones = read_tones(events, trace.frame)
+        trace.tones = read_tones(events, trace.frame, reader.pad_note)
         if exact { trace.event = s.event }
         else if !trace.tones.is_empty() { trace.event = trace.tones[0] }
         for i in 0..trace.tones.len() {
             if trace.tones[i] == s.event { trace.event = s.event; trace.tone = i; break }
         }
     }
-    if live.playing && (!inspect || trace.frame != live.frame) { trace.sounding = read_tones(events, live.frame) }
     let placement = roll.Site {}
     if trace.event < events.len() {
         let hit = events[trace.event]
@@ -113,33 +120,60 @@ priv fn read_document(s: Studio, trace: ReadTrace) -> ReadDoc from { s } {
 priv fn read_hot(s: Studio, trace: ReadTrace, doc: ReadDoc) -> (Vec<roll.Site>, bool) {
     let live = s.live
     let hits: Vec<roll.Site> = []
-    if !live.playing || doc.count == 0 { return (move hits, false) }
+    if !live.playing || mix_history(live) || doc.count == 0 { return (move hits, false) }
     if read_valid(live.files, s.reader.bus) { return ([s.reader.bus], true) }
     if live.selected >= live.tracks.len() { return (move hits, false) }
-    let events = live.tracks[live.selected].events
-    let sounding = if trace.frame == live.frame && !trace.tones.is_empty() { trace.tones.view_of() } else { trace.sounding.view_of() }
-    for index in sounding {
-        let hit = events[index]
-        for site in [hit.written, hit.pitch_site, hit.call] {
-            if read_valid(live.files, site) { hits.push(site) }
-        }
-        for site in live.notes[live.selected][hit.note].inner_calls {
-            if read_valid(live.files, site) { hits.push(site) }
+    let frame = read_now(live)
+    let single = doc.tab == .Trace
+    let first = if single { live.selected } else { 0u64 }
+    let last = if single { first + 1 } else { live.tracks.len() }
+    let sounding = false
+    for track in first..last {
+        let events = live.tracks[track].events
+        let range = tl_window(events, Camera { left: frame, span: 1 })
+        let pad = if single { s.reader.pad_note } else { std.u64.MAX }
+        for index in range.start..range.end {
+            let hit = events[index]
+            if !read_active(hit, frame, pad) { continue }
+            sounding = true
+            for site in [hit.written, hit.pitch_site, hit.call] {
+                if site.file == doc.site.file && read_valid(live.files, site) { hits.push(site) }
+            }
+            for site in live.notes[track][hit.note].inner_calls {
+                if site.file == doc.site.file && read_valid(live.files, site) { hits.push(site) }
+            }
         }
     }
-    if hits.is_empty() && read_valid(live.files, trace.track) { return ([trace.track], true) }
+    if !sounding && trace.track.file == doc.site.file && read_valid(live.files, trace.track) { return ([trace.track], true) }
     (move hits, false)
 }
 
 priv fn read_pin(mut s: Studio) {
-    if s.reader.follow && s.live.playing { s.reader.meter = .Some(s.live.frame) }
+    if s.reader.follow && s.live.playing && !mix_history(s.live) { s.reader.meter = .Some(read_now(s.live)) }
     s.reader.follow = false
+}
+
+priv fn read_meter(mut s: Studio, pad: u64) needs { dsp.Math } {
+    s.reader = Reader { meter: .Some(read_now(s.live)), pad_note: pad }
+    if s.live.selected >= s.live.tracks.len() { return }
+    let trace = read_trace(s)
+    // Don't retain a previously selected or upcoming attack through a gap.
+    s.event = std.num.min(trace.event, s.live.tracks[s.live.selected].events.len())
 }
 
 priv fn read_action(mut s: Studio, action: ReadAction) needs { dsp.Math } {
     s.page = .Source
-    if !(action is .Scroll { .. } | .Edge { .. }) { s.reader.device = .None }
+    if !(action is .Scroll { .. } | .Edge { .. } | .Line { .. } | .Owner { .. }) {
+        s.link = .None
+        s.reader.device = .None
+        s.reader.owner = .None
+        s.reader.empty_line = 0
+    }
     match action {
+        .Line { line, size } => read_select_owner(mut s, line, 1, size)
+        .Owner { delta, size } => {
+            if s.reader.owner is .Some(cursor) { read_select_owner(mut s, cursor.line, delta, size) }
+        }
         .Evidence => s.reader = Reader { tab: .Evidence }
         .Tab(tab) => {
             if tab == .Trace { s.reader = Reader {} }
@@ -192,9 +226,17 @@ priv fn read_action(mut s: Studio, action: ReadAction) needs { dsp.Math } {
             read_action(mut s, .Origin(index))
         }
         .Meter => {
-            s.reader = Reader { meter: .Some(s.live.frame) }
-            let trace = read_trace(s)
-            if trace.event != std.u64.MAX { s.event = trace.event }
+            let pad = s.reader.pad_note
+            read_meter(mut s, pad)
+        }
+        .StripMeter(i) => {
+            let strip = s.live.strips[i]
+            let pad = strip.pad_note
+            let track = strip.track
+            let site = strip.site
+            if i != s.strip || (track < s.live.tracks.len() && track != s.live.selected) { select_strip(mut s, i) }
+            if track < s.live.tracks.len() { read_meter(mut s, pad) }
+            else { s.reader = Reader { bus: site } }
         }
         .Bus(site) => s.reader = Reader { bus: site }
         .Track => {
@@ -209,11 +251,11 @@ priv fn read_action(mut s: Studio, action: ReadAction) needs { dsp.Math } {
             if trace.tones.is_empty() { return }
             let index = read_cycle(trace.tone, delta, trace.tones.len())
             s.event = trace.tones[index]
-            s.reader = Reader { meter: .Some(trace.frame) }
+            s.reader = Reader { meter: .Some(trace.frame), pad_note: s.reader.pad_note }
         }
         .Follow => {
             if s.reader.follow { read_pin(mut s) }
-            else { s.reader = Reader { follow: true } }
+            else { s.reader = Reader { follow: true, pad_note: s.reader.pad_note } }
         }
     }
 }
@@ -236,10 +278,21 @@ priv fn read_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Char(','), plain, .Read(.File(-1)))
     v.key(.Char('.'), plain, .Read(.File(1)))
     if live.selected >= live.tracks.len() { return }
+    if s.reader.owner is .Some(cursor) && cursor.count > 1 {
+        v.key(.Char('n'), plain, .Read(.Owner { delta: 1, size }))
+        v.key(.Char('n'), shift, .Read(.Owner { delta: -1, size }))
+    }
+    let events = live.tracks[live.selected].events
     v.key(.Up, shift, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))
     v.key(.Down, shift, .Act(.Select(offset(live.selected, 1, live.tracks.len()))))
-    v.key(.Left, plain, .Event(-1))
-    v.key(.Right, plain, .Event(1))
+    if s.event >= events.len() && !events.is_empty() && s.reader.meter is .Some(frame) {
+        let edge = tl_window(events, Camera { left: frame, span: 1 }).end
+        v.key(.Left, plain, .Hit { track: live.selected, event: edge.saturating_sub(1) })
+        v.key(.Right, plain, .Hit { track: live.selected, event: std.num.min(edge, events.len() - 1) })
+    } else {
+        v.key(.Left, plain, .Event(-1))
+        v.key(.Right, plain, .Event(1))
+    }
     v.key(.Left, ctrl, .Read(.Step(-1)))
     v.key(.Right, ctrl, .Read(.Step(1)))
     v.key(.Left, shift, .Read(.Tone(-1)))

@@ -3,7 +3,7 @@ namespace session
 priv struct ComparisonJob {
     task: relay.Task = relay.idle(), input: ComparisonInput, token: str
     sequence: u64, invalid: bool = false, result: Option<ComparisonReport> = .None
-    left: Vec<f32> = [], right: Vec<f32> = []
+    left: Vec<f32> = [], right: Vec<f32> = [], scratch: Vec<f32> = []
 }
 
 pub fn comparison_pending(s: Desk) -> bool { s.comparing_job.is_some() }
@@ -74,7 +74,7 @@ priv fn comparison_report(data: str, code: u8, token: str, mode: str, count: u64
     let audio = mode is "listen" | "pair" | "lab"
     if reply.exit != 0 || report.token != token || (mode == "invite") != !report.created.is_empty() ||
             (mode is "listen" | "verify") != report.receipt.is_some() || audio != (report.frames > 0) ||
-            report.frames > MAX_FRAMES || count != 4 * report.frames ||
+            report.frames > MAX_REVIEW_FRAMES || count != 4 * report.frames ||
             audio != report.levels.is_some() || (audio && (report.frames < MIN_REVIEW_FRAMES ||
                 report.start.saturating_add(report.frames) - report.start != report.frames)) {
         fail conflict("Wrong or incomplete comparison result")
@@ -88,14 +88,42 @@ priv fn comparison_report(data: str, code: u8, token: str, mode: str, count: u64
     report
 }
 
-// Keep input, stop and disconnect responsive even for two five-minute takes.
-// Consume a bounded portion of the sealed output at a time, in scalar samples.
-priv fn comparison_chunk(task: relay.Task, mut out: Vec<f32>, offset: u64, total: u64) needs { relay.Os } fails { Error } {
+// Only the final occurrence can grow past its nominal end, and only by the
+// release printed in the untrimmed proof. The bound is on length, not origin.
+priv fn comparison_extent(input: ComparisonInput, start: u64, frames: u64) -> bool {
+    if start != input.start || input.end <= start || frames > MAX_REVIEW_FRAMES { return false }
+    let nominal = input.end - start
+    frames == nominal || (input.last && frames > nominal)
+}
+
+priv fn compared_passage(input: ComparisonInput, proof: Receipt) -> bool {
+    proof.base == input.revision && proof.change == input.change && proof.section == input.name &&
+        proof.scope == "section" && comparison_extent(input, proof.start, proof.frames) &&
+        proof.end >= input.end && proof.end - input.end == proof.tail_frames && proof.frames == proof.end - proof.start
+}
+
+// Reject a different passage or recording before reserving transfer buffers.
+priv fn check_comparison_report(input: ComparisonInput, report: ComparisonReport) fails { Error } {
+    if input.mode == "lab" && !comparison_extent(input, report.start, report.frames) { fail conflict("Wrong comparison section") }
+    if report.receipt is .Some(proof) {
+        if !compared_passage(input, proof) || (input.mode == "listen" && (report.start != proof.start || report.frames != proof.frames)) {
+            fail conflict("Wrong staged passage")
+        }
+    }
+    if input.row.is_some() && ("${report.source_a.stamp}:${report.source_b.stamp}" != input.stamp ||
+            !take_hex(report.source_a.sha256) || !take_hex(report.source_b.sha256)) {
+        fail conflict("Listening files changed · reload the pair")
+    }
+}
+
+// Keep input, stop and disconnect responsive. Reuse one bounded scratch
+// block for both takes, reserving each output only when its transfer starts.
+priv fn comparison_chunk(task: relay.Task, mut out: Vec<f32>, mut scratch: [f32], offset: u64, total: u64) needs { relay.Os } fails { Error } {
     let start = out.len()
-    let count = std.num.min(total - start, 1048576u64)
-    let block = Vec.filled<f32>(count, 0.0)
-    if !relay.read_audio(task, mut block, offset + start) { fail conflict("Incomplete comparison audio") }
-    out.append_copy(block)
+    if start == 0 { out.reserve(total) }
+    let count = std.num.min(total - start, scratch.len())
+    if !relay.read_audio(task, mut scratch[..count], offset + start) { fail conflict("Incomplete comparison audio") }
+    out.items.copy_from_slice(start, scratch, 0, count)
 }
 
 priv fn transfer_comparison(mut job: ComparisonJob) -> bool needs { relay.Os } fails { Error } {
@@ -103,16 +131,17 @@ priv fn transfer_comparison(mut job: ComparisonJob) -> bool needs { relay.Os } f
         if !relay.poll(mut job.task) { return false }
         if !job.task.error.is_empty() { fail conflict(job.task.error) }
         let report = comparison_report(job.task.reply, job.task.code, job.token, job.input.mode, relay.audio_count(job.task))?
+        check_comparison_report(job.input, report)?
         job.task.reply = ""
         if report.frames > 0 {
-            job.left.reserve(2 * report.frames); job.right.reserve(2 * report.frames)
+            job.scratch = Vec.filled<f32>(std.num.min(1048576u64, 2 * report.frames), 0.0)
         }
         job.result = .Some(move report)
     }
     let .Some(report) = job.result else { fail conflict("Missing comparison result") }
     let total = 2 * report.frames
-    if job.left.len() < total { comparison_chunk(job.task, mut job.left, 0, total)? }
-    if job.left.len() == total && job.right.len() < total { comparison_chunk(job.task, mut job.right, total, total)? }
+    if job.left.len() < total { comparison_chunk(job.task, mut job.left, mut job.scratch, 0, total)? }
+    if job.left.len() == total && job.right.len() < total { comparison_chunk(job.task, mut job.right, mut job.scratch, total, total)? }
     job.right.len() == total
 }
 
@@ -122,14 +151,10 @@ priv fn unpack_comparison(mut job: ComparisonJob, move report: ComparisonReport)
     let left = Audio { start: report.start, end: report.start + report.frames, rms: levels.rms_a, peak: levels.peak_a, pcm: std.mem.take(mut job.left) }
     let right = Audio { start: left.start, end: left.end, rms: levels.rms_b, peak: levels.peak_b, pcm: std.mem.take(mut job.right) }
     if input.row is .Some(row) {
-        if "${report.source_a.stamp}:${report.source_b.stamp}" != input.stamp ||
-                !take_hex(report.source_a.sha256) || !take_hex(report.source_b.sha256) { fail conflict("Listening files changed · reload the pair") }
         return ListeningPair { owner: row.ulid.clone(), a: row.candidates[input.a].id.clone(), b: row.candidates[input.b].id.clone(),
             label_a: review_label(row, input.a), label_b: review_label(row, input.b), left, right, alignment: move report.alignment, lufs: levels.lufs,
             source_a: move report.source_a, source_b: move report.source_b }
     }
-    if report.receipt is .Some(proof) && (proof.base != input.revision || proof.change != input.change || proof.section != input.name ||
-            proof.start != left.start || proof.end != left.end || proof.frames != report.frames) { fail conflict("Wrong staged passage") }
     ListeningPair { owner: input.change.clone(), a: "", b: "", label_a: "Saved", label_b: "Pending edits", staged: true,
         left, right, alignment: move report.alignment, lufs: levels.lufs, receipt: report.receipt.take() }
 }

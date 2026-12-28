@@ -52,6 +52,8 @@ pub struct Sketch {
     cursor: Option<Cursor> = .None
     notes: Vec<Note> = []
     incoming: Vec<Note> = []
+    // A gate can sound across the boundary without any written note to trim.
+    gated_entry: bool = false
     // Original continuation rows in written order, keyed by their editable
     // attack. A tie can cross a rest, a scope boundary or an unrelated voice.
     ties: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
@@ -111,8 +113,10 @@ pub fn from_score(scope: Scope, notes: [roll.Note]) -> Sketch {
             let line = if n.at < scope.start { scope.start } else { scope.end }
             let gated = (n.dur.to_f64() * n.gate).round().to_u64()
             if n.dur <= line - n.at && gated > line - n.at {
-                if line == scope.start { s.incoming.push(Note { end: n.at.saturating_add(gated), ..written(n, index) }) }
-                else { s.outgoing += 1 }
+                if line == scope.start {
+                    s.gated_entry = true
+                    s.incoming.push(Note { end: n.at.saturating_add(gated), ..written(n, index) })
+                } else { s.outgoing += 1 }
             }
         }
         if n.tie { tied = true }

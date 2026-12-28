@@ -162,7 +162,7 @@ void bmz_output_finish(int32_t fd) { close(fd); }
 
 // Only interactive SEEK, MORE, SEEK_ONCE and REPLACE_SEEK packets carry
 // inline PCM. The launch command uses these same words for device selection.
-enum { PAGE_FRAMES = 24000, INLINE_FRAMES = 8 * 480 };
+enum { PAGE_FRAMES = 24000, STREAM_PAGES = 1200, INLINE_FRAMES = 8 * 480 };
 static bool live_packet(const uint64_t *command, size_t words) {
     if (words <= 7 || !command[7]) return false;
     uint64_t mode = command[3];
@@ -220,12 +220,14 @@ int32_t bmz_output_receive(const struct channel *c, uint64_t *receipt, size_t wo
 // race in which the launching thread dies before PR_SET_PDEATHSIG is armed.
 // Blood validates the staged command before it can replace any backing,
 // gate or graph socket. Inline bytes live only until the next accept.
-struct region { float *data; size_t samples; bool assembled; };
+struct region { float *data; size_t samples; size_t capacity; };
 static float packet[2 * INLINE_FRAMES];
 enum { GATES = 384, RENDER = GATES + 48, PIPES = RENDER + 1 };
 static int incoming_pipe = -1;
 static int sockets[PIPES]; // stored as fd + 1, zero means unassigned
-static struct region incoming, regions[1 + 1200];
+// One whole PCM mapping or a chased intro plus a full traversal. These
+// are descriptors only; a page is mapped on receipt and retired in turn.
+static struct region incoming, regions[1 + 2 * STREAM_PAGES];
 
 int32_t bmz_output_attach(void) {
     struct ucred peer;
@@ -288,7 +290,8 @@ int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t source) {
     struct stat st;
     int seals = fcntl(file, F_GET_SEALS);
     if (seals < 0 || (seals & SEALED) != SEALED || fstat(file, &st) ||
-        st.st_size <= 0 || st.st_size % (2 * sizeof(float))) {
+        st.st_size <= 0 || st.st_size % (2 * sizeof(float)) ||
+        st.st_size > (off_t)(2 * STREAM_PAGES * PAGE_FRAMES * sizeof(float))) {
         close(file);
         return -4;
     }
@@ -301,7 +304,7 @@ int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t source) {
 
 static void dispose(struct region *p) {
     if (p->data && p->data != packet) {
-        size_t samples = p->assembled ? 2 * PAGE_FRAMES : p->samples;
+        size_t samples = p->capacity ? p->capacity : p->samples;
         munmap(p->data, samples * sizeof *p->data);
     }
     *p = (struct region){0};
@@ -333,26 +336,43 @@ int32_t bmz_output_install(uint64_t id) {
 // Keep complete sealed pages mapped directly. Otherwise assemble one
 // writable page across any mix of small packets and sealed fragments.
 // Reuse a superseded page only after Blood has captured the old glide.
-int32_t bmz_output_page(uint64_t id, uint64_t offset, int32_t last) {
+int32_t bmz_output_page(uint64_t id, uint64_t offset, int32_t last, uint64_t width) {
     if (id <= PIPES || id - PIPES >= sizeof regions / sizeof *regions || !incoming.data ||
-        offset >= PAGE_FRAMES || incoming.samples > 2 * (PAGE_FRAMES - offset)) return -1;
-    if (!offset && incoming.data != packet && (last || incoming.samples == 2 * PAGE_FRAMES))
+        (width != 2 && width != 4) || incoming.samples % width || offset >= PAGE_FRAMES ||
+        incoming.samples > width * (PAGE_FRAMES - offset)) return -1;
+    const size_t capacity = width * PAGE_FRAMES;
+    if (!offset && incoming.data != packet && (last || incoming.samples == capacity))
         return bmz_output_install(id);
     struct region *p = &regions[id - PIPES];
     if (!offset) {
-        if (!p->assembled) {
+        if (p->capacity != capacity) {
             dispose(p);
-            float *data = mmap(NULL, 2 * PAGE_FRAMES * sizeof(float), PROT_READ | PROT_WRITE,
+            float *data = mmap(NULL, capacity * sizeof(float), PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (data == MAP_FAILED) return -1;
             p->data = data;
-            p->assembled = true;
+            p->capacity = capacity;
         }
         p->samples = 0;
-    } else if (!p->assembled || p->samples != 2 * offset) return -1;
+    } else if (p->capacity != capacity || p->samples != width * offset) return -1;
     memcpy(p->data + p->samples, incoming.data, incoming.samples * sizeof(float));
     p->samples += incoming.samples;
     dispose(&incoming);
+    return 0;
+}
+
+// Paired pages contain two time-aligned stereo lanes. Extract only the
+// requested one; idle monitoring does not require a second scratch block.
+int32_t bmz_output_lane(uint64_t id, uint64_t offset, uint64_t lane, float *dst, size_t count) {
+    if (id <= PIPES || id - PIPES >= sizeof regions / sizeof *regions || lane > 1 || count % 2) return -1;
+    const struct region *p = &regions[id - PIPES];
+    const size_t frames = p->samples / 4;
+    if (offset > frames || count / 2 > frames - offset) return -1;
+    for (size_t i = 0; i < count / 2; ++i) {
+        const float *src = p->data + 4 * (offset + i) + 2 * lane;
+        dst[2 * i] = src[0];
+        dst[2 * i + 1] = src[1];
+    }
     return 0;
 }
 

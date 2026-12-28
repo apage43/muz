@@ -37,6 +37,21 @@ bus keys_bus = [square()] -> master @ 0dB
 '''
 
 
+# The right channel carries only the first voice. Its level reveals whether
+# the limiter follows both voices plus the live key, or two separate mixes.
+LIMITED = '''piece together
+meter 2/4
+tempo 120bpm
+form song:1
+tail 0s
+patch voice_a() : Instrument { out stereo(note.gate * 0.4, note.gate * 0.2) }
+patch voice_b() : Instrument { out stereo(note.gate * 0.4, 0) }
+track lead = note(C4, 2beats) -> voice_a() -> master @ 0dB
+track second = note(C4, 2beats) -> voice_b() -> master @ 0dB
+bus master = [fx.limiter(ceiling_db = -6.020599913279624dB, release_ms = 4ms, lookahead_ms = %dms)]
+'''
+
+
 def check(exe):
     with tempfile.TemporaryDirectory(prefix='bmz-keys-') as folder:
         root = Path(folder)
@@ -62,7 +77,12 @@ def check(exe):
         report = probe(CHORD)
         for field, strength in [('noodle_peak', 110), ('chord_peak', 174), ('survivor_peak', 64)]:
             assert math.isclose(report[field], .35 * (.25 * strength / 127) ** 2, rel_tol=1e-5), (field, report)
-        print('monitor: delayed attack, velocity, shared nonlinear return and independent lifts on paused null sink passed')
+        for lookahead in (0, 2, 20):
+            report = probe(LIMITED % lookahead)
+            right = .5 * (.2 + .35 * .2) / (.8 + .35 * .4)
+            for field, expected in [('along_left', .5), ('along_right', right), ('along_released', .125)]:
+                assert math.isclose(report[field], expected, rel_tol=1e-4), (lookahead, field, report)
+        print('monitor: delayed attack, shared chord, independent lifts and live master limiting over a sounding score passed')
 
 
 if __name__ == '__main__':

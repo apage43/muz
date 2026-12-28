@@ -65,6 +65,11 @@ priv fn health_stale(mut h: Health) needs { relay.Os } {
 priv fn health_bind(mut s: Studio) needs { relay.Os } {
     let next = s.health.watch.path != s.live.project
     if !next && s.health.watch.revision == s.live.revision && s.health.watch.unsaved == s.live.unsaved { return }
+    health_installed(mut s)
+}
+
+priv fn health_installed(mut s: Studio) needs { relay.Os } {
+    let next = s.health.watch.path != s.live.project
     health_stale(mut s.health)
     s.health.confirm_restart = false
     if next || s.health.job.id == 0 {

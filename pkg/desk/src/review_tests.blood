@@ -20,13 +20,17 @@ test "blind answers and slots stay anonymous and follow stored identities after 
     let r = move live.review
     let d = Discussion {}
     review_slots(mut d, r)
-    assert d.a == .Some(0) && d.b == .Some(2)
-    review_slot(mut d, true, 2)
-    assert d.a == .Some(2) && d.b == .Some(0)
+    assert d.a == "dry" && d.b == "wet"
+    review_slot(mut d, true, "wet")
+    assert d.a == "wet" && d.b == "dry"
     r.a = "wet"; r.b = "dry"; r.ready = true
     r.requests[0].candidates.swap(0, 2)
     review_slots(mut d, r)
-    assert d.a == .Some(0) && d.b == .Some(2)
+    assert review_index(r.requests[0], d.a) == .Some(0) && review_index(r.requests[0], d.b) == .Some(2)
+    assert review_assignment(r, true, 16) == "File 1" && review_assignment(r, false, 16) == "File 3"
+    review_slot(mut d, false, "wet")
+    review_slots(mut d, r)
+    assert d.a == "dry" && d.b == "wet" && review_assignment(r, false, 16) == "File 3"
     assert review_pick(r.requests[0], r.b) == "File 3"
     assert review_pick(r.requests[0], "deleted-secret") == "Unavailable choice"
 }
@@ -56,6 +60,8 @@ test "reviewing a global control from one passage requires the wider shortcut" {
         draw_fake(mut scene, s)
         scene.input_with(mut s, .Key { key: .Char('a'), mods: shift }, studio_draw, enqueue)
         assert s.pending.is_none()
+        scene.input_with(mut s, .Key { key: .Char('l'), mods: ui.Mods { opt: true } }, studio_draw, enqueue)
+        assert s.pending.take() is .Some(.Discuss(.Tab(.Lab)))
         // Exercise the UI binding, not publication or physical listening.
         s.live.heard = .Both
         scene.invalidate()
@@ -81,9 +87,17 @@ test "narrow listening panel keeps confirmation reachable; typing comparison let
     let shell = ui.FakeShell {}
     let _ = scene.step_with(s, mut shell, ui.OutlineText {}, review_test_draw)
     assert geometry_ok(scene)
-    let reply = ui.key("review").child("listen").child("decision").child("respond")
-    let .Some(send) = scene.rect_of(reply.child("submit")) else { assert false; return }
+    let decision = ui.key("review").child("listen").child("decision")
+    let reply = decision.child("respond")
+    let .Some(send) = scene.rect_of(decision.child("warning").child("confirm")) else { assert false; return }
     assert send.w > 0.0 && send.h > 0.0 && send.x + send.w <= 800.0 && send.y + send.h <= 364.0
+    scene.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true } }, review_test_draw, enqueue)
+    assert s.pending.is_none()
+    let x = send.x + send.w * 0.5
+    let y = send.y + send.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, review_test_draw, enqueue)
+    scene.input_with(mut s, .Up { x, y }, review_test_draw, enqueue)
+    assert s.pending.take() is .Some(.Discuss(.Confirm))
     scene.input_with(mut s, .Key { key: .Char('x') }, review_test_draw, enqueue)
     assert s.pending.take() is .Some(.Discuss(.Run(.Play("X"))))
     scene.input_with(mut s, .Focus { id: reply.child("commentrq") }, review_test_draw, enqueue)
@@ -96,9 +110,5 @@ test "narrow listening panel keeps confirmation reachable; typing comparison let
     scene.input_with(mut s, .Commit { text: " a b" }, review_test_draw, enqueue)
     let .Some(.Discuss(.Text { field: .Comment, value })) = s.pending.take() else { assert false; return }
     assert value == "x a b"
-    let x = send.x + send.w * 0.5
-    let y = send.y + send.h * 0.5
-    scene.input_with(mut s, .Down { x, y }, review_test_draw, enqueue)
-    scene.input_with(mut s, .Up { x, y }, review_test_draw, enqueue)
-    assert s.pending.take() is .Some(.Discuss(.Submit))
+    assert !s.live.review.confirm && scene.rect_of(reply.child("submit")).is_some()
 }

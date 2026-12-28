@@ -1,11 +1,19 @@
 namespace session
 
+priv const MAX_REVIEW_FRAMES: u64 = output.MAX_STREAM
+
+// A longer review at the playback rate must not double the input budget.
+// Bound expansion too: mono PCM and compressed streams can decode to many
+// more stereo bytes than their file size suggests.
+priv const MAX_ATTACHMENT_FRAMES: u64 = 57600000
+priv const MAX_ATTACHMENT_BYTES: u64 = MAX_ATTACHMENT_FRAMES * 8 + 1048576
+
 // Position is measured at the playback rate. Use the source frame index for
 // each tick rather than accumulating a fractional cursor over long clips.
 priv fn review_audio(move clip: waves.Clip) -> Audio fails { Error } {
     if clip.rate == 0 || clip.frames == 0 || clip.pcm.len() % 2 != 0 || clip.frames != clip.pcm.len() / 2 { fail conflict("empty or incomplete attachment") }
     let frames = (clip.frames * RATE + clip.rate / 2) / clip.rate
-    if frames == 0 || frames > MAX_FRAMES { fail conflict("choose a listening passage up to five minutes") }
+    if frames == 0 || frames > MAX_REVIEW_FRAMES { fail conflict("choose a nonempty listening passage up to ten minutes") }
     let pcm = if clip.rate == RATE { move clip.pcm } else {
         let result = Vec.with_capacity<f32>(frames * 2)
         for i in 0..frames {
@@ -33,18 +41,26 @@ priv struct ReviewSource { stamp: str = "", sha256: str = "" }
 
 priv struct ReviewTake { audio: Audio, proof: Option<Receipt> = .None, source: ReviewSource = ReviewSource {} }
 
+// Played credit is bound to this recording. An in-place edit can restore
+// mtime; inode change time also catches that edit and new hard links.
+priv fn review_file_stamp(mut hash: std.hash.Blake3, path: str) needs { std.sys.Fs } {
+    hash.update("${path.len()}:$path:")
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => { hash.update("missing;"); return } }
+    hash.update("${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}:${stat.changed.ns};")
+}
+
 priv fn review_source_stamp(root: str, row: RequestRecord, index: u64) -> str needs { std.sys.Fs } {
     let .Some(relative) = row.candidates[index].audio_path else { return "" }
     let path = request_path(root, relative)
     let hash = std.hash.Blake3.new()
     // The request ID seals the copy digests. Slot positions can change.
-    if !row.unverified && row.matched_sha256.is_empty() { watch_stats(mut hash, [path.clone(), "$path.receipt.json"]) }
-    else { watch_stats(mut hash, [move path]) }
+    review_file_stamp(mut hash, path)
+    if !row.unverified && row.matched_sha256.is_empty() { review_file_stamp(mut hash, "$path.receipt.json") }
     std.enc.hex_32(hash.finish())
 }
 
 priv fn load_review_take(p: Project, r: RequestRecord, i: u64) -> ReviewTake
-        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     let .Some(relative) = r.candidates[i].audio_path else { fail conflict("candidate ${i + 1} has no audio attachment") }
     let path = request_path(p.root, relative)
     if !r.unverified && r.matched_sha256.is_empty() && (r.blind || exists("$path.receipt.json")?) {
@@ -58,14 +74,24 @@ priv fn load_review_take(p: Project, r: RequestRecord, i: u64) -> ReviewTake
         let source = ReviewSource { stamp: review_source_stamp(p.root, r, i), sha256: proof.file_sha256.clone() }
         return ReviewTake { audio, proof: .Some(move proof), source }
     }
+    if !r.matched_sha256.is_empty() {
+        if relative != ".bmz/listen-${r.ulid}-${i + 1}.wav" { fail conflict("Listening slots changed · reload the pair") }
+        let fd = matched_file(p.root, r.ulid, i)?
+        defer journal.Os.close(fd)
+        let clip = try { waves.read_bounded("/proc/self/fd/$fd", 56 + 8 * MAX_REVIEW_FRAMES, MAX_REVIEW_FRAMES, MAX_REVIEW_FRAMES / RATE)? }
+            catch { _ => fail conflict("Invalid matched listening copy") }
+        if i >= r.matched_sha256.len() || clip.digest != r.matched_sha256[i] || clip.rate != RATE || clip.channels != 2 {
+            fail conflict("The matched listening copy was replaced or modified")
+        }
+        let source = ReviewSource { stamp: review_source_stamp(p.root, r, i), sha256: std.mem.take(mut clip.digest) }
+        return ReviewTake { audio: review_audio(move clip)?, source }
+    }
     let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail conflict("candidate ${i + 1} · missing attachment") }
-    if stat.kind != .File || stat.len == 0 || stat.len > MAX_FRAMES * 32 + 1048576 {
-        fail conflict("candidate ${i + 1} · expected a regular audio file up to five minutes")
+    if stat.kind != .File || stat.len == 0 || stat.len > MAX_ATTACHMENT_BYTES {
+        fail conflict("candidate ${i + 1} · expected a regular audio file of 1..$MAX_ATTACHMENT_BYTES bytes")
     }
-    let clip = try { waves.read(path)? } catch { e => fail invalid(e) }
-    if !r.matched_sha256.is_empty() && (i >= r.matched_sha256.len() || clip.digest != r.matched_sha256[i]) {
-        fail conflict("the matched listening copy was replaced or modified")
-    }
+    let clip = try { waves.read_bounded(path, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_FRAMES, MAX_REVIEW_FRAMES / RATE)? }
+        catch { e => fail invalid(e) }
     let source = ReviewSource { stamp: review_source_stamp(p.root, r, i), sha256: std.mem.take(mut clip.digest) }
     ReviewTake { audio: review_audio(move clip)?, source }
 }
@@ -84,7 +110,7 @@ priv fn review_label(r: RequestRecord, index: u64) -> str {
 }
 
 priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> ListeningPair
-        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     if a == b || a >= r.candidates.len() || b >= r.candidates.len() { fail conflict("choose two distinct candidates") }
     let first = r.candidates[a].id
     let second = r.candidates[b].id
@@ -103,12 +129,35 @@ priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> List
         left: move left.audio, right: move right.audio, source_a: move left.source, source_b: move right.source }
 }
 
+// A pitch edit can change when an automatic release reaches silence. Pad
+// only local Lab playback, never attachments or the render used for Apply.
+priv fn pad_lab_release(mut audio: Audio, end: u64) needs { dsp.Math } {
+    if audio.end >= end { return }
+    let extra = 2 * (end - audio.end)
+    let count = audio.pcm.len()
+    audio.rms *= (count.to_f64() / (count + extra).to_f64()).sqrt()
+    audio.pcm.reserve(extra)
+    for _ in 0..extra { audio.pcm.push(0.0) }
+    audio.end = end
+}
+
 priv fn pending_review_pair(saved: Project, input: ComparisonInput) -> ListeningPair
         needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
     let pending = if input.draft is .Some(d) { candidate_score(saved, d)? } else { resolve(saved, input.change)? }
     let left = render(saved, input.name)?
     let right = render(pending, input.name)?
-    if left.start != right.start || left.end != right.end { fail conflict("pending edits changed the comparison interval") }
+    if left.start != right.start || left.end != right.end {
+        let clock = pending.music.env.clock
+        if input.mode != "lab" || !input.last || saved.music.env.clock.tail_explicit || clock.tail_explicit ||
+                conductor.frame(clock, clock.end, RATE) != input.end ||
+                !comparison_extent(input, left.start, left.pcm.len() / 2) ||
+                !comparison_extent(input, right.start, right.pcm.len() / 2) {
+            fail conflict("pending edits changed the comparison interval")
+        }
+        let end = std.num.max(left.end, right.end)
+        pad_lab_release(mut left, end)
+        pad_lab_release(mut right, end)
+    }
     // Apply attests to the untrimmed candidate. The locally randomized lab
     // never receives that authority, even for the same immutable edit set.
     let receipt: Option<Receipt> = if input.mode == "listen" {

@@ -3,14 +3,14 @@ namespace output
 // A strike owns a gate, not a PCM stream. Only the worker can release or
 // cancel it. Descriptors awaiting handoff still belong to the device session.
 priv const TAKE_LIMIT: u64 = 16
-pub struct KeyPipe { priv id: u64, priv fd: i32 }
+pub struct KeyPipe { priv id: u64, priv fd: i32, priv paired: bool = false }
 priv struct PendingKey { slot: u64, pipe: KeyPipe }
 
 /// Stable across seeks and transport edits, never across panic or worker loss.
 pub fn stream_generation(p: Player) -> u64 { p.stream_id }
 
-priv fn open_pipe(mut p: Player, value: u64, kind: u64) -> i32 needs { Linux } {
-    let fd = Linux.monitor(p.channel, packet(p.requested, value, kind))
+priv fn open_pipe(mut p: Player, words: [u64]) -> i32 needs { Linux } {
+    let fd = Linux.monitor(p.channel, words)
     // A saturated submission queue can reject an attack without losing
     // ownership of any existing gate. A broken channel is still fatal.
     if fd == -1 { let _ = disconnect(mut p, SUBMIT) }
@@ -18,18 +18,20 @@ priv fn open_pipe(mut p: Player, value: u64, kind: u64) -> i32 needs { Linux } {
 }
 
 /// One independent, credit-paced audio endpoint for a live graph.
-pub fn monitor_link(mut p: Player) -> Option<KeyPipe> needs { Linux } {
+pub fn monitor_link(mut p: Player, project: u64) -> Option<KeyPipe> needs { Linux } {
     if !p.state.active { return .None }
-    let fd = open_pipe(mut p, 0, MONITOR_LINK)
+    let words = packet(p.requested, 0, MONITOR_LINK)
+    words[8] = project
+    let fd = open_pipe(mut p, words)
     if fd < 0 { return .None }
-    .Some(KeyPipe { id: 0, fd })
+    .Some(KeyPipe { id: 0, fd, paired: project != 0 })
 }
 
 pub fn stream_note(mut p: Player, key: u64, velocity: u64, preview: bool, midi: bool, silent: bool) -> u64 needs { Linux } {
     if velocity == 0 || (midi && (!p.state.active || p.silent || p.device.source[0] == 0)) { return 0 }
     if !ready_key(mut p, key, velocity, silent) { return 0 }
     let slot = if midi { MIDI_BASE + key } else if preview { 128 + key } else { key }
-    let fd = open_pipe(mut p, slot * 128 + velocity, KEY_STREAM)
+    let fd = open_pipe(mut p, packet(p.requested, slot * 128 + velocity, KEY_STREAM))
     if fd < 0 { return 0 }
     let id = std.sync.next_unique_id()
     // Coalesce only a superseded gate still owned by the controller. Even
@@ -66,7 +68,8 @@ pub fn key_credit(k: KeyPipe) -> i32 needs { Linux } {
     Linux.credit(k.fd)
 }
 pub fn key_publish(k: KeyPipe, samples: [f32]) -> bool needs { Linux } {
-    k.id == 0 && samples.len() == PERIOD * 2 && Linux.publish(k.fd, samples) == 0
+    let width = if k.paired { 4u64 } else { 2u64 }
+    k.id == 0 && samples.len() == PERIOD * width && Linux.publish(k.fd, samples) == 0
 }
 pub fn key_close(move k: KeyPipe) needs { Linux } { Linux.finish(k.fd) }
 
@@ -126,13 +129,29 @@ priv fn add_key(mut block: [f32], samples: [f32]) -> bool {
     true
 }
 
-priv fn mix_links(mut links: [u64], mut block: [f32]) needs { Worker } {
-    let samples = [0f32; 960]
+priv fn matching_link(links: [u64], projects: [u64], project: u64) -> bool {
+    for i in 0..links.len() { if links[i] != 0 && projects[i] == project { return true } }
+    false
+}
+
+// Pull each link exactly once. On a natural ending, the matching group
+// switches to its mastered return behind the last delayed key frames.
+priv fn mix_links(mut links: [u64], projects: [u64], project: u64, matching: bool, dry: bool, mut block: [f32]) needs { Worker } {
+    let samples = [0f32; 1920]
     for i in 0..links.len() {
-        if links[i] == 0 { continue }
-        let count = Worker.pull(LINK_BASE + i, mut samples)
+        if links[i] == 0 || (project != 0 && projects[i] == project) != matching { continue }
+        let paired = projects[i] != 0
+        let width = if paired { 4u64 } else { 2u64 }
+        let count = Worker.pull(LINK_BASE + i, mut samples[0..width * PERIOD])
+        if count > 0 && paired {
+            let lane = if dry { 2u64 } else { 0u64 }
+            for j in 0..PERIOD {
+                samples[2 * j] = samples[4 * j + lane]
+                samples[2 * j + 1] = samples[4 * j + lane + 1]
+            }
+        }
         // An empty socket contributes nothing; never repeat a prior period.
-        if count == 0 || (count > 0 && add_key(mut block, samples)) { continue }
+        if count == 0 || (count > 0 && add_key(mut block, samples[0..2 * PERIOD])) { continue }
         Worker.retire(LINK_BASE + i)
         links[i] = 0
     }

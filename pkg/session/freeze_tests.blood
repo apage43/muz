@@ -40,3 +40,25 @@ bus group = [fx.gain(-2dB)] -> master @ -4dB
         assert captured(s, lead, false).is_none() && open(path).cuts.is_empty()
     }
 }
+
+test "a stale Desk cannot thaw or refreeze another writer's replacement cut" {
+    provide { std.sys.Host, journal.Os, Rendering, waves.Codec } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-freeze-owner")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let source = "piece cut\nmeter 1/4\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n"
+        std.sys.write_text(path, source)?
+        let first = open(path)
+        freeze_change(mut first, 0, false)?
+        let replacement = source.replace("C4", "G4")
+        std.sys.write_text(path, replacement)?
+        let second = open(path)
+        freeze_change(mut second, 0, false)?
+        assert first.cuts[0].digest != second.cuts[0].digest
+        assert (try freeze_change(mut first, 0, true)).is_err()
+        assert (try freeze_change(mut first, 0, false)).is_err()
+        let reopened = open(path)
+        assert reopened.strips[0].frozen && reopened.cuts[0].digest == second.cuts[0].digest
+        assert reopened.tracks[0].events[0].key == 67 && std.sys.Fs.read_text(path)? == replacement
+    }
+}

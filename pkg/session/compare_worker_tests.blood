@@ -60,6 +60,21 @@ test "a heard louder candidate is attested before leveling, not by lab playback 
         check.rig = "different"
         assert (try apply_checked(p, s.change, proof, false, .Some(move check))).is_err()
         assert std.sys.Fs.read_text(path)? == source && pending(p.root, s.change)?
+        // A take chosen while the worker was rendering owns its cue. The
+        // late result and a fresh Compare must both leave the take alone.
+        record_command(mut s, .Whole)?
+        while s.recorder.busy { record_pump(mut s)? }
+        let take = s.recorder.history[0].id.clone()
+        record_command(mut s, .Play(take.clone()))?
+        record_stop(mut s)
+        while s.recorder.busy { record_pump(mut s)? }
+        decide(mut s, .Seek(23681))?
+        let end = s.loop_end
+        let refused = try decide(mut s, .Compare)
+        assert refused is .Err(e) && e.message.contains("Auto or Live")
+        assert (try accept_listen(mut s, move pair, input.generation)).is_err()
+        assert record_pinned(s) && s.recorder.active == take && s.frame == 23681 && s.loop_end == end && s.playback == .Once
+        record_close(mut s)
         let _ = save_note(p, Request { job: .Note, body: "later feedback" })?
         assert (try check_comparison_inputs(p, input)).is_err()
         assert std.sys.Fs.read_text(path)? == source && s.heard == .Neither

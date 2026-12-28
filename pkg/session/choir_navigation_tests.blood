@@ -1,0 +1,34 @@
+namespace session
+
+test "vocal fallback stops belong to the exact sung occurrence, not every matching lyric or every slur" {
+    let plan = perform.Plan { part: "melody", mode: "Melody", instrument: "vocal.synth", syllables: [
+        perform.Syllable { text: "hold", start: 0, text_at: 0, end: 1, onset: 0.0, release: 0.5, tones: [5], site: roll.Site {} },
+        perform.Syllable { text: "hold", start: 1, text_at: 1, end: 3, onset: 0.5, release: 1.5, tones: [6, 7], site: roll.Site {} }
+    ] }
+    let events = Map.new<u64, u64>()
+    let lyrics = Map.new<u64, u64>()
+    let part = singer.PhraseInfo { group: 0, start_s: 0.0, end_s: 1.5, notes: 3, digest: "part", status: "verified",
+        cached: true, aligned: true, fallback: .Some("score_unsupported") }
+    for i in 0..3u64 {
+        events.insert(5 + i, i)
+        lyrics.insert(5 + i, if i == 0 { 0 } else { 1 })
+        part.score.push(singer.ScoreNote { tone_id: 5 + i, onset_s: i.to_f64() * 0.5,
+            release_s: (i + 1).to_f64() * 0.5, phones: [], slur: i == 2 })
+        part.alignment.push(singer.AlignedNote { note: i, start_us: i * 500000 + 10000, end_us: (i + 1) * 500000,
+            phones: [], syllables: [], selection: if i == 2 { "slur" } else { "g2p" }, default_vowel: i == 2 })
+    }
+    let voice = ChoirVoice { track: 0, vocal: true, external: true, preview: true }
+    voice.phrases.push(choir_words(plan, events, lyrics, part, true))
+    voice.phrases.push(choir_words(plan, events, lyrics, part, false))
+    choir_marks(mut voice)
+    let heard = voice.phrases[0]
+    assert heard.control_fallback && !heard.words[0].default_vowel && heard.words[1].default_vowel
+    assert heard.words[1].event == 1 && heard.words[1].start == 24480 && heard.words[1].end == 72000
+    let preview = voice.phrases[1]
+    assert !preview.control_fallback && !preview.words[1].default_vowel && !preview.words[1].aligned
+    assert preview.words[1].start == 24000
+    assert voice.fallbacks.len() == 3
+    assert voice.fallbacks[0].phrase == 0 && voice.fallbacks[0].word == 0
+    assert voice.fallbacks[1].phrase == 0 && voice.fallbacks[1].word == 1
+    assert voice.fallbacks[2].phrase == 1 && voice.fallbacks[2].word == 0
+}

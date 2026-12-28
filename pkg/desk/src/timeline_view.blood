@@ -76,10 +76,11 @@ priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } 
         tl_button(mut v, "zoomIn", "+", 25.0, 25.0, false, tl_zoom_msg(s, true))
         tl_button(mut v, "right", "›", 25.0, 25.0, false, .Timeline(.Pan(true)))
         tl_button(mut v, "follow", "Follow", 54.0, 25.0, t.follow, .Timeline(.Follow))
-        if count > 0 {
+        if count > 0 || !s.live.auxiliary.is_empty() {
             tl_divider(mut v, "modeDivider")
             tl_button(mut v, "details", "Curves", 56.0, 25.0, t.details, .Timeline(.Details))
-            tl_button(mut v, "listen", "Listen", 50.0, 25.0, t.listen, .Timeline(.Listen))
+            v.describe(0, "D · Show or hide automation and note expression · E next · Shift+E next bus")
+            if count > 0 { tl_button(mut v, "listen", "Listen", 50.0, 25.0, t.listen, .Timeline(.Listen)) }
         }
     }
 }
@@ -135,7 +136,7 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
 
 priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32, layout: TimelineLayout,
         marks: [TimelineLine]) needs { dsp.Math } {
-    let extra = layout.extra
+    let extra = tl_curve_count(s.timeline, track).to_f32() * layout.extra
     let lane = s.timeline.lanes[track]
     let t = s.live.tracks[track]
     let active = track == c.track
@@ -143,40 +144,21 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
     let window = tl_window(t.events, c)
     let h = height - 6.0 - extra
     let bg = if active { PANEL } else { BASE }
+    let hidden = tl_top(s.timeline, layout, lane.row) + h <= layout.offset
     v.col_ix(track, ui.Box { h: .Fixed(height), style: surface(mut v, bg) }) { mut v =>
-        v.row("main", ui.Box { h: .Fixed(h) }) { mut v =>
-            if tl_has_header(s.timeline, track) {
-                let tint = tl_group_tint(s.timeline.groups[lane.visible_group])
-                v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
-            }
-            tl_title(mut v, s, track, h, quiet, active)
-            tl_notes(mut v, s, c, track, w, h, marks, quiet, window, layout)
-        }
-        if extra > 0.0 {
-            v.row("automation", ui.Box { h: .Fixed(extra), style: surface(mut v, PANEL) }) { mut v =>
-                let ix = lane.control
-                let plots = s.timeline.plots[track]
-                let name = if ix == 0 { "Velocity · Expression" }
-                    else if ix <= t.automation.len() { t.automation[ix - 1].name.clone() }
-                    else { "Note · ${plots.expression[ix - 1 - t.automation.len()].name}" }
-                v.row("cycle", ui.Box { w: .Fixed(LABEL), h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
-                    let multiple = tl_channels(plots) > 1
-                    if multiple { v.on_click(.Timeline(.Control(track))) }
-                    let prefix = if multiple { "›  " } else { "" }
-                    tl_field(mut v, "channel", "$prefix$name", LABEL - 16.0, 11.5, BLUE, ui.FACE_MEDIUM)
+        if hidden {
+            v.rect("above", ui.Box { h: .Fixed(h) })
+        } else {
+            v.row("main", ui.Box { h: .Fixed(h) }) { mut v =>
+                if tl_has_header(s.timeline, track) {
+                    let tint = tl_group_tint(s.timeline.groups[lane.visible_group])
+                    v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
                 }
-                v.stack("plot", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    let stamp = ui.stamp_mix(tl_plot_stamp(s.timeline, c, track, w, extra), ix)
-                    if v.begin_memo("curve", stamp) is .Some(group) {
-                        if ix == 0 { tl_dynamics(mut v, s, c, track, window, w, extra) }
-                        else if ix <= t.automation.len() { tl_curve(mut v, s.live.clock, c, t.automation[ix - 1], w, extra, plots.scales[ix - 1]) }
-                        else { tl_note_channel(mut v, s, c, track, window, plots.expression[ix - 1 - t.automation.len()], w, extra) }
-                        v.end_memo(move group)
-                    }
-                    v.canvas_static("cursor", ui.Size { w, h: extra }) { mut g => tl_head(mut g, s, c, w, extra) }
-                }
+                tl_title(mut v, s, track, h, quiet, active)
+                tl_notes(mut v, s, c, track, w, h, marks, quiet, window, layout)
             }
         }
+        if extra > 0.0 { tl_control_rows(mut v, s, c, track, window, w, extra, layout, marks) }
         v.row("resize", ui.Box { h: .Fixed(6.0) }) { mut v =>
             v.canvas_static("handle", ui.Size { w: LABEL, h: 6.0 }) { mut g =>
                 line(mut g, 0.0, 2.5, LABEL, 2.5, 5.0, if active { ACTIVE } else { PLANE })
@@ -190,7 +172,7 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
         }
         v.on_drag() { e =>
             match e.kind {
-                .Start => .Some(.Timeline(.ResizeStart(height - extra)))
+                .Start => .Some(.Timeline(.ResizeStart { height: height - extra, offset: layout.offset }))
                 .Move | .End => .Some(.Timeline(.Resize { track, height: s.timeline.resize_origin + e.dy }))
                 .Cancel => .None
             }
@@ -270,7 +252,7 @@ priv fn tl_scroll(c: Camera, layout: TimelineLayout, w: f32, x: f32, e: ui.Input
         return .Send(.Timeline(.Pan(if dx.abs() > dy.abs() { dx > 0.0 } else { dy > 0.0 })))
     }
     if layout.limit == 0.0 { return .Pass }
-    let step = layout.base + layout.extra
+    let step = if layout.extra > 0.0 { layout.extra } else { layout.base }
     let delta = if precise { dy } else if dy < 0.0 { -step } else { step }
     .Send(.Timeline(.Scroll { y: (layout.offset + delta).clamp(0.0, layout.limit), grab: 0.0 }))
 }
@@ -322,23 +304,24 @@ priv fn tl_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, layout: Timel
 }
 
 priv fn timeline_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
-    if s.timeline.menu == .Closed { tl_surface(mut v, s, width, height); return }
+    let secondary = if s.timeline.listen && !s.timeline.edit_groups { 0.0f32 } else { TL_PICK + TL_FADER }
+    let room = height - TL_TOOLS - TL_RULER - TL_GROUP_BAR - secondary
+    let bank = tl_aux_page(s.timeline, room)
+    if s.timeline.menu == .Closed { tl_surface(mut v, s, width, room, bank); return }
     v.stack("arrangeLayers", ui.Box { h: .Fill }) { mut v =>
-        v.col("behind", ui.Box { h: .Fill }) { mut v => tl_surface(mut v, s, width, height) }
-        tl_menu(mut v, s.timeline, width, height, TL_TOOLS + TL_RULER + tl_aux_height(s) + TL_GROUP_BAR)
+        v.col("behind", ui.Box { h: .Fill }) { mut v => tl_surface(mut v, s, width, room, bank) }
+        tl_menu(mut v, s.timeline, width, height, TL_TOOLS + TL_RULER + bank.height + TL_GROUP_BAR)
     }
 }
 
-priv fn tl_surface(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+priv fn tl_surface(mut v: ui.View<Msg>, s: Studio, width: f32, room: f32, bank: AuxPage) needs { dsp.Math } {
     let c = tl_current(s)
-    let secondary = if s.timeline.listen && !s.timeline.edit_groups { 0.0f32 } else { TL_PICK + TL_FADER }
-    let room = height - TL_TOOLS - TL_RULER - TL_GROUP_BAR - secondary - tl_aux_height(s)
-    let layout = tl_layout(s.timeline, c.track, room)
+    let layout = tl_layout(s.timeline, c.track, room - bank.height)
     let w = width - LABEL - (if layout.limit > 0.0 { TL_RAIL } else { 0.0f32 })
     let marks = tl_grid(s.live.clock, c, w)
     tl_tools(mut v, s, width)
     tl_ruler(mut v, s, c, w, marks)
-    tl_auxiliary(mut v, s, c, w)
+    tl_auxiliary(mut v, s, c, w, layout, bank, marks)
     if s.live.tracks.is_empty() {
         v.row("form", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             label(mut v, "context", "${s.live.clock.bars.len()} bars   ·   No tracks in this form", 14.0, DIM, ui.FACE_MEDIUM)

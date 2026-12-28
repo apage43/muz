@@ -162,7 +162,7 @@ pub fn editor_command(mut e: PluginEditor, mut s: Desk, index: u64, command: Edi
     match command {
         .Show(parent) => {
             require_open(s, s.devices[index].strip, false)?
-            if !s.history_playing.is_empty() || s.comparing || s.review.active || auto_preparing(s) {
+            if record_pinned(s) || record_preparing(s) || !s.history_playing.is_empty() || s.comparing || s.review.active {
                 fail conflict("Return to live playback before opening the editor")
             }
             request.op = .Show; request.parent = parent
@@ -205,15 +205,16 @@ priv fn editor_accept(mut e: PluginEditor, mut s: Desk, move reply: EditorResult
     if reply.descriptor.is_some() { e.descriptor = reply.descriptor.take() }
     match reply.op {
         .Load => {
-            if s.plugin_preview.path == e.path { plugin_listen(mut s, e.index, false) }
-            s.status = "Loaded score state in isolated host · editor closed"
+            if s.plugin_preview.path == e.path && !plugin_listen(mut s, e.index, false) {
+                s.status = "Loaded score state in host only · audition unchanged"
+            } else { s.status = "Loaded score state in isolated host · editor closed" }
         }
         .Restore => {
-            plugin_listen(mut s, e.index, true)
-            s.status = "Restored capture · Space auditions it · editor closed"
+            s.status = if plugin_listen(mut s, e.index, true) { "Restored capture · Space auditions it · editor closed" }
+                else { "Restored capture in host only · audition unchanged" }
         }
         .Show => {
-            s.recorder.mode = .Live
+            if !record_pinned(s) && !record_preparing(s) { s.recorder.mode = .Live }
             e.shown = true
             s.status = "Editor open · changes update the live mix · Capture is separate"
         }
@@ -223,8 +224,8 @@ priv fn editor_accept(mut e: PluginEditor, mut s: Desk, move reply: EditorResult
             let .Some(snapshot) = reply.snapshot.take() else { fail conflict("No session state returned") }
             s.plugin_preview.captures.insert(e.path.clone(), move snapshot)
             e.uncertain = false; e.preview_error = ""
-            plugin_listen(mut s, e.index, true)
-            s.status = "Session capture only · Space auditions it · write a preset to keep it"
+            s.status = if plugin_listen(mut s, e.index, true) { "Session capture only · Space auditions it · write a preset to keep it" }
+                else { "Session capture only · audition unchanged · write a preset to keep it" }
         }
         .Preview => {
             let .Some(snapshot) = reply.snapshot.take() else { return changed }

@@ -13,6 +13,7 @@ priv fn health_keys(mut v: ui.View<Msg>, s: Studio) {
     if !s.live.project.is_empty() && !s.live.unsaved {
         v.key(.Char('w'), m, .Health(.Rescan))
         v.key(.Char('a'), m, .Health(.Auto))
+        if s.library.pending.is_empty() { v.key(.Char('o'), m, .Reopen) }
     }
     if s.live.playable { v.key(.Char('e'), m, .SeekMode) }
     let shift = ui.Mods { shift: true }
@@ -58,13 +59,16 @@ priv fn health_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
 priv fn health_summary(j: HealthJob) -> (str, u32) {
     let name = if j.audio { "Exact gates" } else { "Static check" }
     match j.phase {
-        .Ready => if j.report.rows.is_empty() { ("No check running", DIM) } else { ("${j.report.rows.len()} score issues", AMBER) }
+        .Ready => if j.report.rows.is_empty() { ("No check running", DIM) }
+            else if j.report.rows.len() == 1 { ("1 score issue", AMBER) }
+            else { ("${j.report.rows.len()} score issues", AMBER) }
         .Running => ("$name · ${std.text.fmt_f64_fixed(j.task.elapsed_ms.to_f64() / 1000.0, 1)} s", BLUE)
         .Verifying => ("$name · checking revision", BLUE)
         .Failed => ("$name · failed", ROSE)
         .Cancelled => ("$name · cancelled", DIM)
         .Stale => ("$name · stale", AMBER)
-        .Complete => if j.report.warnings != 0 { ("$name · ${j.report.warnings} warnings", AMBER) }
+        .Complete => if j.report.warnings == 1 { ("$name · 1 warning", AMBER) }
+            else if j.report.warnings > 1 { ("$name · ${j.report.warnings} warnings", AMBER) }
             else if j.report.skipped != 0 { ("$name · ${j.report.skipped} outside scope", BLUE) }
             else { ("$name · complete", MINT) }
     }
@@ -81,9 +85,14 @@ priv fn health_source_status(s: Studio) -> (str, u32) {
         if !s.health.auto_reload && !w.explicit { return ("Disk changed · Rescan to reload", AMBER) }
         return ("Disk changed · reloading", BLUE)
     }
-    if w.changed || !s.live.evidence_path.is_empty() { return ("Load failed · inspect source evidence", ROSE) }
+    if health_failed_load(s) || !w.problem.is_empty() {
+        return (if s.live.playable { "Load failed · current score retained" } else { "Load failed · fix source and reopen" }, ROSE)
+    }
+    if !s.live.evidence_path.is_empty() { return ("Open error source for details", ROSE) }
     if w.manual || (w.requested != 0 && w.requested == w.rescan) { return ("Rescanning sources…", BLUE) }
+    if w.changed { return ("Disk changed · Rescan to reload", AMBER) }
     if w.seen == 0 { return ("Waiting for source scan", DIM) }
+    if s.live.files.len() == 1 { return ("Watching 1 module · current", MINT) }
     ("Watching ${s.live.files.len()} modules · current", MINT)
 }
 
@@ -113,6 +122,10 @@ priv fn health_shelf(mut v: ui.View<Msg>, s: Studio, width: f32) {
         text_block(mut v, "watch", source, 13.0, color, ui.FACE_MEDIUM)
         if !live.project.is_empty() && !live.unsaved {
             health_button(mut v, "auto", if s.health.auto_reload { "A  Auto-reload on" } else { "A  Auto-reload off" }, s.health.auto_reload, .Auto)
+            if s.library.pending.is_empty() {
+                button(mut v, "reopen", "O  Reopen score", false, .Reopen)
+                v.on_key(.Enter, ui.Mods {}, .Reopen)
+            }
         }
         if !live.evidence_path.is_empty() { button(mut v, "evidence", "Open error source", false, .Read(.Evidence)) }
         if !s.health.watch.problem.is_empty() { text_block(mut v, "issue", s.health.watch.problem, 12.5, ROSE, ui.FACE_MEDIUM) }
@@ -179,6 +192,20 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let live = s.live
     let t = live.telemetry
     let limit = ((width - 164.0) / 8.5).to_u64()
+    let failed = live.worker_failed || t.failed
+    if failed {
+        // Recovery must stay visible even if the pane was already scrolled.
+        v.row("recovery", ui.Box { min_h: 60.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0), style: surface(mut v, PLANE) }) { mut v =>
+            let reason = if t.code == 0 { "Output stopped" } else { output.describe(t.code) }
+            let help = if s.disconnected { "Reconnect before resetting output." }
+                else { "Reset keeps the cue, loop and drafts. Press Play when ready." }
+            text_block(mut v, "failure", "$reason · $help", 13.0, ROSE, ui.FACE_MEDIUM)
+            if !s.disconnected {
+                button(mut v, "recover", "Ctrl+R  Reset output", true, .Act(.Restart))
+                v.on_key(.Enter, ui.Mods {}, .Act(.Restart))
+            }
+        }
+    }
     v.scroll("output", ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.xy(14.0, 10.0), style: surface(mut v, PLANE) }) { mut v =>
         let (state, tone) = health_state(live)
         v.row("engine", ui.Box { min_h: 31.0, gap: 12.0, align: .Center }) { mut v =>
@@ -204,16 +231,23 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
         health_fact(mut v, "seek", "SEEK", if live.fast_seek { "Live · 4 s pre-roll" } else { "Exact · ${live.skipped_checkpoints} skipped saves" }, MINT)
         let installed = if live.revision.is_empty() { "No graph" } else { short_id(live.revision) }
         health_fact(mut v, "installed", "INSTALLED", installed, INK)
-        let submitted = if live.submitted_mix.is_empty() { "None" } else { mix_abbrev(live.submitted_mix, limit) }
-        health_fact(mut v, "submitted", "SUBMITTED", submitted, BLUE)
-        let consumed = if live.consumed_revision.is_empty() { "No confirmed frames" }
-            else { "${short_id(live.consumed_revision)} · ${live.consumed_mix}" }
-        health_fact(mut v, "confirmed", "LAST OUTPUT", mix_abbrev(consumed, limit), if t.stale || t.pending || t.blending { AMBER } else { INK })
+        if live.playable {
+            let at = live.frame + live.post_roll
+            let span = if live.playback == .Loop { "loop ${live.loop_start}…${live.loop_end}" } else { "whole piece" }
+            health_fact(mut v, "position", "CURRENT CUE", "Frame $at · $span", INK)
+        }
+        if live.review.active && live.review.revealed.is_empty() {
+            health_fact(mut v, "trial", "OUTPUT", "Blind comparison · details hidden", DIM)
+        } else {
+            let submitted = if live.submitted_mix.is_empty() { "None" } else { mix_abbrev(live.submitted_mix, limit) }
+            health_fact(mut v, "submitted", "SUBMITTED", submitted, BLUE)
+            let consumed = if live.consumed_revision.is_empty() { "No confirmed frames" }
+                else { "${short_id(live.consumed_revision)} · ${live.consumed_mix}" }
+            health_fact(mut v, "confirmed", "LAST OUTPUT", mix_abbrev(consumed, limit), if t.stale || t.pending || t.blending { AMBER } else { INK })
+        }
         let cue = session.cue_revision(live)
         if !cue.is_empty() { health_fact(mut v, "cue", "LAST SCORE CUE", "${short_id(cue)} · frame ${live.consumed_frame}", DIM) }
-        if live.worker_failed || t.failed {
-            text_block(mut v, "failure", "${output.describe(t.code)} · restart explicitly to recover confirmed audio.", 13.0, ROSE, ui.FACE_MEDIUM)
-        } else if t.stale { text_block(mut v, "stale", "No fresh output receipt. Check the device before continuing playback.", 13.0, AMBER, ui.FACE_MEDIUM) }
+        if !failed && t.stale { text_block(mut v, "stale", "No fresh output receipt. Check the device before continuing playback.", 13.0, AMBER, ui.FACE_MEDIUM) }
         if t.fallback { text_block(mut v, "fallback", "Normal scheduling · check real-time permissions if playback skips.", 12.5, AMBER, ui.FACE_MEDIUM) }
         if t.missing > 0 && live.playable { button(mut v, "bounce", "Open Record for bounce playback", false, .View(.Record)) }
     }

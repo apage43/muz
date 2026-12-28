@@ -28,6 +28,7 @@ priv struct KeysRevision {
 }
 
 priv struct Keyboard {
+    docked: bool = false
     now: u64 = 0
     mouse: bool = false
     mouse_index: Option<u64> = .None
