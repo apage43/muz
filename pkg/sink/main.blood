@@ -1,0 +1,33 @@
+namespace sink
+
+priv extern service Native {
+    fn open() -> i32 = "bmz_output_open"
+    fn write(block: [f32]) -> i64 = "bmz_output_write"
+    fn promote() -> i32 = "bmz_output_promote"
+    fn cpu() -> u64 = "bmz_output_cpu"
+    fn device(backend: u64, quantum: u64) -> i32 = "bmz_output_device_open"
+    fn transfer(block: [f32], serving: i32, mut stats: [u64]) -> i32 = "bmz_output_transfer"
+    fn loopback(rate: u64, quantum: u64, budget: u64) -> i32 = "bmz_output_loopback"
+    fn subscribe(source: [u64]) -> i32 = "bmz_output_subscribe"
+    fn message() -> i64 = "bmz_output_message"
+    fn close_device() = "bmz_output_device_close"
+    fn close_midi() = "bmz_output_seq_close"
+    fn close_pulse() = "bmz_output_pulse_close"
+}
+
+priv layer Linux: output.Devices needs { Native } {
+    fn open() -> i32 { Native.open() }
+    fn write(block: [f32]) -> i64 { Native.write(block) }
+    fn promote() -> i32 { Native.promote() }
+    fn cpu() -> u64 { Native.cpu() }
+    fn device(backend: u64, quantum: u64) -> i32 { Native.device(backend, quantum) }
+    fn transfer(block: [f32], serving: i32, mut stats: [u64]) -> i32 { Native.transfer(block, serving, mut stats) }
+    fn loopback(rate: u64, quantum: u64, budget: u64) -> i32 { Native.loopback(rate, quantum, budget) }
+    fn subscribe(source: [u64]) -> i32 { Native.subscribe(source) }
+    fn message() -> i64 { Native.message() }
+    fn close() { Native.close_device(); Native.close_midi(); Native.close_pulse() }
+}
+
+pub fn main() -> u8 {
+    provide { output.WorkerRuntime, Native, Linux } { output.serve() }
+}

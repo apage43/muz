@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path('share/bmz')
@@ -60,6 +61,9 @@ def extract(source, root, profile):
     assert (skills / 'bmz-visualizer/visualize.py').is_file()
     bins = {'bmz', 'bmz-host', 'soulx_singer.py'}
     libs = {'BMZ.clap'}
+    assert ('X11' in manifest['toolchain']['development_libraries']) == (profile == 'full')
+    host = manifest['native']['bin/bmz-host']
+    assert any(lib.startswith('libX11.') for lib in host['needed']) == (profile == 'full')
     if profile == 'full':
         bins.update(('bmz-desk', 'bmz-output'))
         libs.add('libwgpu_native.so')
@@ -77,7 +81,7 @@ def extract(source, root, profile):
 def environment(work, install):
     env = {'PATH': str(install / 'bin') + ':' + os.defpath, 'LC_ALL': 'C.UTF-8', 'BMZ_OUTPUT': 'null',
            'PYTHONDONTWRITEBYTECODE': '1'}
-    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR'):
+    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR'):
         (work / key).mkdir(mode=0o700)
         env[key] = str(work / key)
     return env
@@ -141,7 +145,7 @@ def juce(run, tools, work):
         assert xml.read_bytes() == new
 
 
-def piano(run, tools, work, env, bmz):
+def piano(run, tools, work, env, bmz, probe):
     tool = tools / 'pianoteq_state.py'
     spec = importlib.util.spec_from_file_location('packaged_piano', tool)
     p = importlib.util.module_from_spec(spec)
@@ -173,11 +177,11 @@ def piano(run, tools, work, env, bmz):
         saved.write_bytes(damaged)
         run(tool, '--inspect', saved, reject=True)
 
+    if probe is None:
+        return
     # Drive the exact host command used for commercial captures against the
     # repository's VST3 probe. No proprietary installation or preset is used.
     config = Path(env['XDG_CONFIG_HOME'])
-    probe = config / 'Probe.vst3'
-    shutil.copytree(ROOT / 'build/host/fixtures/Probe.vst3', probe)
     cls = '112233445566778899AABBCCDDEEFF02'
     # The fixture contains a competing project alias. Resolve in the real
     # private working directory, not in the checkout running this test.
@@ -213,15 +217,62 @@ print(resolve('probe', None, os.environ)[1])
     assert not list(work.glob('.bmz-piano-*'))
 
 
-def qualify(archive, profile, work):
+def singer(run, root, work, env):
+    # Inventory must find the relocated adapter even without any model files.
+    song = work / 'voice.mz'
+    song.write_text('piece voice\nmeter 4/4\ntempo 120bpm\nform verse:1\ntail 0s\n'
+                    'part line in verse : Vocal(voice = "alto", mode = Melody) {\n'
+                    '  score { | c5:h d5:h | }\n  lyrics "hold on"\n}\n'
+                    'track vox = line -> vocal.synth() -> master\n')
+    adapter = root / 'bin/soulx_singer.py'
+    other = root / 'other bin'
+    settings = {'BMZ_VOCAL_BACKEND': 'soulx', 'PATH': f"{other}:{env['PATH']}"}
+
+    def available():
+        report = json.loads(run('bmz', 'check', song, '--inventory', '--no-daemon', '--json', extra=settings))
+        voice, = report['vocals']
+        assert voice['backend'] == 'external' and 'missing' in voice['dependencies']
+        return voice['executable_available']
+
+    assert available()
+    moved = adapter.rename(other / adapter.name)
+    try:
+        assert not available()
+    finally:
+        moved.rename(adapter)
+    # The old track protocol can render an empty track without installed
+    # Python packages. Check both the actual duration and the private cache.
+    data = json.dumps(dict(protocol=2, sample_rate=24000, total_frames=101, notes=[])).encode()
+    reply = json.loads(run(sys.executable, '-S', adapter, payload=data))
+    path = Path(reply['audio_path']).resolve(strict=True)
+    assert reply['ok'] and reply['protocol'] == 3 and path.is_relative_to(work / 'XDG_CACHE_HOME/bmz')
+    with wave.open(str(path), 'rb') as audio:
+        assert audio.getparams()[:4] == (1, 2, 24000, 101) and audio.readframes(101) == bytes(202)
+
+
+def sandbox(work, root, libraries):
+    # Give native commands only this extraction, private work and the loader's
+    # actual dependency closure. No checkout, system commands or plugin SDK.
+    cmd = ['bwrap', '--die-with-parent', '--unshare-all', '--new-session', '--proc', '/proc', '--dev', '/dev',
+           '--tmpfs', '/tmp', '--bind', work, work, '--ro-bind', root, root, '--chdir', work,
+           '--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache']
+    for library in sorted(libraries):
+        cmd.extend(('--ro-bind', library, library))
+    return [*cmd, '--']
+
+
+def qualify(archive, profile, work, *, headless_only, isolated):
     unpacked = work / 'unpacked'
     manifest = extract(archive, unpacked, profile)
     root = work / 'moved installation'
     unpacked.rename(root)
     env = environment(work, root)
+    prefix = []
 
-    def run(*args, reject=False, extra=None):
-        result = subprocess.run(args, cwd=work, env={**env, **(extra or {})}, input=b'', capture_output=True, timeout=30)
+    def run(*args, reject=False, extra=None, payload=b''):
+        if prefix and args[0] == 'bmz':
+            args = (*prefix, root / 'bin/bmz', *args[1:])
+        result = subprocess.run(args, cwd=work, env={**env, **(extra or {})}, input=payload, capture_output=True, timeout=30)
         if reject:
             assert 0 < result.returncode < 128 and b'Traceback' not in result.stderr, Path(args[0]).name
         else:
@@ -229,12 +280,39 @@ def qualify(archive, profile, work):
                                             result.stderr.replace(os.fsencode(work), b'<test>')[:300])
         return result.stdout
 
+    libraries = set()
     for name in manifest['native']:
         links = run('ldd', root / name)
         assert b'not found' not in links and os.fsencode(ROOT) not in links, name
+        if profile == 'headless':
+            for row in links.decode().splitlines():
+                entry = row.strip().rsplit(' (', 1)[0]
+                assert not entry.startswith(('libX11.', 'libxcb', 'libxkbcommon', 'libwayland-', 'libwgpu',
+                                             'libvulkan.', 'libasound.', 'libpipewire-', 'libpulse', 'libjack.')), row
+                # Some loaders show the interpreter's absolute name and
+                # its resolved path on opposite sides of the arrow.
+                libraries.update(path for path in entry.split(' => ') if path.startswith('/'))
         if name == 'bin/bmz-desk':
             line = next(s for s in links.decode().splitlines() if 'libwgpu_native.so =>' in s)
             assert Path(line.split('=> ', 1)[1].rsplit(' (', 1)[0]).resolve() == root / 'lib/libwgpu_native.so'
+    if isolated:
+        prefix = sandbox(work, root, libraries)
+
+    # A working copy on PATH must not hide a broken sibling installation.
+    spare = root / 'other bin'
+    spare.mkdir()
+
+    def unavailable(name, *args):
+        sibling, displaced = root / 'bin' / name, spare / name
+        if sibling.exists():
+            sibling.rename(displaced)
+        try:
+            error = json.loads(run('bmz', *args, '--json', reject=True, extra={'PATH': f"{spare}:{env['PATH']}"}))
+            assert name in error['error']['message'], error
+        finally:
+            if displaced.exists():
+                displaced.rename(sibling)
+
     assert b'BMZ' in run('bmz', 'docs')
     assert b'std/selftest.mz' in run('bmz', 'docs', 'std')
     data = root / DATA
@@ -246,40 +324,71 @@ def qualify(archive, profile, work):
     for path in ('examples/polyrhythm_etude', 'std/selftest.mz', 'packs/plugins.mz'):
         rows = json.loads(run('bmz', 'check', data / path, '--no-daemon', '--json'))
         assert all(row['status'] not in ('Failed', 'Warned') for row in rows)
-    descriptors = json.loads(run('bmz', 'devices', 'list', '--scan', root / 'lib/BMZ.clap', '--no-daemon', '--json'))
+    scan = ('devices', 'list', '--scan', root / 'lib/BMZ.clap', '--no-daemon')
+    unavailable('bmz-host', *scan)
+    descriptors = json.loads(run('bmz', *scan, '--json'))
     assert {row['id'] for row in descriptors} == {'com.plausiblyreliable.bmz.instrument', 'com.plausiblyreliable.bmz.fx'}
+    instrument = json.loads(run('bmz', 'devices', 'inspect', root / 'lib/BMZ.clap', '--class',
+                                'com.plausiblyreliable.bmz.instrument', '--no-daemon', '--json'))
+    assert instrument['instrument'] and instrument['outputs'] and not instrument['editor']
+    probe = None
+    if not headless_only:
+        # Only these third-party test modules themselves need X11. Neither
+        # ships in an archive nor participates in the isolated Linux proof.
+        fixtures = ROOT / 'build/host/fixtures'
+        config = Path(env['XDG_CONFIG_HOME'])
+        probe = shutil.copytree(fixtures / 'Probe.vst3', config / 'Probe.vst3')
+        for plugin in (probe, shutil.copyfile(fixtures / 'Probe.clap', config / 'Probe.clap')):
+            info = json.loads(run('bmz', 'devices', 'inspect', plugin, '--no-daemon', '--json'))
+            assert info['name'] == 'Probe Synth' and info['editor'] == (profile == 'full'), info
+    score = work / 'signal.mz'
+    score.write_text('piece signal\nmeter 1/4\ntempo 240bpm\nform test:1\ntail 0s\n'
+                     'track tone = note(C4, 1beats) -> synth.studio() -> master @ -6dB\n')
+    report = json.loads(run('bmz', 'render', score, '--no-daemon', '-o', 'signal.wav', '--json'))
+    raw = (work / 'signal.wav').read_bytes()
+    assert report['frames'] == 12000 and hashlib.sha256(raw).hexdigest() == report['files'][0]['file_sha256']
+    assert max(map(abs, memoryview(raw)[-12000 * 8:].cast('f'))) > 0
+    unavailable('bmz-desk', 'desk', score, '--check-engine')
     if profile == 'full':
-        score = work / 'signal.mz'
-        score.write_text('piece signal\nmeter 1/4\ntempo 240bpm\nform test:1\n'
-                         'track tone = note(C4, 1beats) -> synth.studio() -> master @ -6dB\n')
+        unavailable('bmz-output', 'desk', score, '--check-engine')
         playback = json.loads(run('bmz', 'desk', score, '--check-engine', '--period', '512', '--json',
                                   extra={'BMZ_PROFILE': 'play'}))
         assert playback['seek']['outcome'] == 'live' and playback['frames'] > 0
         assert playback['reference_blake3'] == playback['pcm_blake3'] and playback['sink_peak'] > 0
     else:
+        singer(run, root, work, env)
         layouts(run, root, work)
         juce(run, data / 'tools', work)
-        piano(run, data / 'tools', work, env, root / 'bin/bmz')
-    print(f'{profile}: moved archive, native dependencies, offline manual, score and CLAP scan passed')
+        piano(run, data / 'tools', work, env, root / 'bin/bmz', probe)
+    print(f'{profile}: moved archive, native dependencies, manual, render, CLAP and missing siblings passed')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dir', type=Path, default=ROOT / 'build/dist')
+    parser.add_argument('--headless-only', action='store_true', help='no Desk archive or X11-linked test fixtures')
+    parser.add_argument('--isolated', action='store_true', help='run headless native commands under Bubblewrap')
     args = parser.parse_args()
+    if args.isolated and not args.headless_only:
+        parser.error('--isolated requires --headless-only')
     directory = args.dir.resolve()
     original = Path.cwd()
     sys.dont_write_bytecode = True
-    for profile in ('headless', 'full'):
+    for profile in (('headless',) if args.headless_only else ('headless', 'full')):
         with tempfile.TemporaryDirectory(prefix='bmz release ') as tmp:
             work = Path(tmp).resolve()
             try:
                 os.chdir(work)
-                qualify(directory / f'bmz-linux-x86_64-{profile}.tar.gz', profile, work)
+                qualify(directory / f'bmz-linux-x86_64-{profile}.tar.gz', profile, work,
+                        headless_only=args.headless_only, isolated=args.isolated)
             finally:
                 os.chdir(original)
-    print('JUCE, offline Pianoteq framing, probe VST3 state, paced output and CLAP layouts passed; '
-          'commercial capture, foreign runtimes and hardware not tested')
+    if args.headless_only:
+        print('Headless only' + (' (native commands isolated)' if args.isolated else '') +
+              ': singer adapter, JUCE, offline Pianoteq framing and CLAP layouts passed; external probes and Desk not run')
+    else:
+        print('Singer adapter, JUCE, offline Pianoteq framing, probe VST3 state, editor capabilities, paced output and CLAP layouts passed; '
+              'commercial capture, foreign runtimes and hardware not tested')
 
 
 if __name__ == '__main__':

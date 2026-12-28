@@ -6,7 +6,7 @@ SHELL := /bin/sh
 BLOOD := $(CURDIR)/.tools/blood/blood
 BUILD := $(CURDIR)/build
 BC := $(BLOOD) --db $(BUILD)/db
-GUI := BLOOD_CC="$(CURDIR)/tools/cc"
+NATIVE := BLOOD_CC="$(CURDIR)/tools/cc"
 
 .PHONY: bootstrap load worker headless desk studio check plugin test-clap test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-windows test-compat
 .PHONY: test-docs test-examples test-physical test-dist test-cutover dist dist-full dist-headless
@@ -30,17 +30,18 @@ load: bootstrap pkg/book/embedded.blood pkg/bmz/embedded_docs.blood pkg/gate/emb
 	$(BC) load .
 
 worker: bootstrap
-	$(MAKE) -C pkg/host worker
+	$(MAKE) -C pkg/host worker-headless
 	install -m755 pkg/singer/scripts/soulx_singer.py "$(BUILD)/soulx_singer.py"
 
 headless: load worker
 	$(BC) --frozen build bmz.main --release -o "$(BUILD)/bmz"
 
 desk: headless
+	$(MAKE) -C pkg/host worker
 	install -Dm755 .tools/wgpu/lib/libwgpu_native.so "$(BUILD)/lib/libwgpu_native.so.new"
 	mv -f "$(BUILD)/lib/libwgpu_native.so.new" "$(BUILD)/lib/libwgpu_native.so"
-	$(BC) --frozen build output.main --release -o "$(BUILD)/bmz-output"
-	$(GUI) BMZ_PORTABLE_DESK=1 $(BC) --frozen build desk.main --release -o "$(BUILD)/bmz-desk"
+	$(BC) --frozen build sink.main --release -o "$(BUILD)/bmz-output"
+	$(NATIVE) BMZ_PORTABLE_DESK=1 $(BC) --frozen build desk.main --release -o "$(BUILD)/bmz-desk"
 
 studio: headless desk
 
@@ -60,7 +61,7 @@ test-decision: headless
 	python3 tools/check-decision.py "$(BUILD)/bmz"
 
 test-desk: load
-	$(GUI) $(BC) --frozen test pkg/desk
+	$(NATIVE) $(BC) --frozen test pkg/desk
 
 test-language: load
 	$(BC) --frozen test pkg/syntax pkg/book pkg/conductor pkg/device pkg/muse pkg/notate pkg/perform pkg/samples pkg/wire pkg/gate pkg/keys pkg/sketch pkg/catalog
@@ -97,7 +98,7 @@ test-compat: headless
 
 test-studio: studio
 	$(MAKE) -C pkg/host fixtures
-	$(GUI) $(BC) --frozen test pkg/relay pkg/host pkg/plugs pkg/singer
+	$(NATIVE) $(BC) --frozen test pkg/relay pkg/host pkg/plugs pkg/singer
 	python3 tools/check-output.py "$(BUILD)/bmz-output"
 	python3 tools/check-monitor.py "$(BUILD)/bmz"
 	@set -e; for check in journal daemon changes review migration host devices vocals external resources evidence engine; do \
@@ -105,7 +106,9 @@ test-studio: studio
 	done
 
 test-windows: studio
+	$(MAKE) -C pkg/host fixtures
 	python3 tools/check-windows.py "$(BUILD)/bmz"
+	python3 tools/check-devices.py "$(BUILD)/bmz" --desk
 
 test-docs: headless
 	python3 tools/embed_docs.py --check

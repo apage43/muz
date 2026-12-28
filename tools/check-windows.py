@@ -55,6 +55,30 @@ def display(tmp):
         xvfb.wait(timeout=5)
 
 
+def wait_painted(env, window):
+    # X maps the window before the renderer and key handlers are ready.
+    # Wait for actual content in the toolbar, not a machine-specific sleep.
+    x = ct.CDLL('libX11.so.6')
+    x.XOpenDisplay.restype = x.XGetImage.restype = ct.c_void_p
+    x.XGetPixel.restype = ct.c_ulong
+    con = ct.c_void_p(x.XOpenDisplay(env['DISPLAY'].encode()))
+    assert con
+
+    def painted():
+        image = ct.c_void_p(x.XGetImage(con, ct.c_ulong(int(window)), 0, 0, 256, 96, ct.c_ulong(-1), 2))
+        assert image
+        try:
+            colors = {x.XGetPixel(image, i, j) for j in range(0, 96, 4) for i in range(0, 256, 4)}
+            return len(colors) > 8
+        finally:
+            x.XDestroyImage(image)
+
+    try:
+        until(painted, 'Desk mapped but did not paint')
+    finally:
+        x.XCloseDisplay(con)
+
+
 def close_window(env, window):
     # Bare Xvfb has no window manager to receive xdotool's _NET_CLOSE_WINDOW.
     # Deliver its ICCCM request to the client; XDestroyWindow would bypass
@@ -147,8 +171,9 @@ track drone = note(A4, 132beats) -> {instrument} -> master @ -18dB
         try:
             win = until(lambda: run('xdotool', 'search', '--onlyvisible', '--name', '^BMZ Desk$',
                                     check=False).strip(), 'no recovery window')
-            run('xdotool', 'windowfocus', '--sync', win, 'sleep', '.35', 'key', '--delay', '145',
-                '5', 'Tab', 'Up', 'ctrl+1', 'space')
+            run('xdotool', 'windowfocus', '--sync', win)
+            wait_painted(env, win)
+            run('xdotool', 'key', '--delay', '145', '5', 'Tab', 'Up', 'ctrl+1', 'space')
             player, = until(lambda: players(desk.pid), 'no initial output')
             if hosted:
                 host, = until(sounded, 'host did not play the fixture')
@@ -209,6 +234,7 @@ def qualify(root, env):
         stack.callback(close, process)
         window = until(lambda: windows() - before, 'Desk did not open on private X server').pop()
         until(lambda: client(process.pid), 'Desk did not join project')
+        wait_painted(env, window)
         return process, window
 
     def close(process):

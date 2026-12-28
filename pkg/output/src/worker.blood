@@ -17,15 +17,23 @@ priv extern service Worker {
     fn release() = "bmz_output_release"
     fn now() -> u64 = "bmz_output_now"
     fn until(deadline: u64) -> i32 = "bmz_output_until"
-    fn open() -> i32 = "bmz_output_open"
-    fn write(block: [f32]) -> i64 = "bmz_output_write"
-    fn promote() -> i32 = "bmz_output_promote"
-    fn cpu() -> u64 = "bmz_output_cpu"
-    fn device(backend: u64, quantum: u64) -> i32 = "bmz_output_device_open"
-    fn transfer(block: [f32], serving: i32, mut stats: [u64]) -> i32 = "bmz_output_transfer"
-    fn loopback(rate: u64, quantum: u64, budget: u64) -> i32 = "bmz_output_loopback"
-    fn subscribe(source: [u64]) -> i32 = "bmz_output_subscribe"
-    fn message() -> i64 = "bmz_output_message"
+}
+
+pub bundle WorkerRuntime = { Worker, dsp.Math }
+
+// Only the sink executable supplies these operations. Session controllers
+// share the wire and playback clock without linking to any sound server.
+pub service Devices {
+    fn open() -> i32
+    fn write(block: [f32]) -> i64
+    fn promote() -> i32
+    fn cpu() -> u64
+    fn device(backend: u64, quantum: u64) -> i32
+    fn transfer(block: [f32], serving: i32, mut stats: [u64]) -> i32
+    fn loopback(rate: u64, quantum: u64, budget: u64) -> i32
+    fn subscribe(source: [u64]) -> i32
+    fn message() -> i64
+    fn close()
 }
 
 priv const PERIOD: u64 = LIVE_FRAMES
@@ -337,7 +345,7 @@ priv fn glide_start(mut g: Blend, prior: Song, pages: Pages, paired: bool, mut s
     true
 }
 
-priv fn stream() -> u64 needs { Worker, dsp.Math } {
+priv fn stream() -> u64 needs { WorkerRuntime, Devices } {
     let command = [0u64; 18]
     let size = Worker.accept(mut command, 1)
     let t = Timeline {}
@@ -351,23 +359,23 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
         if loopback {
             if command[5] != 480 && command[5] != 512 { return CONFIG }
             for word in command[6..] { if word != 0 { return CONFIG } }
-            if Worker.device(backend, command[5]) != 0 { return OPEN }
+            if Devices.device(backend, command[5]) != 0 { return OPEN }
         } else {
             for word in command[4..] { if word != 0 { return CONFIG } }
         }
     } else {
         if backend > LOOPBACK { return CONFIG }
         if backend == PULSE {
-            if Worker.open() != 0 { return OPEN }
-        } else if Worker.device(backend, if loopback { command[5] } else { 0 }) != 0 { return OPEN }
+            if Devices.open() != 0 { return OPEN }
+        } else if Devices.device(backend, if loopback { command[5] } else { 0 }) != 0 { return OPEN }
         t.audible = backend < ALSA_NULL
         if loopback { t.midi_connected = command[6] == 1 }
         else if command[5] != 0 {
             if !t.audible { return CONFIG }
-            t.midi_connected = Worker.subscribe(command[5..]) == 0
+            t.midi_connected = Devices.subscribe(command[5..]) == 0
             t.midi_lost = !t.midi_connected
         }
-        if t.audible { t.fallback = Worker.promote() != 0 }
+        if t.audible { t.fallback = Devices.promote() != 0 }
     }
     let block = [0f32; 960]
     let blend = Blend {}
@@ -380,7 +388,7 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
     let clocked = silent && !loopback
     if clocked { t.deadline = Worker.now() + PERIOD_NS }
     while true {
-        let began = Worker.cpu()
+        let began = Devices.cpu()
         // Drain a chord together, but give each requested PCM generation a
         // period and keep the sink moving under a continuous control flood.
         for _ in 0..256 {
@@ -394,7 +402,7 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
             if loopback && !silent && (command[3] == INPUT_PACKET || command[3] == DEVICE_CHANGE) {
                 if command[0] != WIRE || command[1] != t.installed || next != CONTROL { return PROTOCOL }
                 if command[3] == DEVICE_CHANGE {
-                    if Worker.loopback(command[2], command[4], command[5]) != 0 { return WRITE }
+                    if Devices.loopback(command[2], command[4], command[5]) != 0 { return WRITE }
                 } else if t.midi_connected {
                     if command[2] > 0xffffff { return PROTOCOL }
                     let value = if command[2] == 0 { -1i64 } else { command[2].to_i64() }
@@ -474,7 +482,7 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
         }
         if !loopback && t.midi_connected {
             for _ in 0..128 {
-                let value = Worker.message()
+                let value = Devices.message()
                 if value == 0 { break }
                 if !deliver_midi(mut t, mut router, mut voices, value) { return MIDI_OVERFLOW }
                 if !t.midi_connected { break }
@@ -553,11 +561,11 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
         if clocked {
             if Worker.until(t.deadline) != 0 { return PACER }
         } else if backend == PULSE {
-            let latency = Worker.write(block)
+            let latency = Devices.write(block)
             if latency < 0 { return WRITE }
             accepted(mut t, latency.to_u64())
         } else {
-            if Worker.transfer(block, if serving { 1 } else { 0 }, mut stats) != 0 { return WRITE }
+            if Devices.transfer(block, if serving { 1 } else { 0 }, mut stats) != 0 { return WRITE }
             t.queued += PERIOD
             t.consumed = stats[0]
             t.periods = stats[1]
@@ -568,20 +576,19 @@ priv fn stream() -> u64 needs { Worker, dsp.Math } {
         }
         let now = Worker.now()
         if clocked { paced(mut t, now, serving) }
-        sample_load(mut t, Worker.cpu() - began, now)
+        sample_load(mut t, Devices.cpu() - began, now)
         if Worker.reply(report(t)) < 0 { return LOST }
     }
     LOST
 }
 
-pub fn main() -> u8 {
-    provide { Worker, dsp.Math } {
-        if Worker.attach() != 0 { return 2 }
-        defer Worker.release()
-        let code = stream()
-        let error = [0u64; 25]
-        error[0] = WIRE; error[5] = code
-        let _ = Worker.reply(error)
-        1
-    }
+pub fn serve() -> u8 needs { WorkerRuntime, Devices } {
+    if Worker.attach() != 0 { return 2 }
+    defer Worker.release()
+    defer Devices.close()
+    let code = stream()
+    let error = [0u64; 25]
+    error[0] = WIRE; error[5] = code
+    let _ = Worker.reply(error)
+    1
 }

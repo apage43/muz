@@ -83,13 +83,14 @@ def toolchain(full: bool):
                                    'archive_sha256': '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a'}
     return {'installed_tool_versions': versions, 'dependencies': packages,
             'build': 'Blood --release, Clang C/C++, LLVM tools and C headers, Make, Python 3.10+, GNU binutils, curl, tar, unzip',
-            'development_libraries': ['LLVM', 'OpenSSL 3', 'WavPack', 'X11'] +
-            (['Wayland client', 'xkbcommon', 'XCB/RandR', 'FreeType', 'HarfBuzz', 'Fontconfig', 'D-Bus',
-              'ALSA', 'PipeWire 0.3 / SPA'] if full else [])}
+            'development_libraries': ['LLVM', 'OpenSSL 3', 'WavPack'] +
+            (['X11', 'Wayland client', 'xkbcommon', 'XCB/RandR', 'FreeType', 'HarfBuzz', 'Fontconfig', 'D-Bus',
+              'PulseAudio headers', 'ALSA', 'PipeWire 0.3 / SPA'] if full else [])}
 
 
 def inputs(full: bool):
-    native = {'bin/bmz': BUILD / 'bmz', 'bin/bmz-host': BUILD / 'bmz-host', 'lib/BMZ.clap': BUILD / 'BMZ.clap'}
+    host = BUILD / 'host' / ('full' if full else 'headless') / 'bmz-host'
+    native = {'bin/bmz': BUILD / 'bmz', 'bin/bmz-host': host, 'lib/BMZ.clap': BUILD / 'BMZ.clap'}
     licenses = {
         'muz2.LICENSE': ROOT / 'tools/release/muz2.LICENSE',
         'blood.LICENSE': ROOT / '.tools/blood/LICENSE',
@@ -154,8 +155,15 @@ def package(profile: str, out: Path):
     full = profile == 'full'
     native, files = inputs(full)
     linkage = {name: native_info(path) for name, path in native.items()}
+    if full != any(lib.startswith('libX11.') for lib in linkage['bin/bmz-host']['needed']):
+        raise ValueError(f'bmz-host: wrong editor linkage for {profile}')
     bundled = {p.name for p in native.values() if '.so' in p.name}
     external = sorted({lib for obj in linkage.values() for lib in obj['needed']} - bundled)
+    if not full:
+        desktop = [s for s in external if s.startswith(('libX11.', 'libxcb', 'libwayland-', 'libxkbcommon',
+                                                        'libwgpu', 'libasound.', 'libpipewire-', 'libpulse'))]
+        if desktop:
+            raise ValueError(f'headless product requires desktop libraries: {desktop}')
     manifest = {
         'product': 'BMZ', 'version': '0.1.0', 'platform': 'linux-x86_64', 'profile': profile,
         'distribution': 'Local/internal use; no public redistribution grant.',

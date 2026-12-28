@@ -1,0 +1,15 @@
+Package {
+    name: "sink"
+    entry: "sink.main"
+    caps: []
+    deps: [Dep { name: "output", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bmz_output_*"]
+        linux: Link {
+            c_sources: ["native/devices.c", "native/seq.c", "native/pulse.c"]
+            c_flags: ["-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2", "-fno-strict-aliasing"]
+            libs: ["dl", "asound", "pipewire-0.3"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

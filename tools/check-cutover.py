@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -44,7 +45,7 @@ def render(root, cli, name, *scope):
     return report, pcm
 
 
-def headless(root, cli):
+def headless(root, cli, prior):
     scope = ('--section', 'refrain#2')
     change = cli('stage', '.', '--node', 'reed', '--param', 'gain_db', '--from=-12', '--to=-9',
                  '--local', '--summary', 'Bring out the reply')['change']
@@ -56,13 +57,17 @@ def headless(root, cli):
     assert invite['aligned'] and invite['section'] == 'refrain#2'
     copies = [(root / path).read_bytes() for path in invite['files']]
     assert len(copies) == 2 and copies[0] != copies[1] and all(len(x) == len(b) + 56 for x in copies)
+    key = json.loads((root / '.bmz' / f"listen-{invite['request']}.json").read_bytes())
+    assert key['record']['matched_sha256'] == [sha256(data).hexdigest() for data in copies]
+    assert {c['name']: c['receipt'] for c in key['order']} == {'A': saved, 'B': trial}
     # This fixture publishes a predetermined candidate. No vote is invented.
     published = cli('apply', change, '--as-reviewed', 'trial.wav.receipt.json', '--acknowledge-whole-piece')
     assert published['reviewed'] == trial and published['whole_piece_acknowledged']
     reopened = cli('eval', '.')
     assert reopened['revision'] == trial['revision'] and [t['gain_db'] for t in reopened['tracks']] == [-9, -12]
     requests = cli('request', '.')
-    assert [r['ulid'] for r in requests['requests']] == [invite['request']] and not requests['answers']
+    assert requests['requests'][:-1] == prior['requests'] and requests['answers'] == prior['answers']
+    assert requests['requests'][-1]['ulid'] == invite['request']
     assert [(root / path).read_bytes() for path in invite['files']] == copies
     assert render(root, cli, 'published.wav', *scope)[1] == b
     _, whole = render(root, cli, 'whole.wav')
@@ -113,7 +118,9 @@ def full(root, cli, env, exe):
                           env=private, cwd=root) as desk:
                 try:
                     win = until(window, 'installed Desk did not open')
-                    run(root, private, 'xdotool', 'windowfocus', '--sync', win, 'sleep', '.4', 'key', '--delay', '140', '2')
+                    run(root, private, 'xdotool', 'windowfocus', '--sync', win)
+                    windows['wait_painted'](private, win)
+                    run(root, private, 'xdotool', 'key', '2')
                     if reopen:
                         run(root, private, 'xdotool', 'key', 'space')
                         until(lambda: windows['players'](desk.pid), 'saved project could not play after relaunch')
@@ -149,12 +156,60 @@ def full(root, cli, env, exe):
 
 
 def inventory(root):
-    return {str(p.relative_to(root)): sha256(p.read_bytes()).digest() if p.is_file() else None for p in root.rglob('*')}
+    entries = {}
+    for p in root.rglob('*'):
+        info = p.lstat()
+        digest = sha256(p.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else None
+        entries[str(p.relative_to(root))] = (info.st_mode, info.st_mtime_ns, digest)
+    return entries
+
+
+def rust_session(old, mz):
+    # The two real Rust takes exercise both ordinary paths and media whose
+    # legacy store prefix must change. A comment is not a listening vote.
+    mix, reed = '.muzdesk/review/balance.wav', 'takes/reed.wav'
+    for path, flags in ((mix, ()), (reed, ('--only', 'reed'))):
+        (old / path).parent.mkdir(parents=True, exist_ok=True)
+        mz('render', '.', '--no-daemon', '--fresh', '--section', 'refrain#2', '--bit-depth', '16',
+           '--receipt', *flags, '-o', path)
+    request = json.loads(mz('request', '.', '--prompt', 'Archive the second refrain',
+                            '--candidate', f'mix:Full balance:{mix}', '--candidate', f'reed:Reed only:{reed}', '--json'))
+    answer = json.loads(mz('request', '.', '--answer', request['ulid'], '--comment', 'Retain both prints.', '--json'))
+    return {'requests': [request], 'answers': [answer]}
+
+
+def imported_session(root, inbox, original, migration):
+    request, = inbox['requests']
+    answer, = inbox['answers']
+    source, = original['requests']
+    assert request['ulid'] == source['ulid'] and request['prompt'] == source['prompt'] and request['unverified']
+    assert all(answer[k] == v for k, v in original['answers'][0].items())
+    evidence = {row['reference']: row for row in migration['links'] if row['kind'] == 'decision audio'}
+    hashes = set()
+    for before, after in zip(source['candidates'], request['candidates'], strict=True):
+        link = evidence[before['audio_path']]
+        assert link['status'] == 'review' and 'unverified' in link['detail']
+        assert link['candidate'] == before['id'] and after == {**before, 'audio_path': link['resolved']}
+        proof, = [row for row in migration['links'] if row['kind'] == 'receipt audio'
+                  and row['reference'] == before['audio_path']]
+        assert proof['status'] == 'review' and 'SHA-256 matched' in proof['detail']
+        assert proof['resolved'] == link['resolved']
+        path = (root / after['audio_path']).resolve(strict=True)
+        assert path.is_relative_to(root)
+        raw = path.read_bytes()
+        receipt = json.loads(path.with_suffix('.wav.receipt.json').read_bytes())
+        assert sha256(raw).hexdigest() == receipt['file_sha256']
+        pcm = interchange['record']['wav'](raw, 384000, 48000, 16)
+        assert max(pcm.cast('h')) > 32
+        hashes.add(sha256(pcm).digest())
+    assert len(hashes) == 2
 
 
 def rehearse(work, archive, profile, reference):
     install, old, root = work / 'moved installation', work / 'old work', work / 'new work'
-    dist['extract'](archive, install, profile)
+    unpacked = work / 'unpacked'
+    dist['extract'](archive, unpacked, profile)
+    unpacked.rename(install)
     env = dist['environment'](work, install)
     exe = install / 'bin/bmz'
     old.mkdir()
@@ -163,6 +218,17 @@ def rehearse(work, archive, profile, reference):
             shutil.copyfile(piece, old / piece.name)
     else:
         (old / 'spine.mz').write_text(SCORE)
+    original = None
+    if reference:
+        private = work / 'reference user'
+        private.mkdir()
+        rust_env = dist['environment'](private, private)
+
+        def mz(*args):
+            return run(old, rust_env, reference, *args)
+
+        if profile == 'headless':
+            original = rust_session(old, mz)
     before = inventory(old)
 
     def cli(*args):
@@ -171,7 +237,9 @@ def rehearse(work, archive, profile, reference):
     def rollback():
         assert inventory(old) == before
         if reference:
-            run(old, env, reference, 'check', '.', '--no-daemon', '--json')
+            mz('check', '.', '--no-daemon', '--json')
+            if original:
+                assert json.loads(mz('request', '.', '--json')) == original
             assert inventory(old) == before
 
     rollback()
@@ -179,12 +247,27 @@ def rehearse(work, archive, profile, reference):
     assert plan['plan'] and not root.exists() and inventory(old) == before
     copied = cli('migrate', old, '--into', root)
     assert copied['verified'] and copied['writes'] == plan['writes']
-    assert all((old / name).read_bytes() == (root / name).read_bytes() for name in before)
-    if profile == 'headless':
-        headless(root, cli)
-    else:
-        full(root, cli, env, exe)
-    assert json.loads((root / '.bmz/migration.json').read_bytes()) == copied
+    assert inventory(old) == before
+    selected = {f['path']: f for f in copied['files'] if f['write']}
+    assert set(selected) == {name for name, (_, _, digest) in before.items() if digest is not None}
+    for name, f in selected.items():
+        assert sha256((root / f['write']).read_bytes()).hexdigest() == f['sha256'] == before[name][2]
+    # Neither the original location nor the first copy remains reachable
+    # while using the new project, including through absolute media paths.
+    root = root.rename(work / 'reopened session')
+    offline = old.rename(work / 'offline original')
+    try:
+        if profile == 'headless':
+            inbox = cli('request', '.')
+            if original:
+                imported_session(root, inbox, original, copied)
+            headless(root, cli, inbox)
+        else:
+            full(root, cli, env, exe)
+        assert json.loads((root / '.bmz/migration.json').read_bytes()) == copied
+        assert not old.exists() and not Path(copied['destination']).exists()
+    finally:
+        offline.rename(old)
     rollback()
     print(f'{profile}: migrated, edited, reopened, verified exact audio and original source')
 
@@ -192,14 +275,14 @@ def rehearse(work, archive, profile, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dir', type=Path, default=TOOLS.parent / 'build/dist')
-    parser.add_argument('--reference', type=Path, help='also reopen both original scores with a local Rust mz')
+    parser.add_argument('--reference', type=Path, help='create a Rust request with two takes and verify rollback with mz')
     args = parser.parse_args()
     reference = args.reference.resolve(strict=True) if args.reference else None
     for profile in ('headless', 'full'):
         with tempfile.TemporaryDirectory(prefix='bmz rehearsal ') as tmp:
-            rehearse(Path(tmp), args.dir / f'bmz-linux-x86_64-{profile}.tar.gz', profile, reference)
+            rehearse(Path(tmp).resolve(), args.dir / f'bmz-linux-x86_64-{profile}.tar.gz', profile, reference)
     print('Cutover passed: blind files and receipt replay, Sketch review, silent Desk, DAWProject stem and MIDI; '
-          + ('Rust rollback checked' if reference else 'Rust not run'))
+          + ('Rust request, media, receipts and rollback checked' if reference else 'Rust not run'))
 
 
 if __name__ == '__main__':

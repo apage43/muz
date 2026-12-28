@@ -14,11 +14,15 @@ Set BMZ_STD_DIR to use an alternative copy instead.
 No sample vault, external plugin, model, prompt or user configuration is
 included. The companion workflows are under share/bmz/skills.
 
-Headless has no Desk, GPU library or playback worker. The isolated plugin
-host links X11 for plugin editors but needs no display for ordinary CLI work.
-Full adds Desk, output and wgpu-native. In a graphical session with a working
-GPU driver, run bmz desk --library --root share/bmz/examples. Desk can use
-PulseAudio (default), PipeWire or ALSA (set BMZ_OUTPUT=pipewire or alsa).
+Headless has no Desk, GPU library or playback worker. Its isolated plugin
+host does not link X11 or open editors. Third-party plugins can still require
+display libraries. Full adds X11 editors, Desk, output and wgpu-native.
+In a graphical session with a working GPU driver, run:
+
+  bmz desk --library --root share/bmz/examples
+
+Desk uses PulseAudio by default. For PipeWire or ALSA set BMZ_OUTPUT to
+pipewire or alsa.
 For DAW use copy lib/BMZ.clap into a CLAP scan directory such as ~/.clap,
 then rescan. Keep BMZ distinct from older instruments. Only run trusted
 plugins and singer commands: isolation handles failures, not malicious code.
@@ -37,7 +41,8 @@ and all third-party terms before sharing binaries or preset data.
 
 Optional external singing
 
-The built-in voice needs no Python. To use the supplied v3 SoulX adapter,
+The built-in voice needs no Python. The supplied SoulX adapter accepts
+single-track requests and v2 or v3 batches. For external singing,
 activate the Python environment of an existing licensed offline SoulX-Singer
 installation (python3 on PATH, PyTorch, NumPy and the model's dependencies;
 SoundFile, SciPy, g2p_en and praat-parselmouth support additional processing).

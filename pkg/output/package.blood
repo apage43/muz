@@ -1,14 +1,12 @@
 Package {
     name: "output"
-    entry: "output.main"
     caps: []
     deps: [Dep { name: "dsp", allow_ffi: true }, Dep { name: "device" }]
     ffi: Ffi {
         symbols: ["bmz_output_*"]
         linux: Link {
-            c_sources: ["native/linux.c", "native/devices.c", "native/seq.c"]
-            c_flags: ["-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2", "-fno-strict-aliasing"]
-            libs: ["dl", "asound", "pipewire-0.3"]
+            c_sources: ["native/linux.c"]
+            c_flags: ["-fno-strict-aliasing"]
             ld_flags: ["-pthread"]
         }
     }

@@ -133,7 +133,7 @@ def quick(owners, paths):
         goals.add('test-writing')
     if 'session' in owners:
         goals.update(('test-decision', 'test-interchange'))
-    if 'desk' in owners:
+    if 'desk' in owners or 'sink' in owners:
         goals.add('studio')
     if 'dsp' in owners:
         goals.add('test-dsp')
@@ -181,7 +181,7 @@ def quick(owners, paths):
         yield ['make', *sorted(goals)]
     # Only packages with tests are Blood test roots. Other owners still get
     # built via their consumers (CLAP and the timing probe have custom hosts).
-    roots = ['pkg/' + n for n in sorted(owners) if n not in ('clap', 'dsp', 'measure', 'ui', 'roll')]
+    roots = ['pkg/' + n for n in sorted(owners) if n not in ('clap', 'dsp', 'measure', 'sink', 'ui', 'roll')]
     if roots:
         yield ['env', 'BLOOD_CC=tools/cc', *BC, 'test', *roots] if 'desk' in owners else [*BC, 'test', *roots]
     if 'measure' in owners:

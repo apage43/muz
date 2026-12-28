@@ -13,7 +13,7 @@ bmz changes list . --all --json
 bmz trace . --node reed --section 'refrain#2' --event 0 --json
 ```
 
-Compare the note's revision, `target_file`, `part_id`, `section`, `span` and `attached_changes` to the current project. Spans are **absolute half-open frames**, not ticks, bytes or offsets relative to the section. Use `trace.start` and `trace.end` for this event. Inspect attached changes before creating another. A stale location or superseded proposal needs a fresh review, not an automatic transplant.
+Compare the note's revision, `target_file`, `part_id`, `section`, `span` and `attached_changes` to the current project. Read `span.unit`: imported notes and Sketch attachments use score **ticks**. For a new CLI note, `--span` takes absolute half-open **frames at 48 kHz**, not ticks or offsets relative to the section. Use `trace.start` and `trace.end` for this event. Inspect attached changes before creating another. A stale location or superseded proposal needs a fresh review, not an automatic transplant.
 
 If the request is for this track's level only, stage a local proposal. This affects every occurrence of that track. A request about only one entrance may need automation or a scoped Sketch rewrite instead.
 
