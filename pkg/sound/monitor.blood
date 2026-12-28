@@ -1,5 +1,35 @@
 namespace sound
 
+// A second reader is meaningful only when the whole master after the tap
+// is this one fixed insert. A master trim before it is already in the tap.
+// Leave moving, muted, cut and otherwise coloured masters entirely intact.
+pub fn monitor_limiter(p: Plan, opts: Options, cuts: [Cut]) -> Option<[f64; 4]> {
+    let master = p.routes[p.master]
+    if master.chain.len() != 1 || master.db != 0.0 || master.pan != 0.0 || master.windows ||
+            !master.gain.is_empty() || !master.balance.is_empty() || opts.muted.any({ id => id == "master" }) ||
+            opts.changes.any({ edit => edit.path.starts_with("master.") }) || cuts.any({ cut => cut.id == "master" }) {
+        return .None
+    }
+    let d = p.devices[master.chain[0]]
+    if d.id != "fx.limiter" || d.hosted || d.program.is_some() || d.unavailable.is_some() ||
+            d.knobs.any({ k => !k.lanes.is_empty() }) { return .None }
+    .Some([d.values[0], d.values[1], d.values[2], d.values[3]])
+}
+
+/// Call before the first block of a playback or monitor engine with a
+/// static limiter. Preserve the ordinary mastered signal, latency, tail
+/// test and all strip readers. The extra stereo tap never advances time.
+pub fn pair_master(p: Plan, mut e: Engine) {
+    assert e.readers[0].source == p.master && !e.paired
+    let master = p.master
+    e.paired = true
+    if e.readers[0].active {
+        if e.buses[master].input.left.is_empty() { e.buses[master].input = planes(e.block) }
+        resize_delay(mut e.master_input, e.latency - e.buses[master].offset)
+    }
+    e.signals[0].pcm = Vec.with_capacity<f32>(4 * e.block)
+}
+
 // Finite auditions and the live producer use the same device graph, player,
 // automation origin and captured plugin options, never the written notes.
 priv fn key_performance(m: score.Score, track: u64, frame: u64, pitch: u64, velocity: u64, hold: u64)
@@ -203,14 +233,16 @@ pub fn monitor_press(m: score.Score, p: Plan, mut e: Engine, pitch: u64, velocit
 
 /// Produce one aligned device period without rewinding or re-priming the
 /// graph. Release timing follows acknowledged consumption on the producer.
-pub fn monitor_period(m: score.Score, p: Plan, mut e: Engine, mut dst: [f32; 960])
+pub fn monitor_period(m: score.Score, p: Plan, mut e: Engine, mut dst: [f32])
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    let width = if e.paired { 4u64 } else { 2u64 }
+    assert dst.len() == 480 * width
     let filled = 0u64
     while filled < 480 && !e.done {
         if !e.auto_tail { e.end = e.at + e.rate }
         e.block = 480 - filled
         let count = step(m, p, mut e, [])?
-        for i in 0..2 * count { dst[2 * filled + i] = e.signals[0].pcm[i] }
+        for i in 0..width * count { dst[width * filled + i] = e.signals[0].pcm[i] }
         filled += count
     }
     for c in mut e.channels {
@@ -219,5 +251,5 @@ pub fn monitor_period(m: score.Score, p: Plan, mut e: Engine, mut dst: [f32; 960
         c.player.cursor = 0
     }
     if e.profiles.any({ row => row.lost != 0 }) { fail issue(roll.Site {}, "E0374", "Plugin dropped a live key event") }
-    if filled < 480 { std.slice.fill(mut dst[2 * filled..], 0f32) }
+    if filled < 480 { std.slice.fill(mut dst[width * filled..], 0f32) }
 }

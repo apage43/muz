@@ -33,7 +33,7 @@ pub struct Dynamics {
     priv initialized: bool = false
     priv filter: DynamicsFilter = DynamicsFilter {}
     priv detector: DynamicsFilter = DynamicsFilter {}
-    priv limiter: DynamicsLimiter = DynamicsLimiter {}
+    priv limiter: dsp.Limiter = dsp.empty_limiter()
 }
 
 pub fn dynamics_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: waves.Clip) -> Dynamics needs { dsp.Math } fails { roll.Error } {
@@ -53,14 +53,14 @@ pub fn dynamics_new(id: str, rate: u64, values: [f64], dev: muse.Value, ir: wave
     }
     let state = Dynamics { kind, rate: rate.to_f32() }
     match kind {
-        .Limiter => dynamics_delay(mut state.limiter, state.rate, values[2].to_f32())
+        .Limiter => state.limiter = dsp.limiter_new(state.rate, values[2].to_f32())
         .Low | .High | .Band | .Eq | .DynamicEq => dynamics_tune(mut state, values, 0.0)
         _ => {}
     }
     state
 }
 
-pub fn dynamics_latency(state: Dynamics) -> u64 { state.limiter.line.len() }
+pub fn dynamics_latency(state: Dynamics) -> u64 { dsp.limiter_latency(state.limiter) }
 
 pub fn dynamics_tail(state: Dynamics) -> u64 needs { dsp.Math } {
     match state.kind {
@@ -217,6 +217,6 @@ pub fn dynamics_tick(mut state: Dynamics, values: [f64], x: Frame) -> (f32, f32)
             (time_safe(safe.l * gain), time_safe(safe.r * gain))
         }
         .Transient => dynamics_transient(mut state, values, dynamics_safe_pair(input))
-        .Limiter => dynamics_limit(mut state.limiter, state.rate, values, dynamics_safe_pair(input))
+        .Limiter => dsp.limiter_tick(mut state.limiter, state.rate, values, input.l, input.r)
     }
 }

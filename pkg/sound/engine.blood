@@ -67,6 +67,10 @@ pub struct Engine {
     priv key_track: u64 = std.u64.MAX
     priv live_keys: Vec<LiveKey> = []
     priv live_serial: u64 = 0
+    // Opt-in only for interactive playback. The first signal then carries
+    // the normal wet stereo frame followed by its time-aligned master input.
+    priv paired: bool = false
+    priv master_input: Delay = Delay {}
 }
 
 priv fn close_channel(mut c: Channel) needs { patch.Jit, host.Worker } {
@@ -182,6 +186,9 @@ priv fn align_routes(mut e: Engine) {
     }
     for r in mut e.readers {
         if r.active { resize_delay(mut r.lag, e.latency - e.buses[r.source].latency) }
+    }
+    if e.paired {
+        resize_delay(mut e.master_input, e.latency - e.buses[e.readers[0].source].offset)
     }
     let extra = e.latency - previous
     e.prime_end += extra
@@ -450,6 +457,15 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
                 if e.readers[j].masked { x = Pair {} }
             }
             if emit && j < e.signals.len() { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
+            if j == 0 && e.paired {
+                let dry = Pair {}
+                if e.readers[0].active {
+                    let src = e.buses[e.readers[0].source].input
+                    dry = aligned(mut e.master_input, Pair { l: src.left[i], r: src.right[i] })
+                    if e.readers[0].masked { dry = Pair {} }
+                }
+                if emit { e.signals[0].pcm.push(dry.l); e.signals[0].pcm.push(dry.r) }
+            }
             if listening && j == e.tail_reader { quiet = x.l.abs() < TAIL_PEAK && x.r.abs() < TAIL_PEAK }
         }
         if emit { count += 1 }

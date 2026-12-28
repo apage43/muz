@@ -3,10 +3,9 @@ namespace fx
 // Keep every prepared buffer, including the limiter's lookahead capacity.
 // A zero count invalidates the whole monotone peak queue in one step.
 pub fn dynamics_reset(mut s: Dynamics, values: [f64]) needs { dsp.Math } {
-    for sample in mut s.limiter.line { sample = DynamicsPair {} }
-    let line = std.mem.take(mut s.limiter.line)
-    let queue = std.mem.take(mut s.limiter.queue)
-    s = Dynamics { kind: s.kind, rate: s.rate, limiter: DynamicsLimiter { line: move line, queue: move queue } }
+    let limiter = std.mem.replace(mut s.limiter, dsp.empty_limiter())
+    dsp.limiter_reset(mut limiter)
+    s = Dynamics { kind: s.kind, rate: s.rate, limiter: move limiter }
     if s.kind is .Low | .High | .Band | .Eq | .DynamicEq { dynamics_tune(mut s, values, 0.0) }
 }
 

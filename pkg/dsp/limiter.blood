@@ -1,0 +1,151 @@
+namespace dsp
+
+@derive(Copy)
+priv struct LimiterPeak { at: u64 = 0, amplitude: f32 = 0.0 }
+@derive(Copy)
+priv struct LimiterPair { l: f32 = 0.0, r: f32 = 0.0 }
+priv struct LimiterGain { db: f32 = 0.0, linear: f32 = 1.0 }
+
+// The graph and the output worker must run the very same detector. The
+// worker reserves the largest catalogue delay once, before its first pull.
+pub struct Limiter {
+    priv line: Vec<LimiterPair> = []
+    priv latency: u64 = 0
+    priv cursor: u64 = 0
+    priv queue: Vec<LimiterPeak> = []
+    priv head: u64 = 0
+    priv count: u64 = 0
+    priv clock: u64 = 0
+    priv a: LimiterPair = LimiterPair {}
+    priv b: LimiterPair = LimiterPair {}
+    priv c: LimiterPair = LimiterPair {}
+    priv trim: LimiterGain = LimiterGain {}
+    priv ceiling: LimiterGain = LimiterGain {}
+    priv gain: f32 = 1.0
+    priv release_ms: f32 = -1.0
+    priv release: f32 = 0.0
+}
+
+pub fn empty_limiter() -> Limiter { Limiter {} }
+pub fn limiter_latency(s: Limiter) -> u64 { s.latency }
+
+// Milliseconds come from an f32 parameter, but the host rounds *up* only
+// after the conversion to seconds and frames in double precision.
+priv fn dynamics_frames(rate: f32, ms: f32) -> u64 {
+    (ms.clamp(0.0, 100.0).to_f64() * 0.001 * rate.to_f64()).ceil().to_u64()
+}
+
+pub fn limiter_new(rate: f32, ms: f32) -> Limiter {
+    let frames = dynamics_frames(rate, ms)
+    Limiter { latency: frames, line: Vec.filled<LimiterPair>(frames, LimiterPair {}),
+        queue: Vec.filled<LimiterPeak>(frames + 1, LimiterPeak {}) }
+}
+
+pub fn limiter_reset(mut s: Limiter) {
+    let line = std.mem.take(mut s.line)
+    let queue = std.mem.take(mut s.queue)
+    s = Limiter { latency: s.latency, line: move line, queue: move queue }
+}
+
+pub fn limiter_restart(mut s: Limiter, rate: f32, ms: f32) {
+    let frames = dynamics_frames(rate, ms)
+    assert frames <= s.line.len()
+    s.latency = frames
+    limiter_reset(mut s)
+}
+
+priv fn safe_level(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-1000000.0, 1000000.0) } else { 0.0 }
+}
+
+priv fn limit_level(mut cache: LimiterGain, db: f32) -> f32 needs { Math } {
+    if cache.db != db {
+        cache.linear = Math.pow(10.0, db * 0.05)
+        cache.db = db
+    }
+    cache.linear
+}
+
+// The reference lane already contains this frame's gain reduction, even
+// when its detector was excited before the seek or the first live strike.
+// Join after advancing the new detector once. Never raise its own gain.
+pub fn limiter_join(mut s: Limiter, dry: f32, wet: f32, l: f32, r: f32) -> (f32, f32) {
+    let amplitude = safe_level(safe_level(dry) * s.trim.linear).abs()
+    if amplitude == 0.0 || wet.abs() >= amplitude * s.gain { return (l, r) }
+    let from = s.gain
+    s.gain = wet.abs() / amplitude
+    let scale = s.gain / from
+    (l * scale, r * scale)
+}
+
+// Three quarter-frame samples of a Catmull-Rom segment between b and c.
+// The two outer points provide the derivatives. Both channels share gain.
+priv fn dynamics_crest(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let c1 = 0.5 * (c - a)
+    let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d
+    let c3 = 0.5 * (d - a) + 1.5 * (b - c)
+    let peak = 0.0f32
+    for u in [0.25f32, 0.5, 0.75] {
+        let v = ((c3 * u + c2) * u + c1) * u + b
+        peak = peak.max(v.abs())
+    }
+    peak
+}
+
+// Sliding maximum over [clock - latency, clock]. Discard expired entries
+// and any smaller peaks that can no longer become the window maximum.
+priv fn dynamics_window(mut s: Limiter, peak: f32) -> f32 {
+    let first = s.clock.saturating_sub(s.latency)
+    let n = s.latency + 1
+    if s.count > 0 && s.queue[s.head].at < first {
+        s.head = (s.head + 1) % n
+        s.count -= 1
+    }
+    while s.count > 0 && s.queue[(s.head + s.count - 1) % n].amplitude <= peak {
+        s.count -= 1
+    }
+    s.queue[(s.head + s.count) % n] = LimiterPeak { at: s.clock, amplitude: peak }
+    s.count += 1
+    s.clock += 1
+    s.queue[s.head].amplitude
+}
+
+@budget(max_heap_allocs: 0)
+pub fn limiter_tick(mut s: Limiter, rate: f32, p: [f64], l: f32, r: f32) -> (f32, f32) needs { Math } {
+    let trim = limit_level(mut s.trim, p[3].to_f32().clamp(-96.0, 48.0))
+    let ceiling = limit_level(mut s.ceiling, p[0].to_f32().clamp(-96.0, 0.0))
+    let input = LimiterPair { l: safe_level(safe_level(l) * trim), r: safe_level(safe_level(r) * trim) }
+    let left = dynamics_crest(s.a.l, s.b.l, s.c.l, input.l)
+    let right = dynamics_crest(s.a.r, s.b.r, s.c.r, input.r)
+    s.a = s.b
+    s.b = s.c
+    s.c = input
+    let peak = dynamics_window(mut s, input.l.abs().max(input.r.abs()).max(left).max(right))
+    let target = ceiling / peak.max(ceiling)
+    let latency = s.latency
+    if target < s.gain {
+        // Automating lookahead can shorten the attack without moving the
+        // graph's time origin. Reserve two samples for the cubic detector.
+        let advance = std.num.min(dynamics_frames(rate, p[2].to_f32()), latency)
+        let step = (1.0 - target) / std.num.max(advance.saturating_sub(2), 1u64).to_f32()
+        s.gain = (s.gain - step).max(target)
+    } else {
+        let release = p[1].to_f32()
+        if release != s.release_ms {
+            s.release_ms = release
+            s.release = -Math.expm1(-1.0 / (release.clamp(0.001, 60000.0) * 0.001 * rate))
+        }
+        s.gain += s.release * (target - s.gain)
+    }
+    let delayed = input
+    if latency > 0 {
+        // A reset invalidates the old ring, without clearing it on the
+        // audio thread. The window clock already includes this sample.
+        delayed = if s.clock <= latency { LimiterPair {} } else { s.line[s.cursor] }
+        s.line[s.cursor] = input
+        s.cursor = (s.cursor + 1) % latency
+    }
+    // Covers zero lookahead and an instantaneous downward ceiling change.
+    let gain = s.gain.min(ceiling / delayed.l.abs().max(delayed.r.abs()).max(ceiling))
+    (safe_level(delayed.l * gain), safe_level(delayed.r * gain))
+}
