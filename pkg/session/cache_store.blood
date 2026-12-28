@@ -106,8 +106,14 @@ priv fn cache_append(mut c: RenderCache, signals: [sound.Signal], n: u64)
 // Seal the sparse attack log with the performance table, but keep it out
 // of the PCM digest and prefix key. Older slots lack render-time evidence.
 priv fn cache_publish(mut c: RenderCache, latency: u64, notes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size = c.at * c.stride + CACHE_FOOTER + c.events.len() + notes.len()
-    if notes.len() > EVENT_LIMIT || size > CACHE_LIMIT { fail std.sys.io(.Invalid, "checkpoint exceeds storage allowance") }
+    let size = c.at.saturating_mul(c.stride).saturating_add(CACHE_FOOTER + c.events.len() + notes.len())
+    let budget = cache_storage_budget(size, notes.len(), c.store_limit)
+    if budget is .Some(b) {
+        c.proof.reasons.push(b.kind.clone())
+        c.proof.issue = budget_issue(b)
+        c.proof.budget = move budget
+        return
+    }
     cache_flush(mut c)?
     let pcm = c.sha.finish()
     let footer = std.bytes.Bytes.with_capacity(CACHE_FOOTER)
@@ -135,22 +141,12 @@ priv fn cache_publish(mut c: RenderCache, latency: u64, notes: str) needs { std.
         std.sys.Fs.sync(fd, .Stable)?
     } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
     std.sys.Fs.close(move fd)?
-    cache_evict(c.dir, c.path, CACHE_LIMIT - size)?
+    cache_evict(c.dir, c.path, c.store_limit - size)?
     std.sys.Fs.rename(c.stage, c.path)?
     c.stage = ""
     c.proof.stored = true
     c.proof.frames = c.at
     c.proof.pcm_sha256 = std.enc.hex_32(pcm)
-}
-
-priv fn cache_fetch(fd: std.os.Fd, offset: u64, len: u64, mut buffer: std.bytes.Bytes)
-        needs { std.sys.Fs } fails { std.sys.IoError } {
-    buffer.clear()
-    while buffer.len() < len {
-        let at = buffer.len()
-        let n = std.sys.Fs.read_at(fd, offset + at, len - at, mut buffer)?
-        if n == 0 { fail std.sys.io(.UnexpectedEof, "checkpoint") }
-    }
 }
 
 priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -191,6 +187,9 @@ priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fa
     if c.first >= frames || c.end > frames || (c.natural && natural == 0) ||
             (!same && (c.natural || cache_prefix(c.proof.key, events, horizon) != cache_prefix(c.proof.key, c.events, horizon))) {
         c.proof.status = "miss"
+        c.proof.reasons.push(if c.first >= frames || c.end > frames || (c.natural && natural == 0) {
+            "insufficient_coverage"
+        } else { "performance_changed" })
         std.sys.Fs.close_quiet(move fd)
         return
     }
@@ -202,7 +201,7 @@ priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fa
     let offset = 0u64
     while offset < size {
         let len = std.num.min(c.chunk, size - offset)
-        cache_fetch(fd, offset, len, mut c.buffer)?
+        read_exact_block(fd, offset, len, mut c.buffer, "checkpoint")?
         sha.update(c.buffer)
         checks.push(std.hash.blake3(c.buffer))
         offset += len
@@ -247,7 +246,7 @@ priv fn cache_read(mut c: RenderCache) -> u64 needs { std.sys.Fs } fails { Error
         if chunk != c.loaded {
             let offset = chunk * c.chunk
             let len = std.num.min(c.chunk, c.proof.frames * c.stride - offset)
-            try { cache_fetch(fd, offset, len, mut c.buffer)? } catch { e => fail io_error(e) }
+            try { read_exact_block(fd, offset, len, mut c.buffer, "checkpoint")? } catch { e => fail io_error(e) }
             if !std.bytes.eq(c.checks[chunk], std.hash.blake3(c.buffer)) {
                 fail Error { message: "checkpoint changed during export" }
             }

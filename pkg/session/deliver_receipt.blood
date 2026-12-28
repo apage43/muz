@@ -68,11 +68,14 @@ priv struct Receipt {
     tail_override: Option<f64>
     only: Vec<str>
     interpreted: bool
+    profiled: bool = false
     preview: bool
     pre_roll_origin: u64
     exactness: Exactness
+    sections: Vec<Section> = []
     cache: CacheProof
     reviewable: bool
+    review_reasons: Vec<str> = []
     format: str
     bit_depth: u64
     clipped: u64 = 0
@@ -136,15 +139,53 @@ priv fn performance_warnings(mut warnings: Vec<str>, p: Project, reports: [sound
     }
 }
 
+// A successful export need not be reproducible as a default review take.
+// Keep all the failed predicates, including those not visible in its PCM.
+priv fn review_reasons(req: Request, shape: CacheShape, frames: u64) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if !(req.job is .Render) { reasons.push("not_master") }
+    if req.preview { reasons.push("preview") }
+    if req.profile { reasons.push("profile") }
+    if req.interpreted { reasons.push("interpreted") }
+    if !req.only.is_empty() { reasons.push("only") }
+    if req.span_end != 0 { reasons.push("frame_range") }
+    if req.tail.is_some() { reasons.push("tail_override") }
+    if req.rate != RATE { reasons.push("sample_rate") }
+    if req.depth != 32 { reasons.push("bit_depth") }
+    if req.block != 256 { reasons.push("block_size") }
+    if frames > MAX_FRAMES { reasons.push("duration_limit") }
+    if !shape.covered { reasons.push("unverified_input") }
+    if shape.opaque { reasons.push("opaque_processor") }
+    if shape.fallback { reasons.push("fallback") }
+    reasons
+}
+
+priv fn review_advice(reason: str) -> str {
+    match reason {
+        "not_master" => "render a master"
+        "preview" => "omit --preview"
+        "profile" => "omit --profile"
+        "interpreted" => "omit --interpreted"
+        "only" => "omit --only"
+        "frame_range" => "use a section or the whole piece"
+        "tail_override" => "omit --tail"
+        "sample_rate" => "use 48000 Hz"
+        "bit_depth" => "use 32-bit float"
+        "block_size" => "use 256-frame blocks"
+        "duration_limit" => "choose at most five minutes"
+        "processor_event_loss" => "processor events were lost"
+        _ => reason.replace("_", " ")
+    }
+}
+
 priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u64, end: u64, latency: u64,
         move files: Vec<ExportFile>, move profiles: Vec<sound.Profile>, move cache: CacheProof, shape: CacheShape,
         unanswered: [sound.Unanswered]) -> Receipt needs { dsp.Math } {
     let origin = if req.preview { sound.preview_origin(start, req.rate) } else { 0u64 }
     let exactness = exact_or_preview(req.preview, origin, cache.from_checkpoint)
     let master = req.job is .Render
-    let reviewable = master && !req.preview && !req.profile && !req.interpreted && req.only.is_empty() &&
-        req.span_end == 0 && req.tail.is_none() && req.rate == RATE && req.depth == 32 && req.block == 256 &&
-        end - start <= MAX_FRAMES && shape.covered && !shape.opaque && !shape.fallback
+    let reasons = review_reasons(req, shape, end - start)
+    cache.history_frames = if cache.from_checkpoint.is_some() { 0u64 } else { start - origin }
     let form = conductor.frame(p.music.env.clock, p.music.env.clock.end, req.rate)
     let format = if !master { req.format.clone() } else if req.depth == 32 { "f32le" }
         else if req.depth == 24 { "s24le" } else { "s16le" }
@@ -165,7 +206,9 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
         base: base.clone(), revision: p.revision.clone(), change: req.change.clone(), section: name.clone(),
         start, end, frames: end - start, sample_rate: req.rate, block_size: req.block, latency,
         tail_frames: end.saturating_sub(std.num.max(form, start)), tail_override: req.tail, only: req.only.clone(),
-        interpreted: req.interpreted, preview: req.preview, pre_roll_origin: origin, exactness, cache, reviewable,
+        sections: if master { print_sections(p.music, req.rate, start, end) } else { [] },
+        interpreted: req.interpreted, profiled: req.profile, preview: req.preview, pre_roll_origin: origin, exactness,
+        cache, reviewable: false, review_reasons: reasons,
         format, bit_depth: if !master && req.format == "wavpack" { 32u64 } else { req.depth }, files, profiles
     }
     proof.cache.fresh_stems = req.fresh
@@ -175,11 +218,11 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
         proof.restarts = proof.restarts.saturating_add(profile.restarts)
         if profile.lost != 0 {
             proof.warnings.push("${profile.path}: lost ${profile.lost} processor events; not eligible for review or reuse")
-            proof.reviewable = false
             proof.input_coverage = "unverified"
         }
         if profile.restarts != 0 { proof.warnings.push("${profile.path}: ${profile.restarts} processor restarts") }
     }
+    if proof.lost != 0 { proof.review_reasons.push("processor_event_loss") }
     for d in p.rig.devices {
         if d.definition || !shape.active[d.strip] { continue }
         if d.id == "vocal.synth" {
@@ -195,7 +238,15 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
                 (coverage == "declared_inputs" && proof.input_coverage == "complete") {
             proof.input_coverage = coverage.clone()
         }
-        if coverage == "unverified" || coverage == "unpinned" || d.realization == "preview" { proof.reviewable = false }
+        if coverage == "unverified" && !proof.review_reasons.contains("unverified_input") {
+            proof.review_reasons.push("unverified_input")
+        }
+        if coverage == "unpinned" && !proof.review_reasons.contains("unpinned_input") {
+            proof.review_reasons.push("unpinned_input")
+        }
+        if d.realization == "preview" && !proof.review_reasons.contains("preview_voice") {
+            proof.review_reasons.push("preview_voice")
+        }
         if !d.digest.is_empty() || d.hosted || !d.realization.is_empty() {
             proof.external_inputs.push(RenderInput { path: d.path.clone(), digest: d.digest.clone(),
                 kind: if d.hosted { "plugin_and_state" } else if d.id == "vocal.synth" { "vocal_audio" } else { d.id.clone() },
@@ -203,6 +254,7 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
         }
         for warning in d.warnings { proof.warnings.push("${d.path}: $warning") }
     }
+    proof.reviewable = proof.review_reasons.is_empty()
     performance_warnings(mut proof.warnings, p, unanswered, start, end)
     if proof.repeatability == "opaque_execution" {
         proof.warnings.push("Opaque processor ran from the start; another performance may differ even with the same declared inputs")
@@ -230,7 +282,9 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
 // A sidecar supplies claims, never a verification flag. Validate both the
 // recording and per-file claims before recomputing the candidate independently.
 priv fn review_evidence(r: Receipt) -> bool {
-    if r.schema != RENDER_SCHEMA || !r.reviewable || r.preview || r.lost != 0 || r.files.len() != 1 ||
+    if r.schema != RENDER_SCHEMA || !r.reviewable || !r.review_reasons.is_empty() || r.preview || r.profiled ||
+            r.interpreted || !r.only.is_empty() || r.tail_override.is_some() || !(r.scope is "full" | "section") ||
+            r.lost != 0 || r.files.len() != 1 ||
             r.frames == 0 || r.frames > MAX_FRAMES || r.end <= r.start || r.end - r.start != r.frames ||
             r.sample_rate != RATE || r.block_size != 256 || r.channels != 2 || r.bit_depth != 32 ||
             r.format != "f32le" || r.fallback || r.repeatability != "native" ||
@@ -245,8 +299,13 @@ priv fn review_evidence(r: Receipt) -> bool {
         if r.cache.status != "hit" || frame != r.start || r.end > r.cache.frames ||
                 !take_hex(r.cache.key) || !take_hex(r.cache.pcm_sha256) { return false }
     } else if r.cache.status == "hit" { return false }
+    master_claims(r)
+}
+
+priv fn master_claims(r: Receipt) -> bool {
+    if r.files.len() != 1 { return false }
     let file = r.files[0]
-    file.id == "master" && file.format == "wav" && file.bit_depth == 32 &&
+    file.id == "master" && file.format == "wav" && file.bit_depth == r.bit_depth &&
         file.file_sha256 == r.file_sha256 && file.pcm_sha256 == r.pcm_sha256 &&
         file.file_blake3 == r.wav_blake3 && file.pcm_blake3 == r.pcm_blake3
 }

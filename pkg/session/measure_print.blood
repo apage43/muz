@@ -1,0 +1,129 @@
+namespace session
+
+// Capture complete occurrences at export time. Never consult today's score
+// to label yesterday's performance. The last occurrence owns the printed tail.
+priv fn print_sections(m: score.Score, rate: u64, start: u64, end: u64) -> Vec<Section> needs { dsp.Math } {
+    let spans: Vec<Section> = []
+    let c = m.env.clock
+    for o in c.sections {
+        let a = conductor.frame(c, o.start, rate)
+        let b = conductor.frame(c, o.end, rate)
+        if a >= start && a < b && b <= end {
+            spans.push(Section { name: o.id.clone(), start: a, end: if o.end == c.end { end } else { b } })
+        }
+    }
+    spans
+}
+
+priv fn print_windows(r: Receipt, sections: [str], move windows: Vec<Section>) -> Vec<Section> fails { Error } {
+    for name in sections {
+        let selected = r.sections.len()
+        for i in 0..r.sections.len() {
+            let id = r.sections[i].name
+            if id != name && !id.starts_with("$name#") { continue }
+            if selected < r.sections.len() { fail conflict("ambiguous printed section `$name`; specify NAME#N") }
+            selected = i
+        }
+        if selected == r.sections.len() { fail conflict("no complete `$name` occurrence in this receipt; use --window LABEL=START:END") }
+        windows.push(r.sections[selected].clone())
+    }
+    if windows.is_empty() { windows.push(Section { name: "print", start: r.start, end: r.end }) }
+    let names = Set.new<str>()
+    for s in windows {
+        if s.name.is_empty() || !names.insert(s.name.clone()) { fail conflict("missing or duplicate measurement label `${s.name}`") }
+        if s.start < r.start || s.start >= s.end || s.end > r.end {
+            fail conflict("`${s.name}` must be within printed score frames ${r.start}:${r.end} at ${r.sample_rate} Hz")
+        }
+    }
+    windows
+}
+
+priv fn print_format(r: Receipt) -> bool {
+    let format = match r.bit_depth { 16 => "s16le", 24 => "s24le", 32 => "f32le", _ => return false }
+    r.schema == RENDER_SCHEMA && r.format == format && r.channels == 2 &&
+        r.sample_rate >= 8000 && r.sample_rate <= 384000 && r.start < r.end && r.end - r.start == r.frames &&
+        r.frames <= (4294967295u64 - 48) / (r.bit_depth / 4) && master_claims(r) &&
+        take_hex(r.pcm_sha256) && take_hex(r.pcm_blake3) && take_hex(r.file_sha256) && take_hex(r.wav_blake3)
+}
+
+// Pin once; the very bytes hashed here are the ones passed to the meters.
+// Process the entire file even if a window covers only its first few frames.
+priv fn scan_print(path: str, r: Receipt, windows: [Section]) -> gate.Report
+        needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let head = waves.wav_header(r.sample_rate, r.bit_depth, r.frames)
+    let stride = r.bit_depth / 4
+    if st.kind != .File || st.len != head.len() + r.frames * stride ||
+            !std.bytes.eq(std.sys.Fs.read_exact_at(fd, 0, head.len())?, head) {
+        fail conflict("printed WAV size or format does not match its receipt")
+    }
+    let sha = std.crypto.Sha256.new()
+    let blake = std.hash.Blake3.new()
+    sha.update(head)
+    blake.update(head)
+    let pcm_sha = std.crypto.Sha256.new()
+    let pcm_blake = std.hash.Blake3.new()
+    let report = gate.Report {}
+    let meters: Vec<Option<gate.Acoustics>> = []
+    for _ in windows { meters.push(.None) }
+    let data = std.bytes.Bytes.with_capacity(8192 * stride)
+    let pcm = Vec.with_capacity<f32>(16384)
+    let at = r.start
+    while at < r.end {
+        let n = std.num.min(8192, r.end - at)
+        read_exact_block(fd, head.len() + (at - r.start) * stride, n * stride, mut data, path)?
+        sha.update(data)
+        blake.update(data)
+        // Integer receipts identify pre-quantization PCM, not the WAV payload.
+        if r.bit_depth == 32 { pcm_sha.update(data); pcm_blake.update(data) }
+        if !waves.printed_pcm(data, r.bit_depth, mut pcm) { fail conflict("invalid audio in printed WAV") }
+        for i in 0..windows.len() {
+            let s = windows[i]
+            let a = std.num.max(s.start, at)
+            let b = std.num.min(s.end, at + n)
+            if b <= a { continue }
+            let meter = meters[i].take() ?? gate.acoustics(report, wire.Routing {}, r.sample_rate, s.start, s.name)
+            gate.block(mut meter, 0, pcm[2 * (a - at)..2 * (b - at)])
+            if b == s.end { gate.finish(mut meter, mut report, []) }
+            else { meters[i] = .Some(move meter) }
+        }
+        at += n
+    }
+    if std.enc.hex_32(sha.finish()) != r.file_sha256 || std.enc.hex_32(blake.finish()) != r.wav_blake3 ||
+            (r.bit_depth == 32 && (std.enc.hex_32(pcm_sha.finish()) != r.pcm_sha256 || std.enc.hex_32(pcm_blake.finish()) != r.pcm_blake3)) {
+        fail conflict("printed WAV does not match its receipt")
+    }
+    report
+}
+
+/// This checks a file identity, not review eligibility or score provenance.
+/// In particular, an opaque processor never needs to be opened a second time.
+pub fn measure_print(path: str, sections: [str], move windows: Vec<Section>) -> Reply needs { std.sys.Fs } fails { Error } {
+    let record = text("$path.receipt.json")?
+    let proof = decode_receipt(record)?
+    if !print_format(proof) { fail conflict("expected a stereo BMZ master WAV and matching render receipt") }
+    let spans = print_windows(proof, sections, move windows)?
+    let report = try { scan_print(path, proof, spans)? } catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+        _ => ?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", "bmz.measure/1")
+    w.field_str("file_sha256", proof.file_sha256)
+    w.field_str("receipt_sha256", std.enc.hex_32(std.crypto.sha256(record)))
+    w.field_str("scope", proof.scope)
+    w.field_str("repeatability", proof.repeatability)
+    w.field_u64("sample_rate", proof.sample_rate)
+    w.field_u64("bit_depth", proof.bit_depth)
+    w.field("windows", spans)
+    try { w.field_raw("metrics", gate.json(report))? } catch {
+        std.json.Bad { at, .. } => fail conflict("invalid measurement report at byte $at")
+    }
+    w.end_object()
+    let message = "Matched printed WAV · ${proof.sample_rate} Hz · ${proof.bit_depth}-bit · SHA-256 ${proof.file_sha256}\n"
+    message.push(gate.measurement_table(report))
+    Reply { text: move message, json: w.finish() }
+}

@@ -1,0 +1,132 @@
+namespace session
+
+priv const CACHE_MIB: u64 = 1048576
+
+priv fn stem_limit(key: str, fallback: u64, maximum: u64) -> u64 needs { std.sys.Env } fails { Error } {
+    let .Some(raw) = std.sys.Env.var(key) else { return fallback }
+    let mib = std.num.parse_u64(raw) ?? 0
+    if mib == 0 || mib > maximum {
+        fail Error { code: 2, message: "$key must be a whole number of MiB from 1 to $maximum" }
+    }
+    mib * CACHE_MIB
+}
+
+// A checkpoint requires a reproducible graph. Individual captured stems can
+// also replay opaque processors, but only with the same declared inputs.
+priv fn cache_bypass(opts: sound.Options, shape: CacheShape, checkpoint: bool) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if opts.preview { reasons.push("preview") }
+    if opts.profile { reasons.push("profile") }
+    if !opts.changes.is_empty() { reasons.push("live_changes") }
+    if !opts.muted.is_empty() { reasons.push("muted") }
+    if !shape.covered { reasons.push("unverified_input") }
+    if checkpoint && shape.opaque { reasons.push("opaque_processor") }
+    if shape.fallback { reasons.push("fallback") }
+    reasons
+}
+
+@derive(std.Json)
+priv struct CacheBudget {
+    kind: str, required_bytes: u64, available_bytes: u64, limit_bytes: u64
+}
+
+priv fn cache_storage_budget(size: u64, notes: u64, store: u64) -> Option<CacheBudget> {
+    if notes > EVENT_LIMIT {
+        return .Some(CacheBudget { kind: "note_limit", required_bytes: notes,
+            available_bytes: EVENT_LIMIT, limit_bytes: EVENT_LIMIT })
+    }
+    let limit = std.num.min(store, CACHE_LIMIT)
+    if size <= limit { return .None }
+    .Some(CacheBudget { kind: if store < CACHE_LIMIT { "stem_store_limit" } else { "object_limit" },
+        required_bytes: size, available_bytes: limit, limit_bytes: limit })
+}
+
+priv fn budget_issue(b: CacheBudget) -> str {
+    let resource = match b.kind {
+        "stem_memory_limit" => "in-flight stem PCM"
+        "stem_store_limit" => "stem store"
+        "note_limit" => "attack log"
+        _ => "cache object"
+    }
+    "$resource needs ${b.required_bytes} bytes; ${b.available_bytes} available of ${b.limit_bytes}"
+}
+
+priv fn stem_budget_issue(mut row: StemDecision, move b: CacheBudget) {
+    if !row.reasons.contains(b.kind) { row.reasons.push(b.kind.clone()) }
+    row.issue = budget_issue(b)
+    row.budget = .Some(move b)
+}
+
+priv fn stem_memory_issue(mut row: StemDecision, frames: u64, available: u64, limit: u64) {
+    stem_budget_issue(mut row, CacheBudget { kind: "stem_memory_limit", required_bytes: frames.saturating_mul(8),
+        available_bytes: available, limit_bytes: limit })
+}
+
+priv fn cache_failure(mut proof: CacheProof, reason: str, e: std.sys.IoError) {
+    proof.reasons.push(reason.clone())
+    proof.issue = if reason == "writer_busy" { "writer busy (would block); serialize cache writers" }
+        else { io_error(e).message }
+}
+
+priv fn stem_failure(mut row: StemDecision, mut proof: CacheProof) {
+    for reason in proof.reasons {
+        if !row.reasons.contains(reason) { row.reasons.push(reason.clone()) }
+    }
+    row.issue = std.mem.take(mut proof.issue)
+    row.budget = proof.budget.take()
+}
+
+// Report audio time, not an estimate of wall-clock processing time. A hit
+// reads just the requested output; a stem hit still runs the downstream mix.
+priv fn history_notice(req: Request, start: u64, cache: CacheProof) needs { std.sys.Stdio } {
+    if !req.profile && (req.preview || start < req.rate) { return }
+    let text = if req.profile { "profiling bypasses checkpoint and stem reuse; omit --profile for review or repeat auditions" }
+        else { "checkpoint ${cache.status}" }
+    if !req.profile && cache.status == "bypass" {
+        text.push(" (${std.text.join(cache.reasons, ", ").replace("_", " ")})")
+    }
+    if !req.preview && start > 0 {
+        text.push(" · exact replay from frame 0: $start frames (${start.to_f64() / req.rate.to_f64()} s of audio) before output")
+    }
+    std.sys.Stdio.eprintln("render: $text")
+}
+
+// The receipt retains one decision per object. Keep the console bounded
+// even when dozens of tracks share a single memory or writer constraint.
+priv fn cache_advisory(cache: CacheProof) needs { std.sys.Stdio } {
+    let parts: Vec<str> = []
+    if !cache.issue.is_empty() {
+        let result = if cache.stored { "replaced" } else { "not stored" }
+        parts.push("checkpoint $result: ${cache.issue}")
+    }
+    let memory = 0u64
+    let storage = 0u64
+    let busy = 0u64
+    let other = 0u64
+    let skipped = 0u64
+    let example = ""
+    let detail = ""
+    for row in cache.stems {
+        if row.issue.is_empty() { continue }
+        if !row.stored { skipped += 1 }
+        if example.is_empty() { example = "${row.kind} ${row.path}" }
+        if row.reasons.contains("writer_busy") { busy += 1 }
+        else if row.budget is .Some(b) {
+            if b.kind == "stem_memory_limit" { memory += 1 }
+            else { storage += 1; if detail.is_empty() { detail = row.issue.clone() } }
+        } else {
+            other += 1
+            if detail.is_empty() { detail = row.issue.clone() }
+        }
+    }
+    let affected = memory + storage + busy + other
+    if affected > 0 {
+        parts.push("$affected/${cache.stems.len()} stems affected ($skipped not stored; e.g. $example)")
+        if memory > 0 { parts.push("$memory over in-flight budget (${cache.stem_memory_limit_bytes / CACHE_MIB} MiB; set BMZ_STEM_MEMORY_MB)") }
+        if storage > 0 { parts.push("$storage over storage limits") }
+        if busy > 0 { parts.push("$busy writer conflicts; serialize cache writers") }
+        if !detail.is_empty() { parts.push(move detail) }
+        parts.push("per-stem details in --json")
+    }
+    if !parts.is_empty() { std.sys.Stdio.eprintln("cache: ${std.text.join(parts, " · ")}") }
+}

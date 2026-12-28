@@ -124,7 +124,7 @@ priv enum Args {
         @cli.Command(help: "Permit a disclosed formant substitute when a configured singer fails") allow_vocal_fallback: bool
         daemon: bool
         no_daemon: bool
-        @cli.Command(help: "Include render timings") profile: bool
+        @cli.Command(help: "Time processing without checkpoint or stem reuse; exact excerpts may replay from zero, receipts are not reviewable") profile: bool
         @cli.Command(help: "Run patches with the reference interpreter") interpreted: bool
         json: bool
     }
@@ -148,8 +148,15 @@ priv enum Args {
         allow_vocal_fallback: bool
         daemon: bool
         no_daemon: bool
-        @cli.Command(help: "Include render timings") profile: bool
+        @cli.Command(help: "Time processing without checkpoint or stem reuse; exact excerpts may replay from zero") profile: bool
         @cli.Command(help: "Run patches with the reference interpreter") interpreted: bool
+        json: bool
+    }
+    /// Meter a printed master and its receipt without opening the score or running devices.
+    Measure {
+        @cli.Command(positional: true, value_name: "WAV") path: str
+        @cli.Command(long: "section", value_name: "NAME#N", help: "Complete occurrence in the print (repeatable)") sections: Vec<str>
+        @cli.Command(long: "window", value_name: "LABEL=START:END", help: "Half-open absolute score frames at the print rate (repeatable)") windows: Vec<str>
         json: bool
     }
     /// Check the score, optionally rendering audio as well.
@@ -273,6 +280,7 @@ priv enum Command {
     Fmt { paths: Vec<str>, check: bool }
     Project(session.Request)
     Devices(DeviceArgs)
+    Measure { path: str, sections: Vec<str>, windows: Vec<session.Section> }
     Dawproject { path: str, output: str, strict: bool, stems: bool }
     Import { file: str, piece: str, opt: session.MidiImport, output: str }
     Desk
@@ -315,6 +323,7 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
         .Fmt { paths, check } => return .Fmt { paths, check },
         .Desk => return .Desk,
         .Devices(action) => return .Devices(move action),
+        .Measure { path, sections, windows, .. } => return .Measure { path, sections, windows: measure_windows(windows)? },
         .Dawproject { path, output, strict, stems, .. } => return .Dawproject { path, output, strict, stems },
         .Import(action) => match move action {
             .Midi { file, piece, part, track, channel, readable, output, daemon, no_daemon, .. } => {
@@ -429,13 +438,31 @@ priv fn change_request(move action: ChangeArgs) -> session.Request fails { cli.U
     }
 }
 
-priv fn frame_range(mut req: session.Request, span: str, flag: str) fails { cli.Usage } {
-    try {
+priv fn frame_bounds(span: str, flag: str) -> (u64, u64) fails { cli.Usage } {
+    let (start, end) = try {
         let range = span.split_once(":")?
-        req.span_start = std.num.parse_u64(range.before)?
-        req.span_end = std.num.parse_u64(range.after)?
+        (std.num.parse_u64(range.before)?, std.num.parse_u64(range.after)?)
     } catch { _ => fail cli.refuse("$flag expects START:END in unsigned frames") }
-    if req.span_end <= req.span_start { fail cli.refuse("$flag END must be greater than START") }
+    if end <= start { fail cli.refuse("$flag END must be greater than START") }
+    (start, end)
+}
+
+priv fn frame_range(mut req: session.Request, span: str, flag: str) fails { cli.Usage } {
+    let (start, end) = frame_bounds(span, flag)?
+    req.span_start = start
+    req.span_end = end
+}
+
+priv fn measure_windows(specs: [str]) -> Vec<session.Section> fails { cli.Usage } {
+    let windows: Vec<session.Section> = []
+    for spec in specs {
+        let pair = try { spec.split_once("=")? } catch { _ => fail cli.refuse("--window expects LABEL=START:END") }
+        let name = pair.before.trim()
+        if name.is_empty() { fail cli.refuse("--window requires a label") }
+        let (start, end) = frame_bounds(pair.after, "--window")?
+        windows.push(session.Section { name, start, end })
+    }
+    windows
 }
 
 priv fn export_request(move req: session.Request, frames: Option<str>) -> session.Request fails { cli.Usage } {

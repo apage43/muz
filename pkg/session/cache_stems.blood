@@ -9,15 +9,18 @@ priv const STEM_RAM: u64 = 268435456
 priv struct StemDecision {
     path: str, kind: str, status: str, key: str = "", pcm_sha256: str = ""
     frames: u64 = 0, latency: u64 = 0, stored: bool = false, issue: str = ""
+    reasons: Vec<str> = [], budget: Option<CacheBudget> = .None
 }
 
 priv struct StemCapture {
     index: u64, decision: u64, last: u64, reserved: bool = false, pcm: Vec<f32> = []
     scope: Vec<bool>
+    store_limit: u64 = CACHE_LIMIT
 }
 
 priv struct StemWork {
     root: str = "", end: u64 = 0, remaining: u64 = STEM_RAM
+    memory_limit: u64 = STEM_RAM
     cuts: Vec<sound.Cut> = [], captures: Vec<StemCapture> = []
     rows: Vec<StemDecision> = []
     unanswered: Vec<sound.Unanswered> = []
@@ -44,19 +47,19 @@ priv fn stem_kind(p: Project, i: u64) -> str {
 // A post-insert recording cannot reproduce a pre-insert tap. Nor may a
 // downstream capture replace just one of two branches of the same opaque
 // performance while the other branch runs a new instance.
-priv fn stem_safe(p: Project, opts: sound.Options, index: u64, scope: [bool]) -> bool {
+priv fn stem_unsafe(p: Project, opts: sound.Options, index: u64, scope: [bool]) -> str {
     let id = p.rig.routes[index].id
     for edge in p.music.routing.edges {
-        if edge.from == id && edge.tap == "input" { return false }
+        if edge.from == id && edge.tap == "input" { return "input_tap" }
         let .Some(a) = sound.route(p.rig, edge.from) else { continue }
         if !scope[a] || a == index { continue }
         let .Some(b) = sound.route(p.rig, edge.to) else { continue }
-        if !scope[b] { return false }
+        if !scope[b] { return "shared_source" }
     }
     for name in opts.outputs {
-        if name != id && sound.route(p.rig, name) is .Some(j) && scope[j] { return false }
+        if name != id && sound.route(p.rig, name) is .Some(j) && scope[j] { return "upstream_output" }
     }
-    true
+    ""
 }
 
 priv fn stem_lookup(mut work: StemWork, mut row: StemDecision, rate: u64, block: u64, fresh: bool) -> bool
@@ -65,18 +68,26 @@ priv fn stem_lookup(mut work: StemWork, mut row: StemDecision, rate: u64, block:
     let c = cache_slot(work.root, stem_store(row.kind), row.key.clone(), opts, fresh, std.bytes.Bytes.new(), false)
     defer cache_close(move c)
     row.status = c.proof.status.clone()
-    row.issue = c.proof.issue.clone()
+    row.issue = std.mem.take(mut c.proof.issue)
+    row.reasons = std.mem.take(mut c.proof.reasons)
     if !c.hit { return false }
-    if c.proof.frames > work.remaining / 8 || c.graph_latency < c.latency ||
-            c.proof.frames < work.end.saturating_add(c.graph_latency) {
+    if c.proof.frames > work.remaining / 8 {
+        row.status = "miss"
+        stem_memory_issue(mut row, c.proof.frames, work.remaining, work.memory_limit)
+        return false
+    }
+    if c.graph_latency < c.latency || c.proof.frames < work.end.saturating_add(c.graph_latency) {
+        row.reasons.push("insufficient_coverage")
         row.status = "miss"
         return false
     }
     let pcm = Vec.with_capacity<f32>(2 * c.proof.frames)
     while c.at < c.end {
-        let n = try { cache_read(mut c)? } catch { e => { row.status = "damaged"; row.issue = e.message.clone(); return false } }
+        let n = try { cache_read(mut c)? } catch {
+            e => { row.status = "damaged"; row.reasons.push("damaged"); row.issue = e.message.clone(); return false }
+        }
         if n == 0 || c.signals[0].pcm.any({ x => !x.is_finite() }) {
-            row.status = "damaged"; row.issue = "invalid stem samples"; return false
+            row.status = "damaged"; row.reasons.push("damaged"); row.issue = "invalid stem samples"; return false
         }
         pcm.append_copy(c.signals[0].pcm)
     }
@@ -91,12 +102,15 @@ priv fn stem_lookup(mut work: StemWork, mut row: StemDecision, rate: u64, block:
     true
 }
 
-priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, checkpoint: bool, fresh: bool) -> StemWork
+priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, cache: CacheProof, fresh: bool) -> StemWork
         needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
     let clock = p.music.env.clock
     let end = conductor.frame(clock, clock.end, opts.rate) + ((opts.tail ?? clock.tail) * opts.rate.to_f64()).round().to_u64()
-    let work = StemWork { root: std.sys.cache_dir() ?? "", end }
+    let checkpoint = cache.status == "hit"
+    let work = StemWork { root: std.sys.cache_dir() ?? "", end, memory_limit: cache.stem_memory_limit_bytes,
+        remaining: cache.stem_memory_limit_bytes }
     if !p.rig.order.any({ i => shape.active[i] && !stem_kind(p, i).is_empty() }) { return move work }
+    let bypass = cache_bypass(opts, shape, false)
     let active = shape.active.clone()
     let setup = std.hash.Blake3.new()
     cache_field(mut setup, p.root)
@@ -116,23 +130,40 @@ priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, checkpoint
         if kind.is_empty() { continue }
         let id = p.rig.routes[i].id
         let row = StemDecision { path: id.clone(), kind, status: "bypass" }
-        if checkpoint || !active[i] { row.status = "pruned"; work.rows.push(move row); continue }
-        if opts.preview || opts.profile || !shape.covered || shape.fallback || !opts.muted.is_empty() || !opts.changes.is_empty() {
+        if checkpoint || !active[i] {
+            row.status = "pruned"
+            row.reasons.push(if checkpoint { "checkpoint_hit" } else { "downstream_stem_hit" })
+            work.rows.push(move row); continue
+        }
+        if !bypass.is_empty() {
+            row.reasons = bypass.clone()
             work.rows.push(move row); continue
         }
         let tap = opts.clone()
         tap.pre = true
         tap.outputs = [id.clone()]
         let scope = stem_selected(p, tap, [])?
-        if !scope[i] || !stem_safe(p, opts, i, scope) { work.rows.push(move row); continue }
+        let reason = if !scope[i] { "inactive_route" } else { stem_unsafe(p, opts, i, scope) }
+        if !reason.is_empty() { row.reasons.push(move reason); work.rows.push(move row); continue }
         let upstream = cache_shape(p, tap, move scope)
         if upstream.opaque { row.kind = "plugin_stem" }
         row.key = digest("bmz/stem/2:$layout:${upstream.graph}:${upstream.realization}")
-        if stem_lookup(mut work, mut row, opts.rate, opts.block, fresh) {
+        // A hit must span the whole graph plus latency. Do not hash a
+        // multi-minute slot when the remaining PCM budget rules it out.
+        if !fresh && work.end > work.remaining / 8 {
+            row.reasons.push("stem_memory_limit")
+            if row.kind != "plugin_stem" && opts.end != 0 { row.reasons.push("partial_native_stem") }
+        } else if stem_lookup(mut work, mut row, opts.rate, opts.block, fresh) {
             active = stem_selected(p, opts, work.cuts)?
-        } else if work.end <= work.remaining / 8 && (row.kind == "plugin_stem" || opts.end == 0) {
-            work.captures.push(StemCapture { index: i, decision: work.rows.len(), last: upstream.last, scope: move upstream.active })
-        } else if work.end > work.remaining / 8 { row.issue = "stem exceeds in-flight allowance" }
+        } else if row.kind != "plugin_stem" && opts.end != 0 {
+            row.reasons.push("partial_native_stem")
+        } else if work.end > work.remaining / 8 {
+            // Report the full requirement once the engine supplies latency.
+            if row.budget.is_none() { row.reasons.push("stem_memory_limit") }
+        } else {
+            work.captures.push(StemCapture { index: i, decision: work.rows.len(), last: upstream.last,
+                scope: move upstream.active, store_limit: cache.stem_store_limit_bytes })
+        }
         work.rows.push(move row)
     }
     work
@@ -150,12 +181,14 @@ priv fn stem_begin(p: Project, move opts: sound.Options, mut work: StemWork) -> 
         work.cuts.clear()
         work.unanswered.clear()
         work.captures.clear()
+        work.remaining = work.memory_limit
         for row in mut work.rows {
             row.status = "bypass"
             row.frames = 0
             row.latency = 0
             row.pcm_sha256 = ""
             row.issue = "graph latency changed; replayed from zero"
+            row.reasons.push("latency_changed")
         }
     }
     try { sound.begin(p.music, p.rig, move opts, [])? } catch { e => fail export_error(p, e) }
@@ -163,11 +196,26 @@ priv fn stem_begin(p: Project, move opts: sound.Options, mut work: StemWork) -> 
 
 priv fn stem_reserve(mut work: StemWork, e: sound.Engine) {
     let frames = work.end.saturating_add(e.latency)
+    if frames > work.remaining / 8 {
+        for row in mut work.rows {
+            if row.budget.is_none() && row.reasons.contains("stem_memory_limit") {
+                stem_memory_issue(mut row, frames, work.remaining, work.memory_limit)
+            }
+        }
+    }
     for plugin in [true, false] {
         for capture in mut work.captures {
             let row = work.rows[capture.decision]
             if (row.kind == "plugin_stem") != plugin { continue }
-            if frames > work.remaining / 8 { work.rows[capture.decision].issue = "stem exceeds in-flight allowance"; continue }
+            if frames > work.remaining / 8 {
+                stem_memory_issue(mut work.rows[capture.decision], frames, work.remaining, work.memory_limit)
+                continue
+            }
+            if cache_storage_budget(frames * 8 + CACHE_FOOTER, 0, capture.store_limit) is .Some(b) {
+                stem_budget_issue(mut work.rows[capture.decision], move b)
+                continue
+            }
+            // Hits were charged during lookup; allocate each remaining capture once.
             work.remaining -= frames * 8
             capture.pcm.reserve(2 * frames)
             capture.reserved = true
@@ -188,7 +236,8 @@ priv fn stem_publish(root: str, mut row: StemDecision, capture: StemCapture, e: 
     let opts = sound.Options { outputs: [row.path.clone()] }
     let c = cache_slot(root, stem_store(row.kind), row.key.clone(), opts, true, std.bytes.Bytes.new(), true)
     defer cache_close(move c)
-    if !c.writing { row.issue = c.proof.issue.clone(); return }
+    c.store_limit = capture.store_limit
+    if !c.writing { stem_failure(mut row, mut c.proof); return }
     c.graph_latency = e.latency
     c.history = history
     c.last = capture.last
@@ -211,7 +260,8 @@ priv fn stem_publish(root: str, mut row: StemDecision, capture: StemCapture, e: 
         }
         c.at = row.frames
         cache_publish(mut c, latency, notes)?
-    } catch { err => { row.issue = io_error(err).message; return } }
+    } catch { err => cache_failure(mut c.proof, "publish_failed", err) }
+    if !c.proof.stored { stem_failure(mut row, mut c.proof); return }
     row.pcm_sha256 = c.proof.pcm_sha256.clone()
     row.stored = true
 }

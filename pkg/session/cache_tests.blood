@@ -173,3 +173,29 @@ test "prefix validation covers the compensated final block, not just the request
         assert safe.signals[1].pcm == cache_samples(0, opts.block)[1].pcm
     }
 }
+
+test "a checkpoint crossing the object limit still emits the exact cropped block and keeps its old slot" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-cache-limit")?
+        defer temp.close_quiet()
+        let key = digest("large")
+        let opts = sound.Options { outputs: ["dry", "room"] }
+        let path = cache_capture(temp.path(), key, opts.clone())
+        let before = std.sys.Fs.read(path)?
+        // Start at the last admissible frame instead of writing a GiB.
+        let boundary = (CACHE_LIMIT - CACHE_FOOTER) / 16
+        opts.first = boundary + 2
+        opts.end = boundary + 5
+        let c = cache_open(temp.path(), key.clone(), opts, true)
+        c.at = boundary
+        let block = cache_samples(0, 5)
+        assert cache_block(mut c, mut block) == 3
+        cache_finish(mut c, opts.end, 0)
+        let expected = cache_samples(2, 5)
+        for i in 0..2 { assert block[i].pcm == expected[i].pcm }
+        assert !c.proof.stored && c.proof.reasons.contains("object_limit")
+        assert c.proof.budget is .Some(b) && b.required_bytes == opts.end * 16 + CACHE_FOOTER && b.limit_bytes == CACHE_LIMIT
+        cache_close(move c)
+        assert std.sys.Fs.read(path)? == before
+    }
+}

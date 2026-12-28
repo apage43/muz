@@ -23,7 +23,7 @@ TELEMETRY = {
         'ltas_8k_16k_db', 'mid_side_db', 'sub_150hz_corr',
     )
 }
-SEVERITY = {'Failed': 'Fail', 'Unverified': 'Warn', 'Warned': 'Warn', 'Passed': 'Pass', 'Measured': 'Info'}
+SEVERITY = {'Failed': 'Fail', 'Unverified': 'Warn', 'Warned': 'Warn', 'Passed': 'Pass', 'Measured': 'Info', 'Skipped': 'Info'}
 
 
 def check(cli, *args, status=0, comparison_error=False):
@@ -32,6 +32,10 @@ def check(cli, *args, status=0, comparison_error=False):
     assert isinstance(rows, list), (args, rows)
     for row in rows:
         assert row['severity'] == SEVERITY[row['status']], row
+        if row['status'] == 'Skipped':
+            assert row['value'] is None and row['baseline_delta'] is None and row['analysis'] is None, row
+            assert row['detail']['Skipped']['scope'] in ('full', 'section', 'named'), row
+            continue
         value, delta = row['value'], row['baseline_delta']
         if type(value) in (int, float):
             assert isfinite(value), row
@@ -47,7 +51,7 @@ def check(cli, *args, status=0, comparison_error=False):
 
 
 def metric(rows, name, target=None):
-    found = [r for r in rows if r['gate_id'] == name and (target is None or r['target'] == target)]
+    found = [r for r in rows if r['gate_id'] == name and r['status'] != 'Skipped' and (target is None or r['target'] == target)]
     assert len(found) == 1, (name, target, rows)
     return found[0]
 
@@ -162,6 +166,12 @@ def scopes(cli):
     for key in ('source_sha256', 'engine_sha256'):
         assert re.fullmatch('[0-9a-f]{64}', base[key]), key
     assert {r['target'] for r in full if r['analysis']} == {'master', 'left', 'bottom'}
+    skipped = {r['target']: r['detail']['Skipped'] for r in full if r['status'] == 'Skipped'}
+    assert skipped == {'low': {'scope': 'section', 'section': None},
+                       'right': {'scope': 'named', 'section': 'a'},
+                       'high': {'scope': 'named', 'section': 'a#2'}}, skipped
+    text = cli.run('check', SOURCE, '--audio').stdout.decode()
+    assert '| SKIPPED | high | lufs (scope = "a#2") | - |' in text, text
     gain = metric(full, 'true_peak', 'bottom')['value'] - metric(full, 'true_peak', 'left')['value']
     assert isclose(gain, -6, abs_tol=0.001), gain
     for rule, reading in [('lufs', 'lufs'), ('lra', 'lra'), ('crest', 'crest_db'), ('ms_ratio', 'mid_side_db'),
@@ -188,6 +198,8 @@ def scopes(cli):
         rows, stderr = check(cli, '--section', occurrence, '--baseline', 'full.json')
         window(rows, occurrence, start, 48000)
         assert {r['target'] for r in rows if r['analysis']} == {'master', 'left', 'low', 'right'} | extra
+        omitted = {r['target'] for r in rows if r['status'] == 'Skipped'}
+        assert omitted == {'bottom', 'high'} - extra, omitted
         assert metric(rows, 'true_peak', 'left')['value'] == metric(rows, 'true_peak', 'low')['value']
         assert all(r['baseline_delta'] is None for r in rows), rows
         assert stderr.count('frames') == 1 and '198000' in stderr and '48000' in stderr, stderr
@@ -209,7 +221,8 @@ check master: stem_null(< -100dB, scope = section)
     for target in ('lead', 'heard'):
         missing = metric(rows, 'stem_null', target)
         assert missing['status'] == 'Unverified' and missing['detail']['Unevaluated'] == 'NoReference', missing
-    assert not any(r['gate_id'] == 'stem_null' and r['target'] == 'master' for r in rows)
+    skipped, = [r for r in rows if r['gate_id'] == 'stem_null' and r['target'] == 'master']
+    assert skipped['status'] == 'Skipped' and skipped['detail']['Skipped']['scope'] == 'section', skipped
 
     cli.run('stems', SOURCE, '--only', 'heard', '--format', 'wav', '-o', 'stems')
     # Both names resolve to the same meter. Give the part its own exported stem
@@ -251,7 +264,7 @@ check lead: true_peak(< 0dBTP)
 check heard: true_peak(< 0dBTP), stem_null(< -90dB)
 ''')
     rows, _ = check(cli, '--audio', status=1)
-    assert {r['status'] for r in rows} == set(SEVERITY), rows
+    assert {r['status'] for r in rows} == {'Passed', 'Warned', 'Failed', 'Unverified', 'Measured'}, rows
     failed = metric(rows, 'target.unresolved', 'lead')
     assert failed['status'] == 'Failed' and failed['detail']['Unevaluated'] == 'PartNotOnOneTrack', failed
     loc = failed['location']
@@ -289,6 +302,69 @@ check master: ltas(2kHz .. 4kHz, <= 0dB), sub_mono_corr(150Hz, >= -1), true_peak
         assert row['status'] == 'Failed' and row['value'] in ('NaN', '-inf'), row
 
 
+def print_windows(cli):
+    cli.write(SOURCE, MIX)
+    full, _ = check(cli, '--audio')
+    second, _ = check(cli, '--section', 'a#2')
+    proof = cli.data('render', SOURCE, '--profile', '--receipt', '-o', 'take.wav', '--json')
+    assert not proof['reviewable'] and proof['profiled']
+    wav, sidecar = (cli.root / name for name in ('take.wav', 'take.wav.receipt.json'))
+    original, record = wav.read_bytes(), sidecar.read_bytes()
+    args = ('measure', wav)
+    for depth in (16, 24):
+        name = f'cut-{depth}.wav'
+        cli.run('render', SOURCE, '--sample-rate', '44100', '--bit-depth', str(depth),
+                '--frames', '100:88200', '--receipt', '-o', name)
+        data = cli.data('measure', name, '--section', 'gap', '--json')
+        assert data['bit_depth'] == depth and data['sample_rate'] == 44100
+        assert data['windows'] == [{'name': 'gap#1', 'start': 44100, 'end': 88200}]
+        assert -80 < metric(data['metrics'], 'telemetry.lufs')['value'] < 0
+        cli.error('measure', name, '--window', 'early=0:1000', status=4)
+        cli.error('measure', name, '--section', 'a#1', status=4)
+
+    # No score, caches or active processor required; even an ineligible print
+    # must produce the same readings as a deterministic exact performance.
+    (cli.root / SOURCE).unlink()
+    whole = cli.data(*args, '--json')
+    assert whole['file_sha256'] == proof['file_sha256'] == sha256(original).hexdigest()
+    assert whole['receipt_sha256'] == sha256(record).hexdigest()
+    window(whole['metrics'], 'print', 0, 198000)
+    for r in whole['metrics']:
+        assert r['value'] == metric(full, r['gate_id'])['value'], r
+    subset = ('--section', 'end', '--section', 'a#2', '--window', 'cross=95999:150001', '--window', 'one=96000:96001')
+    measured = cli.data(*args, *subset, '--json')
+    for name, start, count in [('end#1', 144000, 54000), ('a#2', 96000, 48000),
+                               ('cross', 95999, 54002), ('one', 96000, 1)]:
+        rows = [r for r in measured['metrics'] if r['section'] == name]
+        window(rows, name, start, count)
+        if name == 'a#2':
+            for r in rows:
+                assert r['value'] == metric(second, r['gate_id'])['value'], r
+    assert b'| cross | 95999 | 54002 | telemetry.lufs' in cli.run(*args, *subset).stdout
+    assert sidecar.read_bytes() == record and wav.read_bytes() == original
+    for bad in ['0:5', '=0:5', 'bad=-1:4', 'bad=1:1', 'bad=5:2']:
+        cli.error(*args, '--window', bad, status=2)
+    for bad in [('--section', 'a'), ('--section', 'missing'), ('--window', 'late=1:198001'),
+                ('--section', 'a#2', '--window', 'a#2=0:2')]:
+        cli.error(*args, *bad, status=4)
+    # Audio outside the requested window is still part of the evidence.
+    wav.write_bytes(original[:60] + bytes([original[60] ^ 1]) + original[61:])
+    cli.error(*args, '--section', 'end', status=4)
+    wav.write_bytes(original)
+    for field in [dict(bit_depth=24), dict(sample_rate=96000), dict(frames=1), dict(file_sha256='0' * 64)]:
+        sidecar.write_text(json.dumps(proof | field))
+        cli.error(*args, status=4)
+    old = dict(proof)
+    del old['sections']
+    sidecar.write_text(json.dumps(old))
+    assert cli.data(*args, '--json')['metrics'] == whole['metrics']
+    cli.error(*args, '--section', 'end', status=4)
+    sidecar.write_text('{')
+    cli.error(*args, status=4)
+    sidecar.unlink()
+    cli.error(*args, status=4)
+
+
 if __name__ == '__main__':
     if not __debug__ or len(sys.argv) != 2:
         raise SystemExit('usage: python3 tools/check-acoustic.py build/bmz (assertions required)')
@@ -298,4 +374,5 @@ if __name__ == '__main__':
         scopes(cli)
         references(cli)
         diagnoses(cli)
+        print_windows(cli)
         print('Acoustic gates passed: calibrated meters, scopes, statuses, references and baseline diagnostics')

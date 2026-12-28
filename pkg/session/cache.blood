@@ -14,6 +14,13 @@ priv struct CacheProof {
     pcm_sha256: str = ""
     stored: bool = false
     issue: str = ""
+    reasons: Vec<str> = []
+    budget: Option<CacheBudget> = .None
+    history_frames: u64 = 0
+    object_limit_bytes: u64 = CACHE_LIMIT
+    stem_memory_limit_bytes: u64 = STEM_RAM
+    stem_memory_used_bytes: u64 = 0
+    stem_store_limit_bytes: u64 = CACHE_LIMIT
     requested_prefix: str = ""
     prefix_reused: bool = false
     stems: Vec<StemDecision> = []
@@ -45,6 +52,8 @@ priv linear struct RenderCache {
     lock: Option<std.os.Fd> = .None
     file: Option<std.os.Fd> = .None
     writing: bool = false
+    oversized: bool = false
+    store_limit: u64 = CACHE_LIMIT
     buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     sha: std.crypto.Sha256 = std.crypto.Sha256.new()
     checks: Vec<[u8; 32]> = []
@@ -61,9 +70,9 @@ priv fn cache_field(mut hash: std.hash.Blake3, field: str) {
 // includes resolved sample, impulse and patch contents and availability.
 priv fn render_cache(p: Project, opts: sound.Options, fresh: bool, mut shape: CacheShape) -> RenderCache
         needs { std.sys.Fs, std.sys.Env } {
-    if opts.preview || opts.profile || !opts.changes.is_empty() || !opts.muted.is_empty() ||
-            !shape.covered || shape.opaque || shape.fallback {
-        return RenderCache { first: opts.first, at: opts.first }
+    let reasons = cache_bypass(opts, shape, true)
+    if !reasons.is_empty() {
+        return RenderCache { first: opts.first, at: opts.first, proof: CacheProof { reasons } }
     }
     let root = std.sys.cache_dir() ?? ""
     let hash = std.hash.Blake3.new()
@@ -87,15 +96,26 @@ priv fn cache_slot(root: str, store: str, move key: str, opts: sound.Options, fr
         proof: CacheProof { key, status: if fresh { "fresh" } else { "miss" } }, block: opts.block,
         stride: 8 * opts.outputs.len() }
     c.chunk = std.num.max(1u64, 65536 / c.stride) * c.stride
-    c.dir = try { cache_dir(root, store)? } catch { e => { c.proof.issue = io_error(e).message; return move c } }
+    if fresh && (!stage || store == "checkpoints") { c.proof.reasons.push("fresh") }
+    c.dir = try { cache_dir(root, store)? } catch {
+        e => { cache_failure(mut c.proof, "directory_failed", e); return move c }
+    }
     c.path = std.path.join(c.dir, "${c.proof.key}.bmzpcm")
     if !fresh {
         try { cache_lookup(mut c, opts.outputs)? } catch {
-            e => if e.kind != .NotFound { c.proof.issue = io_error(e).message }
+            e => if e.kind == .NotFound { c.proof.reasons.push("not_found") }
+                else {
+                    let reason = if c.proof.status == "damaged" { "damaged" } else { "lookup_failed" }
+                    cache_failure(mut c.proof, reason, e)
+                }
         }
         if c.hit { return move c }
     }
-    if stage { try { cache_stage(mut c)? } catch { e => { c.proof.issue = io_error(e).message } } }
+    if stage {
+        try { cache_stage(mut c)? } catch {
+            e => cache_failure(mut c.proof, if e.kind == .WouldBlock { "writer_busy" } else { "stage_failed" }, e)
+        }
+    }
     c
 }
 
@@ -111,10 +131,10 @@ priv fn cache_block(mut c: RenderCache, mut signals: Vec<sound.Signal>) -> u64 n
     if c.writing {
         if c.at + n > (CACHE_LIMIT - CACHE_FOOTER - c.events.len()) / c.stride {
             c.writing = false
-            c.proof.issue = "checkpoint exceeds storage allowance"
+            c.oversized = true
         } else {
             try { cache_append(mut c, signals, n)? } catch {
-                e => { c.writing = false; c.proof.issue = io_error(e).message }
+                e => { c.writing = false; cache_failure(mut c.proof, "write_failed", e) }
             }
         }
     }
@@ -134,14 +154,15 @@ priv fn cache_finish(mut c: RenderCache, end: u64, latency: u64) needs { std.sys
         let boundary = c.first / c.block * c.block
         c.proof.requested_prefix = cache_prefix(c.proof.key, c.events, boundary + latency)
     }
-    if !c.writing { return }
+    if !c.writing && !c.oversized { return }
     c.writing = false
     if end != c.at || end <= c.first || (!c.natural && end != c.end) {
         c.proof.issue = "incomplete checkpoint coverage"
+        c.proof.reasons.push("incomplete_coverage")
         return
     }
     let notes = if c.unanswered.is_empty() { "" } else { std.json.encode(c.unanswered) }
-    try { cache_publish(mut c, latency, notes)? } catch { e => c.proof.issue = io_error(e).message }
+    try { cache_publish(mut c, latency, notes)? } catch { e => cache_failure(mut c.proof, "publish_failed", e) }
 }
 
 priv fn cache_dispose(move f: Option<std.os.Fd>) needs { std.sys.Fs } {

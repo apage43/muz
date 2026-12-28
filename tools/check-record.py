@@ -81,6 +81,7 @@ class Cli:
             env = dict(env, XDG_CACHE_HOME=tempfile.mkdtemp(dir=self.root))
         p = subprocess.run(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=30)
+        self.stderr = p.stderr
         if p.returncode != status:
             raise AssertionError((cmd, 'expected', status, 'got', p.returncode, p.stdout[:1500], p.stderr[:1500]))
         if status == 2:  # Usage diagnostics can precede JSON negotiation.
@@ -97,6 +98,7 @@ class Cli:
         assert result['channels'] == 2 and result['sample_rate'] == hz, result
         assert result['frames'] == result['end'] - result['start'] > 0, result
         assert result['preview'] == ('--preview' in args), result
+        assert result['reviewable'] == (not result['review_reasons']), result
         if '--receipt' in args:
             assert json.loads(Path(str(dest) + '.receipt.json').read_bytes()) == result
         outputs = {}
@@ -183,14 +185,30 @@ check master: stem_null(< -100dB, scope = "a#2")
                     assert r['exactness']['Exact']['from_checkpoint'] == (start if cache == 'hit' else None), r
             for key, pcm in outputs.items():
                 same(pcm, full[key][8 * start:8 * stop], (name, hz, key))
+            return reports
 
-        compare('cold', 4 * hz, 6 * hz, *SECOND, cold=True, cache='miss')
-        compare('warm', 4 * hz, 6 * hz, *SECOND, cache='hit')
+        cold = compare('cold', 4 * hz, 6 * hz, *SECOND, cold=True, cache='miss')
+        assert b'exact replay from frame 0' in cli.stderr, cli.stderr
+        warm = compare('warm', 4 * hz, 6 * hz, *SECOND, cache='hit')
+        assert b'exact replay' not in cli.stderr, cli.stderr
         compare('span-cold', 150001, 250123, '--frames=150001:250123', cold=True, cache='miss')
         compare('span', 150001, 250123, '--frames=150001:250123', cache='hit')
         compare('last', 6 * hz, end, '--section=c', cache='hit')
         if hz != 48000:
             continue
+        profiled = compare('profiled', 4 * hz, 6 * hz, *SECOND, '--profile', cache='bypass')
+        assert b'omit --profile' in cli.stderr and b'192000 frames' in cli.stderr, cli.stderr
+        for rendered in (cold[0], warm[0]):
+            assert rendered['reviewable'] and not rendered['profiled'], rendered
+        assert cold[0]['cache']['history_frames'] == 192000
+        assert warm[0]['cache']['history_frames'] == 0
+        assert profiled[0]['review_reasons'] == ['profile']
+        assert set(profiled[1]['review_reasons']) == {'not_master', 'profile'}
+        for r in profiled:
+            assert r['profiled'] and not r['reviewable'] and r['cache']['history_frames'] == 192000
+            assert r['cache']['reasons'] == ['profile'] and not r['cache']['stored']
+            assert r['cache']['stems'] and all(s['status'] == 'bypass' and s['reasons'] == ['profile']
+                                               for s in r['cache']['stems'])
         for report in full_report:
             key = report['cache']['key']
             assert len(key) == 64 and set(key) <= set('0123456789abcdef')
@@ -206,9 +224,12 @@ check master: stem_null(< -100dB, scope = "a#2")
         for r in reports:
             assert r['pre_roll_origin'] == 143872 and (r['start'], r['end']) == (192000, 288000), r
             assert 'approximate' in ' '.join(r['warnings']).lower() and 'Exact' not in r['exactness'], r
+            assert r['cache']['history_frames'] == 192000 - 143872 and r['cache']['reasons'] == ['preview']
+            assert 'preview' in r['review_reasons'] and not r['cache']['stored']
         ranges, audition = capture('audition', '--frames=192000:288000', '--preview')
         for r in ranges:
             assert r['pre_roll_origin'] == 143872 and r['preview'] and not r['reviewable'], r
+            assert {'preview', 'frame_range'} <= set(r['review_reasons'])
         for key, pcm in audition.items():
             same(pcm, preview[key], ('preview selection', key))
         assert peak(preview['echoes.wav']) == 0
@@ -253,6 +274,7 @@ bus master = [fx.limiter(lookahead_ms = 7ms, ceiling_db = -6dB)]
     for name in ('hit', 'bus_group'):
         same(floats[name + '.wav'], both[name + '.wv'], name + ' lossless WavPack')
     report, pcm24 = cli.export('integer', *LOW, '--bit-depth=24', '--tail=0', depth=24)
+    assert set(report['review_reasons']) == {'sample_rate', 'block_size', 'bit_depth', 'tail_override'}
     assert report['frames'] == 4000 and report['pcm_sha256'] == sha256(master[:4000 * 8]).hexdigest()
     for i, x in enumerate(master.cast('f')[:4]):
         assert abs(int.from_bytes(pcm24[i * 3:i * 3 + 3], 'little', signed=True) - x * 8388608) <= 0.5

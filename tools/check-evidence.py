@@ -53,12 +53,18 @@ track lead = note(C4, 2beats) -> clap("probe", p7 = 0.5) -> master
     stem = decision(take, 'lead')
     assert stem['kind'] == 'plugin_stem' and stem['stored'] and any(pcm), take
     assert take['repeatability'] == 'opaque_execution' and not take['reviewable']
+    assert take['review_reasons'] == ['opaque_processor'] and take['cache']['reasons'] == ['opaque_processor']
     assert take['input_coverage'] == 'declared_inputs' and take['warnings']
+    measured = subprocess.run([cli.exe, 'measure', 'opaque.wav', '--json'], cwd=cli.root, env=cli.env,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True)
+    result = json.loads(measured.stdout)
+    assert result['file_sha256'] == take['file_sha256'] and result['repeatability'] == 'opaque_execution', result
     path = cache_file(cli, stem, 'plugin-stems')
     assert path.exists() and stem['frames'] == take['frames'] + take['latency']
     selected = '--frames=12001:24703'
     replay, data = cli.export('opaque-replay', '--receipt', selected, hz=48000)
     assert replay['repeatability'] == 'captured_stem' and not replay['reviewable']
+    assert set(replay['review_reasons']) == {'frame_range', 'opaque_processor'}
     assert decision(replay, 'lead')['pcm_sha256'] == stem['pcm_sha256']
     same(data, pcm[12001 * 8:24703 * 8], 'identical opaque capture')
     corrupt(path, 8)
@@ -107,6 +113,7 @@ bus master = [fx.limiter(ceiling_db = -6dB, lookahead_ms = 5ms)]
     cli.score(later.replace('note(C4', 'note(D4'))
     changed, replayed = cli.export('earlier', *LOW, span)
     assert changed['cache']['status'] == 'miss' and not changed['cache']['prefix_reused']
+    assert 'performance_changed' in changed['cache']['reasons']
     assert changed['cache']['requested_prefix'] != initial['cache']['requested_prefix']
     assert changed['exactness']['Exact']['from_checkpoint'] is None and replayed != data
     fresh, live = cli.export('reference', *LOW, span, '--fresh')
@@ -127,6 +134,7 @@ bus master = [fx.limiter(ceiling_db = -6dB, lookahead_ms = 5ms)]
                        capture_output=True, check=True, timeout=15)
     report = json.loads(p.stdout)
     assert report['cache']['issue'] and not report['cache']['stored']
+    assert set(report['cache']['reasons']) == {'fresh', 'write_failed'}, report
     same((cli.root / 'full-store.wav').read_bytes()[56:], live[(16600 - 1001) * 8:(16800 - 1001) * 8], 'store full')
 
 
@@ -151,6 +159,7 @@ bus master = [fx.limiter(lookahead_ms = 5ms, ceiling_db = -6dB)]
     original = (cli.root / 'captured.wav').read_bytes()
     again, data = cli.export('pruned', *LOW)
     assert decision(again, 'reed')['status'] == 'pruned'
+    assert decision(again, 'reed')['reasons'] == ['checkpoint_hit']
     same(data, pcm, 'downstream hit prunes the sampler')
     cli.score(source.replace('-6dB\n', '-3dB\n'))
     path.parent.chmod(0o500)
@@ -172,6 +181,8 @@ bus master = [fx.limiter(lookahead_ms = 5ms, ceiling_db = -6dB)]
     # of the deliverable, and successful old entries remain intact.
     for directory in (path.parent, cache_file(cli, repaired['cache']).parent):
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        slot = path if directory == path.parent else cache_file(cli, repaired['cache'])
+        original_slot = slot.read_bytes()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             busy, data = cli.export('busy-' + directory.name, *LOW, '--fresh')
@@ -179,6 +190,9 @@ bus master = [fx.limiter(lookahead_ms = 5ms, ceiling_db = -6dB)]
             os.close(fd)
         row = decision(busy, 'reed') if directory == path.parent else busy['cache']
         assert row['issue'] and not row['stored'], row
+        assert 'writer_busy' in row['reasons'] and slot.read_bytes() == original_slot, row
+        assert cli.stderr.count(b'cache: ') == 1 and b'serialize cache writers' in cli.stderr, cli.stderr
+        assert not busy['warnings'], busy
         same(data, live, 'active writer')
     # A sparse old cache slot forces eviction without consuming a gigabyte.
     victim = path.with_name('0' * 64 + '.bmzpcm')
@@ -197,6 +211,91 @@ bus master = [fx.limiter(lookahead_ms = 5ms, ceiling_db = -6dB)]
     assert json.loads((cli.root / 'captured.wav.receipt.json').read_bytes()) == first
 
 
+def stem_pressure(cli):
+    header = '''piece allowance
+meter 1/4
+tempo 120bpm
+form a:2
+tail 0s
+'''
+    tracks = [f'track reed{i} = note(C4, 2beats) -> sampler.zones([{{path: "short.wav", root: C4}}]) -> master @ -24dB\n'
+              for i in range(6)]
+    cli.sample('short.wav', b'\x00\x08' * 8000)
+    cli.score(header + ''.join(tracks))
+    mib = 1 << 20
+    pcm_size = 48000 * 8
+    env = cli.env
+    try:
+        cli.env = dict(env, BMZ_STEM_MEMORY_MB='1', BMZ_STEM_STORE_MB='4')
+        limited, _ = cli.export('limited', hz=48000)
+        cache = limited['cache']
+        assert cache['stem_memory_limit_bytes'] == mib and cache['stem_store_limit_bytes'] == 4 * mib
+        assert cache['stem_memory_used_bytes'] == 2 * pcm_size
+        saved = [s for s in cache['stems'] if s['stored']]
+        skipped = [s for s in cache['stems'] if not s['stored']]
+        assert len(saved) == 2 and len(skipped) == 4 and not limited['warnings'], limited
+        for row in skipped:
+            assert 'stem_memory_limit' in row['reasons'] and row['issue']
+            assert row['budget'] == dict(kind='stem_memory_limit', required_bytes=pcm_size,
+                                         available_bytes=mib - 2 * pcm_size, limit_bytes=mib), row
+            assert not cache_file(cli, row, 'native-stems').exists()
+        assert cli.stderr.count(b'cache: ') == 1 and b'4/6 stems' in cli.stderr
+        assert b'BMZ_STEM_MEMORY_MB' in cli.stderr and b'warning:' not in cli.stderr, cli.stderr
+
+        # One hit and one new capture share the same allowance after a note edit.
+        lead = int(saved[0]['path'][-1])
+        tracks[lead] = tracks[lead].replace('note(C4', 'note(D4')
+        cli.score(header + ''.join(tracks))
+        edited, mixed = cli.export('limited-edit', hz=48000)
+        rows = edited['cache']['stems']
+        assert sum(r['status'] == 'hit' for r in rows) == sum(r['stored'] for r in rows) == 1, rows
+        assert edited['cache']['stem_memory_used_bytes'] == 2 * pcm_size
+        cli.env['BMZ_STEM_MEMORY_MB'] = '4'
+        enlarged, live = cli.export('enlarged', '--fresh', hz=48000)
+        same(live, mixed, 'memory pressure during edit')
+        assert enlarged['cache']['stem_memory_used_bytes'] == len(tracks) * pcm_size
+        assert all(s['stored'] for s in enlarged['cache']['stems']) and b'cache: ' not in cli.stderr
+        tracks[lead] = tracks[lead].replace('note(D4', 'note(E4')
+        cli.score(header + ''.join(tracks))
+        changed, reused = cli.export('enlarged-edit', hz=48000)
+        assert sum(r['status'] == 'hit' for r in changed['cache']['stems']) == 5, changed
+        _, uncached = cli.export('uncached-edit', '--profile', hz=48000)
+        same(reused, uncached, 'replay unchanged tracks after a lead edit')
+
+        # A larger directory allowance retains a sparse GiB slot; lowering
+        # it evicts managed entries, not a neighbor outside the codec.
+        store = cache_file(cli, saved[0], 'native-stems').parent
+        victim = store / ('0' * 64 + '.bmzpcm')
+        with victim.open('wb') as f:
+            f.truncate(1 << 30)
+        victim.chmod(0o600)
+        os.utime(victim, ns=(1, 1))
+        other = store / 'untouched.bmzpcm'
+        other.write_bytes(b'unmanaged')
+        cli.env['BMZ_STEM_STORE_MB'] = '2048'
+        roomy, _ = cli.export('roomy-store', '--fresh', hz=48000)
+        assert roomy['cache']['stem_store_limit_bytes'] == 2048 * mib and victim.exists()
+        cli.env['BMZ_STEM_STORE_MB'] = '1'
+        cli.score(header + tracks[lead])
+        cli.export('reduced-store', '--fresh', hz=48000)
+        assert not victim.exists() and other.read_bytes() == b'unmanaged'
+
+        # Directory quota differs from both in-flight PCM and the fixed per-object ceiling.
+        cli.score(header.replace('a:2', 'a:6') + tracks[lead])
+        small, _ = cli.export('small-store', '--fresh', hz=48000)
+        row, = small['cache']['stems']
+        assert not row['stored'] and row['budget']['kind'] == 'stem_store_limit', row
+        assert row['budget']['required_bytes'] > row['budget']['limit_bytes'] == mib
+        assert small['cache']['stem_memory_used_bytes'] == 0
+        for key, value in (('BMZ_STEM_MEMORY_MB', '0'), ('BMZ_STEM_MEMORY_MB', '4097'),
+                           ('BMZ_STEM_STORE_MB', '1.5'), ('BMZ_STEM_STORE_MB', '16385')):
+            cli.env = dict(env, **{key: value})
+            cli.run('render', '-o', 'bad-budget.wav', status=2)
+            assert not (cli.root / 'bad-budget.wav').exists()
+    finally:
+        cli.env = env
+
+
 def reviews(cli):
     cli.score('''piece proof
 meter 1/4
@@ -208,12 +307,14 @@ track lead = note(C4) -> synth.studio() -> master @ -12dB
     change = cli.run('stage', '--node=lead', '--param=gain_db', '--from=-12', '--to=-9',
                      '--local', '--summary=Balance')['change']
     proof, _ = cli.export('reviewed', '--change', change, '--receipt', hz=48000)
+    assert proof['reviewable'] and not proof['review_reasons'] and not proof['profiled']
     sidecar = cli.root / 'reviewed.wav.receipt.json'
     def apply(status):
         p = subprocess.run([cli.exe, 'apply', change, '--path', 'song.mz', '--as-reviewed', sidecar,
                             '--json'], env=cli.env, cwd=cli.root, timeout=15, capture_output=True)
         assert p.returncode == status, (p.returncode, p.stdout, p.stderr)
-    for field, bad in [('schema', 'bmz.render/999'), ('realization_sha256', None),
+    for field, bad in [('schema', 'bmz.render/999'), ('realization_sha256', None), ('profiled', True),
+                       ('review_reasons', ['profile']), ('sections', []),
                        ('input_coverage', 'unverified'), ('pcm_sha256', '0' * 64)]:
         edited = dict(proof)
         if bad is None:
@@ -237,6 +338,7 @@ if __name__ == '__main__':
         cli = Cli(Path(directory), binary)
         prefix(cli)
         native(cli)
+        stem_pressure(cli)
         reviews(cli)
         opaque(cli, binary.parent)
         assert not list(cli.root.rglob('*.pending')) and not list(cli.root.rglob('*.partial'))

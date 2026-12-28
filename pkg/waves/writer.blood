@@ -32,7 +32,7 @@ priv fn check(code: i32, path: str, action: str) fails { roll.Error } {
     if code < 0 { fail bad_audio(path, "$action failed (errno ${-code})") }
 }
 
-priv fn header(rate: u64, depth: u64, frames: u64) -> Vec<u8> {
+pub fn wav_header(rate: u64, depth: u64, frames: u64) -> Vec<u8> {
     let align = depth / 4
     let n = frames * align
     let overhead = if depth == 32 { 48u64 } else { 36u64 }
@@ -57,6 +57,21 @@ priv fn header(rate: u64, depth: u64, frames: u64) -> Vec<u8> {
     bytes
 }
 
+/// Decode a complete block from a file matching wav_header, after dither
+/// and clipping. Refuse partial stereo frames and non-finite float prints.
+pub fn printed_pcm(bytes: [u8], depth: u64, mut pcm: Vec<f32>) -> bool {
+    if !(depth is 16 | 24 | 32) || bytes.len() % (depth / 4) != 0 { return false }
+    let format = if depth == 32 { 3u16 } else { 1u16 }
+    let stride = depth / 8
+    pcm.clear()
+    for i in 0..bytes.len() / stride {
+        let x = sample(bytes, i * stride, format, depth)
+        if !x.is_finite() { return false }
+        pcm.push(x)
+    }
+    true
+}
+
 pub fn begin(path: str, rate: u64, depth: u64, wavpack: bool) -> Writer needs { std.sys.Fs, Codec } fails { roll.Error } {
     if rate < 8000 || rate > 384000 { fail bad_audio(path, "sample rate must be 8000–384000 Hz") }
     if depth != 16 && depth != 24 && depth != 32 { fail bad_audio(path, "bit depth must be 16, 24 or 32") }
@@ -65,7 +80,7 @@ pub fn begin(path: str, rate: u64, depth: u64, wavpack: bool) -> Writer needs { 
     check(Codec.create(path, ".partial", pack_rate, mut handle), path, "reserve output")?
     errdefer Codec.cancel(handle[0])
     if !wavpack {
-        let initial = header(rate, depth, 0)
+        let initial = wav_header(rate, depth, 0)
         check(Codec.write(handle[0], mut initial), path, "write WAV header")?
     }
     Writer {
@@ -135,7 +150,7 @@ pub fn finish(mut w: Writer) -> Written needs { std.sys.Fs, Codec } fails { roll
     let handle = w.handle.get()
     if handle == 0 { fail bad_audio(w.path, "writer already closed") }
     defer cancel(mut w)
-    let final_header = if w.packed { Vec.new<u8>() } else { header(w.rate, w.depth, w.frames) }
+    let final_header = if w.packed { Vec.new<u8>() } else { wav_header(w.rate, w.depth, w.frames) }
     check(Codec.seal(handle, final_header), w.path, "finalize audio")?
     // Hash after fixing the header/first block. Read the pinned fd,
     // never the destination name, and reuse the fixed-size staging area.

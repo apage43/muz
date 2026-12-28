@@ -127,6 +127,11 @@ priv fn export_summary(proof: Receipt) -> str {
     let text = "$label · ${proof.frames} frames @ ${proof.sample_rate} Hz · latency ${proof.latency} · tail ${proof.tail_frames} · cache ${proof.cache.status}"
     if !proof.section.is_empty() { text.push("\nsection: ${proof.section}") }
     if !proof.only.is_empty() { text.push("\nonly: ${std.text.join(proof.only, ", ")}") }
+    if !proof.reviewable {
+        let advice: Vec<str> = []
+        for reason in proof.review_reasons { advice.push(review_advice(reason)) }
+        text.push("\nNot eligible for review: ${std.text.join(advice, "; ")}")
+    }
     for file in proof.files { text.push("\n${file.path} · ${file.bit_depth}-bit ${file.format} · peak ${file.peak} · RMS ${file.rms}") }
     for node in proof.profiles {
         text.push("\n${node.path} · ${node.backend} · ${node.frames} frames · ${node.ns} ns · latency ${node.latency} · tail ${node.tail} · lost ${node.lost} · restarts ${node.restarts}")
@@ -152,13 +157,18 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec } fails { Error } {
     let name = scope_name(p, req)?
     let start = opts.first
+    let memory_limit = stem_limit("BMZ_STEM_MEMORY_MB", STEM_RAM, 4096)?
+    let store_limit = stem_limit("BMZ_STEM_STORE_MB", CACHE_LIMIT, 16384)?
     destinations(p, req, opts.outputs, mut sinks)?
     let levels: Vec<Levels> = []
     for _ in opts.outputs { levels.push(Levels {}) }
     let shape = cache_shape(p, opts, stem_selected(p, opts, [])?)
     let cache = render_cache(p, opts, req.fresh, mut shape)
     defer cache_close(move cache)
-    let stems = stem_plan(p, opts, shape, cache.hit, req.fresh)?
+    cache.proof.stem_memory_limit_bytes = memory_limit
+    cache.proof.stem_store_limit_bytes = store_limit
+    if !cache.hit { history_notice(req, start, cache.proof) }
+    let stems = stem_plan(p, opts, shape, cache.proof, req.fresh)?
     let end = cache.end
     let latency = cache.latency
     let profiles: Vec<sound.Profile> = []
@@ -203,9 +213,15 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
             }
         }
         if engine.profiles.any({ d => d.lost != 0 }) {
-            cache.writing = false
-            cache.proof.issue = "not stored: processor events were lost"
-            for capture in stems.captures { stems.rows[capture.decision].issue = cache.proof.issue.clone() }
+            if cache.writing {
+                cache.writing = false
+                cache.proof.reasons.push("processor_event_loss")
+                cache.proof.issue = "not stored: processor events were lost"
+            }
+            for capture in stems.captures {
+                stems.rows[capture.decision].reasons.push("processor_event_loss")
+                stems.rows[capture.decision].issue = "not stored: processor events were lost"
+            }
         } else {
             for capture in stems.captures {
                 stem_publish(stems.root, mut stems.rows[capture.decision], capture, engine, p, cache.unanswered)
@@ -219,12 +235,10 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
     let files = seal_exports(mut sinks, levels, req.depth, end - start)?
     if !cache.hit { cache_finish(mut cache, end, latency) }
     cache.proof.stems = std.mem.take(mut stems.rows)
+    cache.proof.stem_memory_used_bytes = memory_limit - stems.remaining
     let decisions = std.mem.replace(mut cache.proof, CacheProof {})
     let proof = export_receipt(p, req, base, name, start, end, latency, move files, move profiles, move decisions, shape, cache.unanswered)
     for warning in proof.warnings { std.sys.Stdio.eprintln("warning: $warning") }
-    if !proof.cache.issue.is_empty() { std.sys.Stdio.eprintln("warning: checkpoint store · ${proof.cache.issue}") }
-    for row in proof.cache.stems {
-        if !row.issue.is_empty() { std.sys.Stdio.eprintln("warning: ${row.kind} ${row.path} · ${row.issue}") }
-    }
+    cache_advisory(proof.cache)
     proof
 }

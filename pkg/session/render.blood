@@ -122,21 +122,7 @@ priv fn collect(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Audi
 priv fn wav(audio: Audio) -> std.bytes.Bytes {
     let n = audio.pcm.len() * 4
     let b = std.bytes.Bytes.with_capacity(56 + n)
-    b.push_str("RIFF")
-    b.push_u32_le((48 + n).to_u32())
-    b.push_str("WAVEfmt ")
-    b.push_u32_le(16)
-    b.push_u16_le(3)
-    b.push_u16_le(2)
-    b.push_u32_le(RATE.to_u32())
-    b.push_u32_le((8 * RATE).to_u32())
-    b.push_u16_le(8)
-    b.push_u16_le(32)
-    b.push_str("fact")
-    b.push_u32_le(4)
-    b.push_u32_le((audio.end - audio.start).to_u32())
-    b.push_str("data")
-    b.push_u32_le(n.to_u32())
+    b.push_bytes(waves.wav_header(RATE, 32, audio.end - audio.start))
     for sample in audio.pcm { b.push_u32_le(sample.to_bits()) }
     b
 }
@@ -157,14 +143,16 @@ priv fn evidence(p: Project, audio: Audio, name: str, base: str, id: str) -> Rec
         _ => { assert false; Vec.new<bool>() }
     }
     let shape = cache_shape(p, opts, move active)
-    export_receipt(p, req, base, name, audio.start, audio.end, audio.latency, [file], [], CacheProof {}, shape, audio.unanswered)
+    let cache = CacheProof { reasons: ["independent_review"] }
+    export_receipt(p, req, base, name, audio.start, audio.end, audio.latency, [file], [], move cache, shape, audio.unanswered)
 }
 
 priv fn cache_evidence(proof: Receipt) -> bool {
     let c = proof.cache
     if c.kind != "pcm_checkpoint" || !(c.status is "hit" | "miss" | "damaged" | "fresh" | "bypass") { return false }
     if c.status == "bypass" {
-        return !c.stored && c.from_checkpoint.is_none() && c.key.is_empty() && c.pcm_sha256.is_empty()
+        return !c.stored && c.from_checkpoint.is_none() && c.key.is_empty() && c.pcm_sha256.is_empty() &&
+            (c.reasons.is_empty() || c.reasons == ["independent_review"])
     }
     if !take_hex(c.key) || !take_hex(c.requested_prefix) || (c.status == "hit" && c.stored) ||
             (c.prefix_reused && c.status != "hit") { return false }
@@ -191,13 +179,16 @@ priv fn matches_review(move expected: Receipt, actual: Receipt) -> bool {
     std.json.encode(expected) == std.json.encode(actual)
 }
 
+priv fn decode_receipt(record: str) -> Receipt fails { Error } {
+    try { std.json.decode<Receipt>(record)? } catch {
+        std.json.Bad { at, .. } => fail conflict("invalid receipt at byte $at")
+    }
+}
+
 priv fn verified_receipt(path: str) -> Receipt needs { std.sys.Fs } fails { Error } {
     let suffix = ".receipt.json"
     if !path.ends_with(suffix) { fail conflict("expected a .receipt.json next to the reviewed WAV") }
-    let record = text(path)?
-    let proof = try { std.json.decode<Receipt>(record)? } catch {
-        std.json.Bad { at, .. } => fail conflict("invalid receipt at byte $at")
-    }
+    let proof = decode_receipt(text(path)?)?
     if !review_evidence(proof) || !cache_evidence(proof) {
         fail conflict("review requires a complete exact default-format master or section with a current receipt")
     }

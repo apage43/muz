@@ -14,6 +14,7 @@ priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
         .Tokens => return tokens_command(),
         .Fmt { paths, check } => return if check { format_command(paths, true)? } else { supervise_format(paths, json)? },
         .Devices(action) => return devices_command(action)?,
+        .Measure { path, sections, windows } => return emit_reply(session.measure_print(path, sections, move windows)?, json),
         .Dawproject { path, output, strict, stems } => return emit_reply(session.dawproject(path, output, strict, stems, json)?, json),
         .Import { file, piece, opt, output } => return supervise_import(file, piece, opt, output, json)?,
         .Project(request) => request,
