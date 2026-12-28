@@ -71,6 +71,27 @@ test "quantities, percentages and leading operators remain unambiguous" {
     assert refusal_code("let x = f(1, /* next */ , 3)") != ""
 }
 
+test "leading decimals report the whole literal without changing member access or ranges" {
+    for raw in [".25", ".5beats", ".125e-2"] {
+        let src = "let gain = f(-$raw)"
+        match try declarations(src, 4) {
+            .Err(e) => {
+                assert e.code == "E0114" && e.site.file == 4 && src[e.site.start..e.site.end] == raw
+                assert e.message.contains("`0$raw`")
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+    match try expression_tokens(".25", 0) {
+        .Err(e) => {
+            assert e.code == "E0114" && e.site.start == 0 && e.site.end == 3
+            assert e.message.contains("`0.25`")
+        },
+        .Ok(_) => { assert false },
+    }
+    assert refusal_code("let x = f(0.25, 0.5beats, 0.125e-2).field[1..2]") == ""
+}
+
 test "legacy diagnostics exclude comments, strings, members and local function names" {
     assert refusal_code("let x = phrase /* h */ (\"x\")") == "E0002"
     assert refusal_code("let x = drum_grid(\"x\")") == "E0002"
@@ -91,6 +112,53 @@ test "score drum and harmony subgrammars switch back to ordinary expressions" {
     assert refusal_code("let p = score { | c4:q d4:g | }") == "E0145"
     assert refusal_code("let p = score { |1 c4 |3 d4 | * 2 }") == "E0146"
     assert refusal_code("let p = score { | c4@< d4 | }") == "E0147"
+}
+
+test "score errors identify the misplaced tie and prefix dynamic with their corrected spellings" {
+    let src = "let p = score { | c4:h~ c4:h | }"
+    match try declarations(src, 3) {
+        .Err(e) => {
+            assert e.code == "E0110" && src[e.site.start..e.site.end] == "c4:h~"
+            assert e.message.contains("`c4~:h`")
+        },
+        .Ok(_) => { assert false },
+    }
+    let phrase = "score { | @mp f#4:q | }"
+    match try expression_tokens(phrase, 1) {
+        .Err(e) => {
+            assert e.code == "E0110" && phrase[e.site.start..e.site.end] == "@mp"
+            assert e.message.contains("`f#4:q@mp`")
+        },
+        .Ok(_) => { assert false },
+    }
+    assert refusal_code("let p = score { | c4~:h c4:h | e4:q@mp r:h. | }") == ""
+}
+
+test "unequal harmony runs suggest a separate percent bar for each continuation" {
+    for src in ["harmony a = | C | * 2 | G | * 3", "harmony a = { | C | * 2\n | G | * 3 }"] {
+        match try declarations(src, 0) {
+            .Err(e) => {
+                assert e.code == "E0102" && src[e.site.start..e.site.end] == "* 2"
+                assert e.message.contains("| C | % | G | % | % |")
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+    assert refusal_code("harmony a = | C | % | G | % | % |\nharmony b = | C | G | * 2") == ""
+}
+
+test "a drum fill after a repeat needs a lane name even when it starts with rests" {
+    for steps in ["xxxx", "..xx"] {
+        let src = "let d = drums { | snare: ..x. | * 3 | $steps | }"
+        match try declarations(src, 0) {
+            .Err(e) => {
+                assert e.code == "E0112" && src[e.site.start..e.site.end] == steps
+                assert e.message.contains("snare: $steps")
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+    assert refusal_code("let d = drums { | snare: ..x. | * 3 | snare: xxxx | }") == ""
 }
 
 test "checked formatting preserves glued notation, comments, operators, layout and occurrence boundaries" {

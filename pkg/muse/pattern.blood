@@ -137,6 +137,16 @@ pub fn pattern_call(mut env: Env, name: str, receiver: Value, args: [Arg], site:
     }
     let method = receiver.kind == "pattern"
     let signature = pattern_signature(name, method, site)?
+    if name == "notes" && !method && args.len() == 1 && args[0].name.is_empty() && args[0].value.kind == "str" {
+        let part = args[0].value.text
+        if !env.parts.contains(part) {
+            for src in env.sources {
+                if src.active && src.assumed_parts.contains(part) {
+                    fail problem(args[0].site, "E0327", "`notes` needs a pattern. The sibling part `$part` is not loaded; open the project directory instead of a single file.")
+                }
+            }
+        }
+    }
     let slots = check_args(name, signature, args, site)?
     let a = PatternArgs { args, slots: move slots, site }
     if method { return pat_method(mut env, receiver.id, name, a)? }
@@ -150,7 +160,15 @@ pub fn pattern_call(mut env: Env, name: str, receiver: Value, args: [Arg], site:
         "span" => return pat_beats(env.patterns[a.get(0).id].span),
         "notes" => return pat_cached(mut env, a.get(0).id, site)?,
         "part_lyrics" => return Value { kind: "str", text: pat_lyrics(env.patterns[a.get(0).id]) },
-        "disjoint" => return boolean(pat_disjoint(env.patterns[a.get(0).id], env.patterns[a.get(1).id])),
+        "disjoint" => {
+            let left_pattern = a.get(0).id
+            let right_pattern = a.get(1).id
+            let pair = pat_overlap(env.patterns[left_pattern], env.patterns[right_pattern])
+            if pair is .Some((left, right)) && asserted_clause(env, site) {
+                env.assertion_failure = .Some(FailedAssertion { clause: site, evidence: .Overlap { left_pattern, left, right_pattern, right } })
+            }
+            return boolean(pair.is_none())
+        },
         "no_notes_in" => return boolean(pat_clear(env.patterns[a.get(0).id], a.tick(1, "start", 0)?, a.tick(2, "end", 0)?)),
         _ => fail problem(site, "E0321", "unknown pattern function `$name`"),
     }

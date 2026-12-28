@@ -83,6 +83,7 @@ pub fn execute(req: Request) -> Reply
     // A legacy tree is evidence, not a BMZ session. Never resume its log.
     if req.job is .Migrate { return migrate(req)? }
     if replay_before_load(req)? is .Some(prior) { return prior }
+    if req.job is .Changes && req.action == "list" { return list_changes(req.path, req.history)? }
     let p = try { read_project(req.path, .None)? } catch { e => {
         if req.inventory { fail Error { message: "Resource inventory: project could not be read or compiled", code: e.code } }
         fail move e

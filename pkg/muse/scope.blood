@@ -26,8 +26,40 @@ priv fn pitch_word(s: str) -> bool {
     s.len() != 4 || s.byte(1) == s.byte(2)
 }
 
-priv fn global_index(env: Env, file: u64, name: str, site: roll.Site) -> Option<u64> fails { roll.Error } {
-    if env.scopes[file].own.lookup(name) is .Some(i) { return .Some(i) }
+// Only directory seeds own probe-visible names. Imports (including a helper
+// that was also found in the directory) keep their normal module boundaries.
+priv fn member_index(env: Env, name: str, site: roll.Site) -> Option<u64> fails { roll.Error } {
+    let found = env.globals.len()
+    let related: Vec<roll.Site> = []
+    // Source order is the book's deterministic member order, not map order.
+    for file in 0..env.scopes.len() {
+        let src = env.sources[file]
+        if src.role != "directory_member" || !src.active { continue }
+        let .Some(i) = env.scopes[file].own.lookup(name) else { continue }
+        if found == env.globals.len() { found = i; continue }
+        if related.is_empty() { related.push(env.globals[found].site) }
+        related.push(env.globals[i].site)
+    }
+    if !related.is_empty() {
+        let paths = Vec.with_capacity<str>(related.len())
+        for owner in related {
+            let path = env.sources[owner.file].path
+            paths.push(std.path.file_name(path) ?? path.clone())
+        }
+        fail roll.Error { code: "E0368", site, related,
+            message: "ambiguous `$name` in ${std.text.join(paths, ", ")}; evaluate a specific member file instead" }
+    }
+    if found < env.globals.len() { return .Some(found) }
+    .None
+}
+
+priv fn global_index(env: Env, file: u64, name: str, site: roll.Site, directory_probe: bool = false) -> Option<u64> fails { roll.Error } {
+    if env.scopes[file].own.lookup(name) is .Some(i) {
+        // Without a spine, the selected entry can itself be one of several
+        // owners. Its position in the directory must not break a tie.
+        if directory_probe && env.sources[file].role == "directory_member" { return member_index(env, name, site)? }
+        return .Some(i)
+    }
     let src = env.sources[file]
     if src.spine < env.scopes.len() {
         if env.scopes[src.spine].own.lookup(name) is .Some(i) { return .Some(i) }
@@ -97,12 +129,24 @@ priv fn dependency(mut env: Env, id: u64, slot: u64, owner: u64) {
 
 priv struct Lexical {
     module: u64
+    directory_probe: bool = false
     names: Vec<str> = []
     locals: Vec<u64> = []
     functions: Vec<u64> = []
     boundaries: Vec<u64> = []
     modifier: u64 = std.u64.MAX
     owner: u64 = std.u64.MAX
+}
+
+priv fn primary_scope(env: Env, scope: Lexical) -> bool {
+    scope.module < env.scopes.len() && (!scope.directory_probe || (env.sources[scope.module].role is "spine" | "entry" | "directory_member"))
+}
+
+priv fn link_member(mut env: Env, id: u64, scope: Lexical, name: str) -> bool fails { roll.Error } {
+    if !scope.directory_probe { return false }
+    let .Some(i) = member_index(env, name, env.nodes[id].site)? else { return false }
+    dependency(mut env, id, i, scope.owner)
+    true
 }
 
 priv fn link_builtin(mut env: Env, id: u64, owner: u64, name: str) {
@@ -133,7 +177,7 @@ priv fn link_name(mut env: Env, id: u64, scope: Lexical, called: bool) fails { r
             return
         }
     }
-    if file < env.scopes.len() {
+    if primary_scope(env, scope) {
         if env.scopes[file].aliases.lookup(name) is .Some(other) {
             // An alias still names the module as a value or member receiver.
             if called && (builtin_known(name) || pattern_known(name)) {
@@ -144,7 +188,7 @@ priv fn link_name(mut env: Env, id: u64, scope: Lexical, called: bool) fails { r
             }
             return
         }
-        if global_index(env, file, name, site)? is .Some(i) {
+        if global_index(env, file, name, site, scope.directory_probe)? is .Some(i) {
             dependency(mut env, id, i, scope.owner)
             return
         }
@@ -173,6 +217,7 @@ priv fn link_name(mut env: Env, id: u64, scope: Lexical, called: bool) fails { r
         env.nodes[id].n = pitch.to_f64()
         return
     }
+    if link_member(mut env, id, scope, name)? { return }
     fail undefined(env, name, site, called, scope.names)
 }
 
@@ -199,14 +244,14 @@ priv fn link(mut env: Env, id: u64, mut scope: Lexical, called: bool) fails { ro
             let name = "$ns.${env.nodes[id].text}"
             let site = env.nodes[id].site
             let file = scope.module
-            let bound = scope.names.contains(ns) || (file < env.scopes.len() && (env.scopes[file].aliases.contains(ns) || global_index(env, file, ns, site)?.is_some()))
+            let bound = scope.names.contains(ns) || (primary_scope(env, scope) && (env.scopes[file].aliases.contains(ns) || global_index(env, file, ns, site)?.is_some()))
             if !bound && (builtin_known(name) || pattern_known(name)) {
                 link_builtin(mut env, id, scope.owner, name)
                 env.nodes[id].text = move name
                 return
             }
             if !bound && (ns is "fx" | "synth" | "sampler" | "vocal" | "amp" | "bus") && !env.routes.contains(ns) {
-                fail problem(site, "E0340", "unknown device `$name`")
+                if !link_member(mut env, base, scope, ns)? { fail problem(site, "E0340", "unknown device `$name`") }
             }
         }
     }

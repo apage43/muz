@@ -88,6 +88,45 @@ test "annotation failures point at the expression rather than the declaration" {
     assert p.notes[2].gate < 0.42 && p.notes[3].velocity > p.notes[2].velocity
 }
 
+test "a tie before the duration and a dynamic after it preserve written timing" {
+    let p = read_block("score { | c4~:h c4:h | e4:q@mp r:h. | }")?
+    assert p.notes.len() == 3 && p.notes[0].tie && !p.notes[1].tie
+    assert p.notes[1].at == 2 * roll.PPQ && p.notes[2].at == 4 * roll.PPQ
+    assert p.notes[2].velocity == 0.60 && p.span == 8 * roll.PPQ
+}
+
+test "standalone blocks retain the notation hint and the original file offsets" {
+    let src = "// é\nscore { | c4:h~ c4:h | }"
+    let site = roll.Site { file: 7, start: 6, end: src.len() }
+    let warnings = Vec.new<roll.Error>()
+    match try block(src, site, conductor.Clock {}, "", 0, [], mut warnings) {
+        .Err(e) => {
+            assert e.code == "E0110" && e.site.file == 7 && src[e.site.start..e.site.end] == "c4:h~"
+            assert e.message.contains("c4~:h")
+        },
+        .Ok(_) => { assert false },
+    }
+    let fill = rejected("drums { | snare: ..x. | * 3 | xxxx | }")
+    assert fill.code == "E0112" && fill.message.contains("snare: xxxx")
+}
+
+test "a repeated lane and its named fill are sequential, but duplicate lanes overlap" {
+    let p = read_block("drums { | snare: ..x. | * 3 | snare: xxxx | }")?
+    assert p.warnings.is_empty() && p.bars.len() == 4 && p.span == 16 * roll.PPQ
+    let beats: [u64; 7] = [2, 6, 10, 12, 13, 14, 15]
+    assert p.notes.len() == beats.len()
+    for i in 0..beats.len() {
+        assert p.notes[i].at == beats[i] * roll.PPQ && p.notes[i].pitch == 38
+    }
+    let src = "drums { | snare: x... | snare: ...x | }"
+    let q = read_block(src)?
+    assert q.bars.len() == 1 && q.notes.len() == 2 && q.notes[1].at == 3 * roll.PPQ
+    assert q.warnings.len() == 1 && q.warnings[0].code == "W0313"
+    let w = q.warnings[0]
+    assert src[w.site.start..w.site.end] == "snare" && w.related.len() == 1
+    assert w.related[0].start < w.site.start && src[w.related[0].start..w.related[0].end] == "snare"
+}
+
 test "drum groups retain flams, accents, ghost strokes, multiple bars and uneven grids" {
     let p = read_block("drums { | kick: X@flam . . . | x . . . | hat: g o x . | x@vel(23%) . . . | * 2 }")?
     assert p.span == 16 * roll.PPQ && p.notes[0].grace && p.notes[0].dur == 38400

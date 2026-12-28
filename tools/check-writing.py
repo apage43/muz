@@ -407,6 +407,16 @@ fn wrap(x) = lib.invoke(x)
         assert failure.stderr.count(b'W0303') == 1
         assert (d['file'], d['code'], d['line']) == ('<eval>', code, line), d
         assert (d['site']['start'], d['site']['end']) == span, d
+        assert d['column'] == len(expr[:span[0]].split('\n')[-1]) + 1 and d['token'] == expr[slice(*span)], d
+    for mode, prefix in [('eval', ''), ('check', 'piece typo\nform a:1\nlet v = ')]:
+        source = prefix + '["É", .25]'
+        args = ('eval', target, source) if mode == 'eval' else ('check', cli.write('probe/typo.mz', source))
+        bad = cli.data(*args, '--json', status=3)['error']
+        d = bad['diagnostic']
+        col = source.splitlines()[-1].index('.') + 1
+        assert (d['code'], d['line'], d['column'], d['token']) == ('E0114', len(source.splitlines()), col, '.25'), d
+        assert d['site']['start'] == source.encode().index(b'.25'), d
+        assert f":{d['line']}:{col}:" in bad['message'] and '0.25' in bad['message'], bad
     rejected = cli.run('eval', target, 'wrap(true)', '--json', status=3)
     assert rejected.stderr.count(b'W0303') == 2 and b'lib.mz:2:' in rejected.stderr
     assert b'related: <eval>:1 ' in rejected.stderr

@@ -183,6 +183,11 @@ priv fn primary(mut p: Parser, statement: bool) fails { roll.Error } {
     } else if (kind is "KwScore" | "KwDrums") && after_trivia(p) == "{" {
         music(mut p, kind == "KwDrums")?
     } else if is_name(kind) && !reserved(p.src[p.at..end]) { bump(mut p, .Value) }
+    else if kind == "Dot" && digit(byte(p.src, end)) {
+        let (_, stop) = number(p.src, p.at)
+        let raw = p.src[p.at..stop]
+        fail diagnostic(p, p.at, stop, "E0114", "Write a leading zero before the decimal point: `0$raw`, not `$raw`.")
+    }
     else if comparator(peek(p)) { fail here(p, "E0135", "A prefix comparison is only valid in a check rule.") }
     else { fail here(p, "E0114", "Expected an expression.") }
 }

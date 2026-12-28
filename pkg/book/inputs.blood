@@ -39,7 +39,11 @@ pub fn read_module(path: str) -> str needs { std.sys.Fs } fails { roll.Error } {
 priv fn parse_module(path: str, role: str) -> roll.Source needs { std.sys.Fs } fails { roll.Error } {
     let text = read_module(path)?
     let decls = try { syntax.declarations(text, 0)? } catch {
-        e => fail roll.Error { code: e.code.clone(), path: path.clone(), message: "$path: ${e.message}", site: e.site, related: e.related.clone() }
+        e => {
+            let pos = roll.position(text, e.site)
+            fail roll.Error { code: e.code.clone(), path: path.clone(), site: e.site, related: e.related.clone(),
+                message: "$path:${pos.line}:${pos.column}: ${e.code} ${e.message}", position: .Some(move pos) }
+        }
     }
     roll.Source { path: path.clone(), role: role.clone(), text, decls }
 }

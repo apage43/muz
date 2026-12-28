@@ -114,6 +114,7 @@ priv fn io_error(e: std.sys.IoError) -> Error {
 }
 
 priv fn invalid(e: roll.Error) -> Error {
+    if e.position is .Some(pos) { return located_error([], e.path, e, pos) }
     let detail = std.json.encode(e)
     Error { message: "${e.code} · file ${e.site.file} bytes ${e.site.start}..${e.site.end}: ${e.message}", code: 3, detail, path: e.path.clone() }
 }
@@ -129,6 +130,16 @@ priv fn write_new(path: str, data: str) needs { std.sys.Fs } fails { Error } {
         file.write_all(data)?
         std.sys.Fs.link_os(file.temp_path(), std.path.OsPath.from_str(path))?
     } catch { e => fail io_error(e) }
+}
+
+priv fn read_exact_block(fd: std.os.Fd, offset: u64, len: u64, mut buffer: std.bytes.Bytes, path: str)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    buffer.clear()
+    while buffer.len() < len {
+        let at = buffer.len()
+        let n = std.sys.Fs.read_at(fd, offset + at, len - at, mut buffer)?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, path) }
+    }
 }
 
 priv fn text(path: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -152,7 +163,15 @@ priv fn track(music: score.Score, id: str) -> u64 fails { Error } {
     for i in 0..music.routing.tracks.len() {
         if music.routing.tracks[i].id == id { return i }
     }
-    fail Error { message: "unknown track '$id'", code: 3 }
+    let message = "unknown track '$id'"
+    let found = false
+    for t in music.routing.tracks {
+        if t.part.is_empty() || t.part != id { continue }
+        message.push(if found { " or " } else { " · that's a part; choose track " })
+        message.push("'${t.id}'")
+        found = true
+    }
+    fail Error { message: move message, code: 3 }
 }
 
 priv fn line_at(source: str, at: u64) -> u64 {

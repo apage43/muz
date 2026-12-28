@@ -114,11 +114,6 @@ priv fn rebase_changes(p: Project, selected: [str]) -> Reply needs { dsp.Math, s
 
 priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     match req.action {
-        "list" => {
-            let reply = list_changes(p, req.history)?
-            consistent(p.root, p.generation)?
-            reply
-        }
         "discard" => discard_change(p, req.id)?
         "rebase" => rebase_changes(p, req.changes)?
         "preview" => {

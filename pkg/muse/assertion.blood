@@ -1,0 +1,63 @@
+namespace muse
+
+pub enum AssertionEvidence {
+    Condition
+    Comparison { op: str, lhs: str, rhs: str, operands: Option<Vec<f64>> }
+    Overlap { left_pattern: u64, left: u64, right_pattern: u64, right: u64 }
+    Element { index: u64, value: str, source: roll.Site }
+}
+
+pub struct FailedAssertion { clause: roll.Site, evidence: AssertionEvidence = .Condition }
+
+// Only an asserted expression or one of its conjuncts can explain a failed
+// check. A false callback, negated call or alternative isn't such a clause.
+// Walk the linked tree only on failure, while its arena is still live.
+priv fn asserted_clause(env: Env, site: roll.Site) -> bool {
+    if env.assertion_root == std.u64.MAX || env.calls != 0 || env.assertion_failure.is_some() { return false }
+    let id = env.assertion_root
+    loop {
+        let node = env.nodes[id]
+        if node.site == site { return true }
+        if node.kind != "binary" || node.text != "&&" || node.site.file != site.file { return false }
+        let right = node.children[1]
+        id = if site.start >= env.nodes[right].site.start { right } else { node.children[0] }
+    }
+}
+
+priv fn failed_condition(mut env: Env, id: u64) {
+    let clause = env.nodes[id].site
+    if asserted_clause(env, clause) { env.assertion_failure = .Some(FailedAssertion { clause }) }
+}
+
+priv fn assertion_operand(env: Env, value: Value) -> str {
+    let text = render(env, value)
+    if text.len() > 160 { return "${text[0..text.floor_char_boundary(160)]}..." }
+    text
+}
+
+priv fn failed_comparison(mut env: Env, clause: roll.Site, move op: str, left: Value, right: Value) {
+    if !asserted_clause(env, clause) { return }
+    let operands: Option<Vec<f64>> = .None
+    if numeric(left) && numeric(right) { operands = .Some([left.n, right.n]) }
+    let evidence = AssertionEvidence.Comparison { op: move op, lhs: assertion_operand(env, left), rhs: assertion_operand(env, right), operands: move operands }
+    env.assertion_failure = .Some(FailedAssertion { clause, evidence: move evidence })
+}
+
+/// Evaluate a check once, with one expansion budget for all its clauses.
+/// Only boolean results escape, so no temporary function bodies are retained.
+pub fn eval_assertion(mut env: Env, site: roll.Site) -> Option<FailedAssertion> needs { dsp.Math } fails { roll.Error } {
+    reset_cost(mut env)
+    let first = env.nodes.len()
+    defer {
+        env.nodes.truncate(first)
+        env.assertion_root = std.u64.MAX
+        env.assertion_failure = .None
+    }
+    let root = input(mut env, site.file, site, "", false, false)?
+    env.assertion_root = root
+    let v = eval_root(mut env, root)?
+    if v.kind != "bool" { fail problem(site, "E0422", "A check assertion must be a boolean, found ${v.kind}.") }
+    if v.n != 0.0 { return .None }
+    if env.assertion_failure.is_some() { return env.assertion_failure.take() }
+    .Some(FailedAssertion { clause: env.nodes[root].site })
+}

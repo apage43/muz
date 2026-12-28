@@ -32,9 +32,10 @@ priv fn identity(root: str, sources: [roll.Source], media: [roll.Audio]) -> str 
     std.enc.hex_32(hash.finish())
 }
 
-priv fn diagnostic_text(sources: [roll.Source], e: roll.Error, row: u64) -> str {
-    let source = sources[e.site.file]
-    let message = "${source.path}:$row: ${e.code} ${e.message} [bytes ${e.site.start}..${e.site.end}]"
+priv fn diagnostic_text(sources: [roll.Source], path: str, e: roll.Error, pos: roll.Position) -> str {
+    let message = if e.position.is_some() { e.message.clone() } else { "$path:${pos.line}:${pos.column}: ${e.code} ${e.message}" }
+    message.push(" [bytes ${e.site.start}..${e.site.end}]")
+    if !pos.token.is_empty() { message.push(" near ${std.json.encode(pos.token)}") }
     for site in e.related {
         if site.file < sources.len() {
             let other = sources[site.file]
@@ -47,12 +48,17 @@ priv fn diagnostic_text(sources: [roll.Source], e: roll.Error, row: u64) -> str 
 priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
     if e.site.file >= sources.len() { return invalid(e) }
     let source = sources[e.site.file]
-    let row = line_at(source.text, std.num.min(e.site.start, source.text.len()))
-    let message = diagnostic_text(sources, e, row)
+    located_error(sources, source.path, e, roll.position(source.text, e.site))
+}
+
+priv fn located_error(sources: [roll.Source], path: str, e: roll.Error, pos: roll.Position) -> Error {
+    let message = diagnostic_text(sources, path, e, pos)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("file", source.path)
-    w.field_u64("line", row)
+    w.field_str("file", path)
+    w.field_u64("line", pos.line)
+    w.field_u64("column", pos.column)
+    w.field_str("token", pos.token)
     w.field_str("severity", "error")
     w.field_str("code", e.code)
     w.field_str("message", e.message)
@@ -66,7 +72,9 @@ priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
             let other = sources[site.file]
             w.begin_object()
             w.field_str("file", other.path)
-            w.field_u64("line", line_at(other.text, std.num.min(site.start, other.text.len())))
+            let (line, column) = roll.line_column(other.text, site.start)
+            w.field_u64("line", line)
+            w.field_u64("column", column)
             w.field("site", site)
             w.end_object()
         }
@@ -74,7 +82,7 @@ priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
     }
     w.end_object()
     let detail = w.finish()
-    Error { code: 3, message, detail, path: source.path.clone() }
+    Error { code: 3, message, detail, path: path.clone() }
 }
 
 priv fn recover(path: str) -> u64 needs { journal.Os } fails { Error } {
@@ -105,8 +113,8 @@ priv fn materialize(root: str, mut inputs: Vec<roll.Audio>, e: roll.Error, sourc
 priv fn probe_warnings(env: muse.Env) needs { std.sys.Stdio } {
     for warning in env.warnings {
         let source = env.sources[warning.site.file]
-        let row = line_at(source.text, std.num.min(warning.site.start, source.text.len()))
-        std.sys.Stdio.eprintln("warning: ${diagnostic_text(env.sources, warning, row)}")
+        let pos = roll.position(source.text, warning.site)
+        std.sys.Stdio.eprintln("warning: ${diagnostic_text(env.sources, source.path, warning, pos)}")
     }
 }
 
@@ -123,7 +131,8 @@ priv fn resolve_probe(mut p: Project, expr: str) -> Reply needs { dsp.Math, std.
     }
     loop {
         try {
-            let v = muse.probe(mut p.music.env, p.music.entry, expr, .Some(file))?
+            let directory = p.members.is_some() && !p.music.isolated
+            let v = muse.probe(mut p.music.env, p.music.entry, expr, .Some(file), directory)?
             return Reply { text: muse.render(p.music.env, v), json: muse.json(p.music.env, v) }
         } catch {
             e => {
@@ -216,15 +225,27 @@ priv fn consistent(root: str, generation: u64) needs { journal.Os } fails { Erro
     if recover(root)? != generation { fail conflict("Project changed while reading · reopen a consistent revision") }
 }
 
-priv fn read_project(path: str, prior: Option<view score.Score>) -> Project
+// A source diagnostic does not invalidate the store we opened. Keep its
+// generation for read-only projections; path and journal failures still fail.
+priv fn open_project(path: str, prior: Option<view score.Score>) -> (str, u64, Result<Project, Error>)
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
     if path.ends_with(".muz") { fail Error { code: 3, message: "E0001: rename $path to .mz" } }
     let root = project_root(path)?
     let generation = recover(root)?
-    let snap = try { book.load(path)? } catch { e => fail invalid(e) }
+    let snap = try { book.load(path)? } catch { e => {
+        if e.code == "E0001" { fail invalid(e) }
+        return (move root, generation, .Err(invalid(e)))
+    } }
     if snap.root != root { fail conflict("The selected project moved while opening") }
     consistent(root, generation)?
-    structural(move snap, generation, prior)?
+    let compiled = try structural(move snap, generation, prior)
+    (move root, generation, move compiled)
+}
+
+priv fn read_project(path: str, prior: Option<view score.Score>) -> Project
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    let (_, _, compiled) = open_project(path, prior)?
+    match move compiled { .Ok(p) => p, .Err(e) => fail move e }
 }
 
 priv fn load_project(path: str, prior: Option<view score.Score>) -> Project
@@ -252,7 +273,9 @@ priv fn writable(p: Project, i: u64) -> str fails { Error } {
 // path. They are re-parsed and re-bound before any candidate becomes audible.
 priv fn revise(p: Project, i: u64, source: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let _ = writable(p, i)?
-    let decls = try { syntax.declarations(source, i)? } catch { e => fail invalid(e) }
+    let decls = try { syntax.declarations(source, i)? } catch {
+        e => fail located_error(p.music.env.sources, p.music.env.sources[i].path, e, roll.position(source, e.site))
+    }
     let files = p.music.env.sources.clone()
     files[i].text = source.clone()
     files[i].decls = move decls

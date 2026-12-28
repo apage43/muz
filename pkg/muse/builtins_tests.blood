@@ -40,6 +40,27 @@ test "builtins retain units in text and reject invalid math and format inputs" {
     }
 }
 
+test "character rows have no padding and missing digits never become zero" {
+    provide { dsp.Math } {
+        let env = core_env("")?
+        let row = probe(mut env, 0, r#"map("07é中X".chars(), fn(c) => c.parse_num())"#)?
+        assert json(env, row) == "[0,7,null,null,null]"
+        let edges = probe(mut env, 0, r#"["".chars(), "é".split("")]"#)?
+        assert json(env, edges) == r#"[[],["","é",""]]"#
+        let parsed = probe(mut env, 0, r#"map(["-1.25", "", "1Hz", "NaN", "1e500"], fn(s) => s.parse_num())"#)?
+        assert json(env, parsed) == "[-1.25,null,null,null,null]"
+        assert expression_error(mut env, r#"int("7")"#).message.contains("parse_num")
+    }
+}
+
+test "scalar step queries keep the old level exactly at an interior point" {
+    provide { dsp.Math } {
+        let env = core_env("let stepper = curve([[0, 0], [1, 2], [2, 8]], interp = \"step\")\n")?
+        let values = probe(mut env, 0, "map([0.999, 1, 1.001], fn(t) => curve_value(stepper, t))")?
+        assert json(env, values) == "[0,0,2]"
+    }
+}
+
 test "builtins merge curve axes, map dimensional values and integrate backward" {
     provide { dsp.Math } {
         let env = core_env("let c = curve([[0, -3dB], [2beats, 1dB]])\n")?

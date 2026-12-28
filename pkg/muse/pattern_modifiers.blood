@@ -134,7 +134,7 @@ priv fn modifier_function(env: Env, v: Value, name: str, site: roll.Site,
     defer path.truncate(path.len() - 1)
     let node = env.nodes[v.id]
     let src = if node.source != "" { node.source } else { env.sources[node.site.file].text }
-    let f = perform.function(name, src[node.site.start..node.site.end], site)?
+    let f = perform.function(name, src[node.site.start..node.site.end], node.site)?
     if f.words.len() > remaining { fail problem(site, "E0550", "performance function is too large") }
     remaining -= f.words.len()
     f.result = type_key(node.ty)

@@ -1,0 +1,16 @@
+namespace muse
+
+test "pattern: mixed seq inputs suggest forms that append the ending after the whole list" {
+    provide { dsp.Math } {
+        let env = core_env("let parts = [note(C4, 2beats), note(D4, 1beats)]\nlet ending = note(G4, 0.5beats)")?
+        let error = expression_error(mut env, "seq(parts, ending)")
+        assert error.code == "E0327"
+        for expr in ["seq(seq(parts), ending)", "seq([...parts, ending])"] {
+            assert error.message.contains(expr)
+            let v = probe(mut env, 0, expr)?
+            let p = env.patterns[v.id]
+            assert p.notes.len() == 3 && p.notes[1].pitch == 62 && p.notes[1].at == 2 * roll.PPQ
+            assert p.notes[2].pitch == 67 && p.notes[2].at == 3 * roll.PPQ && p.span == 7 * roll.PPQ / 2
+        }
+    }
+}

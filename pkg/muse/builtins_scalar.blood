@@ -19,13 +19,17 @@ priv fn string_method(s: str, name: str, args: [Arg], site: roll.Site) -> Value 
         },
         "to_lower" => string(std.text.ascii_lower_str(s)),
         "to_upper" => string(std.text.ascii_upper_str(s)),
-        "split" => {
-            let sep = if args.is_empty() || args[0].value.kind == "null" { " " } else { args[0].value.text.clone() }
+        "parse_num" => {
+            let x = std.num.parse_f64(s) ?? return Value {}
+            if x.is_finite() { num(x) } else { Value {} }
+        },
+        "chars" | "split" => {
+            let sep = if name == "chars" { "" } else if args.is_empty() || args[0].value.kind == "null" { " " } else { args[0].value.text.clone() }
             let parts = Vec.new<Value>()
             if sep.is_empty() {
-                parts.push(string(""))
+                if name == "split" { parts.push(string("")) }
                 for c in s.chars() { parts.push(string(std.text.from_scalar(c))) }
-                parts.push(string(""))
+                if name == "split" { parts.push(string("")) }
             } else {
                 let pieces = s.split(sep)
                 for p in move pieces { parts.push(Value { kind: "str", text: move p }) }

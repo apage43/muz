@@ -1,0 +1,67 @@
+namespace session
+
+test "directory probes combine member locals with parts without changing score or member scopes" {
+    provide { std.sys.Host, dsp.Math, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-probe-scope")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.write_text("$root/spine.mz", "piece probes\nuse \"./common.mz\"\nform a:1\nlet base = 2\n")?
+        std.sys.write_text("$root/common.mz", "let preferred = 13\n")?
+        std.sys.write_text("$root/helper.mz", "let private_value = 3\nlet rows = [9]\n")?
+        std.sys.write_text("$root/left.mz", r#"use "./helper.mz" as lib
+let rows = [base, lib.private_value]
+fn pick_row(i) = rows[i]
+let choice = 1
+part left in a : Poly { score { | c4:w | } }
+"#)?
+        std.sys.write_text("$root/right.mz", r#"let choice = 2
+let preferred = 34
+let len = 0
+let only_right = 8
+part right in a : Poly { score { | e4:w | } }
+"#)?
+        let p = structural(book.load(root)?, 0, .None)?
+        assert resolve_probe(mut p, "[len(rows), pick_row(1), len(notes(right)), preferred, base]")?.json == "[2,3,1,13,2]"
+        assert resolve_probe(mut p, "map([4], fn(choice) => choice + only_right)")?.json == "[12]"
+        let hidden = try { resolve_probe(mut p, "private_value")?; false } catch { e => e.message.contains("E0320") }
+        assert hidden
+        let ambiguous = try { resolve_probe(mut p, "1 + choice")?; false } catch { e => {
+            let d = std.json.Cursor.new(e.detail)
+            let owners = d.field("related_locations")?
+            d.field("code")?.as_str()? == "E0368" && d.field("file")?.as_str()? == "<eval>" &&
+                d.field("site")?.field("start")?.as_u64()? == 4 && d.field("message")?.as_str()?.contains("left.mz, right.mz") &&
+                owners.index(0)?.field("file")?.as_str()?.ends_with("/left.mz") && owners.index(1)?.field("file")?.as_str()?.ends_with("/right.mz")
+        } }
+        assert ambiguous
+
+        let member = structural(book.load("$root/left.mz")?, 0, .None)?
+        assert resolve_probe(mut member, "[choice, len(rows)]")?.json == "[1,2]"
+        let isolated = try { resolve_probe(mut member, "only_right")?; false } catch { e => e.message.contains("E0320") }
+        assert isolated
+        let missing_part = try { resolve_probe(mut member, "notes(right)")?; false } catch { e =>
+            e.message.contains("E0327") && e.message.contains("sibling") && e.message.contains("directory") }
+        assert missing_part
+
+        std.sys.write_text("$root/broken.mz", "fn not_imported() = only_right\n")?
+        let snap = book.load(root)?
+        let unbound = try { structural(move snap, 0, .None)?; false } catch { e =>
+            e.message.contains("E0320") && e.message.contains("only_right") }
+        assert unbound
+    }
+}
+
+test "a directory without a spine does not resolve ties by entry order" {
+    provide { std.sys.Host, dsp.Math, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-probe-order")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.write_text("$root/b.mz", "let rows = [2]\n")?
+        std.sys.write_text("$root/a.mz", "let rows = [1]\n")?
+        let p = structural(book.load(root)?, 0, .None)?
+        let ambiguous = try { resolve_probe(mut p, "len(rows)")?; false } catch { e =>
+            e.message.contains("E0368") && e.message.contains("a.mz, b.mz") }
+        assert ambiguous
+        let file = structural(book.load("$root/b.mz")?, 0, .None)?
+        assert resolve_probe(mut file, "rows")?.json == "[2]"
+    }
+}

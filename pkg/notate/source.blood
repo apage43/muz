@@ -18,21 +18,33 @@ priv fn issue(site: roll.Site, code: str, move message: str) -> roll.Error {
     roll.Error { site, code: code.clone(), message }
 }
 
-priv fn warn(mut warnings: Vec<roll.Error>, site: roll.Site, code: str, move message: str) {
+priv fn warn(mut warnings: Vec<roll.Error>, site: roll.Site, code: str, move message: str, first: Option<roll.Site> = .None) {
     for w in warnings {
         if w.site == site && w.code == code && (code == "W0301" || w.message == message) { return }
     }
-    warnings.push(issue(site, code, move message))
+    let warning = issue(site, code, move message)
+    if first is .Some(previous) { warning.related.push(previous) }
+    warnings.push(move warning)
 }
 
 priv struct Sheet { text: view str, sites: Vec<roll.Site>, eof: roll.Site }
 
-priv fn sheet(text: str, site: roll.Site) -> Sheet fails { roll.Error } {
+priv fn sheet(text: str, site: roll.Site, notation: bool = false) -> Sheet fails { roll.Error } {
     if site.start > site.end || site.end > text.len() || !text.is_char_boundary(site.start) || !text.is_char_boundary(site.end) {
         fail issue(site, "E0110", "invalid notation source span")
     }
     let sites = Vec.new<roll.Site>()
-    for t in syntax.lex(text[site.start..site.end]) {
+    let src = text[site.start..site.end]
+    let tokens = if notation {
+        try { syntax.notation_tokens(src, site.file)? } catch {
+            e => {
+                e.site.start += site.start
+                e.site.end += site.start
+                fail move e
+            },
+        }
+    } else { syntax.lex(src) }
+    for t in tokens {
         if t.kind == "Whitespace" || t.kind == "Newline" || t.kind == "LineComment" || t.kind == "BlockComment" { continue }
         sites.push(roll.Site { file: site.file, start: site.start + t.start, end: site.start + t.end })
     }

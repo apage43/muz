@@ -65,7 +65,7 @@ priv fn builtin_signature(name: str) -> Option<Signature> {
 priv fn method_signature(kind: str, name: str) -> Option<Signature> {
     if kind == "str" {
         let spec = match name {
-            "len" | "trim" | "to_lower" | "to_upper" => Signature {},
+            "len" | "trim" | "to_lower" | "to_upper" | "chars" | "parse_num" => Signature {},
             "contains" | "starts_with" | "ends_with" => signature("str", 1),
             "split" => signature("str", 0),
             "replace" => signature("str str", 2),
@@ -233,6 +233,9 @@ priv fn check_args(name: str, spec: Signature, args: [Arg], site: roll.Site, fra
             given[index] = index < spec.required || value.kind != "null"
         }
         if !(index >= spec.required && index < params.len() && value.kind == "null") && !arg_accepts(kind, value) {
+            if value.kind == "str" && (name is "int" | "num" | "float") {
+                fail problem(location, "E0327", "`$name` expects a number, not text; use `.parse_num()` and handle null for invalid text")
+            }
             fail problem(location, "E0327", "`$name` expected $kind for argument ${index + 1}, got ${value.kind}")
         }
         slots.push(BoundArg { index, name: move canonical })

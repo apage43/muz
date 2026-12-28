@@ -46,6 +46,8 @@ pub struct Env {
     visits: u64 = 0
     calls: u64 = 0
     limit: u64 = 10000000
+    assertion_root: u64 = std.u64.MAX
+    assertion_failure: Option<FailedAssertion> = .None
 }
 
 pub fn num(n: f64) -> Value { Value { kind: "num", n } }
@@ -100,7 +102,58 @@ priv fn device_name(env: Env, v: Value) -> str {
     v.text.clone()
 }
 
+// A bundle can be a file rather than an alias, and also supplies the
+// default instance name. Bare module filenames are ambiguous without I/O.
+priv fn json_plugin_name(mut w: std.json.Writer, key: str, name: str) {
+    let ext = std.path.extension(name) ?? ""
+    if name.contains("/") || name.contains("\\") || std.text.eq_ignore_ascii_case(ext, "clap") ||
+            std.text.eq_ignore_ascii_case(ext, "vst3") {
+        w.field_null(key)
+    } else { w.field_str(key, name) }
+}
+
+priv fn json_plugin(v: Value) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "device")
+    w.field_str("type_id", v.text)
+    json_plugin_name(mut w, "alias", v.items[field_slot(v, "bundle")].text)
+    json_plugin_name(mut w, "instance_id", v.items[field_slot(v, "id")].text)
+    w.field_str("settings_source", "score_request")
+    w.field_bool("hosted", false)
+    w.field_str("resources", "unverified")
+    w.field_str("playback", "unverified")
+    let offline = field_slot(v, "offline")
+    if offline < v.keys.len() && v.items[offline].kind == "bool" { w.field_bool("offline", v.items[offline].n != 0.0) }
+    else { w.field_null("offline") }
+    w.key("params")
+    w.begin_object()
+    // The host applies the params record first, then direct pID arguments.
+    // Preserve score units (including stepped values) and never guess a
+    // descriptor ID from a label, or a default from a preset.
+    let named = field_slot(v, "params")
+    if named < v.keys.len() {
+        let params: view Value = v.items[named]
+        for i in 0..params.keys.len() {
+            let key: view str = params.keys[i]
+            if plugin_param(key) {
+                let direct = field_slot(v, key)
+                if direct < v.keys.len() && v.items[direct].kind != "null" { continue }
+            }
+            w.field_f64(key, params.items[i].n)
+        }
+    }
+    for i in 0..v.keys.len() {
+        if plugin_param(v.keys[i]) && v.items[i].kind != "null" { w.field_f64(v.keys[i], v.items[i].n) }
+    }
+    w.end_object()
+    w.field_null("asset_path")
+    w.end_object()
+    w.finish()
+}
+
 priv fn json_device(env: Env, v: Value) -> str {
+    if v.id == 0 && external_device(v.text) { return json_plugin(v) }
     let id = device_name(env, v)
     let s = "{\"kind\":\"device\",\"type_id\":${std.json.encode(id)},\"params\":{"
     let bpm = conductor.bpm(env.clock, env.start)

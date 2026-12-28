@@ -333,7 +333,15 @@ priv fn higher_values(mut env: Env, name: str, first: Value, second: Value, last
                         check_cost(mut env, 1, site)?
                         out.push(own_loan(mut env, item, site)?)
                     }
-                } else if name == "all" { return boolean(false) }
+                } else if name == "all" {
+                    if asserted_clause(env, site) {
+                        let bad = loan_value(env, item)
+                        let source = if bad.site.end > bad.site.start { bad.site } else { loan_value(env, Loan { value: xs }).site }
+                        let evidence = AssertionEvidence.Element { index: i, value: render(env, bad), source: if source.end > source.start { source } else { site } }
+                        env.assertion_failure = .Some(FailedAssertion { clause: site, evidence: move evidence })
+                    }
+                    return boolean(false)
+                }
             },
         }
     }

@@ -98,14 +98,20 @@ priv fn drums(s: Sheet, clock: conductor.Clock, part: str, start: u64, values: V
     expect(s, mut i, "{")?
     let p = roll.Pattern { drums: true }
     let groups = Map.new<DrumCell, u64>()
+    let names = Map.new<str, roll.Site>()
     while i < s.sites.len() && word(s, i) != "}" {
         let lanes = Vec.new<DrumLane>()
         let bars: u64 = 0
-        let names = Set.new<str>()
+        // A repeat ends the parallel group. The same name in the next group
+        // starts later, even when the fill follows the count on the same line.
+        names.clear()
         while i < s.sites.len() && word(s, i) != "*" && word(s, i) != "}" {
             if word(s, i) == "|" { i += 1; continue }
+            let name_site = spot(s, i)
             let lane = read_lane(s, mut i, values)?
-            if !names.insert(lane.name.clone()) { warn(mut warnings, lane.site, "W0313", "drum lane `${lane.name}` appears twice in this group") }
+            if names.lookup(lane.name) is .Some(first) {
+                warn(mut warnings, name_site, "W0313", "Both `${lane.name}:` rows play together in this group. For a later fill, end the previous group with `| * 1` or its repeat count.", .Some(first))
+            } else { names.insert(lane.name.clone(), name_site) }
             bars = std.num.max(bars, lane.rows.len())
             lanes.push(move lane)
         }
@@ -160,7 +166,6 @@ priv fn drums(s: Sheet, clock: conductor.Clock, part: str, start: u64, values: V
         }
     }
     expect(s, mut i, "}")?
-    if i != s.sites.len() { fail issue(spot(s, i), "E0112", "unexpected text after drum block") }
     order_notes(mut p.notes)
     p
 }

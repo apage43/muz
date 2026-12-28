@@ -6,7 +6,8 @@ priv fn parse_one(mut reader: Reader) -> u64 fails { roll.Error } {
     root
 }
 
-priv fn input(mut env: Env, module: u64, site: roll.Site, text: str, probe_mode: bool, modifier: bool) -> u64 fails { roll.Error } {
+priv fn input(mut env: Env, module: u64, site: roll.Site, text: str, probe_mode: bool, modifier: bool,
+              directory_probe: bool = false) -> u64 fails { roll.Error } {
     let file = site.file
     let src = if probe_mode { text } else { env.sources[file].text }
     let tokens = try { syntax.expression_tokens(src[site.start..site.end].clone(), file)? } catch {
@@ -19,7 +20,7 @@ priv fn input(mut env: Env, module: u64, site: roll.Site, text: str, probe_mode:
     let result = try parse_one(mut reader)
     env.nodes = move reader.nodes
     let root = result?
-    let scope = Lexical { module }
+    let scope = Lexical { module, directory_probe }
     if modifier && env.nodes[root].kind == "call" { scope.modifier = env.nodes[root].children[0] }
     link(mut env, root, mut scope, false)?
     root
@@ -41,7 +42,8 @@ priv fn modifier_value(v: Value) -> bool {
     v.kind is "modifier" | "record" | "fn"
 }
 
-priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_module: Option<u64>, modifier: bool) -> Value needs { dsp.Math } fails { roll.Error } {
+priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_module: Option<u64>, modifier: bool,
+               directory_probe: bool = false) -> Value needs { dsp.Math } fails { roll.Error } {
     // Independent score expressions get independent budgets. All lazy
     // dependencies and callbacks reached from this root remain cumulative.
     reset_cost(mut env)
@@ -53,7 +55,7 @@ priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_module: Option<u6
         if !keep { env.nodes.truncate(first) }
         if probe_mode { env.dependencies.truncate(dependencies) }
     }
-    let root = input(mut env, probe_module ?? site.file, site, text, probe_mode, modifier)?
+    let root = input(mut env, probe_module ?? site.file, site, text, probe_mode, modifier, directory_probe)?
     let value = eval_root(mut env, root)?
     if modifier && !modifier_value(value) { fail problem(site, "E0353", "expected a performance modifier, found ${data_kind(value)}") }
     keep = retains_body(value, first)
@@ -62,8 +64,9 @@ priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_module: Option<u6
 
 /// Resolve names in `file`, even when the expression has its own source
 /// document. Calls into a declaration keep the declaration's real location.
-pub fn probe(mut env: Env, file: u64, text: str, origin: Option<u64> = .None) -> Value needs { dsp.Math } fails { roll.Error } {
-    run_at(mut env, roll.Site { file: origin ?? file, end: text.len() }, text, .Some(file), false)?
+pub fn probe(mut env: Env, file: u64, text: str, origin: Option<u64> = .None,
+             directory_probe: bool = false) -> Value needs { dsp.Math } fails { roll.Error } {
+    run_at(mut env, roll.Site { file: origin ?? file, end: text.len() }, text, .Some(file), false, directory_probe)?
 }
 
 pub fn eval(mut env: Env, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
@@ -170,12 +173,21 @@ priv fn eval_op(mut env: Env, id: u64, move lhs: Value, mut local: Local) -> Val
     let second = env.nodes[id].children[1]
     if op == "&&" || op == "||" {
         let b = condition(lhs, env.nodes[first].site)?
-        if b == (op == "||") { return boolean(b) }
+        if b == (op == "||") {
+            if !b && env.assertion_root != std.u64.MAX { failed_condition(mut env, first) }
+            return boolean(b)
+        }
         let rhs = evaluate(mut env, second, mut local)?
-        return boolean(condition(rhs, env.nodes[second].site)?)
+        let pass = condition(rhs, env.nodes[second].site)?
+        if !pass && env.assertion_root != std.u64.MAX { failed_condition(mut env, second) }
+        return boolean(pass)
     }
     let rhs = evaluate(mut env, second, mut local)?
-    binary(mut env, op, lhs, rhs, site)?
+    let result = binary(mut env, op, lhs, rhs, site)?
+    if env.assertion_root != std.u64.MAX && result.n == 0.0 && result.kind == "bool" {
+        failed_comparison(mut env, site, move op, lhs, rhs)
+    }
+    move result
 }
 
 priv fn eval_collection(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {

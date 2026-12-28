@@ -16,12 +16,38 @@ pub struct PerformanceContext {
 }
 
 @derive(Show, std.Json)
+pub struct Position { line: u64, column: u64, token: str }
+
+// Source spans count UTF-8 bytes; displayed columns count Unicode scalars.
+pub fn line_column(text: str, offset: u64) -> (u64, u64) {
+    let at = text.floor_char_boundary(std.num.min(offset, text.len()))
+    let line = 1u64
+    let start = 0u64
+    for i in 0..at {
+        if text.byte(i) == '\n' { line += 1; start = i + 1 }
+    }
+    (line, std.text.char_count(text[start..at]) + 1)
+}
+
+// Quote only the first line of the span, never a whole enclosing module.
+pub fn position(text: str, site: Site) -> Position {
+    let at = text.floor_char_boundary(std.num.min(site.start, text.len()))
+    let (line, column) = line_column(text, at)
+    let end = at
+    let limit = std.num.min(site.end, text.len())
+    while end < limit && end - at < 80 && text.byte(end) != '\n' && text.byte(end) != '\r' { end += 1 }
+    Position { line, column, token: text[at..text.floor_char_boundary(end)].clone() }
+}
+
+@derive(Show, std.Json)
 pub struct Error {
     code: str
     message: str
     site: Site
     related: Vec<Site> = []
     path: str = ""
+    // A rejected file never reaches the project source table.
+    position: Option<Position> = .None
     performance: Option<PerformanceContext> = .None
     // A pure evaluation may name an as-yet-unloaded recording. The outer
     // snapshot boundary supplies it only if this expression was reached.

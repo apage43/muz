@@ -267,7 +267,7 @@ pub fn block(text: str, site: roll.Site, clock: conductor.Clock, part: str, star
 /// Allocate distinct written groups in the same domain as note() and
 /// chord(). Reusing a value later reuses its groups, not its placement IDs.
 pub fn grouped_block(text: str, site: roll.Site, clock: conductor.Clock, part: str, start: u64, splices: Vec<Splice>, mut warnings: Vec<roll.Error>, mut next_group: u64) -> roll.Pattern fails { roll.Error } {
-    let s = sheet(text, site)?
+    let s = sheet(text, site, true)?
     if word(s, 0) == "drums" { return drums(s, clock, part, start, splices, mut warnings, mut next_group)? }
     let i: u64 = 0
     expect(s, mut i, "score")?
@@ -295,7 +295,6 @@ pub fn grouped_block(text: str, site: roll.Site, clock: conductor.Clock, part: s
         if repeat > 1 && state.level_seen && state.hairpin.start >= bars[0].site.start { state.wraps = true }
     }
     expect(s, mut i, "}")?
-    if i != s.sites.len() { fail issue(spot(s, i), "E0110", "unexpected text after score block") }
     if state.hairpin.end != 0 && !state.wraps { fail issue(state.hairpin, "E0147", "mark a later note with a dynamic to end the hairpin") }
     next_group = state.group + 1
     move state.pat

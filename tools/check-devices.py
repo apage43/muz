@@ -19,8 +19,11 @@ class Devices:
             path.mkdir(mode=0o700)
             self.env[key] = str(path)
 
-    def command(self, *args, reject=False, json_output=True):
-        cmd = [self.exe, 'devices', *args, '--no-daemon']
+    def command(self, *args, **kwargs):
+        return self.run('devices', *args, '--no-daemon', **kwargs)
+
+    def run(self, *args, reject=False, json_output=True):
+        cmd = [self.exe, *args]
         if json_output:
             cmd.append('--json')
         p = subprocess.run(cmd, input=b'', cwd=self.root, env=self.env,
@@ -45,6 +48,41 @@ def component(payload, kind):
         assert 8 + length <= len(payload)
         return payload[8:8 + length]
     return payload
+
+
+def expressions(cli):
+    # No alias configuration, module, or state file is available to this probe.
+    score = cli.root / 'requests.mz'
+    score.write_text('use "packs/plugins.mz" as wrappers\nform a:1\n')
+    devices = cli.run('eval', score, '''[
+        plugin("unconfigured", params = {p7: 0.125, p8: true, Gain: 50%},
+               p7 = 0.75, p9 = null, offline = false, state = "private.state").id("wet"),
+        clap(id = "instrument", alias = "lead", p2 = false),
+        vst3("./private/keys.vst3"),
+        plugin("private.CLAP"),
+        wrappers.chowtape(mix = 0.5),
+        wrappers.chimera("private lyrics", gain_db = -9),
+        fx.hp(1kHz)
+    ]''')
+    assert 'private' not in json.dumps(devices)
+    raw, clap, vst, file, tape, singer, native = devices
+    for request in devices[:-1]:
+        assert request['settings_source'] == 'score_request' and request['hosted'] is False, request
+        assert request['resources'] == request['playback'] == 'unverified', request
+        assert request['asset_path'] is None, request
+        assert all(type(n) in (int, float) for n in request['params'].values()), request
+    assert (raw['type_id'], raw['alias'], raw['instance_id']) == ('plugin', 'unconfigured', 'wet'), raw
+    assert raw['offline'] is False and raw['params'] == {'p7': 0.75, 'p8': 1, 'Gain': 0.5}, raw
+    assert (clap['type_id'], clap['alias'], clap['instance_id']) == ('clap', 'instrument', 'lead'), clap
+    assert clap['offline'] is None and clap['params'] == {'p2': 0}, clap
+    assert vst['type_id'] == 'vst3' and not vst['params'], vst
+    for path in (vst, file):
+        assert path['alias'] is None and path['instance_id'] is None, path
+    assert tape['alias'] == 'chowtape' and tape['offline'] is True, tape
+    assert tape['params']['p2971918811'] == 0.5 and tape['params']['p3117129981'] == 2, tape
+    assert singer['alias'] == 'chimera' and singer['params']['Gain'] == 0.5, singer
+    assert native == {'kind': 'device', 'type_id': 'fx.hp', 'params': {'cutoff_hz': 1000},
+                      'asset_path': None}, native
 
 
 def qualify(cli, plugin, kind, synth, effect):
@@ -128,6 +166,7 @@ def main():
     fixtures = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else exe.parent / 'host/fixtures'
     with tempfile.TemporaryDirectory(prefix='bmz-devices-') as tmp:
         cli = Devices(exe, Path(tmp))
+        expressions(cli)
         native = cli.command('list')
         assert any(d['type_id'] == 'fx.comp' and d['kind'] == 'builtin' for d in native)
         assert cli.command('inspect', 'comp')['sidechain_in_channels'] == 2

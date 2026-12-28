@@ -1,0 +1,59 @@
+namespace perform
+
+test "performed MIDI comparisons agree with typed pitches on either side" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 59), note(roll.PPQ, 60), note(2 * roll.PPQ, 61)] }
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            let source = "fn select(n) = { velocity: if n.pitch $op C4 { 0.25 } else { 0.75 }, release: if C4 $op n.pitch { n.release + 1ms } else { n.release } }"
+            p.modifiers = [lower("select", source, roll.Site {})?]
+            let typed = plan("line", "Poly", "", conductor.Clock {}, p)?
+            p.modifiers = [lower("select", source.replace("C4", "60"), roll.Site {})?]
+            let midi = plan("line", "Poly", "", conductor.Clock {}, p)?
+            for i in 0..p.notes.len() {
+                assert midi.tones[i].velocity == typed.tones[i].velocity
+                assert midi.tones[i].release == typed.tones[i].release
+            }
+        }
+    }
+}
+
+test "MIDI endpoints are keys only for comparisons; pitch subtraction retains its units" {
+    provide { dsp.Math } {
+        let source = "fn shape(n) = if n.pitch == 0 || 127 == n.pitch { {velocity: 0.25} } else { {pitch: if n.pitch - C4 == 2st && n.pitch - 2 == 60.0 { n.pitch + 12st } else { n.pitch }} }"
+        let p = roll.Pattern { notes: [note(0, 0), note(roll.PPQ, 62), note(2 * roll.PPQ, 127)], modifiers: [lower("shape", source, roll.Site {})?] }
+        let a = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert a.tones[0].velocity == 0.25 && a.tones[2].velocity == 0.25
+        assert a.tones[1].pitch == 74.0
+    }
+}
+
+test "performed comparisons reject non-keys and incompatible dimensions" {
+    for condition in ["n.pitch == 60.5", "-1 < n.pitch", "n.pitch <= 128", "n.pitch == 60st", "60ms != n.pitch", "n.pitch > 60Hz", "n.pitch == 100%", "n.velocity == n.pitch"] {
+        assert lower_error("fn f(n) = if $condition { n } else { {} }") == "E0342"
+    }
+    let source = "fn f(n) { let key = 36.5; if n.pitch != key { n } else { {} } }"
+    assert lower_error(source) == "E0342"
+    match try lower("f", "fn f(n) = { onset: n.onset + 1 }", roll.Site {}) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.code == "E0342" && e.message.contains("unitless") }
+    }
+}
+
+test "gate write diagnostic recommends shortening the interval from the performed onset" {
+    let source = "fn shorten(n) = { gate: 0.5 }"
+    match try lower("shorten", source, roll.Site {}) {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.code == "E0554" && source[e.site.start..e.site.end] == "gate"
+            assert e.message.contains("written") && e.message.contains("n.onset + 0.5 * (n.release - n.onset)")
+        }
+    }
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(2 * roll.PPQ, 60)] }
+        let before = plan("line", "Poly", "", conductor.Clock {}, p)?
+        p.modifiers = [lower("shorten", "fn shorten(n) = { release: n.onset + 0.5 * (n.release - n.onset) }", roll.Site {})?]
+        let after = plan("line", "Poly", "", conductor.Clock {}, p)?
+        assert after.tones[0].onset == before.tones[0].onset
+        assert close(after.tones[0].release, (before.tones[0].onset + before.tones[0].release) * 0.5)
+    }
+}

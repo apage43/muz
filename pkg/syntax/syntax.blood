@@ -112,6 +112,23 @@ pub fn discover(source: str) -> Vec<roll.Decl> {
     move p.decls
 }
 
+// Lower a single written block without resolving pitch-shaped names in
+// splices again: those bindings belong to the surrounding source file.
+pub fn notation_tokens(src: str, file: u64) -> Vec<Token> fails { roll.Error } {
+    let p = Parser { src, file }
+    trivia(mut p)
+    let drums = peek(p) == "drums"
+    if !drums && peek(p) != "score" { fail here(p, "E0110", "Expected a score or drum block.") }
+    let result = try music(mut p, drums)
+    if move result is .Err(e) { remember(mut p, move e) }
+    if p.issue.is_none() && p.at < src.len() {
+        if drums { fail here(p, "E0112", "Unexpected text after drum block.") }
+        fail here(p, "E0110", "Unexpected text after score block.")
+    }
+    if move p.issue is .Some(e) { fail move e }
+    move p.tokens
+}
+
 pub fn expression_tokens(src: str, file: u64) -> Vec<Token> fails { roll.Error } {
     let p = Parser { src, file }
     trivia(mut p)

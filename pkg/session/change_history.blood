@@ -29,7 +29,11 @@ priv fn pending(root: str, id: str) -> bool needs { std.sys.Fs } fails { Error }
 }
 
 priv fn change_rows(p: Project, history: bool) -> Vec<ChangeRow> needs { std.sys.Fs } fails { Error } {
-    let dir = std.path.join(p.root, ".bmz")
+    stored_changes(p.root, history, .Some(p.revision))?
+}
+
+priv fn stored_changes(root: str, history: bool, revision: Option<view str>) -> Vec<ChangeRow> needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.join(root, ".bmz")
     if !exists(dir)? { return [] }
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
     let result = Vec.new<ChangeRow>()
@@ -37,10 +41,10 @@ priv fn change_rows(p: Project, history: bool) -> Vec<ChangeRow> needs { std.sys
         let name = entry.name
         if !name.starts_with("change-") || !name.ends_with(".json") || name.len() != 76 { continue }
         let id = name[7..71]
-        let (status, by) = change_state(p.root, id)?
+        let (status, by) = change_state(root, id)?
         if !history && status != "staged" { continue }
-        let c = load_change(p.root, id)?
-        let stale = status == "staged" && c.base != p.revision
+        let c = load_change(root, id)?
+        let stale = status == "staged" && revision is .Some(base) && c.base != base
         result.push(ChangeRow { id: id.clone(), status, by, stale, draft: move c })
     }
     result.sort_by { a, b => if a.draft.generation == b.draft.generation { std.text.cmp(a.id, b.id) } else { a.draft.generation.cmp(b.draft.generation) } }
@@ -146,13 +150,38 @@ priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys
     try { std.json.decode<StageReport>(saved.json)? } catch { _ => fail conflict("invalid stored stage reply") }
 }
 
-priv fn list_changes(p: Project, history: bool) -> Reply needs { std.sys.Fs } fails { Error } {
-    let rows = change_rows(p, history)?
-    let legacy = legacy_changes(p.root)?
+// Only listing can project a journal without a compiled score. Bracket the
+// projection with the same generation that protected source discovery.
+priv fn list_changes(path: str, history: bool) -> Reply
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+    let (root, generation, compiled) = open_project(path, .None)?
+    let reply = match move compiled {
+        .Ok(p) => history_reply(root, generation, history, .Some(p.revision), "")?
+        .Err(e) => {
+            if e.code != 3 { fail move e }
+            if project_root(path)? != root { fail conflict("The selected project moved while opening") }
+            if !path.ends_with(".mz") {
+                let info = try { std.sys.Fs.stat(path)? } catch { err => fail io_error(err) }
+                if info.kind != .Dir { fail move e }
+            }
+            history_reply(root, generation, history, .None, e.message)?
+        }
+    }
+    consistent(root, generation)?
+    reply
+}
+
+priv fn history_reply(root: str, generation: u64, history: bool, revision: Option<view str>, problem: str) -> Reply
+        needs { std.sys.Fs } fails { Error } {
+    let rows = stored_changes(root, history, revision)?
+    let legacy = legacy_changes(root)?
+    let known = revision.is_some()
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_u64("revision", p.generation)
-    if history { w.field_str("tree_digest", p.revision) } else { w.field_null("tree_digest") }
+    w.field_u64("revision", generation)
+    if history && revision is .Some(base) { w.field_str("tree_digest", base) } else { w.field_null("tree_digest") }
+    w.field_str("applicability", if known { "known" } else { "unknown" })
+    if !known { w.field_str("source_error", problem) }
     w.key("changes")
     w.begin_array()
     let out = ""
@@ -166,7 +195,10 @@ priv fn list_changes(p: Project, history: bool) -> Reply needs { std.sys.Fs } fa
         w.field_str("id", row.id)
         w.field_str("status", row.status)
         w.field_str("by", row.by)
-        w.field_bool("stale", row.stale)
+        let pending = row.status == "staged"
+        w.field_str("applicability", if !pending { "closed" } else if !known { "unknown" }
+            else if row.stale { "stale" } else { "current" })
+        if pending && !known { w.field_null("stale") } else { w.field_bool("stale", row.stale) }
         w.field_str("summary", c.summary)
         w.field_str("primary_file", c.primary_file)
         w.field_str("target_file", c.target_file)
@@ -186,6 +218,7 @@ priv fn list_changes(p: Project, history: bool) -> Reply needs { std.sys.Fs } fa
         out.push("${row.id} ${row.status} · legacy, read-only · ${row.path} · ${row.review}")
     }
     if out.is_empty() { out = "changes: (none)" }
+    if !known { out.push("\nApplicability unknown until the score compiles · $problem") }
     Reply { text: move out, json: w.finish() }
 }
 

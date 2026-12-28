@@ -1,0 +1,35 @@
+namespace muse
+
+test "performed drum key comparisons keep captured keys through scalar helper arguments" {
+    provide { dsp.Math } {
+        let env = core_env("let snare_key = 38\nfn matches(n, key: Int) = key == n.pitch\nfn accent(n) { let key = snare_key; { velocity: if matches(n, key) { 0.75 } else { 0.25 } } }\n")?
+        let v = probe(mut env, 0, r#"drums({kick: "x.", snare: ".x"}, span = 1beats).with(accent)"#)?
+        let p = perform.plan("kit", "Drums", "", env.clock, env.patterns[v.id])?
+        assert p.tones[0].pitch == 36.0 && p.tones[0].velocity == 0.25
+        assert p.tones[1].pitch == 38.0 && p.tones[1].velocity == 0.75
+        assert expression_error(mut env, "note(C4).with(fn(n) => if matches(n, 38.5) { n } else { {} })").code == "E0342"
+    }
+}
+
+test "imported performance errors point into the helper and link its call and application" {
+    provide { dsp.Math } {
+        let lib = expression_source("// Position after a multibyte é\nfn differs(p, k) = p /* key */ != k\n", 2)?
+        let shapes = expression_source("fn select(n) = { velocity: if keys.differs(n.pitch, 60ms) { 0.25 } else { n.velocity } }\nfn shorten(n) = {gate: 0.5}\n", 1)?
+        shapes.imports.push(roll.Import { file: 2, alias: "keys", site: roll.Site {} })
+        let entry = expression_source("fn line() = note(C4).with(shapes.select)\n", 0)?
+        entry.imports.push(roll.Import { file: 1, alias: "shapes", site: roll.Site {} })
+        let env = initialize([move entry, move shapes, move lib], conductor.Clock {})?
+        let err = expression_error(mut env, "line()")
+        assert err.code == "E0342" && err.site.file == 2
+        assert env.sources[2].text[err.site.start..err.site.end] == "p /* key */ != k"
+        let call = err.related[0]
+        let application = err.related[1]
+        assert call.file == 1 && env.sources[1].text[call.start..call.end] == "keys.differs(n.pitch, 60ms)"
+        assert application.file == 0 && env.sources[0].text[application.start..application.end] == "note(C4).with(shapes.select)"
+        let text = "note(C4).with(shapes.shorten)"
+        let gate = expression_error(mut env, text)
+        assert gate.code == "E0554" && gate.site.file == 1
+        assert env.sources[1].text[gate.site.start..gate.site.end] == "gate"
+        assert gate.related.contains(roll.Site { file: 0, end: text.len() })
+    }
+}

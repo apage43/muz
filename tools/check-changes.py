@@ -2,11 +2,13 @@
 """Qualify source-preserving parameter review in detached CLI processes."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+os.environ.pop('BMZ_DAEMON', None)
 BMZ = Path(sys.argv[1]).resolve()
 SCORE = '''piece changes
 meter 4/4
@@ -24,7 +26,7 @@ track copy = line -> synth.studio() -> [fx.pitch_shift(cents = 5c).with(cents = 
 
 
 def run(root, *args, error=0):
-    transport = [] if args[0] == 'eval' else ['--no-daemon']
+    transport = [] if args[0] in ('eval', 'daemon') or '--daemon' in args else ['--no-daemon']
     cmd = [BMZ, *args, *transport, '--json']
     proc = subprocess.run(cmd, cwd=root, text=True, capture_output=True, timeout=20)
     assert proc.returncode == error, (cmd, proc.returncode, proc.stdout, proc.stderr)
@@ -140,6 +142,71 @@ def lifecycle(root):
     run(root, 'changes', 'list', '.', error=4)
 
 
+def broken_score(root):
+    source = root / 'spine.mz'
+    missing = SCORE.replace('let level = -10dB', 'let level = absent(-10dB)')
+    source.write_text(missing)
+    for flags in ((), ('--all',)):
+        empty = run(root, 'changes', 'list', '.', *flags)
+        assert empty['changes'] == [] and empty['revision'] == 0
+        assert empty['tree_digest'] is None and empty['applicability'] == 'unknown'
+        assert 'E0321' in empty['source_error']
+    assert not (root / '.bmz').exists()
+    run(root, 'changes', 'list', 'missing.mz', error=4)
+    (root / 'empty').mkdir()
+    run(root, 'changes', 'list', 'empty', error=3)
+    (root / 'empty' / 'other.txt').write_text('part unfinished {\n')
+    run(root, 'changes', 'list', 'empty/other.txt', error=3)
+
+    source.write_text(SCORE)
+    gain = ('lead', 'gain_db', -10)
+    prior = stage(root, *gain, -8, '--local')['change']
+    pending = stage(root, *gain, -7, '--local')['change']
+    valid = run(root, 'changes', 'list', '.', '--all')
+    current = next(r for r in valid['changes'] if r['id'] == pending)
+    assert valid['applicability'] == 'known' and valid['tree_digest'] == current['base_tree_digest']
+    assert current['applicability'] == 'current' and current['stale'] is False
+
+    source.write_text(missing)
+    broken = run(root, 'changes', 'list', '.', '--all')
+    rows = {r['id']: r for r in broken['changes']}
+    assert broken['revision'] == valid['revision'] and broken['tree_digest'] is None
+    assert rows[prior]['status'] == 'superseded' and rows[prior]['by'] == pending
+    assert rows[pending]['draft'] == current['draft'] and rows[pending]['status'] == 'staged'
+    assert rows[pending]['applicability'] == 'unknown' and rows[pending]['stale'] is None
+    assert history(root, path=source.name) == {pending: rows[pending]}
+    run(root, 'changes', 'preview', '.', '--change', pending, error=3)
+    run(root, 'changes', 'rebase', '.', error=3)
+    run(root, 'changes', 'discard', pending, error=3)
+    assert 'daemon.absent' in run(root, 'changes', 'list', '.', '--daemon', error=4)['error']['message']
+    run(root, 'daemon', 'restart')
+    try:
+        assert run(root, 'changes', 'list', '.', '--all', '--daemon') == broken
+        assert 'daemon.active' in run(root, 'changes', 'discard', pending, error=4)['error']['message']
+    finally:
+        run(root, 'daemon', 'stop', '--force')
+    assert source.read_text() == missing
+
+    source.write_text('part unfinished { score { | c4:h\n')
+    syntax = run(root, 'changes', 'list', '.')
+    assert 'E0131' in syntax['source_error'] and syntax['changes'] == [rows[pending]]
+    source.write_text('// shifted\n' + SCORE)
+    stale = history(root)[pending]
+    assert stale['applicability'] == 'stale' and stale['stale'] is True
+    source.write_text(SCORE)
+    assert run(root, 'changes', 'list', '.', '--all') == valid
+
+    source.write_text(missing)
+    revision = root / '.bmz' / 'journal' / 'revision'
+    saved = revision.read_bytes()
+    revision.write_bytes(b'broken')
+    run(root, 'changes', 'list', '.', '--all', error=4)
+    revision.write_bytes(saved)
+    record = root / '.bmz' / f'change-{pending}.json'
+    record.write_bytes(record.read_bytes() + b' ')
+    run(root, 'changes', 'list', '.', error=4)
+
+
 def devices(root):
     path = root / 'spine.mz'
     path.write_text(SCORE)
@@ -162,6 +229,10 @@ def devices(root):
     reviewed = run(root, 'render', '.', '--changes', batch, '--receipt', '-o', 'trial.wav')
     assert reviewed['change'] == batch and reviewed['revision'] == preview['target']
     proof = ('--as-reviewed', 'trial.wav.receipt.json')
+    path.write_text('part unfinished {\n')
+    run(root, 'apply', batch, *proof, error=3)
+    assert path.read_text() == 'part unfinished {\n'
+    path.write_text(SCORE)
     run(root, 'apply', ','.join(reversed(ids)), *proof, error=4)
     assert path.read_text() == SCORE
     published = run(root, 'apply', batch, *proof)
@@ -172,7 +243,7 @@ def devices(root):
     assert {s['status'] for s in history(root, '--all').values()} == {'applied'}
 
 
-for qualify in (independent_gestures, lifecycle, devices):
+for qualify in (independent_gestures, lifecycle, broken_score, devices):
     with tempfile.TemporaryDirectory(prefix='bmz-changes-') as directory:
         qualify(Path(directory))
 print('Changes passed: native slots, units, linked review, bus inputs, history, conflicts and ordered receipt replay')

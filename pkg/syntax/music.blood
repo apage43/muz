@@ -107,23 +107,42 @@ priv fn harmony(mut p: Parser) fails { roll.Error } {
             take(mut p, "ChordLit", j, .Harmony)
         }
     }
-    repeat_count(mut p)?
+    if byte(p.src, p.at) == '*' {
+        let repeat = p.at
+        repeat_count(mut p)?
+        if (peek(p) is "|" | "*" | "%" | "#{") || chord_symbol(peek(p)) {
+            fail diagnostic(p, repeat, p.last, "E0102", "A harmony repeat applies to the whole progression. For unequal runs, write `%` for each extra bar of the same chord, e.g. `| C | % | G | % | % |`.")
+        }
+    }
     if braced { close(mut p, start, "}", .HarmonyBrace)? }
 }
 
+priv fn dynamic(name: str) -> bool {
+    name is "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff"
+}
+priv fn score_word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if space(c) || c == '|' || c == '}' || c == ']' || c == '[' || c == '(' || c == ')' || c == '"' { break }
+        i += 1
+    }
+    i
+}
 priv fn modal_error(mut p: Parser, drum: bool) {
     let i = p.at
     let j = i + std.text.decode_char(p.src, i).len
-    if !drum {
-        while j < p.src.len() {
-            let c = p.src.byte(j)
-            if space(c) || c == '|' || c == '}' || c == ']' || c == '[' || c == '(' || c == ')' || c == '"' { break }
-            j += 1
-        }
-    }
+    if !drum { j = score_word_end(p.src, j) }
     if drum { problem(mut p, i, j, "E0112", "Expected a drum step: x, X, o, g, . or -.") }
-    else {
-        let msg = "Unexpected `${p.src[i..j]}` in score notation; check the spelling and glued suffixes."
+    else if p.issue.is_none() {
+        let raw = p.src[i..j]
+        let level = if raw.starts_with("@") { raw[1..] } else { raw }
+        let msg = if dynamic(level) {
+            let next = j
+            while space(byte(p.src, next)) { next += 1 }
+            let note = if pitch_end(p.src, next, true) > next { p.src[next..score_word_end(p.src, next)] } else { "e4:q" }
+            "Put `$raw` after the note and its duration, e.g. `$note@$level`."
+        } else { "Unexpected `$raw` in score notation; check the spelling and glued suffixes." }
         problem(mut p, i, j, "E0110", msg)
     }
     take(mut p, "ErrorToken", j, .Music)
@@ -229,7 +248,8 @@ priv fn marks(mut p: Parser, slur: bool) -> Marks fails { roll.Error } {
             take(mut p, if b == '<' { "Lt" } else { "Gt" }, i + 2, .Suffix)
         } else {
             let j = word_end(p.src, p.at)
-            if p.src[p.at..j] is "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "vel" | "velocity" { out.level = true }
+            let name = p.src[p.at..j]
+            if dynamic(name) || name is "vel" | "velocity" { out.level = true }
             take(mut p, "Ident", j, .Suffix)
             if p.at == j && byte(p.src, j) == '(' { arguments(mut p, false)? }
         }
@@ -287,8 +307,14 @@ priv fn score_body(mut p: Parser) fails { roll.Error } {
             } else {
                 if c == '[' { chord(mut p)? }
                 else if !gliding(mut p) { modal_error(mut p, false); continue }
+                let pitch_end_at = p.last
                 let is_grace = duration(mut p, true)
                 let a = marks(mut p, true)?
+                if c != '[' && p.at == p.last && byte(p.src, p.at) == '~' && byte(p.src, p.at + 1) != '>' && !p.src[at..pitch_end_at].contains("~") {
+                    let end = p.at + 1
+                    let msg = "In `${p.src[at..end]}`, put the tie `~` before the duration: `${p.src[at..pitch_end_at]}~${p.src[pitch_end_at..p.at]}`."
+                    problem(mut p, at, end, "E0110", msg)
+                }
                 if is_grace {
                     if grace == 0 { grace = at; grace_end = p.last }
                     if a.hairpin != 0 { problem(mut p, a.hairpin, a.hairpin + 2, "E0147", "A grace note cannot start a hairpin.") }
@@ -324,14 +350,23 @@ priv fn continues_lane(s: str, at: u64) -> bool {
 }
 priv fn drums_body(mut p: Parser) fails { roll.Error } {
     let group_bars = 0u64
+    let previous_lane = 0u64
     while p.at < p.src.len() && byte(p.src, p.at) != '}' {
         if column_declaration(p) { break }
         let i = p.at
         let c = p.src.byte(i)
         if c == '|' { take(mut p, "Pipe", i + 1, .Music); continue }
         if c == '*' { repeat_count(mut p)?; group_bars = 0; continue }
+        if group_bars == 0 && previous_lane != 0 && step(c) && after_trivia(p) != ":" && p.issue.is_none() {
+            let lane = p.tokens[previous_lane]
+            let end = i + 1
+            while step(byte(p.src, end)) { end += 1 }
+            let msg = "After a repeat, name the drum lane again for the fill, e.g. `| ${p.src[lane.start..lane.end]}: ${p.src[i..end]} |`."
+            problem(mut p, i, end, "E0112", msg)
+        }
         if !letter(c) { modal_error(mut p, true); continue }
         let end = word_end(p.src, i)
+        previous_lane = p.tokens.len()
         take(mut p, "Ident", end, .Lane)
         if !eat(mut p, ":") { problem(mut p, i, end, "E0112", "Add `:` after the drum lane name.") }
         let bars = 1u64

@@ -30,6 +30,9 @@ priv fn pat_compose(mut env: Env, seq: bool, a: PatternArgs) -> roll.Pattern fai
     let cost: u64 = 0
     for j in 0..count {
         let v = if from_list { a.args[0].value.items[j] } else { a.args[j].value }
+        if seq && !from_list && v.kind == "list" {
+            fail problem(a.site, "E0327", "`seq` accepts a list by itself, not mixed with other patterns. Use `seq(seq(parts), ending)` or `seq([...parts, ending])`.")
+        }
         if v.kind != "pattern" { fail problem(a.site, "E0327", "expected a pattern, got ${v.kind}") }
         let base = if seq { pat_fresh(mut env) } else { 0u64 }
         let src = env.patterns[v.id]
@@ -203,8 +206,8 @@ priv fn pat_clear(p: roll.Pattern, start: u64, end: u64) -> bool {
     true
 }
 
-priv fn pat_disjoint(a: roll.Pattern, b: roll.Pattern) -> bool {
-    if a.notes.is_empty() || b.notes.is_empty() { return true }
+priv fn pat_overlap(a: roll.Pattern, b: roll.Pattern) -> Option<(u64, u64)> {
+    if a.notes.is_empty() || b.notes.is_empty() { return .None }
     // Map callbacks need not return notes in onset order. Sweep sorted indices,
     // not deep copies of the expression and metadata attached to each note.
     let left = Vec.with_capacity<u64>(a.notes.len())
@@ -220,7 +223,7 @@ priv fn pat_disjoint(a: roll.Pattern, b: roll.Pattern) -> bool {
         let y = b.notes[right[j]]
         if pat_end(x) <= y.at { i += 1 }
         else if pat_end(y) <= x.at { j += 1 }
-        else { return false }
+        else { return .Some((left[i], right[j])) }
     }
-    true
+    .None
 }

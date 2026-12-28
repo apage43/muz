@@ -75,7 +75,7 @@ pub fn rescan(path: str, move prior: SourceWatch, force: bool) -> SourceWatch
         if directory { prior.directory = path.clone() }
         if !e.path.is_empty() && !prior.paths.contains(e.path) { prior.paths.push(e.path.clone()) }
         prior.stamp = watch_stamp(prior)
-        prior.problem = "${e.code} · ${e.message}"
+        prior.problem = if e.position.is_some() { invalid(e).message } else { "${e.code} · ${e.message}" }
         prior.key = "invalid:${prior.stamp}:${digest(prior.problem)}"
         prior.unchanged = 0
         return move prior

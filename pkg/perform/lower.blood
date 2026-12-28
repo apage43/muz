@@ -4,7 +4,8 @@ namespace perform
 /// cross into the performance compiler, never a live evaluator or callback.
 pub struct Function {
     name: str
-    words: Vec<str> = []
+    site: roll.Site
+    words: Vec<Word> = []
     params: Vec<Parameter> = []
     result: str = ""
     annotations: Map<str, str> = Map.new<str, str>()
@@ -14,9 +15,20 @@ pub struct Function {
 
 pub struct Parameter { name: str, unit: str }
 
+priv struct Word { text: str, start: u64 }
+
+// A known whole MIDI key is still a scalar for arithmetic. Carry this proof
+// through locals and helper calls, never infer it from a unitless field.
+priv struct Operand {
+    unit: str = ""
+    midi: bool = false
+}
+
+priv fn midi_key(x: f64) -> bool { x >= 0.0 && x <= 127.0 && x == x.trunc() }
+
 priv struct Binding {
     kind: str
-    unit: str = ""
+    operand: Operand = Operand {}
     value: f64 = 0.0
 }
 
@@ -24,9 +36,7 @@ priv struct Binding {
 /// carry a closure without borrowing any evaluator state. The only permitted
 /// jumps are forward. Loads of other notes always have a literal signed radius.
 priv struct Compiler {
-    site: roll.Site
     scope: view Function
-    words: [str]
     pos: u64 = 0
     depth: u64 = 0
     code: Vec<roll.Arg> = []
@@ -34,42 +44,67 @@ priv struct Compiler {
     bindings: Map<str, Binding> = Map.new<str, Binding>()
 }
 
-priv fn peek(c: Compiler) -> view str {
-    if c.pos == c.words.len() { "" } else { c.words[c.pos] }
+priv fn look(c: Compiler, ahead: u64) -> view str {
+    let i = c.pos + ahead
+    if i >= c.scope.words.len() { "" } else { c.scope.words[i].text }
+}
+
+priv fn peek(c: Compiler) -> view str { look(c, 0) }
+
+// Lexing discards trivia, not byte positions. A range includes the original
+// whitespace and comments between the first and last token of the expression.
+priv fn span(c: Compiler, start: u64) -> roll.Site {
+    let site = c.scope.site
+    if start == c.scope.words.len() { site.start = site.end; return site }
+    let end = if c.pos > start { c.pos - 1 } else { start }
+    site.start = c.scope.words[start].start
+    site.end = c.scope.words[end].start + c.scope.words[end].text.len()
+    site
+}
+
+priv fn last(c: Compiler) -> roll.Site { span(c, c.pos - 1) }
+
+priv fn called_at(move e: roll.Error, site: roll.Site) -> roll.Error {
+    if e.site != site && !e.related.contains(site) { e.related.push(site) }
+    move e
 }
 
 priv fn eat(mut c: Compiler, word: str) -> bool {
-    if c.pos == c.words.len() || c.words[c.pos] != word { return false }
+    if peek(c) != word { return false }
     c.pos += 1
     true
 }
 
 priv fn next(mut c: Compiler) -> str fails { roll.Error } {
-    if c.pos == c.words.len() { fail issue(c.site, "E0552", "unexpected end of performance function") }
+    if c.pos == c.scope.words.len() { fail issue(span(c, c.pos), "E0552", "unexpected end of performance function") }
     c.pos += 1
-    c.words[c.pos - 1].clone()
+    c.scope.words[c.pos - 1].text.clone()
 }
 
 priv fn expect(mut c: Compiler, word: str) fails { roll.Error } {
-    if !eat(mut c, word) { fail issue(c.site, "E0552", "expected `$word` in performance function, found `${peek(c)}`") }
+    if !eat(mut c, word) { fail issue(span(c, c.pos), "E0552", "expected `$word` in performance function, found `${peek(c)}`") }
 }
 
 priv fn emit(mut c: Compiler, op: str, text: str, value: f64) fails { roll.Error } {
-    if c.code.len() >= 4096 { fail issue(c.site, "E0550", "performance function exceeds 4096 instructions") }
+    if c.code.len() >= 4096 { fail issue(last(c), "E0550", "performance function exceeds 4096 instructions") }
     c.code.push(roll.Arg { name: op.clone(), text: text.clone(), value })
 }
 
 priv fn nest(mut c: Compiler) fails { roll.Error } {
     c.depth += 1
-    if c.depth > 64 { fail issue(c.site, "E0550", "performance expression exceeds 64 nested values") }
+    if c.depth > 64 { fail issue(span(c, c.pos), "E0550", "performance expression exceeds 64 nested values") }
 }
 
-priv fn save(mut c: Compiler, unit: str) -> Binding fails { roll.Error } {
-    if c.bound >= 64 { fail issue(c.site, "E0550", "too many live values in performance function") }
+priv fn save(mut c: Compiler, move operand: Operand) -> Binding fails { roll.Error } {
+    if c.bound >= 64 { fail issue(last(c), "E0550", "too many live values in performance function") }
     let slot = c.bound.to_f64()
     emit(mut c, "save", "", slot)?
     c.bound += 1
-    Binding { kind: "get", unit: unit.clone(), value: slot }
+    Binding { kind: "get", operand: move operand, value: slot }
+}
+
+priv fn gate_error(site: roll.Site) -> roll.Error {
+    issue(site, "E0554", "`gate` belongs to written notes; in `.with` change `release`, e.g. `release: n.onset + 0.5 * (n.release - n.onset)`")
 }
 
 priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
@@ -79,6 +114,7 @@ priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
         "velocity" | "index" | "bar" | "occurrence" => "",
         "pitch" => "pitch",
         "tied" => "bool",
+        "gate" => fail gate_error(site),
         _ => fail issue(site, "E0554", "a performance note has no `$name` field"),
     }
 }
@@ -86,17 +122,17 @@ priv fn field_unit(name: str, site: roll.Site) -> str fails { roll.Error } {
 priv fn offset(mut c: Compiler) -> i64 fails { roll.Error } {
     expect(mut c, "[")?
     let i = next(mut c)?
-    if kind(c, i) != "index" { fail issue(c.site, "E0553", "notes must be indexed at a fixed offset from the scoped index") }
+    if kind(c, i) != "index" { fail issue(last(c), "E0553", "notes must be indexed at a fixed offset from the scoped index") }
     if eat(mut c, "]") { return 0 }
     let sign = next(mut c)?
     let n = std.num.parse_i64(next(mut c)?) ?? 9
     if (sign != "-" && sign != "+") || n > 8 || n < 0 || !eat(mut c, "]") {
-        fail issue(c.site, "E0553", "performance neighbor must be within eight notes at a fixed offset")
+        fail issue(last(c), "E0553", "performance neighbor must be within eight notes at a fixed offset")
     }
     if sign == "-" { -n } else { n }
 }
 
-priv fn literal(mut c: Compiler, word: str) -> str fails { roll.Error } {
+priv fn literal(mut c: Compiler, word: str) -> Operand fails { roll.Error } {
     let split = word.len()
     while split > 0 && (std.text.is_ascii_alpha(word.byte(split - 1)) || word.byte(split - 1) == '%') { split -= 1 }
     let number = word[0..split].clone().replace("_", "")
@@ -105,7 +141,7 @@ priv fn literal(mut c: Compiler, word: str) -> str fails { roll.Error } {
     let v = std.num.parse_f64(number[0..slash]) ?? std.f64.NAN
     if slash < number.len() {
         let d = std.num.parse_f64(number[slash + 1..number.len()]) ?? 0.0
-        if d == 0.0 { fail issue(c.site, "E0552", "invalid literal denominator") }
+        if d == 0.0 { fail issue(last(c), "E0552", "invalid literal denominator") }
         v = v / d
     }
     let unit = match suffix {
@@ -116,9 +152,9 @@ priv fn literal(mut c: Compiler, word: str) -> str fails { roll.Error } {
         "%" => { v *= 0.01; "" },
         _ => suffix.clone(),
     }
-    if !v.is_finite() { fail issue(c.site, "E0552", "invalid performance literal `$word`") }
+    if !v.is_finite() { fail issue(last(c), "E0552", "invalid performance literal `$word`") }
     emit(mut c, "const", "", v)?
-    unit
+    Operand { unit: move unit, midi: suffix.is_empty() && midi_key(v) }
 }
 
 priv fn precedence(s: str) -> u64 {
@@ -131,6 +167,10 @@ priv fn precedence(s: str) -> u64 {
         "^" | "**" => 6,
         _ => 0,
     }
+}
+
+priv fn unit_name(unit: str) -> view str {
+    if unit.is_empty() { "unitless" } else { unit }
 }
 
 priv fn result_unit(op: str, a: str, b: str, site: roll.Site) -> str fails { roll.Error } {
@@ -156,26 +196,38 @@ priv fn result_unit(op: str, a: str, b: str, site: roll.Site) -> str fails { rol
         if op == "atan2" { return "" }
         if a != "bool" || op == "if" { return a.clone() }
     }
-    fail issue(site, "E0342", "incompatible units `$a` and `$b` for `$op`")
+    if precedence(op) == 3 && ((a == "pitch" && b.is_empty()) || (b == "pitch" && a.is_empty())) {
+        fail issue(site, "E0342", "compare `pitch` with another pitch or a whole unitless MIDI key in 0..127")
+    }
+    fail issue(site, "E0342", "incompatible units `${unit_name(a)}` and `${unit_name(b)}` for `$op`")
 }
 
-priv fn branch(mut c: Compiler, record: bool) -> str fails { roll.Error } {
+priv fn combined(op: str, a: Operand, b: Operand, site: roll.Site) -> Operand fails { roll.Error } {
+    if precedence(op) == 3 && ((a.unit == "pitch" && b.midi) || (a.midi && b.unit == "pitch")) {
+        return Operand { unit: "bool" }
+    }
+    let unit = result_unit(op, a.unit, b.unit, site)?
+    Operand { unit: move unit, midi: a.midi && b.midi && (op is "if" | "min" | "max" | "clamp") }
+}
+
+priv fn branch(mut c: Compiler, record: bool) -> Operand fails { roll.Error } {
+    let start = c.pos
     let condition = expression_value(mut c, 1)?
-    if condition != "bool" { fail issue(c.site, "E0552", "performance condition must be boolean") }
+    if condition.unit != "bool" { fail issue(span(c, start), "E0552", "performance condition must be boolean") }
     let skip = c.code.len()
     emit(mut c, "false", "", 0.0)?
     expect(mut c, "{")?
-    let a = if record { changes(mut c)?; "" } else { expression_value(mut c, 1)? }
+    let a = if record { changes(mut c)?; Operand {} } else { expression_value(mut c, 1)? }
     expect(mut c, "}")?
     expect(mut c, "else")?
     let done = c.code.len()
     emit(mut c, "jump", "", 0.0)?
     c.code[skip].value = c.code.len().to_f64()
     let block = eat(mut c, "{")
-    let b = if record { changes(mut c)?; "" } else { expression_value(mut c, 1)? }
+    let b = if record { changes(mut c)?; Operand {} } else { expression_value(mut c, 1)? }
     if block { expect(mut c, "}")? }
     c.code[done].value = c.code.len().to_f64()
-    result_unit("if", a, b, c.site)?
+    combined("if", a, b, span(c, start - 1))?
 }
 
 priv fn kind(c: Compiler, key: str) -> view str from { c } {
@@ -195,17 +247,18 @@ priv fn check_note(c: Compiler, key: str) fails { roll.Error } {
     if c.bindings.get_view(key) is .Some(v) {
         if v.kind == "note" && v.value == 0.0 && peek(c) != "." { return }
     }
-    fail issue(c.site, "E0554", "performance function must return the current note or note changes")
+    fail issue(last(c), "E0554", "performance function must return the current note or note changes")
 }
 
-priv fn captures(f: Function, site: roll.Site) -> Map<str, Binding> fails { roll.Error } {
+priv fn captures(f: Function) -> Map<str, Binding> fails { roll.Error } {
     let bindings = Map.new<str, Binding>()
     for arg in f.captures {
         if !arg.value.is_finite() || !arg.list.is_empty() || !arg.text.is_empty() {
-            fail issue(site, "E0552", "performance captures must be numeric")
+            fail issue(f.site, "E0552", "performance captures must be numeric")
         }
         let unit = if arg.unit == "ratio" { "" } else { arg.unit.clone() }
-        bindings.insert(arg.name.clone(), Binding { kind: "const", unit: move unit, value: arg.value })
+        let operand = Operand { unit: move unit, midi: arg.unit.is_empty() && midi_key(arg.value) }
+        bindings.insert(arg.name.clone(), Binding { kind: "const", operand: move operand, value: arg.value })
     }
     bindings
 }
@@ -234,15 +287,15 @@ priv fn argument(mut c: Compiler) -> Binding fails { roll.Error } {
             c.pos = start
         }
     }
-    let unit = expression_value(mut c, 1)?
-    save(mut c, unit)?
+    let operand = expression_value(mut c, 1)?
+    save(mut c, move operand)?
 }
 
 priv fn check_type(site: roll.Site, name: str, expected: str, actual: str) fails { roll.Error } {
     if expected == "" || expected == "any" || expected == actual { return }
     if expected == "Pitch" && actual == "pitch" { return }
     if actual == "" && (expected is "scalar" | "Int" | "ratio" | "Pitch" | "s" | "st" | "beats" | "dB" | "Hz" | "bpm") { return }
-    fail issue(site, "E0350", "`$name` expects $expected, found `$actual`")
+    fail issue(site, "E0350", "`$name` expects $expected, found `${unit_name(actual)}`")
 }
 
 priv fn skip_default(mut c: Compiler, close: str) fails { roll.Error } {
@@ -252,7 +305,7 @@ priv fn skip_default(mut c: Compiler, close: str) fails { roll.Error } {
         let token = next(mut c)?
         if token is "(" | "[" | "{" { depth += 1 }
         if token is ")" | "]" | "}" {
-            if depth == 0 { fail issue(c.site, "E0552", "unbalanced helper default") }
+            if depth == 0 { fail issue(last(c), "E0552", "unbalanced helper default") }
             depth -= 1
         }
     }
@@ -262,17 +315,18 @@ priv fn parameters(mut c: Compiler, args: [Binding]) -> bool fails { roll.Error 
     let pipe = header(mut c)?
     let close = if pipe { "|" } else { ")" }
     for i in 0..args.len() {
+        let start = c.pos
         let key = next(mut c)?
         if eat(mut c, ":") { let _ = next(mut c)? }
         let fallback = eat(mut c, "=")
         let value = if args[i].kind == "" {
-            if !fallback { fail issue(c.site, "E0326", "missing argument `$key` for `${c.scope.name}`") }
+            if !fallback { fail issue(span(c, start), "E0326", "missing argument `$key` for `${c.scope.name}`") }
             argument(mut c)?
         } else {
             if fallback { skip_default(mut c, close)? }
             args[i].clone()
         }
-        check_type(c.site, key, c.scope.params[i].unit, binding_unit(value))?
+        check_type(span(c, start), key, c.scope.params[i].unit, binding_unit(value))?
         c.bindings.insert(move key, move value)
         if !eat(mut c, ",") { break }
     }
@@ -281,24 +335,24 @@ priv fn parameters(mut c: Compiler, args: [Binding]) -> bool fails { roll.Error 
     pipe
 }
 
-priv fn inline_helper(mut c: Compiler, index: u64, record: bool) -> str fails { roll.Error } {
+priv fn inline_helper(mut c: Compiler, index: u64, record: bool) -> Operand fails { roll.Error } {
     let base = c.bound
     let count = c.scope.helpers[index].params.len()
     let args = Vec.filled<Binding>(count, Binding { kind: "" })
     let pos = 0u64
     while !eat(mut c, ")") {
         let slot = pos
-        if c.pos + 1 < c.words.len() && c.words[c.pos + 1] == "=" {
+        if look(c, 1) == "=" {
             let key = next(mut c)?
             c.pos += 1
             slot = 0
             while slot < count && c.scope.helpers[index].params[slot].name != key { slot += 1 }
-            if slot == count { fail issue(c.site, "E0323", "unknown helper argument `$key`") }
+            if slot == count { fail issue(span(c, c.pos - 2), "E0323", "unknown helper argument `$key`") }
         } else {
-            if pos >= count { fail issue(c.site, "E0325", "too many helper arguments") }
+            if pos >= count { fail issue(span(c, c.pos), "E0325", "too many helper arguments") }
             pos += 1
         }
-        if args[slot].kind != "" { fail issue(c.site, "E0324", "duplicate helper argument") }
+        if args[slot].kind != "" { fail issue(span(c, c.pos), "E0324", "duplicate helper argument") }
         args[slot] = argument(mut c)?
         if !eat(mut c, ",") { expect(mut c, ")")?; break }
     }
@@ -306,45 +360,50 @@ priv fn inline_helper(mut c: Compiler, index: u64, record: bool) -> str fails { 
     // and live register count carry over into the callee's lexical scope.
     let code = std.mem.take(mut c.code)
     let f = c.scope.helpers[index]
-    let child = Compiler { site: c.site, scope: f, words: f.words, depth: c.depth, bound: c.bound,
-        code: move code, bindings: captures(f, c.site)? }
+    let child = Compiler { scope: f, depth: c.depth, bound: c.bound, code: move code, bindings: captures(f)? }
     let pipe = parameters(mut child, args)?
-    let unit = body(mut child, pipe, record)?
-    check_type(child.site, f.name, f.result, unit)?
+    let start = child.pos
+    let operand = body(mut child, pipe, record)?
+    check_type(span(child, start), f.name, f.result, operand.unit)?
     if child.bound > base { emit(mut child, "unbind", "", base.to_f64())? }
     c.code = move child.code
     c.bound = base
-    unit
+    move operand
 }
 
-priv fn call(mut c: Compiler, name: str, record: bool) -> str fails { roll.Error } {
-    if c.bindings.contains(name) { fail issue(c.site, "E0552", "`$name` is not a performance function") }
+priv fn call(mut c: Compiler, name: str, record: bool, start: u64) -> Operand fails { roll.Error } {
+    if c.bindings.contains(name) { fail issue(span(c, start), "E0552", "`$name` is not a performance function") }
     for i in 0..c.scope.helpers.len() {
-        if c.scope.helpers[i].name == name { return inline_helper(mut c, i, record)? }
+        if c.scope.helpers[i].name == name {
+            let result = try { inline_helper(mut c, i, record)? } catch {
+                e => fail called_at(move e, span(c, start))
+            }
+            return move result
+        }
     }
-    if record { fail issue(c.site, "E0552", "performance functions cannot invoke `$name`") }
-    builtin(mut c, name)?
+    if record { fail issue(span(c, start), "E0552", "performance functions cannot invoke `$name`") }
+    builtin(mut c, name, start)?
 }
 
 priv fn binding_unit(v: Binding) -> view str {
     match v.kind {
-        "list" => "list", "note" => "record", _ => v.unit,
+        "list" => "list", "note" => "record", _ => v.operand.unit,
     }
 }
 
-priv fn builtin(mut c: Compiler, name: str) -> str fails { roll.Error } {
+priv fn builtin(mut c: Compiler, name: str, start: u64) -> Operand fails { roll.Error } {
     if name == "len" {
         let list = next(mut c)?
-        if kind(c, list) != "list" { fail issue(c.site, "E0552", "len must read the scoped note list") }
+        if kind(c, list) != "list" { fail issue(last(c), "E0552", "len must read the scoped note list") }
         expect(mut c, ")")?
         emit(mut c, "count", "", 0.0)?
-        return ""
+        return Operand {}
     }
     let a = expression_value(mut c, 1)?
     if name == "min" || name == "max" {
         while eat(mut c, ",") {
             let b = expression_value(mut c, 1)?
-            let _ = result_unit(name, a, b, c.site)?
+            a = combined(name, a, b, span(c, start))?
             emit(mut c, "binary", name, 0.0)?
         }
         expect(mut c, ")")?
@@ -353,71 +412,75 @@ priv fn builtin(mut c: Compiler, name: str) -> str fails { roll.Error } {
     if name == "atan2" || name == "pow" || name == "clamp" || name == "mod" {
         expect(mut c, ",")?
         let b = expression_value(mut c, 1)?
-        let u = result_unit(name, a, b, c.site)?
+        let u = combined(name, a, b, span(c, start))?
         if name == "clamp" {
             expect(mut c, ",")?
             let high = expression_value(mut c, 1)?
-            let _ = result_unit(name, b, high, c.site)?
+            u = combined(name, u, high, span(c, start))?
             emit(mut c, "clamp", "", 0.0)?
         } else { emit(mut c, "binary", if name == "mod" { "%" } else { name.clone() }, 0.0)? }
         expect(mut c, ")")?
         return u
     }
     expect(mut c, ")")?
-    if name == "float" || name == "num" { return "" }
-    if name == "int" { emit(mut c, "unary", "trunc", 0.0)?; return "" }
+    if name == "float" || name == "num" { return Operand { midi: a.midi } }
+    if name == "int" { emit(mut c, "unary", "trunc", 0.0)?; return Operand { midi: a.midi } }
     match name {
         "abs" | "floor" | "ceil" | "round" | "trunc" => {},
         "sqrt" | "exp" | "exp2" | "ln" | "log" | "log2" | "sin" | "cos" | "tan" | "tanh" | "atan" => {
-            if !a.is_empty() { fail issue(c.site, "E0342", "`$name` requires a dimensionless argument") }
+            if !a.unit.is_empty() { fail issue(span(c, start), "E0342", "`$name` requires a unitless argument") }
+            a.midi = false
         },
-        _ => fail issue(c.site, "E0552", "`$name` is not a bounded pure performance operation"),
+        _ => fail issue(span(c, start), "E0552", "`$name` is not a bounded pure performance operation"),
     }
     emit(mut c, "unary", name, 0.0)?
     a
 }
 
-priv fn primary(mut c: Compiler) -> str fails { roll.Error } {
+priv fn primary(mut c: Compiler) -> Operand fails { roll.Error } {
+    let start = c.pos
     let token = next(mut c)?
     if token == "(" {
-        let unit = expression_value(mut c, 1)?
+        let operand = expression_value(mut c, 1)?
         expect(mut c, ")")?
-        return unit
+        return move operand
     }
     if token == "if" { return branch(mut c, false)? }
     if token == "-" || token == "!" || token == "not" || token == "+" {
-        let unit = expression_value(mut c, 7)?
-        if (token == "!" || token == "not") != (unit == "bool") { fail issue(c.site, "E0342", "invalid unary operand") }
-        if token != "+" { emit(mut c, "unary", token, 0.0)? }
-        return unit
+        let operand = expression_value(mut c, 7)?
+        if (token == "!" || token == "not") != (operand.unit == "bool") { fail issue(span(c, start), "E0342", "invalid unary operand") }
+        if token != "+" { emit(mut c, "unary", token, 0.0)?; operand.midi = false }
+        return move operand
     }
-    if token == "true" || token == "false" { emit(mut c, "const", "", if token == "true" { 1.0 } else { 0.0 })?; return "bool" }
+    if token == "true" || token == "false" { emit(mut c, "const", "", if token == "true" { 1.0 } else { 0.0 })?; return Operand { unit: "bool" } }
     if std.text.is_ascii_digit(token.byte(0)) { return literal(mut c, token)? }
     let key = qualified(mut c, token)?
-    if eat(mut c, "(") { return call(mut c, key, false)? }
+    if eat(mut c, "(") { return call(mut c, key, false, start)? }
     if c.bindings.lookup(key) is .Some(binding) {
         if binding.kind == "list" || binding.kind == "note" {
             let delta = if binding.kind == "list" { offset(mut c)?.to_f64() } else { binding.value }
             expect(mut c, ".")?
             let field = next(mut c)?
-            let unit = field_unit(field, c.site)?
+            let unit = field_unit(field, last(c))?
             emit(mut c, "load", field, delta)?
-            return unit
+            return Operand { unit: move unit }
         }
         emit(mut c, binding.kind, "", binding.value)?
-        return binding.unit.clone()
+        return move binding.operand
     }
-    if token.len() >= 2 && token.byte(0) >= 'A' && token.byte(0) <= 'G' && std.text.is_ascii_digit(token.byte(token.len() - 1)) {
-        let midi = conductor.pitch(token, c.site)?
+    let first = token.byte(0)
+    if token.len() >= 2 && ((first >= 'A' && first <= 'G') || (first >= 'a' && first <= 'g')) && std.text.is_ascii_digit(token.byte(token.len() - 1)) {
+        let midi = conductor.pitch(token, span(c, start))?
         emit(mut c, "const", "", midi.to_f64())?
-        return "pitch"
+        return Operand { unit: "pitch" }
     }
-    fail issue(c.site, "E0552", "unbound or impure performance value `$token`")
+    fail issue(span(c, start), "E0552", "unbound or impure performance value `$token`")
 }
 
-priv fn expression_value(mut c: Compiler, minimum: u64) -> str fails { roll.Error } {
+priv fn expression_value(mut c: Compiler, minimum: u64) -> Operand fails { roll.Error } {
+    let start = c.pos
     nest(mut c)?
-    let unit = primary(mut c)?
+    let lhs = primary(mut c)?
     while precedence(peek(c)) >= minimum {
         let op = next(mut c)?
         let level = precedence(op)
@@ -425,16 +488,16 @@ priv fn expression_value(mut c: Compiler, minimum: u64) -> str fails { roll.Erro
             let skip = c.code.len()
             emit(mut c, if level == 1 { "or" } else { "and" }, "", 0.0)?
             let rhs = expression_value(mut c, level + 1)?
-            if unit != "bool" || rhs != "bool" { fail issue(c.site, "E0342", "logical operands must be boolean") }
+            if lhs.unit != "bool" || rhs.unit != "bool" { fail issue(span(c, start), "E0342", "logical operands must be boolean") }
             c.code[skip].value = c.code.len().to_f64()
         } else {
             let rhs = expression_value(mut c, if level == 6 { level } else { level + 1 })?
-            unit = result_unit(op, unit, rhs, c.site)?
+            lhs = combined(op, lhs, rhs, span(c, start))?
             emit(mut c, "binary", op, 0.0)?
         }
     }
     c.depth -= 1
-    unit
+    move lhs
 }
 
 priv fn changes(mut c: Compiler) fails { roll.Error } {
@@ -448,20 +511,28 @@ priv fn changes(mut c: Compiler) fails { roll.Error } {
                 check_note(c, key)?
             } else {
                 let field = next(mut c)?
+                if field == "gate" { fail gate_error(last(c)) }
                 if (field != "onset" && field != "release" && field != "pitch" && field != "velocity") || !seen.insert(field.clone()) {
-                    fail issue(c.site, "E0554", "cannot write `$field` in a performance note")
+                    fail issue(last(c), "E0554", "cannot write `$field` in a performance note")
                 }
                 expect(mut c, ":")?
-                let unit = expression_value(mut c, 1)?
-                if !unit.is_empty() && unit != field_unit(field, c.site)? { fail issue(c.site, "E0554", "wrong unit written to `$field`") }
+                let start = c.pos
+                let value = expression_value(mut c, 1)?
+                if !value.unit.is_empty() {
+                    let expected = field_unit(field, span(c, start))?
+                    if value.unit != expected {
+                        fail issue(span(c, start), "E0554", "wrong unit written to `$field`: expected `${unit_name(expected)}`, found `${value.unit}`")
+                    }
+                }
                 emit(mut c, "write", field, 0.0)?
             }
             if !eat(mut c, ",") { expect(mut c, "}")?; break }
         }
     } else {
+        let start = c.pos
         let name = next(mut c)?
         let key = qualified(mut c, name)?
-        if eat(mut c, "(") { let _ = call(mut c, key, true)? }
+        if eat(mut c, "(") { let _ = call(mut c, key, true, start)? }
         else { check_note(c, key)? }
     }
     c.depth -= 1
@@ -474,59 +545,65 @@ pub fn lower(name: str, source: str, site: roll.Site) -> roll.Modifier fails { r
 pub fn captured(name: str, source: str, site: roll.Site, captures: Vec<roll.Arg>) -> roll.Modifier fails { roll.Error } {
     let f = function(name, source, site)?
     for arg in captures {
-        if f.words.contains(arg.name) { f.captures.push(arg.clone()) }
+        if f.words.any({ word => word.text == arg.name }) { f.captures.push(arg.clone()) }
     }
     compile(f, site)?
 }
 
 pub fn function(name: str, source: str, site: roll.Site) -> Function fails { roll.Error } {
-    let f = Function { name: name.clone() }
+    let f = Function { name: name.clone(), site: roll.Site { file: site.file, start: site.start, end: site.start + source.len() } }
     for token in syntax.lex(source) {
         if token.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
-        if token.start < token.end { f.words.push(source[token.start..token.end].clone()) }
+        if token.start < token.end { f.words.push(Word { text: source[token.start..token.end].clone(), start: site.start + token.start }) }
         if f.words.len() > 16384 { fail issue(site, "E0550", "performance function is too large") }
     }
     move f
 }
 
 pub fn compile(f: Function, site: roll.Site) -> roll.Modifier fails { roll.Error } {
-    let c = Compiler { site, scope: f, words: f.words, bindings: captures(f, site)? }
+    let code = try { compile_body(f)? } catch { e => fail called_at(move e, site) }
+    roll.Modifier { name: "fn:${f.name}", site, args: move code }
+}
+
+priv fn compile_body(f: Function) -> Vec<roll.Arg> fails { roll.Error } {
+    let c = Compiler { scope: f, bindings: captures(f)? }
     let pipe = header(mut c)?
     let close = if pipe { "|" } else { ")" }
     let names = Vec.new<str>()
     while !eat(mut c, close) {
         let param = next(mut c)?
-        if names.len() >= 3 || names.contains(param) { fail issue(site, "E0552", "expected distinct note, index and list parameters") }
+        if names.len() >= 3 || names.contains(param) { fail issue(last(c), "E0552", "expected distinct note, index and list parameters") }
         names.push(move param)
         if eat(mut c, ":") { let _ = next(mut c)? }
         if !eat(mut c, ",") { expect(mut c, close)?; break }
     }
-    if names.is_empty() { fail issue(site, "E0552", "performance function needs a note parameter") }
+    if names.is_empty() { fail issue(last(c), "E0552", "performance function needs a note parameter") }
     c.bindings.insert(names[0].clone(), Binding { kind: "note" })
     if names.len() >= 2 { c.bindings.insert(names[1].clone(), Binding { kind: "index" }) }
     if names.len() >= 3 { c.bindings.insert(names[2].clone(), Binding { kind: "list" }) }
     if eat(mut c, ":") || eat(mut c, "->") { let _ = next(mut c)? }
     let _ = body(mut c, pipe, true)?
-    roll.Modifier { name: "fn:${f.name}", site, args: move c.code }
+    move c.code
 }
 
-priv fn body(mut c: Compiler, pipe: bool, record: bool) -> str fails { roll.Error } {
+priv fn body(mut c: Compiler, pipe: bool, record: bool) -> Operand fails { roll.Error } {
     if !pipe && !eat(mut c, "=") { eat(mut c, "=>") }
-    let block = peek(c) == "{" && c.pos + 1 < c.words.len() && c.words[c.pos + 1] != "..." && c.words[c.pos + 1] != "}" && (c.pos + 2 >= c.words.len() || c.words[c.pos + 2] != ":")
+    let block = peek(c) == "{" && look(c, 1) != "" && look(c, 1) != "..." && look(c, 1) != "}" && look(c, 2) != ":"
     if block { expect(mut c, "{")? }
     while eat(mut c, "let") {
         let key = next(mut c)?
         let ty = if eat(mut c, ":") { next(mut c)? } else { "" }
         expect(mut c, "=")?
+        let start = c.pos
         let value = argument(mut c)?
-        if c.scope.annotations.lookup(ty) is .Some(unit) { check_type(c.site, key, unit, binding_unit(value))? }
+        if c.scope.annotations.lookup(ty) is .Some(unit) { check_type(span(c, start), key, unit, binding_unit(value))? }
         c.bindings.insert(move key, move value)
         eat(mut c, ";")
     }
     eat(mut c, "return")
-    let unit = if record { changes(mut c)?; "record" } else { expression_value(mut c, 1)? }
+    let operand = if record { changes(mut c)?; Operand { unit: "record" } } else { expression_value(mut c, 1)? }
     eat(mut c, ";")
     if block { expect(mut c, "}")? }
-    if c.pos != c.words.len() { fail issue(c.site, "E0552", "unexpected `${peek(c)}` after performance result") }
-    unit
+    if c.pos != c.scope.words.len() { fail issue(span(c, c.pos), "E0552", "unexpected `${peek(c)}` after performance result") }
+    move operand
 }
