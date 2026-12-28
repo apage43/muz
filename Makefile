@@ -21,7 +21,10 @@ pkg/bmz/embedded_docs.blood: tools/embed_docs.py PROPOSAL.md $(wildcard docs/*.m
 		pkg/patch/src/ops.blood pkg/patch/src/expressions.blood
 	python3 tools/embed_docs.py
 
-load: bootstrap pkg/book/embedded.blood pkg/bmz/embedded_docs.blood
+pkg/gate/embedded_cmudict.blood: tools/embed_cmudict.py pkg/gate/cmudict.txt.xz
+	python3 tools/embed_cmudict.py
+
+load: bootstrap pkg/book/embedded.blood pkg/bmz/embedded_docs.blood pkg/gate/embedded_cmudict.blood
 	python3 tools/audio_build.py
 	@mkdir -p "$(BUILD)"
 	$(BC) load .

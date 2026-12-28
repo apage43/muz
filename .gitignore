@@ -5,3 +5,4 @@
 .bmz-freeze/
 /pkg/ui/sdk/
 /pkg/bmz/embedded_docs.blood
+/pkg/gate/embedded_cmudict.blood
