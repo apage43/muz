@@ -1,10 +1,62 @@
-# G6a · Can BMZ replace Rust mz?
+# BMZ · Can it replace Rust mz?
 
-**Not yet. Keep Rust available.** BMZ exposes all 18 public command families, but a warm exact render can return pre-edit audio. Staging from one member can omit another track from the consent check on a shared bus. Two scores that fail Rust checks exit successfully, and some Rust-valid sources do not compile.
+**Not yet. Keep Rust available.** G6a.1 repairs the reproduced correctness failures. Stepped patch tuning now matches the compared Rust event schedules, but 12 audio windows still exceed the original limits. Daily use, production load and attended cutover remain separate qualifications.
 
-G0–G5 implementation is not attended acceptance. **G6a is an audit only.** The [original matrix](SURFACE.md) defines the required journeys. This report records evidence against a newer Rust checkout and adds contracts not captured by the rows. Its measurements replace historical zero-difference assumptions for this pair of builds and input set. No product or launch policy changed.
+The [original matrix](SURFACE.md) defines the required journeys. The [G6a.1 results](#g6a1-repair-qualification) below supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G6a.1 repair qualification
+
+Candidate `8b90e137ef`, including the transfer and oracle milestones. Same Rust reference as [G6a](#compatibility-measurements). The original 2,967 inputs remained unchanged. The expanded census adds 28 files and four directory opens: **2,999 targets**, not distinct pieces. This includes hidden history. Of the additions, 24 were comparable and eight were rejected by Rust. The comparisons used read-only source and existing pack mounts, not newly installed assets.
+
+### What changed
+
+- **Exact playback and export.** The old clipped-ramp collision no longer reuses another revision’s PCM. The regressions cover both edit orders, unchanged hits, full and cropped prints, stems, sample-rate and block boundaries, and sibling pads that change how a kit is rendered. A cache claim is not a listening proof: receipts distinguish unverified cache history from checked audio.
+- **Review and publication.** A member, its spine and the directory resolve shared control impact against the project. Membership, import priority, aliases and consulted providers are guarded through publication and recovery. A section receipt covers that occurrence, not every effect of the edit. Use a full render or explicitly grant wider consent in [Apply](docs/check.md) or [Desk](docs/desk.md). Not even wider consent covers a pinned edit reviewed in the wrong occurrence.
+- **Checks and exchange.** Unbound sampler targets and excessive generated vocal releases fail in `check`, `eval` and Desk Health. Live skipped rows remain visible but no longer make a saved baseline unreadable by Rust. The mixed, plain and silent baseline fixtures worked in both reader/writer directions. Strict state export checks inner format and class; resource reports distinguish access from playback. Migration retains WAV/receipt pairs without granting approval. A migrated decision was compared, applied, reopened and reprinted; Rust still read the unchanged original.
+- **Scores and routing.** All 18 previously rejected opens now compile. Sixteen reduced cases were accepted by both engines. Coverage includes quoted multiline lyrics, section-specific voice modes, recursion, derived and reused parts, mixed patch arguments, SFZ, bus-input targeting, sends and kit levels. An aliased external helper can supply music without making its unused parts local routing mistakes. A bare import still warns.
+
+### Event and file comparisons
+
+**Smooth remains the default.** Use `BMZ_PATCH_TUNING=stepped` for the historical patch-tuning schedule, consistently across playback, rendering and review. See [patch performance](docs/lang.md). The schedule and PCM results below use stepped tuning, not the default.
+
+| Comparison | Matched opens | Different | Rust rejected | Assets unavailable |
+|---|---:|---:|---:|---:|
+| Static outcomes and diagnostic codes | 2,092 | 0 | 148 | 759 |
+| Performed music and expression projections | 2,851 | 0 | 148 | 0 |
+| Full schedule, 48 kHz / 256 | 2,851 | 0 | 148 | 0 |
+| Chased `[150001, 250123)`, 44.1 kHz / 127 | 2,851 | 0 | 148 | 0 |
+| Exported MIDI, entire file byte-for-byte | 2,851 | 0 | 148 | 0 |
+
+The full static run had two extra-warning targets. After the project-scope fix, targeted replays passed all 20 old failures (18 opens and two warning cases) and all 24 comparable additions. The table combines that replay with the unaffected results. Asset skips are not passes. The diagnostic-only change did not require repeating the audio census.
+
+The schedule comparisons cover 23,745,736 full and 322,495 chased events. MIDI includes 8,046,243 channel messages and 2,511,980 attacks; the conductor titles now agree too. Separately, all 64 scheduler probes and the hosted CLAP, MIDI-only and VST3 event checks passed. Matching dispatch is not a comparison of third-party audio.
+
+### Audio limits still open
+
+**104/104 public stereo probes passed**, including an exported tail after a final note-off at form end. The three real-input passes each considered 2,953 opens after omitting 46 single-source directories. Each excluded 148 Rust rejects, 918 without a renderable part or form, 665 external-device cases and 75 missing assets. Voice comparisons used the built-in singer.
+
+| Window | Bit equal | Within limits, not bit equal | Different | Silent | No relevant event |
+|---|---:|---:|---:|---:|---:|
+| Onset | 904 | 241 | 1 | 1 | 0 |
+| Busy | 875 | 261 | 9 | 1 | 1 |
+| Release | 874 | 270 | 2 | 0 | 1 |
+
+**3,425 of 3,437 signal-bearing comparisons passed.** The remaining 12 are the same windows on ten targets as in the earlier stepped diagnostic. Replaying each from frame zero while keeping its absolute interval fixed did not clear any. The longest release needed a separate run with a longer timeout. No alignment, normalization or tolerance changes.
+
+| History | Over RMS limit | Over peak limit | Over envelope limit | Worst channel RMS error | Worst peak error |
+|---|---:|---:|---:|---:|---:|
+| Original previews | 12 | 4 | 2 | 1.578e−5 | 7.224e−5 |
+| Exact from zero | 12 | 6 | 2 | 1.832e−5 | 6.843e−5 |
+
+Counts overlap. Onset and release edges agreed to the frame. As a separate diagnostic, temporary read-only overlays replaced EQ with unity gain in both engines for 11 previews, and with neutral EQ preserving device addresses for the last mixed release. All 12 controls passed (worst RMS 1.37e−7, peak 9.54e−7). This localizes sensitivity to the EQ path; it does **not** identify the first divergent operation, fix the mixes or establish audibility. The real windows remain failures. Reproduce an exact replay using `tools/check-corpus-audio.py --only-from REPORT --exact` with the original pass and tuning policy.
+
+**Next:** [G6b daily-driver Desk](#order-of-work), then production load and attended cutover. The direct-kernel S2 expression-range question, external singer and device fidelity, DAW reopen, hardware recovery and human listening are not certified here.
+
+---
+
+**Historical G6a audit · before repairs**
 
 ## Reproduced blockers
 
