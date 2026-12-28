@@ -150,9 +150,10 @@ track voice = lead -> vocal.synth(take = 2, seed = 41, vibrato_depth = 35c, depe
         assert work.song.phrases[0].digest == work.song.phrases[1].digest
         assert work.song.phrases[0].digest != work.song.phrases[2].digest
         let pending = Map.new<str, Vec<u64>>()
-        let request = prepare(work, false, false, false, mut pending)
+        let request = prepare(work, false, false, 0, work.song.phrases.len(), mut pending)
         assert request.hits == 0 && pending.len() == 2 && pending.values_view()[0] == [0u64, 1u64]
         let profile = work.song.groups[0].profile
+        assert work.info.dependencies == ["verified", "verified"]
         let text = single(profile, work.song.phrases[0], "offline")
         batch_item(mut text, profile, work.song.phrases[0], 0, "/out.wav")
         text.push("]}")
@@ -306,4 +307,60 @@ test "Built-in request seed uses absolute note times, rounded wire controls and 
     assert formant_digest(profile, p) == digest
     p.notes[0].onset_s += 0.00001
     assert formant_digest(profile, p) != digest
+    // The Rust request keeps the same breath digest for both spellings
+    // of 423. Only the cache key may disambiguate the separate seed.
+    profile.steps = .Some(4); profile.seed = .Some(23)
+    let breath = formant_digest(profile, p)
+    profile.steps = .Some(42); profile.seed = .Some(3)
+    assert formant_digest(profile, p) == breath
+}
+
+test "voice filenames prefer native XDG and explicit directories; setup metadata follows its declaring profile" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        std.sys.Fs.make_dir_all("/cache/mz/vocals/SoulX-Singer")?
+        assert soulx_root()? == "/cache/mz/vocals/SoulX-Singer"
+        std.sys.Env.Test.set("MZ_SOULX_DIR", "/legacy")
+        std.sys.Env.Test.set("BMZ_SOULX_DIR", "/private")
+        assert soulx_root()? == "/private"
+        for dir in ["/cfg/mz/voices", "/cfg/bmz/voices", "/picked", "/project/audio"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text("/cfg/mz/voices/alto.wav", "legacy")?
+        assert named_prompt("alto") == .Some("/cfg/mz/voices/alto.wav")
+        std.sys.write_text("/cfg/bmz/voices/alto.flac", "native")?
+        assert named_prompt("alto") == .Some("/cfg/bmz/voices/alto.flac")
+        std.sys.Env.Test.set("MZ_VOCAL_PROMPTS_DIR", "/cfg/mz/voices")
+        std.sys.Env.Test.set("BMZ_VOCAL_PROMPTS_DIR", "/picked")
+        std.sys.write_text("/picked/alto.wav", "explicit")?
+        assert named_prompt("alto") == .Some("/picked/alto.wav")
+        assert named_prompt("../picked/alto").is_none()
+        std.sys.write_text("/project/voices.json", r#"{"default_prompt_dir":"audio","alto":{"prompt":"guide.wav","meta":"guide.json","depends":["guide.json"]}}"#)?
+        std.sys.write_text("/project/audio/guide.wav", "voice")?
+        std.sys.write_text("/project/audio/guide.json", "timing")?
+        std.sys.write_text("/project/guide.json", "dictionary")?
+        let p = profile(candidates("/project"), "alto")?
+        assert p.prompt_wav == .Some("/project/audio/guide.wav")
+        assert p.prompt_meta == .Some("/project/audio/guide.json")
+        assert p.depends == ["/project/guide.json"]
+    }
+}
+
+test "one unavailable voice cannot hide another group's verified dependencies" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.wav", "voice")?
+        std.sys.write_text("/a.meta.json", "timing")?
+        let backend = Backend { command: ["singer"] }
+        let song = Song { frames: 48000, groups: [
+            Group { profile: Profile { voice_id: "missing", prompt_wav: .Some("/absent.wav") } },
+            Group { profile: Profile { voice_id: "alto", prompt_wav: .Some("/a.wav") } },
+        ] }
+        let info = Inventory {}
+        let _ = identify(mut song, backend, mut info)
+        assert info.status == "missing" && info.prompt_available == .Some(false)
+        assert !song.groups[0].available && song.groups[1].available
+        assert song.groups[1].profile.prompt_meta == .Some("/a.meta.json")
+        assert info.dependencies == ["missing", "verified", "verified"]
+    }
 }

@@ -1,6 +1,6 @@
 namespace singer
 
-pub struct Error { message: str, cancelled: bool = false }
+pub struct Error { message: str, cancelled: bool = false, backend_failure: bool = false }
 
 pub struct Policy {
     backend: str = ""
@@ -42,7 +42,7 @@ pub struct ScoreNote { tone_id: u64, onset_s: f64, release_s: f64, phones: Vec<s
 
 @derive(std.Json)
 pub struct PhraseInfo {
-    backend_sha256: str = "", prompt_available: Option<bool> = .None
+    backend_sha256: str = "", prompt_available: Option<bool> = .None, pinned: bool = false
     start_s: f64, end_s: f64, group: u64, notes: u64, sample_rate: u64 = 48000
     digest: str, status: str, cached: bool = false, aligned: bool = false
     model_sha256: Option<str> = .None, prompt_sha256: Option<str> = .None
@@ -63,7 +63,7 @@ pub struct Inventory {
 priv struct Backend {
     name: str = "builtin", origin: str = "unconfigured", command: Vec<str> = [], pins: Vec<str> = []
     identity: str = "builtin-formant-2", timeout_ms: u64 = 900000, available: bool = true
-    config: str = ""
+    config: str = "", soulx: bool = false
 }
 
 priv struct Candidate {
@@ -88,11 +88,14 @@ priv struct Segment {
     scoop_cents: f64 = 0.0, fall_cents: f64 = 0.0, take: Option<u64> = .None
 }
 
-priv struct Group { profile: Profile, notes: Vec<Segment> = [], ids: Vec<u64> = [], identity: str = "" }
+priv struct Group {
+    profile: Profile, notes: Vec<Segment> = [], ids: Vec<u64> = [], identity: str = "", available: bool = true
+    pinned: bool = false
+}
 priv struct Phrase {
     group: u64, start: i64, frames: u64, notes: Vec<Segment>, ids: Vec<u64>, selections: Vec<str>
     requested_control: Option<str> = .None
-    digest: str = "", preview_key: str = "", request_digest: str = ""
+    digest: str = "", request_digest: str = ""
 }
 priv struct Song { frames: u64, groups: Vec<Group> = [], phrases: Vec<Phrase> = [] }
 priv struct Take { pcm: Vec<f32>, alignment: Option<Alignment> = .None, silent: bool = false }

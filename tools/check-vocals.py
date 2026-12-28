@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import select
 import struct
 import subprocess
@@ -73,6 +74,7 @@ def worker(mode):
         assert os.environ['MZ_VOCAL_CONFIG'] == os.environ['BMZ_VOCAL_CONFIG'] == str(root / 'vocals.json')
         assert os.environ['MZ_VOCAL_CACHE_DIR'] == os.environ['BMZ_VOCAL_CACHE_DIR']
     assert req['sample_rate'] == 48000 and req['protocol'] == 3 and req['return_alignment']
+    assert req['resolved_profiles']
     assert req['request_digest'] == req['phrases'][0]['id']
     assert req['notes'][0]['onset_s'] == req['phrases'][0]['notes'][0]['start_s'] == 0.3
     assert req['notes'][0]['phones'] and req['total_frames'] > 0
@@ -86,6 +88,13 @@ def worker(mode):
         return
     if mode == 'dead':
         os._exit(9)
+    if mode == 'mixed' and (root / 'fail-99').exists() and any(p['seed'] == 99 for p in req['phrases']):
+        print(json.dumps(dict(protocol=3, ok=False, error='refused requested performance')))
+        return
+    if mode == 'advisory':
+        print('{"log":"loading"}')
+        print(json.dumps(dict(protocol=3, phrase_done='not-pending')))
+        print(json.dumps(dict(protocol=2, phrase_done=req['phrases'][-1]['id'])))
     if mode == 'serial':
         with (root / 'worker.busy').open('x'):
             time.sleep(.07)
@@ -100,17 +109,21 @@ def worker(mode):
         time.sleep(30)
         return
     alignments = {}
-    phrases = req['phrases'][:1] if mode == 'single' else req['phrases']
+    phrases = req['phrases'][:1] if mode in ('single', 'partial') else req['phrases']
     for phrase in phrases:
         key = phrase['id']
         assert phrase['pad_lead_s'] == .3 and phrase['pad_tail_s'] == .35
         alignments[key] = sing(phrase)
         if mode == 'bad-alignment':
             alignments[key]['notes'][0]['phones'] = ['private lyrics']
+        if mode == 'bad-owner':
+            alignments[key]['notes'][1]['syllables'][0] = 42
         if mode == 'bad-wave':
             Path(phrase['output_path']).write_bytes(b'RIFF')
         print(json.dumps(dict(protocol=3, phrase_done=key)), flush=True)
-        if mode == 'interrupted':
+        if mode == 'advisory':
+            print(json.dumps(dict(protocol=3, phrase_done=key)), flush=True)
+        if mode == 'interrupted' or (mode == 'partial' and len(req['phrases']) == 1):
             return
         if mode == 'late':
             time.sleep(30)
@@ -119,11 +132,17 @@ def worker(mode):
         final['audio_path'] = phrases[0]['output_path']
     else:
         final['rendered'] = list(alignments)
+    if mode == 'audio-only':
+        del final['alignments']
     if mode == 'wrong':
         final['protocol'] = 2
     if mode == 'rejected':
         final['ok'] = False
     print(json.dumps(final), flush=True)
+    if mode == 'advisory':
+        # Logs after the final response are not a second protocol message.
+        print('{"log":"closing"}', flush=True)
+        (root / 'released').write_text('done')
 
 
 SCORE = '''piece singing
@@ -164,6 +183,116 @@ track voice = lead -> vocal.synth(cfg = 2, steps = 10) -> master
 '''
 
 
+TWO_VOICES = '''piece pins
+meter 4/4
+tempo 120bpm
+form verse:1 refrain:1
+tail 0s
+part lead in verse : Vocal("alto") {
+  score { | c4:h r:h | }
+  lyrics "see"
+  with { seed: 99 }
+}
+part lead in refrain : Vocal("tenor") {
+  score { | d4:h r:h | }
+  lyrics "now"
+  with { seed: 77 }
+}
+track voice = lead -> vocal.synth() -> master
+'''
+
+
+def adapter_cases(script, root, env):
+    """Exercise the packaged wire adapter without importing Torch or touching a model."""
+    home = root / 'adapter'
+    home.mkdir()
+    legacy = home / 'rust-cache'
+    legacy.mkdir()
+    settings = env | {'BMZ_PIECE_ROOT': str(home), 'MZ_VOCAL_CACHE_DIR': str(legacy),
+                      'XDG_CONFIG_HOME': str(home / 'config'), 'XDG_CACHE_HOME': str(home / 'cache')}
+
+    def send(request, ok=True):
+        p = subprocess.run([sys.executable, '-S', script], input=json.dumps(request).encode(),
+                           cwd=home, env=settings, capture_output=True, timeout=5)
+        result = json.loads(p.stdout)
+        assert result['protocol'] == 3 and result['ok'] == ok and (p.returncode == 0) == ok, (result, p.stderr)
+        return result
+
+    for version in (2, 3):
+        reply = send(dict(protocol=version, phrases=[], return_alignment=True))
+        assert reply['rendered'] == [] and reply['alignments'] == {}
+        missing = send(dict(protocol=version, phrases=[dict(track='absent')]), ok=False)
+        assert 'readable voice prompt' in missing['error']
+    send(dict(protocol=4, phrases=[]), ok=False)
+    send(dict(notes=[], request_digest='../escaped'), ok=False)
+    reply = send(dict(request_digest='empty', sample_rate=24000, total_frames=70001, notes=[]))
+    with wave.open(reply['audio_path'], 'rb') as take:
+        assert take.getframerate() == 24000 and take.getnframes() == 70001
+        assert not any(take.readframes(70001))
+    assert not list(legacy.iterdir()) and not (home / 'escaped.wav').exists()
+
+    prompts = home / 'config' / 'mz' / 'voices'
+    prompts.mkdir(parents=True)
+    (prompts / 'alto.flac').write_bytes(b'profile lookup only')
+    model = home / 'cache' / 'mz' / 'vocals' / 'SoulX-Singer'
+    model.mkdir(parents=True)
+    original = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(settings)
+        adapter = runpy.run_path(str(script))
+        assert adapter['SOULX_DIR'] == model and not list(model.iterdir())
+        resolve = adapter['_resolve_phrase_prompt']
+        _, prompt, text, _, _ = resolve({'voice': 'alto'}, {'protocol': 2})
+        assert Path(prompt) == prompts / 'alto.flac' and text == 'ah'
+        (home / 'guides').mkdir()
+        wav = home / 'guides' / 'lead.wav'
+        wav.write_bytes((root / 'prompt.wav').read_bytes())
+        meta = wav.with_name('explicit.json')
+        meta.write_text('{}')
+        (home / 'voices.json').write_text(json.dumps(dict(default_prompt_dir='guides', voices={
+            'alto': dict(prompt='lead.wav', text='private', meta='explicit.json', seed=17, control='melody')})))
+        req = dict(voice_id='alto', sample_rate=48000, seed=0, total_frames=240000, notes=[
+            dict(onset_s=0.05, release_s=0.25, pitch_midi=60, phones=['HH', 'OW1', 'L', 'D'],
+                 lyric='hold', vibrato_depth_cents=20, vibrato_delay_s=0.2, take=2),
+            dict(onset_s=1.0, release_s=1.2, pitch_midi=62, slur=True),
+            dict(onset_s=3.0, release_s=3.5, pitch_midi=65, phones=['AE1', 'IH0'], lyric='two'),
+        ])
+        batch, offsets, frames = adapter['_adapt_track'](req, home, 'aligned')
+        p, q = batch['phrases']
+        assert offsets == [0, 129600] and frames == req['total_frames']
+        assert [p['seed'], q['seed'], p['take'], q['take']] == [0, 1, 2, None]
+        assert p['prompt'] == str(wav) and p['prompt_meta'] == str(meta) and p['prompt_text'] == 'private'
+        assert p['control'] == 'melody' and p['notes'][0]['expr']['vibrato']['delay_ms'] == 200.0
+        assert math.isclose(q['notes'][0]['start_s'], .3)
+        valid = {'en_' + ph for ph in ('HH', 'OW1', 'L', 'D', 'AE1', 'IH0')}
+        for phrase, owners in ((p, [[0, 0], [0, 0, 0]]), (q, [[0, 1]])):
+            notes = phrase['notes']
+            phones = adapter['resolve_phrase_phonemes'](notes, valid)
+            entries = adapter['layout_phrase'](notes, phones, phrase['duration_s'])
+            rows = adapter['aligned_notes'](notes, entries, set())
+            assert [row['syllables'] for row in rows] == owners
+            if phrase is p:
+                assert rows[1]['phones'] == ['OW1', 'L', 'D'] and rows[1]['selection'] == 'slur'
+            sing(phrase)
+        if adapter['np'] is not None:
+            target = home / 'stitched.wav'
+            adapter['_stitch'](batch, offsets, frames, target)
+            samples, rate = adapter['_read_wav'](str(target))
+            assert len(samples) == frames and rate == 48000
+            assert samples[3000:8000].any() and not samples[96000:120000].any() and samples[150000:160000].any()
+        # A named voice may not inherit the flattened first request or
+        # consult the current project after its profile has been resolved.
+        (home / 'voices.json').write_text('{')
+        _, other, text, meta, _ = resolve(dict(track='other', prompt=prompt, options={}),
+                                          dict(resolved_profiles=True, voice_id='alto',
+                                               prompt_wav=str(wav), prompt_text='private'))
+        assert other == prompt and text == 'ah' and meta is None
+    finally:
+        os.environ.clear()
+        os.environ.update(original)
+
+
 def qualify(binary, root):
     env = {'PATH': os.defpath, 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1', 'BMZ_VERIFY_SINGING': '1'}
     for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR'):
@@ -188,12 +317,14 @@ def qualify(binary, root):
     (root / script).write_bytes(Path(__file__).read_bytes())
     profiles = root / 'voices.json'
 
-    def configure(mode='batch'):
-        backend = {'command': [sys.executable, str(script), '--worker', mode], 'fingerprint_paths': ['weights']}
+    def configure(mode='batch', *, backend_pin=True, voices=None):
+        backend = {'command': [sys.executable, str(script), '--worker', mode]}
+        if backend_pin:
+            backend['fingerprint_paths'] = ['weights']
         if mode == 'late':
             backend['timeout_ms'] = 700
         config.write_text(json.dumps(dict(default_backend='offline', backends={'offline': backend})))
-        profiles.write_text(json.dumps(dict(voices={'alto': profile})))
+        profiles.write_text(json.dumps(dict(voices=voices or {'alto': profile})))
 
     def run(cmd, *flags, ok=True, extra=None):
         p = subprocess.run([binary, cmd, path, *flags, '--no-daemon'], env=env | (extra or {}),
@@ -211,6 +342,9 @@ def qualify(binary, root):
     def records():
         return set(root.glob('XDG_CACHE_HOME/bmz/vocals/*/phrases/*.sung'))
 
+    def progress(result):
+        return [int(line.split()[1]) for line in result.stderr.splitlines() if line.startswith(b'BMZ_SINGER_PROGRESS ')]
+
     plain = invoke('--warm')
     assert plain['realization'] == 'formant' and 'W0363' in plain['disclosure']
     assert 'no singer configured' in plain['disclosure'] and not calls.exists()
@@ -222,6 +356,8 @@ def qualify(binary, root):
     (xdg / 'voices.json').write_text('[]')
     assert b'invalid singer configuration' in invoke('--warm', ok=False).stdout
     assert invoke('--warm', extra={'BMZ_VOCAL_BACKEND': 'builtin'})['realization'] == 'formant'
+    result = run('render', '--allow-vocal-fallback', '-o', root / 'bad-config.wav', ok=False)
+    assert b'invalid singer configuration' in result.stderr and not (root / 'bad-config.wav').exists()
     configure()
     inventory = run('check', '--inventory', '--json').stdout
     assert b'quiet passage' not in inventory and b'hold1' not in inventory and bytes(root) not in inventory
@@ -240,11 +376,15 @@ def qualify(binary, root):
     builtin = invoke('--warm', '--fresh', '--backend', 'builtin')
     assert builtin['key'] == built['key'] and builtin['realization'] == 'formant'
     assert b'unavailable' in invoke('--warm', ok=False).stdout and not calls.exists()
+    result = run('render', '--allow-vocal-fallback', '-o', root / 'bad-setup.wav', ok=False)
+    assert b'unavailable' in result.stderr and not calls.exists() and not (root / 'bad-setup.wav').exists()
     for dep in (prompt, root / 'dictionary'):
         dep.with_suffix('.absent').rename(dep)
-    first = invoke('--warm', '--track', 'voice')
+    cold = run('vocals', '--json', '--warm', '--track', 'voice')
+    first = json.loads(cold.stdout)['tracks'][0]
+    assert progress(cold) == [66, 100], cold.stderr
     assert not (root / 'vocals').exists() and first['hits'] == 0
-    assert first['phrases'] == first['aligned'] == 3 and first['stored'] == first['progress'] == 2, first
+    assert first['phrases'] == first['aligned'] == first['progress'] == 3 and first['stored'] == 2, first
     assert first['realization'] == 'external' and first['key'] != built['key']
     batch, = requests()
     assert batch['voice_id'] == 'alto' and batch['seed'] == 41 and batch['notes'][0]['take'] == 2
@@ -254,6 +394,8 @@ def qualify(binary, root):
     assert len(records()) == 2
     take = invoke('--track', 'voice', '--out-dir', root / 'takes')
     assert take['hits'] == 3 and take['key'] == first['key'] and len(requests()) == 1
+    hot = run('vocals', '--warm', '--json')
+    assert progress(hot) == [100] and json.loads(hot.stdout)['tracks'][0]['aligned'] == 3
     raw = (root / 'takes' / 'voice.wav').read_bytes()
     assert struct.unpack_from('<I', raw, 24)[0] == 48000 and len(raw) == 56 + 6 * 48000 * 8
     assert any(raw[56:56 + 48000 * 8]) and raw[56:56 + 48000 * 8] == raw[56 + 96000 * 8:56 + 144000 * 8]
@@ -280,16 +422,33 @@ def qualify(binary, root):
     configure('single')
     n = len(requests())
     assert invoke('--warm')['aligned'] == 3 and len(requests()) == n + 2
-    for mode in ('interrupted', 'rejected', 'wrong', 'dead', 'bad-wave', 'malformed', 'bad-alignment', 'late'):
+    configure('audio-only')
+    cold = invoke('--warm')
+    hit = invoke('--warm')
+    assert cold['aligned'] == hit['aligned'] == cold['hits'] == 0
+    assert cold['key'] == hit['key'] and hit['hits'] == 3
+    configure('advisory')
+    noisy = run('vocals', '--json', '--warm')
+    assert progress(noisy) == [66, 100] and (root / 'released').exists()
+    configure('partial')
+    before = records()
+    failed = invoke('--warm', ok=False)
+    assert progress(failed) == [66] and len(records() - before) == 1
+    assert len(requests()[-1]['phrases']) == 1
+    again = invoke('--warm', ok=False)
+    assert progress(again) == [66] and len(requests()[-1]['phrases']) == 1
+    for mode in ('interrupted', 'rejected', 'wrong', 'dead', 'bad-wave', 'malformed', 'bad-alignment', 'bad-owner', 'late'):
         configure(mode)
         before = records()
         result = invoke('--warm', ok=False)
         assert records() == before, mode
+        assert 100 not in progress(result), mode
+        assert not Path(requests()[-1]['phrases'][0]['output_path']).parent.exists()
         assert result.returncode == 4 and 'E0522' in json.loads(result.stdout)['error']['message'], result.stdout
         if mode == 'late':
             assert b'timed out' in result.stdout
         if mode == 'interrupted':
-            assert b'BMZ_SINGER_PROGRESS' in result.stderr
+            assert progress(result) == [66]
     configure('rejected')
     run('render', '-o', root / 'strict.wav', ok=False)
     assert not (root / 'strict.wav').exists()
@@ -302,6 +461,20 @@ def qualify(binary, root):
     n = len(requests())
     run('vocals', '--warm', '--allow-vocal-fallback', ok=False)
     assert len(requests()) == n
+    # These controls share Rust's breath digest ("423"), but the independent
+    # seed changes the noise. A failed worker must not recover the old take.
+    original = path.read_text()
+    path.write_text(original.replace('seed = 41', 'steps = 4, seed = 23'))
+    native_backend = {'BMZ_VOCAL_BACKEND': 'builtin'}
+    run('render', '-o', root / 'seed-23.wav', extra=native_backend)
+    assert invoke('--warm', extra=native_backend)['hits'] == 1
+    path.write_text(original.replace('seed = 41', 'steps = 42, seed = 3'))
+    missing = {'BMZ_VOCAL_BACKEND': str(root / 'missing-singer')}
+    run('render', '--allow-vocal-fallback', '-o', root / 'spawn.wav', extra=missing)
+    run('render', '--fresh-vocals', '-o', root / 'native.wav', extra=native_backend)
+    recovered = (root / 'spawn.wav').read_bytes()
+    assert recovered == (root / 'native.wav').read_bytes() and recovered != (root / 'seed-23.wav').read_bytes()
+    path.write_text(original)
     configure('cancel')
     before = records()
     argv = [binary, 'vocals', path, '--warm', '--fresh', '--no-daemon']
@@ -329,6 +502,44 @@ def qualify(binary, root):
     assert sum(p.stat().st_size for p in records()) <= 950000
     assert list(root.glob('XDG_CACHE_HOME/bmz/vocals/*/formants/*.sung'))
     assert not list(root.glob('XDG_CACHE_HOME/mz/*'))
+    legacy = root / 'legacy'
+    legacy.mkdir()
+    (legacy / 'sentinel').write_bytes(b'old store')
+    prompts = root / 'guides'
+    prompts.mkdir()
+    (prompts / 'alto.wav').write_bytes(prompt.read_bytes())
+    sidecar = prompts / 'alto.meta.json'
+    sidecar.write_text('a')
+    legacy_env = {'MZ_VOCAL_CACHE_DIR': str(legacy), 'MZ_VOCAL_CACHE_MAX_BYTES': '0',
+                  'MZ_VOCAL_PROMPTS_DIR': str(prompts)}
+    configure()
+    profiles.write_text('{}')
+    cold = invoke('--warm', extra=legacy_env)
+    assert cold['hits'] == 0 and requests()[-1]['prompt_wav'] == str(prompts / 'alto.wav')
+    assert requests()[-1]['phrases'][0]['prompt_meta'] == str(sidecar)
+    assert invoke('--warm', extra=legacy_env)['hits'] == 3
+    sidecar.write_text('b')
+    assert invoke('--warm', extra=legacy_env)['hits'] == 0
+    assert list(legacy.iterdir()) == [legacy / 'sentinel'] and (legacy / 'sentinel').read_bytes() == b'old store'
+    native = root / 'native-cache'
+    dual = legacy_env | {'BMZ_VOCAL_CACHE_DIR': str(native)}
+    assert invoke('--warm', extra=dual)['stored'] == 2 and list(native.rglob('*.sung'))
+    assert list(legacy.iterdir()) == [legacy / 'sentinel']
+    # A profile-local dependency and the score-local dictionary are both
+    # required, and changing either invalidates the same request.
+    guide = root / 'phonetic rules'
+    guide.write_bytes(b'A')
+    profile['depends'] = [guide.name]
+    configure()
+    assert invoke('--warm')['hits'] == 0
+    assert requests()[-1]['depends'] == [str(guide), str(root / 'dictionary')]
+    guide.write_bytes(b'B')
+    assert invoke('--warm')['hits'] == 0
+    guide.unlink()
+    n = len(requests())
+    run('render', '--allow-vocal-fallback', '-o', root / 'missing-rules.wav', ok=False)
+    assert len(requests()) == n and not (root / 'missing-rules.wav').exists()
+    del profile['depends']
     configure()
     path.write_text(OVERRIDES)
     resolved = invoke('--warm')
@@ -340,6 +551,7 @@ def qualify(binary, root):
     report = run('check', '--inventory', '--json').stdout
     assert b'private guide' not in report
     groups = json.loads(report)['vocals'][0]['groups']
+    assert all(g['model_pin'] == 'declared_inputs' for g in groups)
     assert [(p['digest'], p['worker']['control']) for g in groups for p in g['phrases']] == [
         (p['id'], p['control']) for p in jobs]
     for key, value in [('cfg', 4.25), ('steps', 50), ('control_mode', 'score')]:
@@ -349,7 +561,65 @@ def qualify(binary, root):
         job, = requests()[-1]['phrases']
         assert job['seed'] == 77 and job['id'] != jobs[0]['id']
         assert job['control' if key == 'control_mode' else key] == value
-    print('H3–5: timed phoneme synthesis, passive checks, identity, progress, interruptions, fallback, eviction and serialization passed')
+    # Only the failed request changes: first group warm, middle rejected,
+    # final cold. Verify receipt attribution as well as actual mixed PCM.
+    path.write_text(OVERRIDES)
+    configure('mixed')
+    run('render', '-o', root / 'all-external.wav')
+    jobs = requests()[-1]['phrases']
+    assert [p['seed'] for p in jobs] == [77, 99, 11]
+    for job in jobs[1:]:
+        entry, = [p for p in records() if p.stem == job['id']]
+        entry.unlink()
+    (root / 'fail-99').touch()
+    n = len(requests())
+    result = run('render', '--allow-vocal-fallback', '--receipt', '-o', root / 'mixed.wav')
+    assert b'W0364' in result.stderr and [[p['seed'] for p in job['phrases']] for job in requests()[n:]] == [[99], [11]]
+    receipt = json.loads((root / 'mixed.wav.receipt.json').read_bytes())
+    decision, = receipt['cache']['vocals']
+    assert decision['realization'] == 'mixed' and decision['aligned'] == 2 and decision['hits'] == 1, decision
+    voice, = [item for item in receipt['external_inputs'] if item['kind'] == 'vocal_audio']
+    assert voice['fallback'] and voice['realization'] == 'mixed' and voice['coverage'] == 'declared_inputs', voice
+    assert receipt['fallback'] and receipt['input_coverage'] == 'declared_inputs'
+    before = (root / 'all-external.wav').read_bytes()[56:]
+    after = (root / 'mixed.wav').read_bytes()[56:]
+    for i in range(3):
+        passage = slice((i * 2 * 48000 + 1200) * 8, (i * 2 * 48000 + 40000) * 8)
+        assert any(after[passage]) and (before[passage] == after[passage]) == (i != 1)
+    report = run('check', '--audio', '--json', '--allow-vocal-fallback')
+    assert any(r['gate_id'] == 'render.vocal_fallback' and r['severity'] == 'Warn' for r in json.loads(report.stdout))
+    failed = invoke('--warm', ok=False)
+    assert b'refused requested performance' in failed.stdout and progress(failed) == [66]
+    # With no global model pin, only one of the two voice profiles declares
+    # a dependency. Reject alto, then retry it with the tenor still cached.
+    path.write_text(TWO_VOICES)
+    for pinned in ('alto', 'tenor'):
+        voices = {'alto': profile, 'tenor': profile}
+        voices[pinned] = profile | {'depends': ['dictionary']}
+        configure('mixed', backend_pin=False, voices=voices)
+        singer, = json.loads(run('check', '--inventory', '--json').stdout)['vocals']
+        assert singer['model_pin'] == 'unpinned'
+        assert [g['model_pin'] for g in singer['groups']] == [
+            'declared_inputs' if name == pinned else 'unpinned' for name in voices]
+        for fallback in (True, False):
+            if fallback:
+                (root / 'fail-99').touch()
+            else:
+                (root / 'fail-99').unlink()
+            flags = ['--allow-vocal-fallback'] if fallback else []
+            out = root / f'pin-{pinned}-{fallback}.wav'
+            result = run('render', '--receipt', *flags, '-o', out)
+            receipt = json.loads(Path(f'{out}.receipt.json').read_bytes())
+            voice, = [item for item in receipt['external_inputs'] if item['kind'] == 'vocal_audio']
+            unpinned = not fallback or pinned == 'alto'
+            assert voice['realization'] == ('mixed' if fallback else 'external') and voice['fallback'] == fallback
+            assert voice['coverage'] == receipt['input_coverage'] == ('unpinned' if unpinned else 'declared_inputs')
+            assert (b'unpinned model' in result.stderr) == unpinned
+            assert ('unpinned_input' in receipt['review_reasons']) == unpinned and not receipt['reviewable']
+            if not fallback:
+                assert receipt['cache']['vocals'][0]['hits'] == 1
+    adapter_cases(binary.with_name('soulx_singer.py'), root, env)
+    print('H3–5: timed v2/v3 and track requests, profiles, cache identity, alignment, interruptions, mixed fallback and serialization passed')
 
 
 if __name__ == '__main__':

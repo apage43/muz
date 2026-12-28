@@ -173,8 +173,15 @@ done:
     return err;
 }
 
-// Positive: bytes including newline if present. EOF is success only after a
-// clean exit. Keep the leader unreaped until close so its group cannot be reused.
+// A final response ends the synthesis deadline. Bound cleanup separately:
+// neither a lingering helper nor a stream of log messages can hang the job.
+void bmz_singer_answered(uint64_t token) {
+    Child *c = (Child *)(uintptr_t)token;
+    c->until = now_ms() + 10000;
+}
+
+// Positive: bytes including newline if present. Keep the leader unreaped
+// until close so its process group cannot be reused.
 int32_t bmz_singer_line(uint64_t token, char *dst, size_t cap) {
     Child *c = (Child *)(uintptr_t)token;
     size_t n = 0;

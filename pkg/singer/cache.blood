@@ -48,9 +48,10 @@ priv fn sidecar(path: str) -> str {
     "${base}meta.json"
 }
 
-priv fn dependency(mut info: Inventory, mut h: std.hash.Blake3, path: str, prompt: bool) needs { std.sys.Fs } {
-    let digest = content(path)
-    if prompt { info.prompt_available = .Some(digest != "" && (info.prompt_available ?? true)) }
+priv fn dependency(mut info: Inventory, mut h: std.hash.Blake3, path: str, kind: str) needs { std.sys.Fs } {
+    h.update("${kind}:")
+    let digest = if (kind is "prompt" | "metadata") && !file(path) { "" } else { content(path) }
+    if kind == "prompt" { info.prompt_available = .Some(digest != "" && (info.prompt_available ?? true)) }
     if digest == "" { info.status = "missing"; info.dependencies.push("missing"); h.update("missing:") }
     else { info.dependencies.push("verified"); h.update(digest) }
 }
@@ -62,16 +63,22 @@ priv fn identify(mut song: Song, b: Backend, mut info: Inventory) -> str needs {
     info.origin = b.origin.clone()
     info.backend = if external { "external" } else { "builtin" }
     info.executable_available = b.available
-    info.pinned = !external || !b.pins.is_empty()
+    let backend_pinned = !external || !b.pins.is_empty()
+    // With no groups only the backend can declare pins. Otherwise every
+    // requested group must be covered, including uncached groups.
+    info.pinned = backend_pinned || !song.groups.is_empty()
     if external { info.status = if b.available { "uncached" } else { "missing" } }
     let engine = std.hash.Blake3.new()
     engine.update("BMZ-singing-v3:$BUILD:${b.identity}:${b.name}:")
     engine.update(std.json.encode(b.command))
     for arg in b.command { if arg.starts_with("/") && file(arg) { engine.update(content(arg)) } }
-    for pin in b.pins { dependency(mut info, mut engine, pin, false) }
+    for pin in b.pins { dependency(mut info, mut engine, pin, "model") }
+    let backend_available = info.status != "missing"
     let identity = std.enc.hex_32(engine.finish())
     info.backend_sha256 = std.enc.hex_32(std.crypto.sha256(identity))
     for group in mut song.groups {
+        group.pinned = backend_pinned || !group.profile.depends.is_empty()
+        if !group.pinned { info.pinned = false }
         // The built-in breath seed includes the prompt's spelling, not
         // its audio or any external model files. Keep availability visible
         // without making those files a prerequisite for a formant take.
@@ -81,17 +88,25 @@ priv fn identify(mut song: Song, b: Backend, mut info: Inventory) -> str needs {
             }
             continue
         }
+        let first = info.dependencies.len()
         let p = group.profile.clone()
-        if !p.depends.is_empty() { info.pinned = true }
         let h = std.hash.Blake3.new()
         if p.prompt_wav is .Some(path) {
-            dependency(mut info, mut h, path, true)
+            dependency(mut info, mut h, path, "prompt")
             let meta = sidecar(path)
-            if p.prompt_meta is .Some(explicit) { dependency(mut info, mut h, explicit, false) }
-            else if file(meta) { dependency(mut info, mut h, meta, false) }
+            if p.prompt_meta is .Some(explicit) { dependency(mut info, mut h, explicit, "metadata") }
+            else if file(meta) {
+                dependency(mut info, mut h, meta, "metadata")
+                group.profile.prompt_meta = .Some(move meta)
+            }
             else { h.update("no-sidecar:") }
+        } else if b.soulx {
+            info.prompt_available = .Some(false)
+            info.status = "missing"
+            info.dependencies.push("missing")
         }
-        for path in p.depends { dependency(mut info, mut h, path, false) }
+        for path in p.depends { dependency(mut info, mut h, path, "depends") }
+        group.available = backend_available && !info.dependencies[first..].any({ d => d == "missing" })
         p.prompt_wav = .None; p.prompt_meta = .None; p.depends.clear()
         h.update(std.json.encode(p))
         group.identity = std.enc.hex_32(h.finish())
@@ -106,19 +121,26 @@ priv fn identify(mut song: Song, b: Backend, mut info: Inventory) -> str needs {
             phrase.request_digest = phrase.digest.clone()
         } else {
             phrase.request_digest = formant_digest(group.profile, phrase)
+            // Rust's breath digest concatenates steps and seed. The noise
+            // generator also consumes the effective seed independently.
+            let seed = group.profile.seed ?? 0u64
+            phrase.digest = hash("builtin-formant-2:$BUILD:${phrase.request_digest}:$seed")
         }
-        phrase.preview_key = hash("builtin-formant-2:$BUILD:${phrase.request_digest}")
-        if !external { phrase.digest = phrase.preview_key.clone() }
         input.update("${phrase.start}:${phrase.digest}")
     }
     std.enc.hex_32(input.finish())
 }
 
 priv fn cache(root: str, builtin: bool) -> Cache needs { std.sys.Env, std.sys.Fs } {
-    let base = environment("BMZ_VOCAL_CACHE_DIR", "MZ_VOCAL_CACHE_DIR")
+    // MZ_VOCAL_CACHE_DIR denotes Rust's actual store, not a cache base.
+    let base = (std.sys.Env.var("BMZ_VOCAL_CACHE_DIR") ?? "").trim()
     if base != "" { base = expand(".", base) } else { base = location("XDG_CACHE_HOME", ".cache") }
     let budget = if builtin { std.num.parse_u64(std.sys.Env.var("BMZ_FORMANT_CACHE_MAX_BYTES") ?? "") ?? 268435456u64 }
-        else { std.num.parse_u64(environment("BMZ_VOCAL_CACHE_MAX_BYTES", "MZ_VOCAL_CACHE_MAX_BYTES")) ?? 8589934592u64 }
+        else {
+            let native = (std.sys.Env.var("BMZ_VOCAL_CACHE_MAX_BYTES") ?? "").trim()
+            let limit = std.num.parse_u64(environment("BMZ_VOCAL_CACHE_MAX_BYTES", "MZ_VOCAL_CACHE_MAX_BYTES")) ?? 8589934592u64
+            if native == "" && limit == 0 { 8589934592u64 } else { limit }
+        }
     if base == "" { return Cache { dir: "", budget: 0 } }
     let project = hash(std.sys.Fs.resolve(root) ?? root.clone())
     let name = if builtin { "formants" } else { "phrases" }

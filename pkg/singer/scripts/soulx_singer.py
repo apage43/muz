@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
-"""Optional SoulX-Singer v3 adapter, derived from the studio's mz_vocal_worker.
+"""Optional offline SoulX-Singer adapter, derived from mz_vocal_worker.
 
-BMZ supplies resolved, content-keyed phrases and serializes workers before
-launch. Use an existing offline SoulX-Singer installation and model only.
-No package installation, project command discovery or shared cache writes.
+Accept track requests and v2/v3 batches; always answer in v3. BMZ supplies
+resolved, content-keyed profiles. Direct callers can use their configured
+voices and existing models without writing into the old singer cache.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gc
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
 import wave
 from math import gcd
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+# Parsing requests and returning a silent empty track need no model stack.
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:
     import soundfile as sf
@@ -34,12 +41,21 @@ except ImportError:
     resample_poly = None  # type: ignore[assignment]
 
 
+def _setting(name: str) -> str:
+    return os.environ.get("BMZ_" + name, "").strip() or os.environ.get("MZ_" + name, "").strip()
+
+
+def _xdg(name: str) -> Path:
+    value = Path(os.environ.get(f"XDG_{name.upper()}_HOME", ""))
+    return value if value.is_absolute() else Path.home() / ("." + name)
+
 
 def _model_root() -> Path:
-    configured = os.environ.get("BMZ_SOULX_DIR") or os.environ.get("MZ_SOULX_DIR")
+    configured = _setting("SOULX_DIR")
     if configured:
         return Path(configured).expanduser().resolve()
-    raise FileNotFoundError("Configure BMZ_SOULX_DIR for the optional SoulX-Singer worker")
+    roots = [_xdg("cache") / ns / "SoulX-Singer" for ns in ("bmz/vocals", "mz/vocals", "muz-vocals")]
+    return next((p for p in roots if p.is_dir()), roots[0])
 
 
 SOULX_DIR = _model_root()
@@ -330,6 +346,84 @@ def midi_hz(midi: Any) -> np.ndarray:
 # ----------------------------------------------------------------------------
 # Voice Prompt Resolution & Metadata
 # ----------------------------------------------------------------------------
+
+
+def _voice_profile(voice: str) -> dict:
+    paths = []
+    if config := _setting("VOCAL_CONFIG"):
+        paths.append(Path(config).expanduser())
+    roots = []
+    if root := _setting("PIECE_ROOT"):
+        roots.append(Path(root).expanduser())
+    roots.extend(_xdg("config") / ns for ns in ("bmz", "mz"))
+    paths.extend(root / name for root in roots for name in ("vocals.json", "voices.json"))
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            continue
+        voices = doc.get("voices")
+        if isinstance(voices, dict) and voice in voices:
+            row = voices[voice]
+        elif voice not in {"backends", "default_backend", "default_prompt_dir", "voices"}:
+            row = doc.get(voice)
+        else:
+            continue
+        if isinstance(row, str):
+            row = {"prompt_wav": row}
+        if not isinstance(row, dict):
+            continue
+        dirs = [path.parent]
+        if default := doc.get("default_prompt_dir"):
+            dirs.insert(0, path.parent / Path(default).expanduser())
+        profile = dict(row)
+        for field, alias in (("prompt_wav", "prompt"), ("prompt_meta", "meta")):
+            if raw := row.get(field) or row.get(alias):
+                source = Path(raw).expanduser()
+                candidates = [d / source for d in dirs]
+                profile[field] = str(next((p for p in candidates if p.is_file()), candidates[0]))
+        if not profile.get("prompt_wav"):
+            raise ValueError("voice profile requires prompt_wav")
+        profile["prompt_text"] = row.get("prompt_text") or row.get("text") or "ah"
+        return profile
+    return {}
+
+
+def _resolve_phrase_prompt(p: dict, req: dict):
+    voice = str(p.get("track") or p.get("voice") or p.get("voice_id")
+                or req.get("voice_id") or req.get("track") or req.get("voice") or "default")
+    # The flattened top level describes only the first pending phrase. Never
+    # re-read private options or inherit its prompt for a resolved BMZ batch.
+    resolved = req.get("resolved_profiles") and bool(p)
+    owner = req.get("voice_id") or req.get("track") or req.get("voice") or voice
+    defaults = {} if resolved or owner != voice else req
+    profile = (p.get("options") or {}) if resolved else _voice_profile(voice)
+    raw = p.get("prompt") or p.get("prompt_wav") or defaults.get("prompt_wav") or defaults.get("prompt")
+    text = p.get("prompt_text") or p.get("text") or defaults.get("prompt_text")
+    meta = p.get("prompt_meta") or defaults.get("prompt_meta")
+    if raw:
+        path = Path(raw).expanduser()
+    elif profile.get("prompt_wav") and not resolved:
+        path = Path(profile["prompt_wav"])
+        text = text or profile["prompt_text"]
+    else:
+        path = None
+    if not resolved:
+        configured = _setting("VOCAL_PROMPTS_DIR")
+        dirs = ([Path(configured).expanduser()] if configured else
+                [_xdg("config") / ns / "voices" for ns in ("bmz", "mz")])
+        if path is not None and not path.is_absolute():
+            path = next((d / path for d in dirs if (d / path).is_file()), path)
+        if path is None and "/" not in voice:
+            path = next((d / (voice + ext) for d in dirs for ext in (".wav", ".flac")
+                         if (d / (voice + ext)).is_file()), None)
+        if not meta and path is not None and str(path) == profile.get("prompt_wav"):
+            meta = profile.get("prompt_meta")
+    if path is None or not path.is_file():
+        raise FileNotFoundError("SoulX requires a readable voice prompt")
+    sidecar = prompt_meta_path(str(path), meta) if meta or not resolved else None
+    return voice, str(path), text or "ah", sidecar, profile
 
 
 def _read_wav(path: str) -> Tuple[np.ndarray, int]:
@@ -962,19 +1056,138 @@ def _release_cuda_cache(torch_mod: Any, device: str, collect_gc: bool = False) -
         torch_mod.cuda.empty_cache()
 
 
-def _resolve_phrase_prompt(p):
-    # Do not fall back to the first pending phrase's configuration in a
-    # mixed-voice batch. All private settings come from the resolved profile.
-    path = p.get("prompt")
-    if not path or not Path(path).is_file():
-        raise ValueError("SoulX requires a readable voice prompt")
-    meta = prompt_meta_path(path, p.get("prompt_meta"))
-    return p["track"], path, p.get("prompt_text") or "ah", meta, p.get("options") or {}
+def _track_note(n: dict, origin: float) -> dict:
+    expr = {}
+    if depth := n.get("vibrato_depth_cents"):
+        expr["vibrato"] = dict(rate_hz=n.get("vibrato_rate_hz") or 5.4, depth_cents=depth,
+                               delay_ms=1000 * float(n.get("vibrato_delay_s", 0.24)))
+    if n.get("glide_s", 0) > 0:
+        expr["glide_ms"] = 1000 * n["glide_s"]
+    for field in ("scoop_cents", "fall_cents"):
+        if n.get(field):
+            expr[field] = n[field]
+    return dict(start_s=n["onset_s"] - origin, end_s=n["release_s"] - origin, pitch=n["pitch_midi"],
+                velocity=n.get("velocity", 1.0), lyric=n.get("lyric") or "", slur=bool(n.get("slur")),
+                phones=n.get("phones") or None, expr=expr)
+
+
+def _adapt_track(req: dict, stage: Path, digest: str):
+    """Translate the original absolute-time request, retaining placement and tail."""
+    rate = int(req.get("sample_rate", 48000))
+    frames = max(1, int(req.get("total_frames", 0)))
+    if not 1000 <= rate <= 384000 or frames > rate * 3600:
+        raise ValueError("invalid track duration or sample rate")
+    phrases, offsets = [], []
+    batch = dict(protocol=PROTOCOL_VERSION, backend="soulx", sample_rate=rate, phrases=phrases,
+                 resolved_profiles=True, report_progress=req.get("report_progress", False))
+    notes = sorted(req.get("notes") or [], key=lambda n: n["onset_s"])
+    if not notes:
+        return batch, offsets, frames
+    voice, prompt, text, meta, profile = _resolve_phrase_prompt({}, req)
+    gap = req.get("phrase_gap_s")
+    # The original unbatched adapter's default is 600 ms. BMZ's canonical
+    # v3 runner already divides at 500 ms and never enters this path.
+    gap = float(gap if gap is not None else 0.60)
+    seed = req.get("seed") if req.get("seed") is not None else profile.get("seed", 42)
+    options = dict(profile)
+    options.setdefault("vel_contour_db", 3.0)
+    i = 0
+    while i < len(notes):
+        first = notes[i]["onset_s"]
+        end = notes[i]["release_s"]
+        joined = str(notes[i].get("lyric") or "").rstrip().endswith("-")
+        j = i + 1
+        while j < len(notes):
+            n = notes[j]
+            if not n.get("slur"):
+                if not joined and n["onset_s"] - end >= gap - 1e-9:
+                    break
+                joined = str(n.get("lyric") or "").rstrip().endswith("-")
+            end = max(end, n["release_s"])
+            j += 1
+        index = len(phrases)
+        lead = min(first, DEFAULT_PAD_LEAD_S)
+        origin = first - lead
+        group = notes[i:j]
+        duration = end - origin + DEFAULT_PAD_TAIL_S
+        frames = max(frames, math.ceil((origin + duration) * rate))
+        if frames > rate * 3610:
+            raise ValueError("track exceeds one hour plus padding")
+        phrases.append(dict(
+            id=f"{digest}-p{index}", output_path=str(stage / f"{index}.wav"), track=voice,
+            phrase_index=index, prompt=prompt, prompt_text=text, prompt_meta=meta,
+            control=req.get("control_mode") or profile.get("control") or profile.get("control_mode") or "score",
+            cfg=req.get("cfg") if req.get("cfg") is not None else profile.get("cfg", 3.5),
+            steps=req.get("steps") if req.get("steps") is not None else profile.get("steps", 40),
+            seed=int(seed) + index, take=next((n["take"] for n in group if n.get("take") is not None), None),
+            pad_lead_s=lead, pad_tail_s=DEFAULT_PAD_TAIL_S, duration_s=duration,
+            options=options, notes=[_track_note(n, origin) for n in group]))
+        offsets.append(round(origin * rate))
+        i = j
+    return batch, offsets, frames
+
+
+def _stitch(batch: dict, offsets: list, frames: int, path: Path) -> None:
+    rate = batch["sample_rate"]
+    if not offsets:
+        with wave.open(str(path), "wb") as out:
+            out.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            silence = bytes(min(65536, frames) * 2)
+            while frames > 0:
+                out.writeframesraw(silence[:2 * frames])
+                frames -= len(silence) // 2
+        return
+    mix = np.zeros(frames, dtype=np.float32)
+    for p, start in zip(batch["phrases"], offsets):
+        audio, sr = _read_wav(p["output_path"])
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != rate:
+            audio = _resample_audio(audio, sr, rate)
+        count = min(len(audio), frames - start)
+        if count > 0:
+            mix[start:start + count] += audio[:count]
+    _write_wav(str(path), mix, rate)
+
+
+def _render_track(req: dict) -> Path:
+    digest = str(req.get("request_digest") or hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()[:24])
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", digest):
+        raise ValueError("invalid track request digest")
+    base = os.environ.get("BMZ_VOCAL_CACHE_DIR", "").strip()
+    cache = Path(base).expanduser() if base else _xdg("cache") / "bmz" / "vocals" / "standalone"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output = cache / f"{digest}.wav"
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        stage = Path(tmp)
+        batch, offsets, frames = _adapt_track(req, stage, digest)
+        if offsets:
+            run_soulx(batch)
+        _stitch(batch, offsets, frames, stage / "track.wav")
+        os.replace(stage / "track.wav", output)
+    return output
 
 
 def run_soulx(
     req: Dict[str, Any], alignments: Optional[Dict[str, Any]] = None
 ) -> List[str]:
+    if not req["phrases"]:
+        return []
+    # Resolve every required asset before taking the GPU or loading weights.
+    prompts = [_resolve_phrase_prompt(p, req) for p in req["phrases"]]
+    # Interoperate with standalone Rust workers, which do not participate
+    # in BMZ's process-wide lease. Do not truncate or follow a shared link.
+    path = Path(tempfile.gettempdir()) / "mz-vocal-gpu.lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as lease:
+        st = os.fstat(lease.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise PermissionError("unsafe singer GPU lock")
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        return _run_locked(req, prompts, alignments)
+
+
+def _run_locked(req: dict, prompts: list, alignments: Optional[dict]) -> List[str]:
     import torch
 
     t0 = time.time()
@@ -1031,7 +1244,7 @@ def run_soulx(
             tp0 = time.time()
             phrase_id = str(p.get("id") or f"phrase-{idx}")
             phrase_index = int(p.get("phrase_index", idx))
-            voice_id, prompt_wav, prompt_text, meta_path, voice_cfg = _resolve_phrase_prompt(p)
+            voice_id, prompt_wav, prompt_text, meta_path, voice_cfg = prompts[idx]
 
             cache_key = (prompt_wav, prompt_text, meta_path or "")
             if cache_key != active_prompt_key:
@@ -1088,7 +1301,9 @@ def run_soulx(
 
             control = str(
                 p.get("control")
+                or (None if req.get("resolved_profiles") else req.get("control_mode"))
                 or voice_cfg.get("control")
+                or voice_cfg.get("control_mode")
                 or "score"
             )
             fallback = None
@@ -1294,13 +1509,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     try:
         req = json.load(sys.stdin)
-        if req.get("protocol") != PROTOCOL_VERSION or not req.get("phrases"):
-            raise ValueError("expected a v3 phrase request")
-        if args.backend:
-            log(f"using {args.backend}")
-        alignments = {} if req.get("return_alignment") else None
-        rendered = run_soulx(req, alignments)
-        respond({"ok": True, "rendered": rendered, "alignments": alignments or {}})
+        if int(req.get("protocol", 2)) not in (2, PROTOCOL_VERSION):
+            raise ValueError("unsupported singer protocol: expected v2 or v3")
+        if backend := args.backend or req.get("backend"):
+            log(f"using {backend}")
+        if "phrases" not in req:
+            if "notes" not in req:
+                raise ValueError("expected a track or batch request")
+            respond({"ok": True, "audio_path": str(_render_track(req))})
+        else:
+            if not isinstance(req["phrases"], list):
+                raise ValueError("expected a list of phrases")
+            alignments = {} if req.get("return_alignment") else None
+            rendered = run_soulx(req, alignments)
+            reply = {"ok": True, "rendered": rendered}
+            if alignments is not None:
+                reply["alignments"] = alignments
+            respond(reply)
     except Exception as exc:
         import traceback
         traceback.print_exc(file=sys.stderr)
@@ -1309,4 +1534,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
+    sys.dont_write_bytecode = True
     main()

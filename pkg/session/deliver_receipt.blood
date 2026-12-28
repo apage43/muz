@@ -234,7 +234,7 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
         }
         let coverage = if d.unavailable.is_some() || (d.digest.is_empty() && (d.hosted || !d.sung.is_empty())) { "unverified" }
             else if d.warnings.any({ w => w.contains("unpinned") }) { "unpinned" }
-            else if d.hosted || d.realization == "external" { "declared_inputs" }
+            else if d.hosted || (d.realization is "external" | "mixed") { "declared_inputs" }
             else { "complete" }
         if coverage == "unverified" || (coverage == "unpinned" && proof.input_coverage != "unverified") ||
                 (coverage == "declared_inputs" && proof.input_coverage == "complete") {

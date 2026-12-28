@@ -46,7 +46,7 @@ priv fn prepare_singing(mut p: Project, req: Request, opts: sound.Options) -> st
         let audio = try { singer.synthesize(p.music, p.root, p.music.tracks[r.track], p.rig.devices[r.source].call, policy)? }
             catch { e => fail Error { message: "E0522 ${r.id}: ${e.message}" } }
         if audio.fallback { substitutions += 1 }
-        if req.job is .Check && audio.realization == "formant" {
+        if req.job is .Check && (audio.fallback || audio.realization == "formant") {
             let code = if audio.fallback { "W0364" } else { "W0363" }
             gate.include_warnings(mut p.checks, p.music.env.sources, [
                 muse.problem(p.rig.devices[r.source].site, code, "${r.id}: ${audio.disclosure}")
@@ -57,7 +57,7 @@ priv fn prepare_singing(mut p: Project, req: Request, opts: sound.Options) -> st
     }
     if substitutions != 0 && req.job is .Check {
         p.checks.readings.push(gate.Reading { gate_id: "render.vocal_fallback", target: "master", site: roll.Site {},
-            value: substitutions.to_f64(), severity: "Warn", status: "Warned", diagnostic: "W0364 built-in formant substituted for $substitutions vocal track(s)" })
+            value: substitutions.to_f64(), severity: "Warn", status: "Warned", diagnostic: "W0364 built-in formant substituted on $substitutions vocal track(s)" })
     }
     std.text.join(notices, "\n")
 }

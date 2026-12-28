@@ -126,6 +126,20 @@ priv fn words(text: str, base: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env 
     result
 }
 
+// Existing model installations are read-only inputs. Never use their
+// enclosing (possibly legacy) cache directories for generated takes.
+priv fn soulx_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let configured = environment("BMZ_SOULX_DIR", "MZ_SOULX_DIR")
+    if configured != "" { return expand(std.sys.Fs.resolve(".") ?? ".", configured) }
+    let xdg = location("XDG_CACHE_HOME", ".cache")
+    if xdg == "" { fail problem("configure BMZ_SOULX_DIR for the SoulX singer") }
+    for ns in ["bmz/vocals", "mz/vocals", "muz-vocals"] {
+        let path = "$xdg/$ns/SoulX-Singer"
+        if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir { return path }
+    }
+    "$xdg/bmz/vocals/SoulX-Singer"
+}
+
 priv fn command(move args: Vec<str>, base: str, origin: str, name: str) -> Backend needs { std.sys.Fs, std.sys.Env } fails { Error } {
     args.retain { arg => !arg.trim().is_empty() }
     if args.is_empty() { fail fail_config() }
@@ -133,10 +147,9 @@ priv fn command(move args: Vec<str>, base: str, origin: str, name: str) -> Backe
         let own = std.sys.Fs.resolve("/proc/self/exe") ?? ""
         let dir = std.path.parent(own) ?? ""
         if !dir.starts_with("/") || dir == "/proc/self" { fail problem("cannot locate the installed SoulX adapter") }
-        let b = command([std.path.join(dir, "soulx_singer.py")], "", origin, "soulx")?
-        let root = environment("BMZ_SOULX_DIR", "MZ_SOULX_DIR")
-        if root.is_empty() { b.available = false; return b }
-        let model = expand(".", root)
+        let b = command([std.path.join(dir, "soulx_singer.py")], "", origin, if name == "" { "soulx" } else { name.clone() })?
+        b.soulx = true
+        let model = soulx_root()?
         b.pins = [std.path.join(model, "soulxsinger/config/soulxsinger.yaml"),
             std.path.join(model, "soulxsinger/utils/phoneme/phone_set.json"),
             std.path.join(model, "pretrained_models/SoulX-Singer/model.pt")]
@@ -206,6 +219,34 @@ priv fn voice_entry(doc: std.json.Value, voice: str) -> Option<view std.json.Val
     doc.get_view(voice)
 }
 
+priv fn voice_asset(base: str, dir: str, raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = expand(base, raw)
+    if dir == "" || raw.starts_with("/") || raw.starts_with("~/") { return path }
+    let preferred = expand(expand(base, dir), raw)
+    if file(preferred) || !file(path) { return preferred }
+    path
+}
+
+priv fn named_prompt(voice: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    // A score's voice identifier is a filename stem, not an arbitrary path.
+    if voice.contains("/") || voice.contains("\0") { return .None }
+    let dirs: Vec<str> = []
+    let explicit = environment("BMZ_VOCAL_PROMPTS_DIR", "MZ_VOCAL_PROMPTS_DIR")
+    if explicit != "" { dirs.push(expand(std.sys.Fs.resolve(".") ?? ".", explicit)) }
+    else {
+        let xdg = location("XDG_CONFIG_HOME", ".config")
+        if xdg == "" { return .None }
+        dirs = ["$xdg/bmz/voices", "$xdg/mz/voices"]
+    }
+    for dir in dirs {
+        for ext in ["wav", "flac"] {
+            let path = "$dir/${voice}.$ext"
+            if file(path) { return .Some(move path) }
+        }
+    }
+    .None
+}
+
 priv fn profile(files: [Candidate], voice: str) -> Profile needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let p = Profile { voice_id: voice.clone() }
     for config in files {
@@ -214,13 +255,8 @@ priv fn profile(files: [Candidate], voice: str) -> Profile needs { std.sys.Fs, s
         let raw = if row.as_str_view() is .Some(s) { s.trim() } else { string(row, "prompt_wav") }
         if raw == "" { raw = string(row, "prompt") }
         if raw == "" { fail problem("vocal profile requires prompt_wav") }
-        let path = expand(base, raw)
         let dir = string(config.doc, "default_prompt_dir")
-        if dir != "" {
-            let preferred = expand(expand(base, dir), raw)
-            if file(preferred) || !file(path) { path = move preferred }
-        }
-        p.prompt_wav = .Some(move path)
+        p.prompt_wav = .Some(voice_asset(base, dir, raw))
         p.prompt_text = optional(string(row, "prompt_text"))
         if p.prompt_text.is_none() { p.prompt_text = optional(string(row, "text")) }
         p.control_mode = optional(string(row, "control"))
@@ -231,11 +267,13 @@ priv fn profile(files: [Candidate], voice: str) -> Profile needs { std.sys.Fs, s
         p.phrase_gap_s = number(row, "phrase_gap_s")?
         if (p.phrase_gap_s ?? 0.5) < 0.0 || (p.steps ?? 1u64) == 0 { fail fail_config() }
         p.depends = paths(row, "depends", base)?
-        if string(row, "prompt_meta") != "" { p.prompt_meta = .Some(expand(base, string(row, "prompt_meta"))) }
+        let meta = string(row, "prompt_meta")
+        if meta == "" { meta = string(row, "meta") }
+        if meta != "" { p.prompt_meta = .Some(voice_asset(base, dir, meta)) }
         if row is .Object { keys, values } {
             let options = Map.new<str, std.json.Value>()
             for i in 0..keys.len() {
-                if keys[i] is "prompt" | "prompt_wav" | "prompt_meta" | "prompt_text" | "text" | "depends" | "control" | "control_mode" | "cfg" | "steps" | "seed" | "phrase_gap_s" { continue }
+                if keys[i] is "prompt" | "prompt_wav" | "prompt_meta" | "meta" | "prompt_text" | "text" | "depends" | "control" | "control_mode" | "cfg" | "steps" | "seed" | "phrase_gap_s" { continue }
                 options.insert(keys[i].clone(), values[i].clone())
             }
             p.options = try { std.json.decode<std.json.Value>(std.json.encode(options))? } catch { _ => fail fail_config() }

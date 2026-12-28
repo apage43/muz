@@ -183,6 +183,7 @@ priv fn inventory_singer(mut w: std.json.Writer, mut text: std.text.Builder, p: 
         for i in ids { start = start.min(voice.phrases[i].start_s); end = end.max(voice.phrases[i].end_s) }
         w.begin_object()
         w.field_u64("group", first.group)
+        w.field_str("model_pin", if backend != "external" { "not_applicable" } else if first.pinned { "declared_inputs" } else { "unpinned" })
         w.field("prompt_available", first.prompt_available)
         w.field_str("backend_sha256", first.backend_sha256)
         w.field_f64("start_s", start)

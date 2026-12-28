@@ -23,8 +23,9 @@ priv fn device_profile(mut p: Profile, root: str, d: muse.Value) needs { std.sys
         match d.keys[i] {
             "prompt_wav" | "prompt" => {
                 explicit = true
-                p.prompt_wav = .Some(expand(root, v.text))
-                p.prompt_meta = .None
+                let path = expand(root, v.text)
+                if p.prompt_wav is .Some(previous) && previous != path { p.prompt_meta = .None }
+                p.prompt_wav = .Some(move path)
             },
             "prompt_text" => text = v.text.clone(),
             "control" | "control_mode" => p.control_mode = optional(v.text),
@@ -132,6 +133,7 @@ priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value
             else if voice != "" { voice.clone() } else { "default_vocal" }
         if !bases.contains(id) {
             let base = profile(files, id)?
+            if !builtin && base.prompt_wav.is_none() { base.prompt_wav = named_prompt(id) }
             device_profile(mut base, root, device)
             bases.insert(id.clone(), move base)
         }
@@ -165,8 +167,9 @@ priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value
         if j == out.len() {
             let p: Profile = base.to_owned()
             if !prompt.is_empty() {
-                p.prompt_wav = .Some(expand(root, prompt))
-                p.prompt_meta = .None
+                let path = expand(root, prompt)
+                if p.prompt_wav is .Some(previous) && previous != path { p.prompt_meta = .None }
+                p.prompt_wav = .Some(move path)
             }
             p.prompt_text = move text
             p.control_mode = move control
