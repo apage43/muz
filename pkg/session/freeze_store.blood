@@ -57,9 +57,22 @@ priv fn freeze_space(dir: std.os.Fd, slot: str) -> u64 needs { std.sys.Fs } fail
     left / 4
 }
 
+// An unopened slot may be absent, or a rejected file we can safely repair.
+// Never mistake a new recording from another window for either of those.
+priv fn freeze_stamp(dir: std.os.Fd, slot: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${freeze_anchor(dir)}/$slot"
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "",
+        _ => ?
+    }
+    if !cache_private(st) { fail freeze_invalid(path) }
+    "slot:${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+}
+
 // The directory is locked. A second Desk may have published a newer take
 // since we opened this one; thaw/refreeze must not replace its slot.
 priv fn freeze_owned(dir: std.os.Fd, slot: str, digest: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if digest.is_empty() || digest.starts_with("slot:") { return freeze_stamp(dir, slot)? == digest }
     let path = "${freeze_anchor(dir)}/$slot"
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return true,
@@ -71,19 +84,22 @@ priv fn freeze_owned(dir: std.os.Fd, slot: str, digest: str) -> bool needs { std
     std.bytes.eq(std.sys.Fs.read_exact_at(fd, info.len - FREEZE_HEADER, FREEZE_HEADER)?, digest)
 }
 
-priv fn freeze_remove(dir: std.os.Fd, slot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn freeze_remove(dir: std.os.Fd, slot: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "${freeze_anchor(dir)}/$slot"
     let _ = freeze_size(path)?
     try { std.sys.Fs.remove(path)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind: .NotFound, .. } => return true,
         _ => ?
     }
-    std.sys.Fs.sync(dir, .Stable)?
+    // Unlink is already visible. A directory sync failure affects durability,
+    // not whether the window should switch to the new mix.
+    (try std.sys.Fs.sync(dir, .Stable)).is_ok()
 }
 
-priv fn freeze_store(dir: std.os.Fd, slot: str, key: str, pcm: [f32], source: Option<view Desk>) -> str
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, dsp.Math, waves.Codec, std.tasks.Tasks }
-        fails { std.sys.IoError, Error } {
+priv struct FreezeDraft { path: str, digest: str }
+
+priv fn freeze_stage(dir: std.os.Fd, slot: str, key: str, pcm: [f32], meter: sound.Setup) -> FreezeDraft
+        needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let base = freeze_anchor(dir)
     let (pid, seed) = std.sys.Fs.temp_seed(slot)
     let tmp = "$base/.cut-$pid-$seed"
@@ -98,6 +114,7 @@ priv fn freeze_store(dir: std.os.Fd, slot: str, key: str, pcm: [f32], source: Op
         let buffer = std.bytes.Bytes.with_capacity(FREEZE_BLOCK)
         let at = 0u64
         while at < pcm.len() {
+            if sound.setup_cancelled(meter) { fail conflict("Freeze cancelled") }
             let end = std.num.min(pcm.len(), at + FREEZE_BLOCK / 4)
             buffer.clear()
             for sample in pcm[at..end] { buffer.push_u32_le(sample.to_bits()) }
@@ -109,17 +126,12 @@ priv fn freeze_store(dir: std.os.Fd, slot: str, key: str, pcm: [f32], source: Op
         std.sys.Fs.write_all(fd, checksum)?
         std.sys.Fs.sync(fd, .Stable)?
     }
-    // Guard the actual promotion, after both rendering and writing the
-    // temporary PCM. Re-resolve external inputs only for scores using them.
-    if source is .Some(s) {
-        let .Some(p) = s.saved else { fail conflict("Score closed before freezing") }
-        if !p.music.env.audio.is_empty() || p.rig.devices.any({ d => !d.digest.is_empty() || d.unavailable.is_some() }) {
-            let _ = fresh(s)?
-        } else { capture_guard(p)? }
-    }
-    std.sys.Fs.rename(tmp, "$base/$slot")?
-    std.sys.Fs.sync(dir, .Stable)?
-    checksum
+    FreezeDraft { path: move tmp, digest: move checksum }
+}
+
+priv fn freeze_publish(dir: std.os.Fd, slot: str, draft: FreezeDraft) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(draft.path, "${freeze_anchor(dir)}/$slot")?
+    (try std.sys.Fs.sync(dir, .Stable)).is_ok()
 }
 
 priv fn freeze_read(dir: std.os.Fd, slot: str, key: str, left: u64) -> Option<FreezeAudio>

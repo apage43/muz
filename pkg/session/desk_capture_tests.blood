@@ -34,7 +34,7 @@ track lead = line -> synth.studio() -> master @ -6dB
         assert !review(mut s, .Staged) && !s.review.ready && s.status.contains("a#2")
         assert capture_source(s).contains("excludes B") && s.recorder.mix == before
         act(mut s, .Loop(1))
-        freeze(mut s, 0, false)?
+        finish_freeze(mut s, 0, false)?
         assert review(mut s, .Staged) && s.review.ready && s.review.staged
         let saved = fresh(s)?
         let staged = resolve(saved, s.change)?
@@ -74,7 +74,7 @@ track lead = line -> synth.studio() -> master @ -6dB
         let other = "$source// changed outside Desk\n"
         std.sys.write_text(path, other)?
         assert !review(mut s, .Fresh) && !s.review.ready
-        assert (try freeze_change(mut s, 0, true)).is_err() && (try save_score(mut s, "")).is_err()
+        assert (try finish_freeze(mut s, 0, true)).is_err() && (try save_score(mut s, "")).is_err()
         assert std.sys.Fs.read_text(path)? == other && s.writing.is_some()
         std.sys.write_text(path, source)?
         save_score(mut s, "")?
@@ -129,7 +129,7 @@ test "an unsaved Lab uses its in-memory base but a parked draft cannot smuggle a
         for sample in s.review.pcm_a[a.pcm.len()..] { assert sample == 0.0 }
         for sample in s.review.pcm_b[b.pcm.len()..] { assert sample == 0.0 }
         assert s.heard == .Neither
-        assert (try freeze_change(mut s, 0, false)).is_err() && !std.sys.Fs.exists(path)?
+        assert (try freeze(mut s, 0, false)).is_err() && !std.sys.Fs.exists(path)?
         let .Some(d) = s.writing.take() else { assert false; return }
         d.body = d.body.replace("-6dB", "-24dB")
         let .Some(p) = s.saved else { assert false; return }

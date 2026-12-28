@@ -59,8 +59,8 @@ test "a replacement renderer without the warm graph fails closed and rebuilds th
                 cancel_remix(mut s)
             }
         }
-        // The first worker and its immutable snapshot are gone. The next
-        // warm request really exits the new render task without a result.
+        // The first renderer and its cut cache are gone. A shared immutable
+        // source cannot authorize resuming an unacknowledged warm request.
         let requests = std.sync.Channel.new<SetupRequest>(1)
         defer std.sync.Channel.release(move requests)
         scope(max_concurrency = 2) {
@@ -86,6 +86,72 @@ test "a replacement renderer without the warm graph fails closed and rebuilds th
             let .Some(audio) = again.audio.take() else { assert false; return }
             assert audio.pcm == expected
             cancel_remix(mut s)
+        }
+    }
+}
+
+test "a queued mix keeps its own source across reopen and the next mix follows partial refreeze and thaw" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-snapshot")?
+        defer dir.close_quiet()
+        let path = dir.join("mix.mz")?
+        let source = r#"piece mix
+form a:1
+tail 0s
+track a = note(C4) -> synth.studio() -> master pan = -100%
+track b = note(D4) -> synth.studio() -> master pan = 100%
+bus master = [fx.gain(-3dB)]
+"#
+        let old = untitled(path, source)?
+        old.silent = .Some(true); old.fast_seek = false; old.playback = .Loop; old.loop_end = 2731
+        let expected = audition(old)?
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move mailbox, move results)
+        let busy = false
+        play_saved(mut old)?
+        window_mix(mut old, queue, requests, mut busy)?
+        // Another consumer publishes the replacement before the original
+        // request is dequeued. Neither source is identified by its filename.
+        let s = untitled(path, source.replace("C4", "G5"))?
+        s.silent = .Some(true); s.fast_seek = false; s.playback = .Loop; s.loop_end = old.loop_end
+        let .Some(p) = s.saved else { assert false; return }
+        let fresh = playback_snapshot(mut s.monitors, p, queue)
+        std.sync.Shared.release(move fresh)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let first = results.recv()?
+            queue.space.release(1)
+            let .Some(original) = first.audio.take() else { assert false; return }
+            assert original.pcm == expected.pcm
+            cancel_remix(mut old)
+            for step in 0..6u64 {
+                if step >= 1 && step <= 3 {
+                    // Insert a before b, then replace only b's recording.
+                    let id = if step == 2 { "a" } else { "b" }
+                    s.cuts.retain { c => c.id != id }
+                    let cut = sound.Cut { id, digest: "take-$step", pcm: Vec.filled<f32>(2 * s.loop_end, step.to_f32() / 8.0) }
+                    s.cuts.push(cut.clone())
+                    s.cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
+                    s.pending_cuts.push(move cut)
+                } else if step == 4 { s.cuts.retain { c => c.id != "a" } }
+                else if step == 5 { s.cuts.clear() }
+                let exact = audition(s)?
+                if step == 0 { assert exact.pcm != original.pcm }
+                busy = false
+                play_saved(mut s)?
+                window_mix(mut s, queue, requests, mut busy)?
+                let reply = results.recv()?
+                queue.space.release(1)
+                let .Some(audio) = reply.audio.take() else { assert false; return }
+                assert audio.pcm == exact.pcm && audio.meters == exact.meters
+                cancel_remix(mut s)
+            }
         }
     }
 }

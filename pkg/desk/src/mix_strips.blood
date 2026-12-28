@@ -152,7 +152,7 @@ priv fn mix_card(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32, bank: MixWindow
             if t.captured.is_empty() {
                 mix_switch(mut v, "M", 46.0, 24.0, false, t.mute, .Switch { strip: i, solo: false })
                 mix_switch(mut v, "S", 46.0, 24.0, true, t.solo, .Switch { strip: i, solo: true })
-            } else {
+            } else if !session.freeze_pending(s.live) {
                 tl_button(mut v, "thaw", "Unfreeze bus", 96.0, 24.0, false, .Freeze { strip: mix_freeze_target(s.live.strips, i), redo: false })
             }
         }

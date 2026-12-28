@@ -32,7 +32,7 @@ priv fn health_hold(s: Studio) -> str {
     if live.worker_failed { return "Recover the worker first" }
     if live.staged || live.trial || live.writing.is_some() || discussion_pending(s) { return "Finish the pending review" }
     if !live.history_playing.is_empty() || session.record_pinned(live) { return "Leave historical playback" }
-    if live.recorder.busy || choir_active(s) { return "Finish or cancel the render" }
+    if live.recorder.busy || choir_active(s) || session.freeze_pending(live) { return "Finish or cancel the render" }
     if plugin_active(s) || session.editor_dirty(s.plugin.editor) || live.plugin_preview.captures.len() != 0 { return "Finish the plug-in edit" }
     if s.pad.dirty || s.pencil.stroke.is_some() || !s.annotation.is_empty() { return "Finish the sketch" }
     for pad in s.pinned.values_view() { if pad.dirty { return "Finish the pinned sketch" } }

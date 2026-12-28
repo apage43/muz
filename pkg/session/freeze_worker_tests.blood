@@ -1,0 +1,93 @@
+namespace session
+
+priv enum FreezeInterruption { None, Cancel, Source, Upstream, Fader, Replace }
+
+// Stop exactly at the worker's publication request: no sleeps, guessed
+// rendering durations, or races against a short test score.
+priv fn exercise_freeze(mut s: Desk, strip: u64, redo: bool, interruption: FreezeInterruption)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
+    freeze(mut s, strip, redo)?
+    let mailbox = setup_mailbox()
+    let setup = setup_queue(mailbox)
+    let results = setup_results(setup)
+    defer setup_release(move mailbox, move results)
+    let freezer = freeze_mailbox()
+    let q = freeze_queue(freezer)
+    defer freeze_release(move freezer)
+    let env = std.sys.Env.snapshot()
+    scope(max_concurrency = 2) {
+        let worker = fork { freeze_worker(q, env.clone()) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer freeze_shutdown(q)
+        send_freeze(mut s, q, setup)?
+        loop {
+            let .Ok(reply) = q.replies.recv_timeout(10_000_000_000) else { fail conflict("Freeze worker timed out") }
+            let ready = reply is .Ready
+            if ready {
+                assert freeze_cancellable(s)
+                match interruption {
+                    .None => {}
+                    .Cancel => cancel_freeze(mut s)
+                    .Source => {
+                        try { std.sys.write_text(s.project, "form a:1\ntrack lead = note(G4) -> synth.studio() -> master\n")? }
+                        catch { e => fail io_error(e) }
+                    }
+                    .Upstream => level(mut s, 0, -24.0)?
+                    .Fader => { level(mut s, strip, -14.0)?; switch_strip(mut s, strip, false)? }
+                    .Replace => { let path = s.project.clone(); s = open(path) }
+                }
+            }
+            receive_freeze(mut s, q, move reply)?
+            if !ready { break }
+            if interruption is .Fader {
+                assert !freeze_cancellable(s)
+                assert (try level(mut s, 0, -17.0)).is_err()
+                assert (try switch_group(mut s, [strip, 0], true)).is_err()
+                assert !s.strips[strip].solo
+                balance(mut s, strip, 0.25)?
+            }
+        }
+    }
+}
+
+priv fn finish_freeze(mut s: Desk, strip: u64, redo: bool)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
+    exercise_freeze(mut s, strip, redo, .None)?
+}
+
+test "a cancelled or stale freeze cannot promote the staged file over the audible cut" {
+    provide { std.sys.Host, journal.Os, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-freeze-stale")?
+        defer tmp.close_quiet()
+        let path = tmp.join("duet.mz")?
+        let source = "piece pending\nmeter 1/4\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> group\nbus group = [fx.gain(-2dB)] -> master\n"
+        std.sys.write_text(path, source)?
+        let s = open(path)
+        let .Some(bus) = s.strips.find_index({ t => t.id == "group" }) else { assert false; return }
+        exercise_freeze(mut s, bus, false, .Cancel)?
+        assert s.cuts.is_empty() && !s.strips[bus].frozen && open(path).cuts.is_empty()
+        assert s.status.contains("group")
+        let rejected = try exercise_freeze(mut s, bus, false, .Upstream)
+        assert rejected is .Err(e) && e.message.contains("inputs changed")
+        assert s.strips[0].db == -24.0 && s.cuts.is_empty() && open(path).cuts.is_empty()
+        let fresh = open(path)
+        let opened_before_publish = open(path)
+        exercise_freeze(mut fresh, bus, false, .Fader)?
+        assert fresh.strips[bus].frozen && fresh.strips[bus].mute && fresh.strips[bus].db == -14.0
+        assert fresh.strips[bus].pan == 0.25
+        assert (try finish_freeze(mut opened_before_publish, bus, false)).is_err()
+        assert !opened_before_publish.strips[bus].frozen
+        let original = fresh.cuts[0].digest.clone()
+        let original_pcm = fresh.cuts[0].pcm.clone()
+        for event in [FreezeInterruption.Cancel, FreezeInterruption.Replace] {
+            exercise_freeze(mut fresh, bus, true, event)?
+            assert !freeze_pending(fresh) && fresh.cuts[0].digest == original && fresh.cuts[0].pcm == original_pcm
+            assert open(path).cuts[0].digest == original
+        }
+        assert (try exercise_freeze(mut fresh, bus, true, .Source)).is_err()
+        assert fresh.strips[bus].frozen && fresh.cuts[0].pcm == original_pcm
+        std.sys.write_text(path, source)?
+        assert open(path).cuts[0].digest == original
+        assert std.sys.Fs.list(tmp.join(".bmz-freeze")?)?.len() == 1
+    }
+}

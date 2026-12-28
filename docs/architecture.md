@@ -13,6 +13,8 @@
 
 Desk uses a playback worker and buffered output. Requested, prepared and actually consumed frames can differ. A missing frame is a playback problem, not silence authored in the score. Seeking with a short pre-roll restores controls and notes but can lose earlier effects. Exact export restores compatible saved state or replays history. An explicit export preview is neither a listening receipt nor gate evidence.
 
+In **Mix**, press **F** to freeze a strip or release its current freeze; **Shift+F** replaces it. The status bar shows progress while you work. Use **Cancel freeze** from any view or **Esc** in Mix. A replacement leaves the previous recording in use until the new one is ready. Changing an input to the cut invalidates the pending result; its own level, pan, mute and solo stay live.
+
 A freeze replaces a captured cut; its exposed strip controls remain live. A bounce is a particular recording, not a promise that the graph still sounds that way. Moving source, changing assets or updating a plugin can invalidate reuse. An exact replay of captured samples does not establish that a new invocation of an opaque processor will reproduce them. Preserve receipts with audio and read `exactness`, `repeatability`, `input_coverage`, `fallback`, `warnings` and `files` before claiming equivalence.
 
 ## What is durable

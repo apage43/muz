@@ -1,14 +1,21 @@
 namespace session
 
-// The worker owns one immutable playback snapshot. Only its cache ticket and
-// frozen-cut identities live on the Desk; a different Desk can't inherit it.
+// A Desk has one immutable performance for the renderer, Keys and Freeze.
+// Cuts and live options belong only to the renderer, never to that source.
 priv enum SetupActivity { Retiring, Routing, Plugins, Patches, Both }
 priv struct SetupGraph { ticket: u64, cuts: Vec<(str, str)> = [] }
-priv struct PlaybackGraph { music: score.Score, rig: sound.Plan, cuts: Vec<sound.Cut> = [] }
+priv struct PlaybackSnapshot { music: score.Score, rig: sound.Plan }
+priv struct PlaybackGraph { music: view score.Score, rig: view sound.Plan, cuts: [sound.Cut] }
+priv linear struct SnapshotRef { identity: u64, graph: std.sync.Shared<PlaybackSnapshot> }
+
+// A replacement Desk can start a note before the old renderer has even
+// dequeued its request. Pin that handoff separately from the current source.
+priv linear struct PlaybackStore { current: Option<SnapshotRef>, pending: Option<SnapshotRef> }
+priv enum CutUpdate { Retain(u64), Load(sound.Cut) }
 
 pub struct SetupRequest {
-    priv graph: Option<PlaybackGraph> = .None
-    priv cuts: Option<Vec<sound.Cut>> = .None
+    priv ticket: u64
+    priv cuts: Option<Vec<CutUpdate>>
     priv opts: sound.Options, priv seek: bool, priv start: u64
 }
 
@@ -30,12 +37,14 @@ pub struct SetupResult {
 // Keep the linear lock in the window scope. Both threads borrow its slot
 // through the queue, just as they borrow the request and result channels.
 pub linear struct SetupMailbox {
+    priv snapshots: std.sync.Mutex<PlaybackStore>
     priv controls: std.sync.Mutex<Option<MixControls>>
     priv feed: std.sync.Mutex<Option<Feed>>
 }
 
 pub fn setup_mailbox() -> SetupMailbox {
-    SetupMailbox { controls: std.sync.Mutex.new<Option<MixControls>>(.None), feed: std.sync.Mutex.new<Option<Feed>>(.None) }
+    SetupMailbox { snapshots: std.sync.Mutex.new(PlaybackStore { current: .None, pending: .None }),
+        controls: std.sync.Mutex.new<Option<MixControls>>(.None), feed: std.sync.Mutex.new<Option<Feed>>(.None) }
 }
 
 // History can trail the output worker by several UI frames. The producer
@@ -43,6 +52,7 @@ pub fn setup_mailbox() -> SetupMailbox {
 // Shutdown wakes both waits; the window never waits for either.
 pub struct SetupQueue {
     priv gate: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv snapshots: view std.sync.Mutex<PlaybackStore>
     priv controls: view std.sync.Mutex<Option<MixControls>>
     priv feed: view std.sync.Mutex<Option<Feed>>
     priv lead: std.sync.Atomic<u64> = std.sync.Atomic.new(MIN_LEAD)
@@ -61,7 +71,7 @@ pub struct SetupQueue {
 }
 
 pub fn setup_queue(mailbox: SetupMailbox) -> SetupQueue from { mailbox } {
-    SetupQueue { controls: mailbox.controls, feed: mailbox.feed }
+    SetupQueue { snapshots: mailbox.snapshots, controls: mailbox.controls, feed: mailbox.feed }
 }
 
 // Single-packet callers use the initial slot. The native window consumes
@@ -92,17 +102,74 @@ priv fn publish_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, mo
     let _ = outbox.send(move reply)
 }
 
+priv fn release_snapshot(move held: Option<SnapshotRef>) {
+    if move held is .Some(snapshot) {
+        let SnapshotRef { graph, .. } = move snapshot
+        std.sync.Shared.release(move graph)
+    }
+}
+
+priv fn playback_projection(p: Project) -> PlaybackSnapshot needs { std.tasks.Tasks } {
+    PlaybackSnapshot { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) }
+}
+
+// The window is the sole publisher. Share under the lock, but build and
+// discard projections outside it. The editable Project never crosses tasks.
+priv fn playback_snapshot(mut monitors: Monitors, p: Project, queue: SetupQueue)
+        -> std.sync.Shared<PlaybackSnapshot> needs { std.tasks.Tasks } {
+    let identity = monitors.identity
+    let cached: Option<std.sync.Shared<PlaybackSnapshot>> = std.sync.Mutex.with(queue.snapshots, { mut store =>
+        if store.current is .Some(source) && source.identity == identity { return .Some(std.sync.Shared.share(source.graph)) }
+        .None
+    })
+    if move cached is .Some(graph) { return move graph }
+    let prepared = monitors.graph.take() ?? playback_projection(p)
+    let graph = std.sync.Shared.new(move prepared)
+    let old = std.sync.Mutex.with(queue.snapshots, { mut store =>
+        std.mem.replace(mut store.current, .Some(SnapshotRef { identity, graph: std.sync.Shared.share(graph) }))
+    })
+    release_snapshot(move old)
+    move graph
+}
+
+priv fn install_cuts(mut cuts: Vec<sound.Cut>, move changes: Vec<CutUpdate>) -> bool {
+    if changes.is_empty() { cuts.clear(); return true }
+    let old = Vec.with_capacity<Option<sound.Cut>>(cuts.len())
+    for c in move std.mem.take(mut cuts) { old.push(.Some(move c)) }
+    cuts.reserve(changes.len())
+    for change in move changes {
+        match move change {
+            .Load(c) => cuts.push(move c),
+            .Retain(i) => {
+                let .Some(c) = old[i].take() else { return false }
+                cuts.push(move c)
+            }
+        }
+    }
+    true
+}
+
 priv fn render_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering, output.Linux } {
-    let cache: Option<PlaybackGraph> = .None
+    let cache: Option<SnapshotRef> = .None
+    defer release_snapshot(move cache)
+    let cuts = Vec.new<sound.Cut>()
     loop {
         let request = inbox.recv() ?? break
         if queue.closing.load(.Acquire) { return }
-        if request.graph.is_some() { cache = request.graph.take() }
-        let .Some(graph) = cache.take() else { return }
-        if request.cuts.take() is .Some(cuts) { graph.cuts = move cuts }
-        let reply = try { render_mix(queue, outbox, graph, request)? } catch {
-            e => SetupResult { error: .Some(move e) }
+        if !(cache is .Some(source) && source.identity == request.ticket) {
+            let pending = std.sync.Mutex.with(queue.snapshots, { mut store => store.pending.take() })
+            release_snapshot(std.mem.replace(mut cache, move pending))
+            cuts.clear()
         }
+        if request.cuts.take() is .Some(changes) {
+            if !install_cuts(mut cuts, move changes) { return }
+        }
+        let reply = if cache is .Some(source) && source.identity == request.ticket {
+            std.sync.Shared.with(source.graph, { snapshot =>
+                let graph = PlaybackGraph { music: snapshot.music, rig: snapshot.rig, cuts: cuts[0..] }
+                try { render_mix(queue, outbox, graph, request)? } catch { e => SetupResult { error: .Some(move e) } }
+            })
+        } else { return }
         if !reply.cancelled && !reply.parked && !reply.rewire && reply.audio.is_none() && reply.page.is_none() {
             // A renderer that exits without completing its request cannot
             // vouch for its cache. A late Stop cannot retroactively make an
@@ -111,7 +178,6 @@ priv fn render_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, 
             queue.faulted.store(true, .Release)
         }
         close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
-        cache = .Some(move graph)
         publish_mix(queue, outbox, move reply)
     }
 }
@@ -127,7 +193,7 @@ pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, ou
         }
         close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
         if queue.closing.load(.Acquire) || inbox.is_closed() { return }
-        let _ = queue.ticket.fetch_add(1, .AcqRel)
+        queue.ticket.store(0, .Release)
         queue.faulted.store(true, .Release)
         publish_mix(queue, outbox, SetupResult {})
     }
@@ -141,10 +207,17 @@ pub fn setup_shutdown(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>) 
     std.sync.Channel.close(inbox)
 }
 
-pub fn setup_release(move mailbox: SetupMailbox, move outbox: std.sync.Channel<SetupResult>) needs { output.Linux } {
-    let SetupMailbox { controls, feed } = move mailbox
+priv fn release_setup_mailbox(move mailbox: SetupMailbox) needs { output.Linux } {
+    let SetupMailbox { snapshots, controls, feed } = move mailbox
+    let PlaybackStore { current, pending } = std.sync.Mutex.into_inner(move snapshots)
+    release_snapshot(move current)
+    release_snapshot(move pending)
     close_feed(std.sync.Mutex.into_inner(move feed))
     let _ = std.sync.Mutex.into_inner(move controls)
+}
+
+pub fn setup_release(move mailbox: SetupMailbox, move outbox: std.sync.Channel<SetupResult>) needs { output.Linux } {
+    release_setup_mailbox(move mailbox)
     std.sync.Channel.release(move outbox)
 }
 
@@ -155,6 +228,34 @@ priv fn same_cuts(graph: SetupGraph, cuts: [sound.Cut]) -> bool {
         if id != cuts[i].id || digest != cuts[i].digest { return false }
     }
     true
+}
+
+// A freeze worker can supply the new PCM before publication. Reuse existing
+// cuts by identity, not position: inserting or thawing a strip shifts indices.
+priv fn cut_updates(mut graph: SetupGraph, cuts: [sound.Cut], move staged: Vec<sound.Cut>) -> Option<Vec<CutUpdate>> {
+    if same_cuts(graph, cuts) { return .None }
+    let old = Map.new<str, (u64, str)>()
+    for pair in move std.mem.take(mut graph.cuts) {
+        let (id, digest) = move pair
+        let index = old.len()
+        old.insert(move id, (index, move digest))
+    }
+    let ready = Map.new<str, sound.Cut>()
+    for item in move staged { ready.insert(item.id.clone(), move item) }
+    let changes = Vec.with_capacity<CutUpdate>(cuts.len())
+    graph.cuts.reserve(cuts.len())
+    for c in cuts {
+        graph.cuts.push((c.id.clone(), c.digest.clone()))
+        if old.get_view(c.id) is .Some(previous) && previous.1 == c.digest {
+            changes.push(.Retain(previous.0))
+        } else if ready.remove(c.id) is .Some(item) && item.digest == c.digest {
+            changes.push(.Load(move item))
+        } else {
+            // A new queue or a lost renderer has no warm PCM to retain.
+            changes.push(.Load(c.clone()))
+        }
+    }
+    .Some(move changes)
 }
 
 // A covered seek can land too near the end of a parked window's history
@@ -201,19 +302,19 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
     }
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     let opts = if seek { seek_options(s)? } else { listen_options(s) }
-    let request = SetupRequest { opts, seek, start: s.loop_start }
+    // Only a worker that has acknowledged this Desk's generation may
+    // receive a delta. A replacement queue starts with no valid tickets.
     let ticket = queue.ticket.load(.Relaxed)
     let graph = if s.setup.take() is .Some(g) && g.ticket == ticket { move g } else {
-        // Decoded samples, sung audio and patch assets move with the
-        // snapshot only once, never on page boundaries or mixer edits.
-        request.graph = .Some(PlaybackGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) })
-        SetupGraph { ticket: ticket + 1 }
+        let identity = std.sync.next_unique_id()
+        let pending = Option.Some(SnapshotRef { identity, graph: playback_snapshot(mut s.monitors, p, queue) })
+        let old = std.sync.Mutex.with(queue.snapshots, { mut store => std.mem.replace(mut store.pending, pending.take()) })
+        release_snapshot(move old)
+        release_snapshot(move pending)
+        SetupGraph { ticket: identity }
     }
-    if !same_cuts(graph, s.cuts) {
-        graph.cuts.clear()
-        for c in s.cuts { graph.cuts.push((c.id.clone(), c.digest.clone())) }
-        request.cuts = .Some(s.cuts.clone())
-    }
+    let request = SetupRequest { ticket: graph.ticket, opts, seek, start: s.loop_start,
+        cuts: cut_updates(mut graph, s.cuts, std.mem.take(mut s.pending_cuts)) }
     sound.reset_setup(queue.meter)
     queue.gate.store(0, .Release)
     std.sync.Mutex.with(queue.controls, { mut slot => slot = .None })
@@ -224,7 +325,10 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
     queue.end.store(0, .Release)
     queue.faulted.store(false, .Relaxed)
     queue.ticket.store(graph.ticket, .Relaxed)
-    if inbox.try_send(move request) is .Err(_) { fail graph_lost(mut s) }
+    if inbox.try_send(move request) is .Err(_) {
+        release_snapshot(std.sync.Mutex.with(queue.snapshots, { mut store => store.pending.take() }))
+        fail graph_lost(mut s)
+    }
     s.setup = .Some(move graph)
     job.wiring = true
     job.activity = .Routing

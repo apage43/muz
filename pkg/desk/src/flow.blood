@@ -35,7 +35,7 @@ priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
             mix_switch(mut v, "S", 28.0, 26.0, true, t.solo, .Switch { strip: i, solo: true })
         }
         let cut = mix_freeze_target(s.live.strips, i)
-        if !mix_master(t) && (s.live.strips[cut].frozen || s.live.strips[cut].freeze_reason.is_empty()) {
+        if !session.freeze_pending(s.live) && !mix_master(t) && (s.live.strips[cut].frozen || s.live.strips[cut].freeze_reason.is_empty()) {
             tl_button(mut v, "freeze", if s.live.strips[cut].frozen { "Unfreeze" } else { "Freeze" }, 76.0, 26.0, false, .Freeze { strip: cut, redo: false })
         } else { v.rect("spacer", ui.Box { w: .Fixed(76.0), h: .Fixed(1.0) }) }
     }

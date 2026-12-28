@@ -89,16 +89,19 @@ priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: En
     let queue = monitor_queue()
     defer monitor_release(move queue)
     let port = monitor_port(queue)
+    let mailbox = setup_mailbox()
+    defer release_setup_mailbox(move mailbox)
+    let setup = setup_queue(mailbox)
     scope(max_concurrency = 2) {
         let producer = fork { monitor_worker(port) }
         defer std.tasks.Task.join_ok(move producer)
         defer monitor_shutdown(queue)
-        engine_key(mut s, frozen, pitch, mut r, queue)?
-        if r.profile == "offline" { engine_along(mut s, frozen, pitch, mut r, queue)? }
+        engine_key(mut s, frozen, pitch, mut r, queue, setup)?
+        if r.profile == "offline" { engine_along(mut s, frozen, pitch, mut r, queue, setup)? }
     }
 }
 
-priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue)
+priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue, setup: SetupQueue)
         needs { output.Linux, Rendering } fails { Error } {
     let routes = monitor_routes()
     defer monitor_retire(move routes)
@@ -106,7 +109,7 @@ priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engine
     if !s.status.is_empty() { fail engine_problem(s.status) }
     let until = std.perf.now_ns() + ENGINE_TIMEOUT
     let heard = loop {
-        if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
+        if monitor_pump(mut s, queue, mut routes, setup) { fail engine_problem(s.status) }
         let st = engine_wait(mut s.player, r, until)?
         if !st.paused || st.playing || st.consumed != frozen.consumed || st.frame != frozen.frame {
             fail engine_problem("paused key advanced the song")
@@ -120,7 +123,7 @@ priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engine
     let until_release = std.perf.now_ns() + ENGINE_TIMEOUT
     for i in 1..3 {
         loop {
-            if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
+            if monitor_pump(mut s, queue, mut routes, setup) { fail engine_problem(s.status) }
             let st = engine_wait(mut s.player, r, until_release)?
             if !st.paused || st.playing || st.consumed != frozen.consumed || st.frame != frozen.frame {
                 fail engine_problem("chord advanced the song")
@@ -143,7 +146,7 @@ priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engine
 // Use the first sounding passage of the supplied score, not the two paused
 // notes above or a synthesized fixture. One page is enough to cover attack,
 // steady hold and release; inspect both channels of consumed worker output.
-priv fn engine_along(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue)
+priv fn engine_along(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue, setup: SetupQueue)
         needs { output.Linux, Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("missing accompaniment") }
     let opts = sound.Options { first: s.frame, end: s.frame + output.PAGE_FRAMES, live: true, live_seek: true }
@@ -172,7 +175,7 @@ priv fn engine_along(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engi
     for velocity in [110u64, 0] {
         perform_key(mut s, pitch, velocity, false, false)
         loop {
-            if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
+            if monitor_pump(mut s, queue, mut routes, setup) { fail engine_problem(s.status) }
             let st = engine_wait(mut s.player, r, until)?
             if !st.playing || st.pending { fail engine_problem("key interrupted the accompaniment") }
             engine_cursor(st, span)?

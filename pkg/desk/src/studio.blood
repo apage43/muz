@@ -32,6 +32,7 @@ priv enum Msg {
     Switch { strip: u64, solo: bool }
     Knob { device: u64, control: u64, value: f64 }
     Freeze { strip: u64, redo: bool }
+    CancelFreeze
     Expression { site: roll.Site }
     Return
     Record { command: session.RecordCommand }
@@ -255,6 +256,7 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
         .Knob { device, control, value } => mix_edit(mut s, .Knob { device, control, value })
         .Switch { strip, solo } => mix_edit(mut s, .Switch { strip, solo })
         .Freeze { strip, redo } => mix_edit(mut s, .Freeze { strip, redo })
+        .CancelFreeze => session.cancel_freeze(mut s.live)
         .Expression(site) => expression(mut s, site)
         .Return => back_link(mut s)
         .Record(cmd) => {
@@ -332,7 +334,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         else { v.key(.Space, m, if s.page == .Review { discussion_play(s) } else { Msg.Act(.Play) }) }
     }
     if s.page == .Library { browse_keys(mut v, s); return }
-    if s.page == .Sketch && sketch_has_selection(s) { v.key(.Escape, m, .Sketch(.Clear)) }
+    if s.page == .Mix && session.freeze_cancellable(live) { v.key(.Escape, m, .CancelFreeze) }
+    else if s.page == .Sketch && sketch_has_selection(s) { v.key(.Escape, m, .Sketch(.Clear)) }
     else if s.page == .Patch { v.key(.Escape, m, .InspectorBack) }
     else if s.page == .Plugin { v.key(.Escape, m, .View(s.patch_return)) }
     else if s.page == .Control { v.key(.Escape, m, .Approve(.Cancel)) }

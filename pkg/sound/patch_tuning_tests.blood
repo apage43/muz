@@ -83,7 +83,7 @@ track lead = line -> probe(voice_mode = MonoLegato) -> master @ 0dB
 }
 
 test "patch routing selects only tuning, including a compact key layered with a raw sample" {
-    provide { dsp.Math, std.sys.Host } {
+    provide { dsp.Math, std.sys.Host, std.tasks.PoolTasks } {
         let m = input_score(r#"tempo 120bpm
 form a:1
 patch probe() : Instrument { out stereo(note.tuning) }
@@ -104,5 +104,9 @@ track basic = line -> synth.studio() -> master
             assert plan.controls.any({ c => c.lane == "tuning" && c.value == 0.75 && sample_at(c.duration, 8000) == 5936 })
             assert !plan.controls.any({ c => c.lane == "pressure" && c.duration != 0.0 })
         }
+        let snapshot = score.playback_setup(m)
+        let sample = score.playing(snapshot, 0, "compact.raw")
+        assert sample.controls.len() == raw.controls.len() && !sample.controls.any({ c => c.duration != 0.0 })
+        assert score.playing(snapshot, 0, "compact.hit").controls.any({ c => c.lane == "tuning" && c.duration > 0.0 })
     }
 }

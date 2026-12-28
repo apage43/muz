@@ -55,7 +55,13 @@ priv fn mix_edit(mut s: Studio, move msg: Msg)
                 session.knob(mut s.live, device, control, value)?
                 approval_touch(mut s, target)
             },
-            .Freeze { strip, redo } => session.freeze(mut s.live, strip, redo)?,
+            .Freeze { strip, redo } => {
+                if s.disconnected || !s.library.pending.is_empty() {
+                    s.live.status = "Finish opening or reconnect before freezing"
+                    return
+                }
+                session.freeze(mut s.live, strip, redo)?
+            }
             _ => return,
         }
     } catch { e => s.live.status = e.message.clone() }

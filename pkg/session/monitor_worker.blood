@@ -6,8 +6,7 @@ priv struct MonitorKey {
 
 priv struct Monitors {
     identity: u64 = std.sync.next_unique_id()
-    graph: Option<PlaybackGraph> = .None
-    submitted: bool = false
+    graph: Option<PlaybackSnapshot> = .None
     pending: Vec<MonitorKey> = []
     latest: [u64; 384] = [0; 384]
 }
@@ -49,44 +48,31 @@ pub fn monitor_retire(move routes: MonitorRoutes) needs { output.Linux } {
 
 priv linear struct MonitorRequest {
     key: MonitorKey, gate: output.KeyPipe, link: output.KeyPipe, opts: sound.Options
-    mailbox: Mailbox, graph: Option<PlaybackGraph>
+    mailbox: Mailbox
     paired: bool
 }
 priv struct MonitorFailure { slot: u64, id: u64, message: str }
 
-// A project load owns the expensive projection. The first attack hands that
-// snapshot to the producer; the next chord, controller or fader change only
-// sends the current controls. No written performance ever runs in a key job.
-priv fn prepare_monitors(mut monitors: Monitors, p: Project) needs { std.tasks.Tasks } {
-    for i in 0..p.music.tracks.len() {
-        if monitor(p, i, []).is_none() {
-            monitors.graph = .Some(PlaybackGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) })
-            return
-        }
-    }
-}
-
 pub linear struct MonitorQueue {
-    priv requests: std.sync.Channel<MonitorRequest>
+    priv requests: std.sync.Channel<MonitorThread>
     priv errors: std.sync.Channel<MonitorFailure>
     priv closing: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn monitor_queue() -> MonitorQueue {
-    MonitorQueue { requests: std.sync.Channel.new<MonitorRequest>(64), errors: std.sync.Channel.new<MonitorFailure>(64),
+    MonitorQueue { requests: std.sync.Channel.new<MonitorThread>(64), errors: std.sync.Channel.new<MonitorFailure>(64),
         closing: std.sync.Shared.new(std.sync.Atomic.new(false)) }
 }
 
 // Keep ownership and teardown in the window scope. The producer only
-// borrows the three thread-safe handles for the duration of its fork.
+// borrows the channels for the duration of its fork.
 pub struct MonitorPort {
-    priv requests: view std.sync.Channel<MonitorRequest>
+    priv requests: view std.sync.Channel<MonitorThread>
     priv errors: view std.sync.Channel<MonitorFailure>
-    priv closing: view std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn monitor_port(q: MonitorQueue) -> MonitorPort from { q } {
-    MonitorPort { requests: q.requests, errors: q.errors, closing: q.closing }
+    MonitorPort { requests: q.requests, errors: q.errors }
 }
 
 pub fn monitor_shutdown(q: MonitorQueue) {
@@ -96,7 +82,7 @@ pub fn monitor_shutdown(q: MonitorQueue) {
 
 pub fn monitor_release(move q: MonitorQueue) needs { output.Linux } {
     let MonitorQueue { requests, errors, closing } = move q
-    for request in move std.sync.Channel.into_vec(move requests) { abort_monitor(move request) }
+    for job in move std.sync.Channel.into_vec(move requests) { discard_monitor(move job) }
     std.sync.Channel.release(move errors)
     std.sync.Shared.release(move closing)
 }
@@ -144,8 +130,8 @@ priv fn join_monitor(route: MonitorRoute, mut note: Option<Strike>, id: u64) -> 
     sent
 }
 
-priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, move key: MonitorKey, move gate: output.KeyPipe)
-        -> bool needs { output.Linux } {
+priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, move key: MonitorKey, move gate: output.KeyPipe,
+        setup: SetupQueue) -> bool needs { output.Linux, std.tasks.Tasks } {
     let generation = output.stream_generation(s.player)
     let id = key.id
     let slot = key.slot
@@ -166,9 +152,8 @@ priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, mo
     let .Some(first) = note.take() else { return false }
     let opts = live_options(s)
     plugin_options(s, mut opts)
-    let project = if s.saved is .Some(p) && sound.monitor_limiter(p.rig, opts, []).is_some() {
-        s.monitors.identity
-    } else { 0u64 }
+    let .Some(p) = s.saved else { output.key_close(move first.gate); return false }
+    let project = if sound.monitor_limiter(p.rig, opts, []).is_some() { s.monitors.identity } else { 0u64 }
     let .Some(link) = output.monitor_link(mut s.player, project) else {
         output.key_close(move first.gate)
         return reject_monitor(mut s, MonitorFailure { slot, id, message: "Cannot open monitor output" })
@@ -176,17 +161,17 @@ priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, mo
     let mailbox = Mailbox { notes: std.sync.Shared.new(std.sync.Channel.new<Strike>(64)), last: std.sync.Shared.new(std.sync.Atomic.new(id)) }
     let sink = Mailbox { notes: std.sync.Shared.share(mailbox.notes), last: std.sync.Shared.share(mailbox.last) }
     let request = MonitorRequest { key: move first.key, gate: move first.gate, link: move link,
-        paired: project != 0, opts: move opts, mailbox: move sink, graph: s.monitors.graph.take() }
-    match q.requests.try_send(move request) {
+        paired: project != 0, opts: move opts, mailbox: move sink }
+    let job = MonitorThread { graph: playback_snapshot(mut s.monitors, p, setup),
+        closing: std.sync.Shared.share(q.closing), request: move request }
+    match q.requests.try_send(move job) {
         .Ok(_) => {
-            s.monitors.submitted = true
             routes.active.push(MonitorRoute { project: s.monitors.identity, generation, track, mix: s.recorder.mix.clone(), mailbox: move mailbox })
             false
         }
         .Err(error) => {
             let item = match move error { .Full { item } => move item, .Closed { item } => move item }
-            s.monitors.graph = item.graph.take()
-            abort_monitor(move item)
+            discard_monitor(move item)
             release_mailbox(move mailbox)
             reject_monitor(mut s, MonitorFailure { slot, id, message: "Monitor queue full" })
         }
@@ -195,13 +180,14 @@ priv fn send_monitor(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, mo
 
 // No waiting for graph creation, plugin startup, a full queue or a sink.
 // A replaced Desk cannot accidentally give its predecessor a new snapshot.
-pub fn monitor_pump(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes) -> bool needs { output.Linux } {
+pub fn monitor_pump(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes, setup: SetupQueue)
+        -> bool needs { output.Linux, std.tasks.Tasks } {
     let changed = false
     let pending = std.mem.take(mut s.monitors.pending)
     for key in move pending {
         let .Some(pipe) = output.take_stream(mut s.player, key.id) else { continue }
         if s.monitors.latest[key.slot] != key.id { output.key_close(move pipe); continue }
-        changed = send_monitor(mut s, q, mut routes, move key, move pipe) || changed
+        changed = send_monitor(mut s, q, mut routes, move key, move pipe, setup) || changed
     }
     output.discard_streams(mut s.player)
     loop {
@@ -212,7 +198,7 @@ pub fn monitor_pump(mut s: Desk, q: MonitorQueue, mut routes: MonitorRoutes) -> 
 }
 
 priv linear struct MonitorThread {
-    graph: std.sync.Shared<PlaybackGraph>
+    graph: std.sync.Shared<PlaybackSnapshot>
     closing: std.sync.Shared<std.sync.Atomic<bool>>
     request: MonitorRequest
 }
@@ -226,7 +212,7 @@ priv fn release_keys(mut gates: Vec<HeldGate>) needs { output.Linux } {
     }
 }
 
-priv fn monitor_audio(p: PlaybackGraph, mut request: MonitorRequest, closing: std.sync.Shared<std.sync.Atomic<bool>>)
+priv fn monitor_audio(p: PlaybackSnapshot, mut request: MonitorRequest, closing: std.sync.Shared<std.sync.Atomic<bool>>)
         needs { Rendering, output.Linux } fails { roll.Error } {
     let opts = std.mem.replace(mut request.opts, sound.Options { outputs: [] })
     let key = request.key
@@ -295,29 +281,27 @@ priv fn monitor_thread(move job: MonitorThread) -> Option<MonitorFailure> needs 
     })
 }
 
-priv fn monitor_rejected(move job: MonitorThread, q: MonitorPort) needs { output.Linux } {
+priv fn discard_monitor(move job: MonitorThread) needs { output.Linux } {
     let MonitorThread { graph, closing, request } = move job
     std.sync.Shared.release(move graph)
     std.sync.Shared.release(move closing)
-    let _ = q.errors.try_send(MonitorFailure { slot: request.key.slot, id: request.key.id, message: "Cannot start another monitor route" })
     abort_monitor(move request)
+}
+
+priv fn monitor_rejected(move job: MonitorThread, q: MonitorPort) needs { output.Linux } {
+    let _ = q.errors.try_send(MonitorFailure { slot: job.request.key.slot, id: job.request.key.id, message: "Cannot start another monitor route" })
+    discard_monitor(move job)
 }
 
 // Park an idle producer indefinitely. With active voices, wake periodically
 // to join finished threads even when the musician plays no further notes.
-priv fn next_monitor(q: MonitorPort, idle: bool) -> Result<MonitorRequest, std.sync.RecvTimeoutError> {
+priv fn next_monitor(q: MonitorPort, idle: bool) -> Result<MonitorThread, std.sync.RecvTimeoutError> {
     if !idle { return q.requests.recv_timeout(20_000_000) }
     let next = q.requests.recv() ?? return .Err(.Closed)
     .Ok(move next)
 }
 
-priv fn monitor_snapshot(cache: Option<std.sync.Shared<PlaybackGraph>>) -> Option<std.sync.Shared<PlaybackGraph>> {
-    if cache is .Some(graph) { return .Some(std.sync.Shared.share(graph)) }
-    .None
-}
-
 pub fn monitor_worker(q: MonitorPort) needs { output.Linux, Rendering } {
-    let cache: Option<std.sync.Shared<PlaybackGraph>> = .None
     let threads = Vec.new<std.sys.Thread<Option<MonitorFailure>>>()
     loop {
         let i = threads.len()
@@ -328,23 +312,14 @@ pub fn monitor_worker(q: MonitorPort) needs { output.Linux, Rendering } {
             if std.sys.Thread.join(move task) is .Some(error) { let _ = q.errors.try_send(move error) }
         }
         let idle = threads.is_empty()
-        let .Ok(request) = next_monitor(q, idle) else {
+        let .Ok(job) = next_monitor(q, idle) else {
             if idle || q.requests.is_closed() { break }
             continue
         }
         if q.requests.is_closed() {
-            abort_monitor(move request)
+            discard_monitor(move job)
             break
         }
-        if request.graph.take() is .Some(graph) {
-            let old = std.mem.replace(mut cache, .Some(std.sync.Shared.new(move graph)))
-            if move old is .Some(previous) { std.sync.Shared.release(move previous) }
-        }
-        let .Some(snapshot) = monitor_snapshot(cache) else {
-            abort_monitor(move request)
-            continue
-        }
-        let job = MonitorThread { graph: move snapshot, closing: std.sync.Shared.share(q.closing), request: move request }
         // The worker bounds links independently; leave room for retirement.
         if threads.len() >= 64 { monitor_rejected(move job, q); continue }
         let started = provide { std.sys.Threads.Live } {
@@ -358,6 +333,5 @@ pub fn monitor_worker(q: MonitorPort) needs { output.Linux, Rendering } {
             }
         }
     }
-    if move cache is .Some(last) { std.sync.Shared.release(move last) }
     for thread in move threads { let _ = std.sys.Thread.join(move thread) }
 }

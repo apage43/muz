@@ -433,20 +433,8 @@ pub fn switch_group(mut s: Desk, members: [u64], solo: bool) needs { patch.Jit, 
     mix_changed(mut s, .Switch)?
 }
 
-pub fn freeze(mut s: Desk, i: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
-    freeze_change(mut s, i, redo)?
-    // A cut mutation can change stored channel indices. No running engine
-    // may dereference its old indices against that new cut set.
-    if s.requested && s.remix is .Some(job) && job.seek.is_some() {
-        stop(mut s)
-        play_saved(mut s)?
-    }
-    mix_changed(mut s, .Rebuild)?
-}
-
 priv fn restore_mix(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
-    if !s.cuts.is_empty() && !s.moves.is_empty() {
+    if (!s.cuts.is_empty() || freeze_pending(s)) && !s.moves.is_empty() {
         for i in 0..s.strips.len() {
             if s.strips[i].db != s.strips[i].saved_db || s.strips[i].pan != s.strips[i].saved_pan { require_open(s, i, true)? }
         }

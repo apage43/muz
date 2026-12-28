@@ -1,5 +1,12 @@
 namespace session
 
+priv fn put_freeze(dir: std.os.Fd, slot: str, key: str, pcm: [f32]) -> str
+        needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let draft = freeze_stage(dir, slot, key, pcm, sound.setup_meter())?
+    assert freeze_publish(dir, slot, draft)?
+    move draft.digest
+}
+
 test "freeze slot reopens exact stereo bits and rejects a different mix, damage or an over-budget restore" {
     provide { std.sys.Host, journal.Os, dsp.Math, waves.Codec, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("bmz-freeze")?
@@ -12,7 +19,7 @@ test "freeze slot reopens exact stereo bits and rejects a different mix, damage 
         let dir = freeze_folder(root, true)?
         defer std.sys.Fs.close_quiet(move dir)
         std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
-        let checksum = freeze_store(dir, "a.cut", key, samples, .None)?
+        let checksum = put_freeze(dir, "a.cut", key, samples)?
         let size = samples.len() * 4 + FREEZE_OVERHEAD
         assert freeze_space(dir, "b.cut")? == (FREEZE_LIMIT - size - FREEZE_OVERHEAD) / 4
         let reader = freeze_folder(root, false)?
@@ -26,10 +33,10 @@ test "freeze slot reopens exact stereo bits and rejects a different mix, damage 
         defer std.sys.Fs.close_quiet(move file)
         assert std.sys.Fs.write_at(file, FREEZE_HEADER + 1, [4u8])? == 1
         assert (try freeze_read(reader, "a.cut", key, size)).is_err()
-        let _ = freeze_store(dir, "a.cut", other, [1.0f32, -1.0f32], .None)?
+        let _ = put_freeze(dir, "a.cut", other, [1.0f32, -1.0f32])?
         assert !freeze_owned(dir, "a.cut", checksum)?
         assert (try freeze_read(reader, "a.cut", key, size)).is_err()
-        freeze_remove(dir, "a.cut")?
+        assert freeze_remove(dir, "a.cut")?
         assert freeze_read(reader, "a.cut", other, size)?.is_none()
     }
 }

@@ -1,7 +1,7 @@
 namespace session
 
 test "Desk bus freeze survives reopening, preserves the live mix and never attaches across revisions" {
-    provide { std.sys.Host, journal.Os, Rendering, waves.Codec } {
+    provide { std.sys.Host, journal.Os, Rendering, waves.Codec, output.Linux } {
         let temp = std.r#test.TempDir.with_prefix("bmz-freeze-desk")?
         defer temp.close_quiet()
         let path = temp.join("song.mz")?
@@ -15,7 +15,7 @@ bus group = [fx.gain(-2dB)] -> master @ -4dB
         let s = open(path)
         let .Some(bus) = s.strips.find_index({ t => t.id == "group" }) else { assert false; return }
         let .Some(lead) = s.strips.find_index({ t => t.id == "lead" }) else { assert false; return }
-        freeze_change(mut s, bus, false)?
+        finish_freeze(mut s, bus, false)?
         assert captured(s, bus, true).is_none() && captured(s, bus, false) == .Some(bus)
         assert captured(s, lead, true) == .Some(bus)
         let reopened = open(path)
@@ -29,34 +29,34 @@ bus group = [fx.gain(-2dB)] -> master @ -4dB
         assert (quieter.peak / frozen.peak - 0.50118723).abs() < 0.000001
         let muted = collect(p, sound.Options { end: 4096, muted: ["group"] }, reopened.cuts)?
         assert muted.peak == 0.0
-        freeze_change(mut s, bus, true)?
+        finish_freeze(mut s, bus, true)?
         assert s.cuts.len() == 1 && s.cuts[0].pcm == reopened.cuts[0].pcm
         assert std.sys.Fs.read_text(path)? == song
         std.sys.write_text(path, "$song\n// new revision\n")?
         let changed = open(path)
         assert changed.playable && changed.cuts.is_empty() && !changed.strips[bus].frozen
         std.sys.write_text(path, song)?
-        freeze_change(mut s, bus, false)?
+        finish_freeze(mut s, bus, false)?
         assert captured(s, lead, false).is_none() && open(path).cuts.is_empty()
     }
 }
 
 test "a stale Desk cannot thaw or refreeze another writer's replacement cut" {
-    provide { std.sys.Host, journal.Os, Rendering, waves.Codec } {
+    provide { std.sys.Host, journal.Os, Rendering, waves.Codec, output.Linux } {
         let temp = std.r#test.TempDir.with_prefix("bmz-freeze-owner")?
         defer temp.close_quiet()
         let path = temp.join("song.mz")?
         let source = "piece cut\nmeter 1/4\nform a:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n"
         std.sys.write_text(path, source)?
         let first = open(path)
-        freeze_change(mut first, 0, false)?
+        finish_freeze(mut first, 0, false)?
         let replacement = source.replace("C4", "G4")
         std.sys.write_text(path, replacement)?
         let second = open(path)
-        freeze_change(mut second, 0, false)?
+        finish_freeze(mut second, 0, false)?
         assert first.cuts[0].digest != second.cuts[0].digest
-        assert (try freeze_change(mut first, 0, true)).is_err()
-        assert (try freeze_change(mut first, 0, false)).is_err()
+        assert (try finish_freeze(mut first, 0, true)).is_err()
+        assert (try finish_freeze(mut first, 0, false)).is_err()
         let reopened = open(path)
         assert reopened.strips[0].frozen && reopened.cuts[0].digest == second.cuts[0].digest
         assert reopened.tracks[0].events[0].key == 67 && std.sys.Fs.read_text(path)? == replacement

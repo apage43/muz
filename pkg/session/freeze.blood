@@ -7,6 +7,10 @@ pub fn captured(s: Desk, strip: u64, fader: bool) -> Option<u64> {
     let t = s.strips[strip]
     if !t.captured.is_empty() { return s.strips.find_index({ other => other.id == t.captured }) }
     if t.frozen && !fader { return .Some(strip) }
+    // From approval until the rename receipt, guard only what the new cut
+    // will own. Its own post-insert controls remain available throughout.
+    if s.freezing is .Some(job) && job.committing && !job.input.key.is_empty() &&
+            (!fader || strip != job.strip) && job.input.captured[strip] { return .Some(job.strip) }
     .None
 }
 
@@ -72,6 +76,8 @@ priv fn freeze_key(p: Project, opts: sound.Options) -> str {
 
 priv fn freeze_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
     s.cuts.clear()
+    s.pending_cuts.clear()
+    s.rejected_cuts.clear()
     let .Some(p) = s.saved else { return }
     let g = freeze_graph(p.music.routing)
     for t in mut s.strips {
@@ -93,10 +99,11 @@ priv fn freeze_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
         if !t.freeze_reason.is_empty() { continue }
         let .Some(target) = g.index.lookup(t.id) else { continue }
         let slot = freeze_slot(p, t.id)
-        if !(std.sys.Fs.exists("${freeze_anchor(dir)}/$slot") ?? true) { continue }
+        let stamp = freeze_stamp(dir, slot) ?? "unreadable"
+        if stamp.is_empty() { continue }
         let opts = freeze_options(live_options(s), g, target, freeze_scope(g, target), t.id)
         let audio = try { freeze_read(dir, slot, freeze_key(p, opts), left)? } catch {
-            _ => { rejected += 1; continue }
+            _ => { s.rejected_cuts.insert(t.id.clone(), move stamp); rejected += 1; continue }
         }
         if move audio is .Some(item) {
             left -= item.pcm.len() * 4 + FREEZE_OVERHEAD
@@ -106,26 +113,32 @@ priv fn freeze_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
     cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
     freeze_flags(mut s.strips, cuts, g)
     s.cuts = move cuts
+    // Opening a project already runs on the loader. Don't make the first
+    // Play after reopening copy each entire recording in the window.
+    s.pending_cuts = s.cuts.clone()
     if rejected > 0 { s.status = "Ignored $rejected stale or damaged freeze(s) · affected strips remain live" }
 }
 
-priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> Vec<f32>
+priv fn freeze_capture(graph: PlaybackSnapshot, opts: sound.Options, capacity: u64, queue: FreezeQueue) -> Vec<f32>
         needs { Rendering } fails { Error } {
     // Always rebuild from the prepared source, including on refreeze: never
     // feed the previous take back into itself or borrow a preview checkpoint.
     // A quiet pre-fader tail may still be audible through a downstream boost
     // or alongside a longer ringing strip. Only the final mix may trim it.
-    if opts.tail.is_none() { opts.tail = .Some(p.music.env.clock.tail) }
-    let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, [])? } catch { e => fail invalid(e) }
+    let engine = try { sound.prepare_playback(graph.music, graph.rig, opts, [], queue.meter)? } catch { e => fail invalid(e) }
     defer sound.close(mut engine)
     let pcm = Vec.with_capacity<f32>(std.num.min(engine.end, capacity / 2) * 2)
+    let progress = 0u64
     while !engine.done {
-        let n = try { sound.step(p.music, p.rig, mut engine, [])? } catch { e => fail invalid(e) }
+        freeze_check_cancel(queue)?
+        let n = try { sound.step(graph.music, graph.rig, mut engine, [])? } catch { e => fail invalid(e) }
         if n == 0 { continue }
         let block = engine.signals[0].pcm
         if block.len() > capacity - pcm.len() { fail conflict("Project freeze store is full (2 GiB) · unfreeze another strip") }
         if block.any({ x => !x.is_finite() }) { fail conflict("Non-finite audio · freeze not saved") }
         pcm.append_copy(block)
+        let percent = 1 + 99 * (pcm.len() / 2) / engine.end
+        if percent != progress { progress = percent; queue.progress.store(percent, .Release) }
     }
     if engine.profiles.any({ d => d.lost != 0 }) { fail conflict("Processor events were lost · freeze not saved") }
     if pcm.is_empty() { fail conflict("Empty cut · no audio frames to freeze") }
@@ -133,8 +146,14 @@ priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> V
     pcm
 }
 
-priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec } fails { Error } {
+// A cut's own strip controls and unrelated mixer changes do not invalidate
+// the job. Recompute the effective upstream settings before committing it.
+priv struct FreezeInput {
+    id: str, key: str, prior: str, options: Option<sound.Options>
+    captured: Vec<bool> = []
+}
+
+priv fn freeze_input(s: Desk, strip: u64, redo: bool) -> FreezeInput fails { Error } {
     if strip >= s.strips.len() { fail conflict("Choose a strip to freeze") }
     let .Some(p) = s.saved else { fail conflict("Open a score before freezing") }
     if s.unsaved || s.revision != p.revision { fail conflict("Save or reopen this score before freezing") }
@@ -143,57 +162,49 @@ priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
     if !t.freeze_reason.is_empty() { fail conflict(t.freeze_reason) }
     let id = t.id.clone()
     let release = t.frozen && !redo
+    let prior = if s.cuts.find_index({ c => c.id == id }) is .Some(i) { s.cuts[i].digest.clone() }
+        else if s.rejected_cuts.get_view(id) is .Some(stamp) { stamp.to_owned() } else { "" }
+    if release { return FreezeInput { id, key: "", prior, options: .None } }
     let g = freeze_graph(p.music.routing)
     let .Some(target) = g.index.lookup(id) else { fail conflict("No audio route for $id") }
-    let slot = freeze_slot(p, id)
-    let scope = if release { [] } else { freeze_scope(g, target) }
-    if !release {
-        // A device can itself be named `pan` or `gain_db`. Only real
-        // post-cut fader edits get the exemption in freeze_control.
-        for path in s.plugin_preview.paths {
-            let .Some(i) = s.devices.find_index({ d => d.path == path }) else { fail conflict("Missing preview device · reopen before freezing") }
-            let owner = s.strips[s.devices[i].strip].id
-            if g.index.lookup(owner) is .Some(j) && scope[j] {
-                fail conflict("This cut includes a session plug-in preview · restore saved state or record to memory")
-            }
+    let scope = freeze_scope(g, target)
+    for path in s.plugin_preview.paths {
+        let .Some(i) = s.devices.find_index({ d => d.path == path }) else { fail conflict("Missing preview device · reopen before freezing") }
+        let owner = s.strips[s.devices[i].strip].id
+        if g.index.lookup(owner) is .Some(j) && scope[j] {
+            fail conflict("This cut includes a session plug-in preview · restore saved state or record to memory")
         }
-        capture_guard(p)?
     }
-    try {
-        let dir = freeze_folder(p.root, !release)?
-        defer std.sys.Fs.close_quiet(move dir)
-        std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
-        if t.frozen && s.cuts.find_index({ c => c.id == id }) is .Some(index) &&
-                !freeze_owned(dir, slot, s.cuts[index].digest)? {
-            fail conflict("The freeze for $id was replaced · reopen before changing it")
-        }
-        if release {
-            freeze_remove(dir, slot)?
-            s.cuts.retain { c => c.id != id }
-            s.status = "Unfrozen · $id is live"
-        } else {
-            let opts = freeze_options(live_options(s), g, target, scope, id)
-            let key = freeze_key(p, opts)
-            let pcm = freeze_capture(p, move opts, freeze_space(dir, slot)?)?
-            let checksum = freeze_store(dir, slot, key, pcm, .Some(s))?
-            let cut = sound.Cut { id: id.clone(), digest: move checksum, pcm: move pcm }
-            if s.cuts.find_index({ c => c.id == id }) is .Some(i) { s.cuts[i] = move cut }
-            else {
-                s.cuts.push(move cut)
-                s.cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
-            }
-            s.status = "Frozen · $id · ${capture_source(s)} · level, pan, mute and solo remain live"
-        }
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } if release => {
-            s.cuts.retain { c => c.id != id }
-            s.status = "Unfrozen · $id is live"
-        },
-        std.sys.IoError { kind, path } => {
-            let error = io_error(std.sys.IoError { kind, path })
-            fail conflict("Cannot update the project freeze for $id · ${error.message}")
-        },
-        _ => ?
+    let opts = freeze_options(live_options(s), g, target, scope, id)
+    opts.tail = .Some(p.music.env.clock.tail)
+    let key = freeze_key(p, opts)
+    let captured = Vec.with_capacity<bool>(s.strips.len())
+    for t in s.strips { captured.push(g.index.lookup(t.id) is .Some(i) && scope[i]) }
+    FreezeInput { id, key, prior, options: .Some(move opts), captured }
+}
+
+priv fn install_freeze(mut s: Desk, id: str, move change: FreezeChange)
+        needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    if change is .Identical {
+        s.status = "Refreshed · $id · frozen audio unchanged"
+        return
     }
-    freeze_flags(mut s.strips, s.cuts, g)
+    let _ = s.rejected_cuts.remove(id)
+    s.pending_cuts.retain { c => c.id != id }
+    if move change is .Replace { cut, playback } {
+        s.pending_cuts.push(move playback)
+        if s.cuts.find_index({ c => c.id == id }) is .Some(i) { s.cuts[i] = move cut }
+        else {
+            s.cuts.push(move cut)
+            s.cuts.sort_by { a, b => std.text.cmp(a.id, b.id) }
+        }
+        s.status = "Frozen · $id · ${capture_source(s)} · level, pan, mute and solo remain live"
+    } else {
+        s.cuts.retain { c => c.id != id }
+        s.status = "Unfrozen · $id is live"
+    }
+    if s.saved is .Some(p) { freeze_flags(mut s.strips, s.cuts, freeze_graph(p.music.routing)) }
+    // The outgoing producer still owns its original cut indices and PCM.
+    // Drain that feed and replace it, without killing the user's sink.
+    mix_changed(mut s, .Rebuild)?
 }

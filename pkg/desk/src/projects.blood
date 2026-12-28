@@ -372,6 +372,7 @@ priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, 
     // read-only dependency outside this project's publication boundary.
     let target = new_path(path)
     if s.live.unsaved && s.live.project == target { cancel_open(mut s); s.page = .Arrange; return }
+    session.cancel_freeze(mut s.live)
     cancel_open(mut s)
     let ticket = catalog.begin(mut s.library, target)
     s.shelf.error = ""

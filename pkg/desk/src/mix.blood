@@ -175,7 +175,7 @@ priv fn mix_footer(mut v: ui.View<Msg>, s: Studio) {
                 label(mut v, "capture", if can_freeze { source } else { "Freeze: $source" }, 12.0,
                     if s.live.staged || s.live.writing.is_some() { AMBER } else { DIM }, ui.FACE_MEDIUM)
             }
-            if can_freeze {
+            if can_freeze && !session.freeze_pending(s.live) {
                 let edit = s.console.tab == .Chain && cut.frozen
                 let text = if edit { "Unfreeze & edit" } else if i != freeze { "Unfreeze bus" } else if cut.frozen { "Unfreeze" } else { "Freeze" }
                 tl_button(mut v, "freeze", text, if edit { 125.0f32 } else { 98.0f32 }, 26.0, cut.frozen, .Freeze { strip: freeze, redo: false })

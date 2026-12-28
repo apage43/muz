@@ -45,7 +45,7 @@ test "each sounding capture protects its freeze boundary and contributes to the 
         }
         let before = s.recorder.mix.clone()
         for i in 0..2 {
-            let rejected = try freeze_change(mut s, i, false)
+            let rejected = try freeze(mut s, i, false)
             assert rejected is .Err(e) && e.message.contains("session plug-in preview")
             plugin_edit(mut s, paths[i], plugin_capture("Clap", "room", [43]))?
             assert before != s.recorder.mix

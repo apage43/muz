@@ -1,7 +1,7 @@
 namespace session
 
 test "bounce handoff preserves exact live controls and pinned cut, rejects a replaced slot or changed score" {
-    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec } {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-record-cut")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -14,7 +14,7 @@ track quiet = line -> synth.studio() -> master
 "#
         std.sys.write_text(path, source)?
         let s = open(path)
-        freeze_change(mut s, 0, false)?
+        finish_freeze(mut s, 0, false)?
         s.strips[0].solo = true
         s.strips[1].mute = true
         s.moves.push(sound.Change { path: "lead.gain_db", at: 370, value: -21.125, previous: .Some(-7.0) })
@@ -42,7 +42,7 @@ track quiet = line -> synth.studio() -> master
         take_current(s)?
         let dir = freeze_folder(p.root, false)?
         defer std.sys.Fs.close_quiet(move dir)
-        let _ = freeze_store(dir, freeze_slot(p, "lead"), digest("different key"), [0.25, 0.5], .None)?
+        let _ = put_freeze(dir, freeze_slot(p, "lead"), digest("different key"), [0.25, 0.5])?
         let replaced: Option<Vec<sound.Cut>> = try take_cuts(p, job.cuts)
         assert replaced.is_none()
         std.sys.write_text(path, "$source\n// edited externally\n")?

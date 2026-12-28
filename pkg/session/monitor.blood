@@ -63,11 +63,6 @@ priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi:
             s.status = "Keys · ${p.music.routing.tracks[s.selected].id} · ${e.code}: ${e.message}"
             return
         }
-        // A Studio-only project can first need the graph after a live
-        // control change. Unlike sample projects it has no banks to copy.
-        if !s.monitors.submitted && s.monitors.graph.is_none() {
-            s.monitors.graph = .Some(PlaybackGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) })
-        }
         let id = output.stream_note(mut s.player, pitch, velocity, preview, midi, silent)
         if id != 0 {
             s.monitors.latest[slot] = id

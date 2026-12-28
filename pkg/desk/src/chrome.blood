@@ -240,7 +240,9 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let color = if fault { ROSE } else if s.pad.dirty { AMBER } else if live.playing { MINT } else { DIM }
         v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 3.5, bg: .Some(rgb(color)) }) })
         if s.pad.dirty { label(mut v, "draft", "Sketch draft", 12.5, AMBER, ui.FACE_SEMIBOLD) }
-        let text = if session.comparison_pending(live) { session.comparison_status(live) }
+        let freezing = session.freeze_pending(live)
+        let text = if freezing && !fault { session.freeze_status(live) }
+            else if session.comparison_pending(live) { session.comparison_status(live) }
             else if s.page == .Library && session.starting(live) {
                 let (stage, detail) = session.startup_progress(live)
                 let clock = session.startup_tenths(live)
@@ -251,14 +253,17 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
                 font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM } }))
             v.describe(ui.READ_ONLY, text)
         }
+        if session.freeze_cancellable(live) {
+            button(mut v, "cancelFreeze", if s.page == .Mix { "Esc   Cancel freeze" } else { "Cancel freeze" }, false, .CancelFreeze)
+        }
         if s.page == .Source && s.link.is_some() { button(mut v, "back", "Esc   Back", true, .Return) }
         else if s.page == .Source && !live.devices.is_empty() && (s.reader.tab is .Trace | .Evidence | .Diff) {
             button(mut v, "inspect", "P   Inspect", false, .View(.Patch))
         }
-        if width >= 1180.0 && !live.revision.is_empty() && !live.unsaved {
+        if !freezing && width >= 1180.0 && !live.revision.is_empty() && !live.unsaved {
             label(mut v, "revision", "rev ${short_id(live.revision)}", 11.5, DIM, ui.FACE_MONO)
         }
-        if width > 1070.0 && live.playable && s.page != .Record && !session.record_preparing(live) { bounce_badge(mut v, live) }
+        if !freezing && width > 1070.0 && live.playable && s.page != .Record && !session.record_preparing(live) { bounce_badge(mut v, live) }
         if live.playable { button(mut v, "choir", if width > 980.0 { "Ctrl 0   Vocals" } else { "Vocals" }, s.page == .Choir, .View(.Choir)) }
         let state = if s.disconnected { "Offline" } else if live.worker_failed { "Recovery" } else { "Health" }
         button(mut v, "health", if ctrl_tabs(s) { "Ctrl 9   $state" } else { "9   $state" }, s.page == .Health, .View(.Health))

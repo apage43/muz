@@ -1,9 +1,49 @@
 namespace score
 
-/// The playback worker needs the clock, routing and performed tracks, not
-/// source files, evaluator, patterns or the incremental compiler index.
-pub fn playback_setup(s: Score) -> Score {
-    Score { piece: s.piece.clone(), entry: s.entry, isolated: s.isolated, stepped_tuning: s.stepped_tuning,
+// Only the performed events and player configuration feed the engine.
+// Leave written-note indices, lyric reports and diagnostics with the editor.
+priv fn playback_plan(p: perform.Plan) -> perform.Plan {
+    perform.Plan { part: p.part.clone(), instrument: p.instrument.clone(), mode: p.mode.clone(),
+        player: p.player.clone(), tones: p.tones.clone(), controls: p.controls.clone(),
+        strings: p.strings.clone(), winds: p.winds.clone() }
+}
+
+priv fn playback_tracks(tracks: [perform.Plan]) -> Vec<perform.Plan> needs { std.tasks.Tasks } {
+    // A plain Studio arrangement has no sample banks but can still have
+    // many thousands of events. Keep small copies out of the task pool.
+    let width = std.num.min(std.tasks.Tasks.width(), 8u64)
+    if width > 1 && tracks.len() > 1 {
+        let events = 0u64
+        for plan in tracks {
+            events += plan.tones.len() + plan.controls.len()
+            if events >= 4096 {
+                return std.tasks.for_n_bounded<perform.Plan>(tracks.len(), width) { i => playback_plan(tracks[i]) }
+            }
+        }
+    }
+    let result = Vec.with_capacity<perform.Plan>(tracks.len())
+    for plan in tracks { result.push(playback_plan(plan)) }
+    result
+}
+
+/// Keep the clock, routing and performed tracks, not the evaluator, source
+/// files, patterns or incremental compiler index.
+pub fn playback_setup(s: Score) -> Score needs { std.tasks.Tasks } {
+    let result = Score { piece: s.piece.clone(), entry: s.entry, isolated: s.isolated, stepped_tuning: s.stepped_tuning,
         env: muse.Env { clock: s.env.clock.clone() }, routing: s.routing.clone(),
-        parts: [], tracks: s.tracks.clone(), pads: s.pads.clone(), index: Index {} }
+        parts: [], tracks: playback_tracks(s.tracks), pads: s.pads.clone(), index: Index {} }
+    // A raw sample layered on a compact patch key still needs the stepped
+    // reading. Project each such part once, even with several sample layers.
+    let copied = Map.new<u64, u64>()
+    for route in s.sample_parts.keys_view() {
+        let .Some(index) = s.sample_parts.lookup(route) else { continue }
+        let slot = if copied.lookup(index) is .Some(i) { i } else {
+            let at = result.parts.len()
+            result.parts.push(playback_plan(s.parts[index]))
+            copied.insert(index, at)
+            at
+        }
+        result.sample_parts.insert(route.clone(), slot)
+    }
+    result
 }

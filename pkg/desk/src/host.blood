@@ -69,6 +69,7 @@ priv fn release_failed_input(mut s: Studio) needs { output.Linux, relay.Os, sess
 
 priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>,
         setup: session.SetupQueue, requests: std.sync.Channel<session.SetupRequest>, results: std.sync.Channel<session.SetupResult>,
+        freezes: session.FreezeQueue,
         editor_in: std.sync.Channel<session.EditorRequest>, editor_out: std.sync.Channel<session.EditorResult>, monitors: session.MonitorQueue)
         needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let next_watch = 0u64
@@ -83,8 +84,9 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
     let routes = session.monitor_routes()
     defer session.monitor_retire(move routes)
     loop {
-        if session.monitor_pump(mut app.live, monitors, mut routes) { scene.invalidate() }
+        if session.monitor_pump(mut app.live, monitors, mut routes, setup) { scene.invalidate() }
         if exchange(mut app, inbox, outbox) { scene.invalidate() }
+        if session.freeze_pump(mut app.live, freezes, setup) { scene.invalidate() }
         tl_open_layout(mut app)
         if wiring {
             let requested = app.live.requested
@@ -150,7 +152,8 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if !app.live.recorder.busy { app.bounce = Bounce {}; scene.invalidate() }
         }
         release_failed_input(mut app)
-        let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live)
+        let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live) ||
+            session.freeze_pending(app.live)
         let delay = if draining || session.window_mix_ready(app.live, wiring) { 0u64 }
             else if active {
                 // A slow present has already paid for this interval. Always
@@ -242,12 +245,16 @@ priv fn run_studio(args: Args) -> u8
     let editor_out = std.sync.Channel.new<session.EditorResult>(1)
     let monitors = session.monitor_queue()
     let port = session.monitor_port(monitors)
-    scope(max_concurrency = 5) {
+    let freezer = session.freeze_mailbox()
+    let freezes = session.freeze_queue(freezer)
+    scope(max_concurrency = 6) {
         let task = fork { loader(inbox, outbox, env.clone()) }
         let producer = fork { session.setup_worker(setup, requests, results) }
         let editor = fork { session.editor_worker(editor_in, editor_out) }
         let keys = fork { session.monitor_worker(port) }
-        window(mut app, mut win, mut scene, inbox, outbox, setup, requests, results, editor_in, editor_out, monitors)
+        let capture = fork { session.freeze_worker(freezes, env.clone()) }
+        window(mut app, mut win, mut scene, inbox, outbox, setup, requests, results, freezes, editor_in, editor_out, monitors)
+        session.freeze_shutdown(freezes)
         session.monitor_shutdown(monitors)
         std.sync.Channel.close(editor_in)
         std.sync.Channel.close(editor_out)
@@ -258,7 +265,9 @@ priv fn run_studio(args: Args) -> u8
         std.tasks.Task.join_ok(move producer)
         std.tasks.Task.join_ok(move editor)
         std.tasks.Task.join_ok(move keys)
+        std.tasks.Task.join_ok(move capture)
     }
+    session.freeze_release(move freezer)
     session.monitor_release(move monitors)
     std.sync.Channel.release(move editor_in)
     std.sync.Channel.release(move editor_out)

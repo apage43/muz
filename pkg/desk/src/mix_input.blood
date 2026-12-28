@@ -193,9 +193,11 @@ priv fn mix_keys(mut v: ui.View<Msg>, s: Studio) {
     if read_valid(s.live.files, src) { v.key(.Char('t'), m, .Expression(src)) }
     if mix_meter_link(s.live, t) { v.key(.Char('n'), m, .Read(.StripMeter(s.strip))) }
     if s.console.details { v.key(.Backspace, m, .Console(.Details)); return }
-    let cut = mix_freeze_target(s.live.strips, s.strip)
-    v.key(.Char('f'), m, .Freeze { strip: cut, redo: false })
-    if s.live.strips[cut].frozen { v.key(.Char('F'), shift, .Freeze { strip: cut, redo: true }) }
+    if !session.freeze_pending(s.live) {
+        let cut = mix_freeze_target(s.live.strips, s.strip)
+        v.key(.Char('f'), m, .Freeze { strip: cut, redo: false })
+        if s.live.strips[cut].frozen { v.key(.Char('F'), shift, .Freeze { strip: cut, redo: true }) }
+    }
     v.key(.Up, m, .Console(.Step(-1)))
     v.key(.Down, m, .Console(.Step(1)))
     if tab == .Graph {

@@ -95,6 +95,8 @@ priv fn plugin_options(s: Desk, mut opts: sound.Options) {
 // The snapshot is still usable; that does not give it the transport.
 priv fn plugin_listen(mut s: Desk, path: str, use_capture: bool) -> bool needs { patch.Jit, output.Linux, host.Worker } {
     if record_pinned(s) || record_preparing(s) || !s.history_playing.is_empty() || s.worker_failed || s.comparing || s.review.active { return false }
+    if use_capture && s.devices.find_index({ d => d.path == path }) is .Some(i) &&
+            captured(s, s.devices[i].strip, false).is_some() { return false }
     stop(mut s)
     forget_comparison(mut s)
     s.plugin_preview.editing = .None

@@ -1,0 +1,261 @@
+namespace session
+
+// Only the window owns the mixer. The worker owns the DSP, directory lock
+// and unpublished file. It must ask the original window before promotion.
+priv struct Freezing {
+    ticket: u64, strip: u64, redo: bool, input: FreezeInput, mix: str
+    progress: u64 = 0, committing: bool = false
+}
+
+priv linear struct FreezeRequest {
+    graph: Option<std.sync.Shared<PlaybackSnapshot>>
+    path: str, root: str, slot: str, inputs: journal.Guards
+    revision: str, rig: str, external: bool, input: FreezeInput
+}
+
+priv enum FreezeChange { Thaw, Identical, Replace { cut: sound.Cut, playback: sound.Cut } }
+priv struct FreezeCommit { change: FreezeChange, stable: bool = true }
+priv enum FreezeReply { Ready, Done { result: Result<FreezeCommit, Error> } }
+
+pub linear struct FreezeMailbox {
+    priv requests: std.sync.Channel<FreezeRequest>
+    priv replies: std.sync.Channel<FreezeReply>
+    priv permission: std.sync.Channel<bool>
+}
+
+pub struct FreezeQueue {
+    priv requests: view std.sync.Channel<FreezeRequest>
+    priv replies: view std.sync.Channel<FreezeReply>
+    priv permission: view std.sync.Channel<bool>
+    priv ticket: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv meter: sound.Setup = sound.setup_meter()
+}
+
+pub fn freeze_mailbox() -> FreezeMailbox {
+    FreezeMailbox { requests: std.sync.Channel.new<FreezeRequest>(1), replies: std.sync.Channel.new<FreezeReply>(1),
+        permission: std.sync.Channel.new<bool>(1) }
+}
+
+pub fn freeze_queue(box: FreezeMailbox) -> FreezeQueue from { box } {
+    FreezeQueue { requests: box.requests, replies: box.replies, permission: box.permission }
+}
+
+priv fn release_freeze(move request: FreezeRequest) {
+    let FreezeRequest { graph, .. } = move request
+    if move graph is .Some(snapshot) { std.sync.Shared.release(move snapshot) }
+}
+
+pub fn freeze_shutdown(q: FreezeQueue) {
+    sound.cancel_setup(q.meter)
+    std.sync.Channel.close(q.requests)
+    std.sync.Channel.close(q.permission)
+    std.sync.Channel.close(q.replies)
+}
+
+pub fn freeze_release(move box: FreezeMailbox) {
+    let FreezeMailbox { requests, replies, permission } = move box
+    for job in move std.sync.Channel.into_vec(move requests) { release_freeze(move job) }
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move permission)
+}
+
+pub fn freeze_pending(s: Desk) -> bool { s.freezing.is_some() }
+
+pub fn freeze_cancellable(s: Desk) -> bool { s.freezing is .Some(job) && !job.committing }
+
+pub fn freeze_status(s: Desk) -> str {
+    let .Some(job) = s.freezing else { return "" }
+    let action = if job.input.key.is_empty() { "Unfreezing" } else if job.redo { "Refreezing" } else { "Freezing" }
+    let stage = if job.committing { "Finishing" } else if job.progress == 0 { "Preparing" }
+        else if job.progress == 101 { "Writing audio" } else if job.progress == 102 { "Checking inputs" }
+        else { "${job.progress - 1}%" }
+    "$action ${job.input.id} · $stage"
+}
+
+pub fn freeze(mut s: Desk, strip: u64, redo: bool) fails { Error } {
+    if freeze_pending(s) { fail conflict("Finish or cancel the current freeze first") }
+    let input = freeze_input(s, strip, redo)?
+    s.status = "Preparing freeze · ${input.id}"
+    s.freezing = .Some(Freezing { ticket: std.sync.next_unique_id(), strip, redo, input, mix: s.recorder.mix.clone() })
+}
+
+pub fn cancel_freeze(mut s: Desk) {
+    if !freeze_cancellable(s) { return }
+    let .Some(job) = s.freezing.take() else { return }
+    s.status = "Freeze cancelled · ${job.input.id} · mix unchanged"
+}
+
+priv fn freeze_check_cancel(q: FreezeQueue) fails { Error } {
+    if sound.setup_cancelled(q.meter) { fail conflict("Freeze cancelled") }
+}
+
+priv fn freeze_sources(job: FreezeRequest) needs { journal.Os } fails { Error } {
+    try { journal.check_sources(job.root, job.inputs)? } catch { e => {
+        fail conflict("${e.path}: ${e.reason} · reopen before freezing")
+    } }
+}
+
+priv fn freeze_permission(q: FreezeQueue) fails { Error } {
+    freeze_check_cancel(q)?
+    if q.replies.send(.Ready) is .Err(_) || !(q.permission.recv() ?? false) { fail conflict("Freeze cancelled") }
+}
+
+priv fn run_freeze(q: FreezeQueue, job: FreezeRequest) -> FreezeCommit
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, Rendering, waves.Codec } fails { Error } {
+    let input = job.input
+    let release = input.options.is_none()
+    freeze_check_cancel(q)?
+    if !release { freeze_sources(job)? }
+    try {
+        let dir = freeze_folder(job.root, !release)?
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+        if !freeze_owned(dir, job.slot, input.prior)? {
+            fail conflict("The freeze for ${input.id} was replaced · reopen before changing it")
+        }
+        let .Some(opts) = input.options else {
+            freeze_permission(q)?
+            return FreezeCommit { change: .Thaw, stable: freeze_remove(dir, job.slot)? }
+        }
+        let .Some(graph) = job.graph else { fail conflict("Missing freeze source") }
+        let capacity = freeze_space(dir, job.slot)?
+        let pcm = std.sync.Shared.with(graph, { p => try freeze_capture(p, opts, capacity, q) })?
+        freeze_check_cancel(q)?
+        q.progress.store(101, .Release)
+        let draft = freeze_stage(dir, job.slot, input.key, pcm, q.meter)?
+        errdefer { try { std.sys.Fs.remove(draft.path)? } catch { _ => {} } }
+        freeze_check_cancel(q)?
+        // A refresh still repairs the on-disk file. If the PCM and inputs
+        // are identical it needn't copy a second take or disturb transport.
+        let change: FreezeChange = if draft.digest == input.prior { .Identical } else {
+            let cut = sound.Cut { id: input.id.clone(), digest: draft.digest.clone(), pcm: move pcm }
+            let playback = cut.clone()
+            .Replace { cut, playback }
+        }
+        q.progress.store(102, .Release)
+        if job.external {
+            let checked = project(job.path)?
+            if checked.root != job.root || checked.revision != job.revision || checked.rig.digest != job.rig {
+                fail conflict("Audio inputs changed · reopen before freezing")
+            }
+        }
+        freeze_permission(q)?
+        // The window may have been busy between staging and approval. Check
+        // the source closure at the actual rename, not only before the DSP.
+        freeze_sources(job)?
+        let stable = freeze_publish(dir, job.slot, draft)?
+        FreezeCommit { stable, change }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } if release => FreezeCommit { change: .Thaw },
+        std.sys.IoError { kind, path } => {
+            let error = io_error(std.sys.IoError { kind, path })
+            fail conflict("Cannot update the project freeze for ${input.id} · ${error.message}")
+        },
+        _ => ?
+    }
+}
+
+pub fn freeze_worker(q: FreezeQueue, move env: std.sys.EnvMap)
+        needs { std.sys.Fs, std.sys.Process, journal.Os, Rendering, waves.Codec } {
+    provide { std.sys.Env.Fixed(move env) } {
+        defer std.sync.Channel.close(q.replies)
+        loop {
+            let job = q.requests.recv() ?? break
+            let result = try run_freeze(q, job)
+            release_freeze(move job)
+            if q.replies.send(.Done(move result)) is .Err(_) { break }
+        }
+    }
+}
+
+priv fn send_freeze(mut s: Desk, q: FreezeQueue, setup: SetupQueue) needs { std.tasks.Tasks } fails { Error } {
+    let .Some(job) = s.freezing.take() else { return }
+    let .Some(p) = s.saved else { fail conflict("Score closed before freezing") }
+    let capture = job.input.options.is_some()
+    let graph: Option<std.sync.Shared<PlaybackSnapshot>> = if capture {
+        .Some(playback_snapshot(mut s.monitors, p, setup))
+    } else { .None }
+    let input = FreezeInput { id: job.input.id.clone(), key: job.input.key.clone(), prior: job.input.prior.clone(),
+        options: job.input.options.take() }
+    let request = FreezeRequest { graph: move graph, root: p.root.clone(), slot: freeze_slot(p, input.id),
+        path: s.project.clone(), revision: p.revision.clone(), rig: p.rig.digest.clone(), inputs: guards(p),
+        external: !p.music.env.audio.is_empty() || p.rig.devices.any({ d => !d.digest.is_empty() || d.unavailable.is_some() }), input }
+    sound.reset_setup(q.meter)
+    q.progress.store(0, .Relaxed)
+    if q.requests.try_send(move request) is .Err(e) {
+        let item = match move e { .Full { item } => move item, .Closed { item } => move item }
+        release_freeze(move item)
+        fail conflict("Freeze worker unavailable · mix unchanged")
+    }
+    q.ticket.store(job.ticket, .Release)
+    s.freezing = .Some(move job)
+}
+
+priv fn freeze_current(s: Desk, job: Freezing) -> bool {
+    let .Ok(now) = try freeze_input(s, job.strip, job.redo) else { return false }
+    now.id == job.input.id && now.key == job.input.key && now.prior == job.input.prior
+}
+
+priv fn receive_freeze(mut s: Desk, q: FreezeQueue, move reply: FreezeReply)
+        needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let active = s.freezing is .Some(job) && job.ticket == q.ticket.load(.Acquire)
+    if reply is .Ready {
+        let allow = active && s.freezing is .Some(job) && freeze_current(s, job)
+        let _ = q.permission.try_send(allow)
+        if !active { return }
+        let .Some(job) = s.freezing.take() else { return }
+        if !allow { fail conflict("Freeze cancelled · ${job.input.id} · inputs changed") }
+        job.committing = true
+        s.freezing = .Some(move job)
+        return
+    }
+    q.ticket.store(0, .Release)
+    if !active { return }
+    let .Some(job) = s.freezing.take() else { return }
+    let .Done(result) = move reply else { return }
+    let committed = result?
+    install_freeze(mut s, job.input.id, move committed.change)?
+    if !committed.stable { s.status.push(" · changed on disk but directory sync failed") }
+}
+
+// A cancelled job may still owe its terminal reply. Drain it before giving
+// the worker a new snapshot, including after switching to another project.
+pub fn freeze_pump(mut s: Desk, q: FreezeQueue, setup: SetupQueue) -> bool
+        needs { std.tasks.Tasks, patch.Jit, host.Worker, output.Linux } {
+    let ticket = q.ticket.load(.Acquire)
+    if ticket == 0 {
+        if !freeze_pending(s) { return false }
+        try { send_freeze(mut s, q, setup)? } catch { e => s.status = e.message.clone() }
+        return true
+    }
+    let changed = false
+    if s.freezing.take() is .Some(job) {
+        if job.ticket == ticket {
+            if !job.committing && job.mix != s.recorder.mix {
+                if !freeze_current(s, job) {
+                    sound.cancel_setup(q.meter)
+                    s.status = "Freeze cancelled · ${job.input.id} · inputs changed"
+                    return true
+                }
+                job.mix = s.recorder.mix.clone()
+            }
+            let progress = q.progress.load(.Acquire)
+            changed = progress != job.progress
+            job.progress = progress
+        }
+        s.freezing = .Some(move job)
+    }
+    if !(s.freezing is .Some(job) && job.ticket == ticket) { sound.cancel_setup(q.meter) }
+    if q.replies.try_recv() is .Ok(reply) {
+        try { receive_freeze(mut s, q, move reply)? } catch { e => s.status = e.message.clone() }
+        return true
+    }
+    if q.replies.is_closed() {
+        q.ticket.store(0, .Release)
+        s.freezing = .None
+        s.status = "Freeze worker exited · mix unchanged"
+        return true
+    }
+    changed
+}

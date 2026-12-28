@@ -85,6 +85,10 @@ pub struct Desk {
     history_playing: str = ""
     recorder: Recorder = Recorder {}
     cuts: Vec<sound.Cut> = []
+    // New PCM for the playback worker, copied off the window thread.
+    priv pending_cuts: Vec<sound.Cut> = []
+    priv rejected_cuts: Map<str, str> = Map.new()
+    priv freezing: Option<Freezing> = .None
     priv moves: Vec<sound.Change> = []
     priv remix: Option<Remix> = .None
     priv setup: Option<SetupGraph> = .None
@@ -205,7 +209,9 @@ priv fn projection(mut s: Desk, p: Project) needs { dsp.Math, std.tasks.Tasks } 
     }
     s.candidate_db = s.tracks[0].db
     s.playable = true
-    prepare_monitors(mut s.monitors, p)
+    // Prepare once on open, even for an all-Studio arrangement with a
+    // large event list. Play, Freeze and Keys can all be the first user.
+    s.monitors.graph = .Some(playback_projection(p))
     let caption = if music.isolated { "Isolated part" } else { "Saved" }
     let tracks = if s.tracks.len() == 1 { "1 track" } else { "${s.tracks.len()} tracks" }
     s.status = "$caption · $tracks"
