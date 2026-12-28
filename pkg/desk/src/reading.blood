@@ -280,7 +280,7 @@ priv fn read_keys(mut v: ui.View<Msg>, s: Studio) {
     if live.selected >= live.tracks.len() { return }
     if s.reader.owner is .Some(cursor) && cursor.count > 1 {
         v.key(.Char('n'), plain, .Read(.Owner { delta: 1, size }))
-        v.key(.Char('n'), shift, .Read(.Owner { delta: -1, size }))
+        v.key(.Char('N'), shift, .Read(.Owner { delta: -1, size }))
     }
     let events = live.tracks[live.selected].events
     v.key(.Up, shift, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))

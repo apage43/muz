@@ -42,9 +42,9 @@ track echo = melody -> vocal.synth() -> master
         assert s.page == .Source && s.link is .Some(link) && link.site == written
         key_in(mut scene, mut s, .Escape)
         assert s.page == .Choir && s.choir.voice == 1 && s.choir.word == 1 && s.live.frame == 24000
-        choir_action(mut s, .Fallback(false))
+        sk_modified(mut scene, mut s, .Char('N'), ui.Mods { shift: true })
         assert s.choir.voice == 1 && s.choir.word == 0 && s.live.frame == 0
-        choir_action(mut s, .Fallback(false))
+        sk_modified(mut scene, mut s, .Char('N'), ui.Mods { shift: true })
         assert s.live.selected == 0 && s.pad.dirty && s.annotation == "retain my draft" && s.keys.captured[0].id == 4
         assert !s.live.requested && !choir_active(s)
     }

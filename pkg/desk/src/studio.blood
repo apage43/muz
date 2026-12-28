@@ -397,7 +397,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if live.staged {
         v.key(.Char('c'), m, .Act(.Compare))
         if s.page == .Review && live.heard == .Both {
-            v.key(.Char('a'), ui.Mods { shift: live.wide_review }, .Act(.Apply(live.wide_review)))
+            let key = if live.wide_review { 'A' } else { 'a' }
+            v.key(.Char(key), ui.Mods { shift: live.wide_review }, .Act(.Apply(live.wide_review)))
         }
     }
 }

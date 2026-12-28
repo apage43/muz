@@ -101,6 +101,9 @@ test "clicking a scrolled source row cycles sounding owners before written ones 
         let .Some(prev) = scene.rect_of(root.child("details").child("owners").child("before")) else { assert false; return }
         trace_click(mut scene, mut s, prev.x + 5.0, prev.y + 5.0)
         assert s.live.selected == 1 && s.event == 2 && s.reader.manual is .Some(current) && current.top == top
+        sk_modified(mut scene, mut s, .Char('N'), ui.Mods { shift: true })
+        assert s.live.selected == 0 && s.event == 2 && s.reader.meter == .Some(late.start + 1)
+        assert s.live.frame == early.start + 1
         s.live.playing = false
     }
 }

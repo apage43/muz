@@ -83,6 +83,19 @@ test "live ABX hides X, follows a swapped recording and requires explicit confir
         assert (s.live.review.revealed is "A" | "B") && s.live.review.choice.is_empty() && !s.live.review.heard_x
         key_in(mut scene, mut s, .Char('f'))
         assert s.live.review.revealed.is_empty() && s.live.review.guess.is_empty()
+        // Shifted guesses are local to a heard trial, never a vote or Apply.
+        let shift = ui.Mods { shift: true }
+        sk_modified(mut scene, mut s, .Char('A'), shift)
+        assert s.live.review.revealed.is_empty() && s.live.review.guess.is_empty()
+        for side in ["A", "B"] {
+            s.live.review.heard_x = true
+            scene.invalidate()
+            draw_fake(mut scene, s)
+            sk_modified(mut scene, mut s, .Char(if side == "A" { 'A' } else { 'B' }), shift)
+            assert s.live.review.guess == side && !s.live.review.revealed.is_empty()
+            assert s.live.review.choice.is_empty() && s.live.review.answers.is_empty()
+            key_in(mut scene, mut s, .Char('f'))
+        }
         discuss(mut s, .Slot { a: true, id: "wet" })
         discuss(mut s, .Run(.Vote("B")))
         assert s.live.review.choice == "wet" && s.discussion.b == "dry"

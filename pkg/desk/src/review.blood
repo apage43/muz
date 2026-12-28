@@ -350,8 +350,8 @@ priv fn discussion_keys(mut v: ui.View<Msg>, s: Studio) -> bool {
         if r.revealed.is_empty() {
             v.key(.Char('r'), m, .Discuss(.Run(.Reveal)))
             if r.heard_x {
-                v.key(.Char('a'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("A"))))
-                v.key(.Char('b'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("B"))))
+                v.key(.Char('A'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("A"))))
+                v.key(.Char('B'), ui.Mods { shift: true }, .Discuss(.Run(.Guess("B"))))
             }
         }
     }

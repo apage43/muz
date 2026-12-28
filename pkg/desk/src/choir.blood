@@ -199,7 +199,7 @@ priv fn choir_keys(mut v: ui.View<Msg>, s: Studio) {
     let voice = s.live.voices[c.voice]
     if s.live.voices.any({ item => !item.fallbacks.is_empty() }) {
         v.key(.Char('n'), m, .Choir(.Fallback(true)))
-        v.key(.Char('n'), ui.Mods { shift: true }, .Choir(.Fallback(false)))
+        v.key(.Char('N'), ui.Mods { shift: true }, .Choir(.Fallback(false)))
     }
     if !choir_active(s) && choir_allowed(s, c.voice) {
         v.key(.Char('s'), m, .Choir(.Sing(false)))

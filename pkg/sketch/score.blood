@@ -72,11 +72,11 @@ priv fn check_window(s: Sketch, file: u64) fails { roll.Error } {
     if s.boundary != "protect" && s.boundary != "clip" && s.boundary != "ring" {
         fail roll.problem(file, 0, "E0144", "Choose protect, ring or clip for incoming sustains")
     }
+    if s.gated_entry && s.boundary != "ring" {
+        fail roll.problem(file, 0, "E0365", "A gate crosses the boundary · let it ring or include its attack")
+    }
     if !s.incoming.is_empty() && s.boundary == "protect" {
         fail roll.problem(file, 0, "E0365", "${s.incoming.len()} held entries: include the attacks, let them ring, or explicitly clip them")
-    }
-    if s.gated_entry && s.boundary == "clip" {
-        fail roll.problem(file, 0, "E0365", "A gate crosses the boundary · let it ring or include its attack")
     }
     if s.outgoing != 0 {
         fail roll.problem(file, 0, "E0365", "Include the end of each outgoing sustain before rewriting this passage")
