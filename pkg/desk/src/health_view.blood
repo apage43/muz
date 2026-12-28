@@ -197,11 +197,11 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
         // Recovery must stay visible even if the pane was already scrolled.
         v.row("recovery", ui.Box { min_h: 60.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0), style: surface(mut v, PLANE) }) { mut v =>
             let reason = if t.code == 0 { "Output stopped" } else { output.describe(t.code) }
-            let help = if s.disconnected { "Reconnect before resetting output." }
+            let help = if s.disconnected { "Reconnect before resetting playback." }
                 else { "Reset keeps the cue, loop and drafts. Press Play when ready." }
             text_block(mut v, "failure", "$reason · $help", 13.0, ROSE, ui.FACE_MEDIUM)
             if !s.disconnected {
-                button(mut v, "recover", "Ctrl+R  Reset output", true, .Act(.Restart))
+                button(mut v, "recover", "Ctrl+R  Reset engine", true, .Act(.Restart))
                 v.on_key(.Enter, ui.Mods {}, .Act(.Restart))
             }
         }

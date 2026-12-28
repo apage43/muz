@@ -1,10 +1,10 @@
 namespace session
 
-// The window submits the initial and cached audio. Only one subsequent
-// producer can be attached. On resume, drain its remaining history before
-// transferring a new endpoint at the possibly off-grid replay cursor.
+// The window submits the initial and cached audio. Pulling reserves one
+// renderer reply, even across another seek. Draining waits for the old
+// direct writer's last history and detach before handing out a new one.
 @derive(Copy, Eq)
-priv enum Delivery { Window, Direct, Draining }
+priv enum Delivery { Window, Pulling, Direct, Draining }
 
 // Keep one bounded performance. The engine owns the continuation, while the
 // prefix stays readable for Pause, Home and replay without cloning DSP state.

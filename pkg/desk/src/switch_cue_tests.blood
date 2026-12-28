@@ -124,7 +124,12 @@ test "same-window output recovery and a switch round trip retain the unsaved sco
         session.act(mut s.live, .Seek(511))
         // Session's output-failure test supplies the failed receipt. This
         // boundary exercises the window's recovery action and lease.
+        s.keys.armed = true
+        replay_capture(mut s)
+        assert s.keyboard.replay.is_some() && !s.replay.is_empty()
         s.live.worker_failed = true
+        release_failed_input(mut s)
+        assert !s.keys.armed && s.replay.is_empty() && s.keyboard.replay.is_none()
         s.page = .Health
         let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
         draw_fake(mut scene, s)

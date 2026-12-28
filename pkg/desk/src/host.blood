@@ -47,16 +47,24 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
 
 priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if s.live.active || s.live.requested {
-        let failed = s.live.worker_failed
         session.act(mut s.live, .Refresh)
         midi_tick(mut s)
-        if !failed && s.live.worker_failed { disarm(mut s) }
     }
     if !s.live.recorder.busy {
         try { session.record_pump(mut s.live)? } catch { e => s.live.status = e.message.clone() }
     }
     if keys_visible(s) && s.live.playing { keys_guide(mut s) }
-    if keys_visible(s) || s.preview_end != 0 || s.keyboard.replay.is_some() { update_notes(mut s, now) }
+    if !s.live.worker_failed && (keys_visible(s) || s.preview_end != 0 || s.keyboard.replay.is_some()) { update_notes(mut s, now) }
+}
+
+// The first failed receipt can come from a cached page, a verified take,
+// or a direct input, not just Refresh. Retire held and scheduled notes
+// before processing the next event, even if there will be no more pulses.
+priv fn release_failed_input(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
+    if s.live.worker_failed && (s.keys.armed || !s.keys.voices.is_empty() || !s.keys.midi.is_empty() ||
+            s.keyboard.mouse || s.keyboard.replay.is_some() || s.preview_end != 0) {
+        disarm(mut s)
+    }
 }
 
 priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>,
@@ -80,9 +88,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
         tl_open_layout(mut app)
         if wiring {
             let requested = app.live.requested
-            let failed = app.live.worker_failed
             try { session.poll_setup(mut app.live, setup, results, mut wiring)? } catch { e => app.live.status = e.message.clone() }
-            if !failed && app.live.worker_failed { disarm(mut app) }
             if !wiring && (!session.updating(app.live) || requested != app.live.requested) { scene.invalidate() }
         }
         // Drain completed audio in bounded slices. Don't spin while a
@@ -143,6 +149,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             try { session.record_pump(mut app.live)? } catch { e => app.live.status = e.message.clone() }
             if !app.live.recorder.busy { app.bounce = Bounce {}; scene.invalidate() }
         }
+        release_failed_input(mut app)
         let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live)
         let delay = if draining || session.window_mix_ready(app.live, wiring) { 0u64 }
             else if active {

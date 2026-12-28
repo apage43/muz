@@ -27,7 +27,7 @@ priv fn render_exact(queue: SetupQueue, graph: PlaybackGraph, move e: sound.Engi
     let work = try { collect_engine(move e)? } catch { err => return SetupResult { failure: .Some(move err) } }
     defer sound.close(mut work.engine)
     while !work.engine.done {
-        if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+        if sound.setup_cancelled(queue.meter) { return SetupResult { cancelled: true } }
         if render_block(queue, graph, mut work.engine)? != 0 {
             let at = work.pcm.len() / 2
             let master = work.engine.signals[0].pcm
@@ -81,7 +81,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         let target = 0u64
         if feed.is_none() {
             queue.demand.acquire(1)
-            if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            if sound.setup_cancelled(queue.meter) { return SetupResult { cancelled: true } }
             feed = std.sync.Mutex.with(queue.feed, { mut slot => slot.take() })
             if feed.is_none() {
                 let extra = std.num.min(7u64, queue.demand.available_permits())
@@ -92,7 +92,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         let lead = queue.lead.load(.Acquire)
         if feed is .Some(port) {
             let limit = output.requested_frames(port.writer, lead)
-            if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            if sound.setup_cancelled(queue.meter) { return SetupResult { cancelled: true } }
             let .Some(end) = limit else {
                 close_feed(feed.take())
                 publish_mix(queue, outbox, SetupResult { last: false, parked: true })
@@ -112,7 +112,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         let page = MixPage { cue, total, planned, setup_ns: began - start, limiter, pcm: Vec.with_capacity<f32>(size * width),
             stride, meters: Vec.filled<f32>(stride * (e.signals.len() - 1), 0.0) }
         while frames < target {
-            if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            if sound.setup_cancelled(queue.meter) { return SetupResult { cancelled: true } }
             if queue.gate.load(.Acquire) != gate {
                 let next = std.sync.Mutex.with(queue.controls, { mut slot => slot.take() })
                 if next is .Some(mask) {
@@ -183,7 +183,9 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
             page.profiles = Vec.with_capacity<u64>(e.profiles.len())
             for profile in e.profiles { page.profiles.push(profile.ns) }
         }
-        if frames == total { return SetupResult { page: .Some(move page) } }
+        // A failed last send is still a lost feed. Only a deliberate detach
+        // can consume that final packet as replay history instead.
+        if frames == total { return SetupResult { page: .Some(move page), parked } }
         publish_mix(queue, outbox, SetupResult { last: false, page: .Some(move page) })
         // Pause may race a DSP block. Preserve its history before the
         // barrier so a new writer starts at exactly the same frontier.
@@ -208,6 +210,7 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
                 load: seek_load(s, page.cue, page.total) }
         }
     }
+    if q.delivery == .Pulling { q.delivery = .Window }
     q.inflight = inflight; q.seam = page.seam
     q.total = page.total; q.planned = page.planned
     let base = q.frames

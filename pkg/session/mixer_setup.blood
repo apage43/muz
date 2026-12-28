@@ -18,6 +18,7 @@ priv struct Feed { writer: output.Writer, skip: u64 }
 
 pub struct SetupResult {
     priv last: bool = true
+    priv cancelled: bool = false
     priv rewire: bool = false
     priv parked: bool = false
     priv page: Option<MixPage> = .None
@@ -49,6 +50,9 @@ pub struct SetupQueue {
     priv meter: sound.Setup = sound.setup_meter()
     priv space: std.sync.Semaphore = std.sync.Semaphore.new(1)
     priv closing: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // A terminal failure supersedes every history page still in the outbox,
+    // including pages parked behind Pause. Only one request can be in flight.
+    priv faulted: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     priv ticket: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     priv loop_base: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     priv at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -88,19 +92,44 @@ priv fn publish_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, mo
     let _ = outbox.send(move reply)
 }
 
-pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering, output.Linux } {
+priv fn render_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering, output.Linux } {
     let cache: Option<PlaybackGraph> = .None
     loop {
         let request = inbox.recv() ?? break
+        if queue.closing.load(.Acquire) { return }
         if request.graph.is_some() { cache = request.graph.take() }
-        let .Some(graph) = cache.take() else { assert false; return }
+        let .Some(graph) = cache.take() else { return }
         if request.cuts.take() is .Some(cuts) { graph.cuts = move cuts }
         let reply = try { render_mix(queue, outbox, graph, request)? } catch {
             e => SetupResult { error: .Some(move e) }
         }
+        if !reply.cancelled && !reply.parked && !reply.rewire && reply.audio.is_none() && reply.page.is_none() {
+            // A renderer that exits without completing its request cannot
+            // vouch for its cache. A late Stop cannot retroactively make an
+            // unreported exit a cancellation. Typed errors keep their detail.
+            if reply.error.is_none() && reply.failure.is_none() { return }
+            queue.faulted.store(true, .Release)
+        }
         close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
         cache = .Some(move graph)
         publish_mix(queue, outbox, move reply)
+    }
+}
+
+// Supervise the lifetime of the graph task, not individual blocks or edits.
+// After an unexpected exit the old task has dropped its graph and DSP. A
+// fresh task waits for a new snapshot; it cannot resume the failed request.
+pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering, output.Linux } {
+    while !queue.closing.load(.Acquire) {
+        scope(max_concurrency = 2) {
+            let worker = fork { render_worker(queue, inbox, outbox) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
+        if queue.closing.load(.Acquire) || inbox.is_closed() { return }
+        let _ = queue.ticket.fetch_add(1, .AcqRel)
+        queue.faulted.store(true, .Release)
+        publish_mix(queue, outbox, SetupResult {})
     }
 }
 
@@ -128,23 +157,37 @@ priv fn same_cuts(graph: SetupGraph, cuts: [sound.Cut]) -> bool {
     true
 }
 
-// Only a transport operation can make a streaming job runnable on the UI.
-// A partial page, including an off-grid resume, waits for the producer.
+// A covered seek can land too near the end of a parked window's history
+// to start playback. Run it once to ask for more, then wait for the reply.
 pub fn window_mix_ready(s: Desk, busy: bool) -> bool {
     if !mix_ready(s) { return false }
     let .Some(job) = s.remix else { return false }
     if job.seek is .Some(q) {
         if q.delivery == .Direct || (q.sent == 0 && !q.reusing) { return false }
-        return queued_audio(q)
+        return queued_audio(q) || (q.sent == 0 && q.inflight && q.delivery == .Window)
     }
     !busy
 }
 
+priv fn graph_lost(mut s: Desk) -> Error needs { output.Linux, patch.Jit, host.Worker } {
+    cancel_remix(mut s)
+    s.setup = .None
+    s.cached_loop = .None
+    output.graph_lost(mut s.player)
+    refresh(mut s)
+    conflict(s.status)
+}
+
 pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, mut busy: bool)
         needs { Rendering, output.Linux } fails { Error } {
+    // A resumed prefix can be runnable between two bounded outbox drains.
+    // Do not give it a fresh sink while its terminal fault is still queued.
+    if busy && queue.faulted.load(.Acquire) { return }
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
     let .Some(job) = s.remix.take() else { return }
     if job.seek.take() is .Some(q) {
+        // A control can arrive between the last poll and this wake.
+        post_controls(queue, s, job.gate)
         deliver_page(mut s, queue, move job, move q)?
         return
     }
@@ -179,8 +222,9 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
     if seek { queue.demand.release(periods(FIRST_PULL)) }
     queue.loop_base.store(0, .Relaxed)
     queue.end.store(0, .Release)
-    if inbox.try_send(move request) is .Err(_) { fail conflict("Playback setup worker unavailable") }
+    queue.faulted.store(false, .Relaxed)
     queue.ticket.store(graph.ticket, .Relaxed)
+    if inbox.try_send(move request) is .Err(_) { fail graph_lost(mut s) }
     s.setup = .Some(move graph)
     job.wiring = true
     job.activity = .Routing
@@ -217,9 +261,12 @@ priv fn accept_switch(mut s: Desk, mut job: Remix, mut q: SeekPass, from: u64) {
 // Grant startup work one packet at a time. After submission the sink,
 // not the display clock, requests every additional period directly.
 priv fn request_audio(queue: SetupQueue, mut q: SeekPass, mut s: Desk) needs { output.Linux } fails { Error } {
-    if !q.inflight || q.delivery == .Draining { return }
+    // A further seek can drain a different cached prefix while a pull is
+    // outstanding. Don't issue a second pull or attach a writer behind it.
+    if !q.inflight || q.delivery == .Draining || q.delivery == .Pulling { return }
     if q.sent == 0 {
         let through = q.skip + render_ahead(q)
+        q.delivery = .Pulling
         queue.demand.release(std.num.min(8u64, periods(through.saturating_sub(q.frames))))
         return
     }
@@ -249,8 +296,9 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
         needs { Rendering, output.Linux } fails { Error } {
     if !busy { return }
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s) }
-    if s.replay is .Some(q) && q.inflight { return }
-    let current = s.remix is .Some(job) && (job.wiring || (job.seek is .Some(q) && q.inflight))
+    let suspended = s.replay is .Some(q) && q.inflight
+    if suspended && !queue.faulted.load(.Acquire) { return }
+    let current = suspended || (s.remix is .Some(job) && (job.wiring || (job.seek is .Some(q) && q.inflight)))
     if !current && !sound.setup_cancelled(queue.meter) {
         sound.cancel_setup(queue.meter)
         queue.demand.release(1)
@@ -264,6 +312,7 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     }
     for _ in 0..16 {
         let .Ok(reply) = outbox.try_recv() else { return }
+        if !reply.last && queue.faulted.load(.Acquire) { queue.space.release(1); continue }
         accept_setup(mut s, queue, move reply, current, mut busy)?
         if !busy { return }
     }
@@ -273,25 +322,24 @@ priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, cu
         needs { Rendering, output.Linux } fails { Error } {
     queue.space.release(1)
     busy = !reply.last
+    // The window may have posted a feed while the worker was unwinding.
+    if reply.last && queue.faulted.load(.Acquire) {
+        close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
+    }
     if !current { return }
-    let .Some(job) = s.remix.take() else { return }
     if reply.error.take() is .Some(err) {
-        if s.fast_seek && s.requested { stop(mut s) }
+        if s.requested { stop(mut s) } else { cancel_remix(mut s) }
         let .Some(p) = s.saved else { fail conflict("No score loaded") }
         fail export_error(p, err)
     }
     if reply.failure.take() is .Some(err) {
-        if s.fast_seek && s.requested { stop(mut s) }
+        if s.requested { stop(mut s) } else { cancel_remix(mut s) }
         fail move err
     }
-    // A soloed start may have elided a route, or the producer may have
-    // finished ahead of the command. Re-chase instead of losing the edit.
-    if reply.rewire || (reply.last && job.gate != 0 && !(reply.page is .Some(p) && p.gate == job.gate)) {
-        let change = if job.glide { MixChange.Dial } else { MixChange.Switch }
-        s.remix = .Some(move job)
-        restart_mix(mut s, change)?
-        return
+    if reply.last && !reply.parked && !reply.rewire && reply.page.is_none() && reply.audio.is_none() {
+        fail graph_lost(mut s)
     }
+    let .Some(job) = s.remix.take() else { return }
     if reply.parked {
         let .Some(q) = job.seek.take() else { fail conflict("Missing playback continuation") }
         if q.delivery != .Draining {
@@ -300,7 +348,18 @@ priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, cu
             fail conflict(s.status)
         }
         q.delivery = .Window
-        deliver_page(mut s, queue, move job, move q)?
+        if reply.page.is_none() {
+            deliver_page(mut s, queue, move job, move q)?
+            return
+        }
+        job.seek = .Some(move q)
+    }
+    // A soloed start may have elided a route, or the producer may have
+    // finished ahead of the command. Re-chase instead of losing the edit.
+    if reply.rewire || (reply.last && job.gate != 0 && !(reply.page is .Some(p) && p.gate == job.gate)) {
+        let change = if job.glide { MixChange.Dial } else { MixChange.Switch }
+        s.remix = .Some(move job)
+        restart_mix(mut s, change)?
         return
     }
     if reply.page.take() is .Some(page) {

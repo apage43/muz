@@ -18,9 +18,75 @@ test "a direct feed lost before the next receipt enters recovery and retains the
         let busy = true
         let result = try accept_setup(mut s, queue, SetupResult { parked: true }, true, mut busy)
         assert result is .Err(e) && e.message.contains("restart")
+        assert output.describe(s.telemetry.code).contains("feed")
         assert !busy && !s.requested && !s.active && s.worker_failed && s.telemetry.failed
         act(mut s, .Restart)
         assert !s.worker_failed && !s.active && !s.requested && s.frame == 777 && s.unsaved
+    }
+}
+
+test "a replacement renderer without the warm graph fails closed and rebuilds the unsaved mix on explicit replay" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-graph-loss")?
+        defer dir.close_quiet()
+        let source = "piece mix\nform a:2\ntail 0s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n"
+        let s = untitled(dir.join("mix.mz")?, source)?
+        assert configure(mut s, "null", "", "forbidden")
+        act(mut s, .Range { start: 317, end: 12317 })
+        act(mut s, .Seek(777))
+        level(mut s, 0, -18.0)?
+        s.fast_seek = false
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer setup_release(move mailbox, move results)
+        let expected = Vec.new<f32>()
+        {
+            let requests = std.sync.Channel.new<SetupRequest>(1)
+            defer std.sync.Channel.release(move requests)
+            scope(max_concurrency = 2) {
+                let worker = fork { setup_worker(queue, requests, results) }
+                defer std.tasks.Task.join_ok(move worker)
+                defer std.sync.Channel.close(requests)
+                let busy = false
+                play_saved(mut s)?
+                window_mix(mut s, queue, requests, mut busy)?
+                let reply = results.recv()?
+                queue.space.release(1)
+                let .Some(audio) = reply.audio.take() else { assert false; return }
+                assert audio.peak > 0.0
+                expected = std.mem.take(mut audio.pcm)
+                cancel_remix(mut s)
+            }
+        }
+        // The first worker and its immutable snapshot are gone. The next
+        // warm request really exits the new render task without a result.
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        defer std.sync.Channel.release(move requests)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let busy = false
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            let reply = results.recv()?
+            let failed = try accept_setup(mut s, queue, move reply, true, mut busy)
+            assert failed is .Err(e) && e.message.contains("Live graph worker exited") && e.message.contains("draft retained")
+            assert !busy && s.worker_failed && !s.active && !s.requested && !updating(s)
+            act(mut s, .Play)
+            assert !s.requested && !updating(s) && s.worker_failed
+            act(mut s, .Restart)
+            assert !s.worker_failed && !s.active && !s.requested && !updating(s)
+            assert s.frame == 777 && s.loop_start == 317 && s.loop_end == 12317 && s.playback == .Loop
+            assert s.unsaved && s.files[s.entry].text == source && s.strips[0].db == -18.0
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            let again = results.recv()?
+            let .Some(audio) = again.audio.take() else { assert false; return }
+            assert audio.pcm == expected
+            cancel_remix(mut s)
+        }
     }
 }
 
@@ -103,8 +169,85 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
     }
 }
 
+test "reseeking near parked history wakes the renderer once and applies the latest controls at the frontier" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-reseek")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("held.mz")?, r#"piece held
+form a:8
+tail 0s
+patch steady() : Instrument { out stereo(0.5, 0.5) }
+track voice = note(C4, 32beats) -> steady() -> master @ 0dB
+"#)?
+        s.silent = .Some(true)
+        s.recorder.mode = .Live
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move mailbox, move results)
+        let busy = false
+        play_saved(mut s)?
+        window_mix(mut s, queue, requests, mut busy)?
+        // Give the real renderer exactly five pages before dispatch. It
+        // must wait for new window demand at the end of this history.
+        let through = 5 * output.PAGE_FRAMES
+        queue.demand.release(periods(through - FIRST_PULL))
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let .Some(job) = s.remix.take() else { assert false; return }
+            let edge = 0u64
+            while edge < through {
+                let reply = results.recv()?
+                queue.space.release(1)
+                let .Some(page) = reply.page.take() else { assert false; return }
+                let q = accept_page(mut s, job.seek.take(), move page, !reply.last)
+                edge = q.frames
+                job.seek = .Some(move q)
+            }
+            // Model Home's four submitted pages without opening a sink.
+            let .Some(q) = job.seek.take() else { assert false; return }
+            q.sent = 4 * output.PAGE_FRAMES
+            job.wiring = false
+            job.seek = .Some(move q)
+            s.remix = .Some(move job)
+            decide(mut s, .Seek(edge - 1))?
+            assert window_mix_ready(s, busy)
+            window_mix(mut s, queue, requests, mut busy)?
+            // The worker may already have consumed its permits. A second
+            // cursor move must still wait for the original receipt.
+            decide(mut s, .Seek(edge - 17))?
+            assert !window_mix_ready(s, busy)
+            let .Ok(reply) = results.recv_timeout(2_000_000_000) else { assert false; return }
+            queue.space.release(1)
+            let .Some(page) = reply.page.take() else { assert false; return }
+            let .Some(waiting) = s.remix.take() else { assert false; return }
+            let pass = accept_page(mut s, waiting.seek.take(), move page, !reply.last)
+            assert pass.skip == edge - 17 && pass.frames > edge
+            let next = pass.frames
+            waiting.seek = .Some(move pass)
+            s.remix = .Some(move waiting)
+            decide(mut s, .Seek(next - 1))?
+            level(mut s, 0, -36.0)?
+            level(mut s, 0, -12.0)?
+            balance(mut s, 0, 1.0)?
+            assert window_mix_ready(s, busy)
+            window_mix(mut s, queue, requests, mut busy)?
+            assert !window_mix_ready(s, busy)
+            let .Ok(changed) = results.recv_timeout(2_000_000_000) else { assert false; return }
+            let .Some(part) = changed.page.take() else { assert false; return }
+            assert s.remix is .Some(edit) && edit.gate != 0 && part.gate == edit.gate && part.switched_at == next
+            let last = part.pcm.len() - 2
+            assert part.pcm[last] == 0.0 && (part.pcm[last + 1] - 0.1255943).abs() < 0.000001
+        }
+    }
+}
+
 test "window cancellation retires queued pages without submitting them to a successor" {
-    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-window-cancel")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("cancel.mz")?, "piece cancel\nform a:2\ntail 0s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n")?
@@ -128,14 +271,14 @@ test "window cancellation retires queued pages without submitting them to a succ
                 std.tasks.sleep(std.time.millis(1))?
             }
             assert !s.requested && busy && !window_mix_ready(s, busy)
-            cancel_remix(mut s)
+            act(mut s, .Stop)
             s.frame = RATE + 17
             play_saved(mut s)?
             while busy {
                 poll_setup(mut s, queue, results, mut busy)?
                 std.tasks.sleep(std.time.millis(1))?
             }
-            assert !s.requested && !s.active && s.frame == RATE + 17 && window_mix_ready(s, busy)
+            assert !s.worker_failed && !s.requested && !s.active && s.frame == RATE + 17 && window_mix_ready(s, busy)
             window_mix(mut s, queue, requests, mut busy)?
             while s.remix is .Some(job) && job.seek.is_none() {
                 poll_setup(mut s, queue, results, mut busy)?

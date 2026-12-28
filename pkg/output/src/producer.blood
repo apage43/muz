@@ -13,10 +13,16 @@ pub struct Writer {
     priv partial: Vec<f32>
 }
 
-/// A current producer can observe a closed feed before the control
-/// socket reports it. Retain the last confirmed position for recovery.
+/// A dead sink closes both sockets. Drain its control channel first so
+/// that its own error wins over the downstream loss of producer credit.
 pub fn producer_lost(mut p: Player) needs { Linux } {
-    let _ = disconnect(mut p, LOST)
+    if !poll(mut p).failed { let _ = disconnect(mut p, FEED_LOST) }
+}
+
+/// The graph supervisor has joined the failed renderer. Revoke the sink's
+/// outstanding audio and held keys without clearing the last receipt.
+pub fn graph_lost(mut p: Player) needs { Linux } {
+    if !poll(mut p).failed { let _ = disconnect(mut p, GRAPH_LOST) }
 }
 
 /// Transfer at a submitted period boundary. The renderer may already have

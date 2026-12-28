@@ -101,6 +101,11 @@ test "reject a partial stereo pair and require explicit recovery" {
         let p = idle()
         assert !start(mut p, [1f32], 0, true)
         assert poll(mut p).code == BAD_LOOP
+        // The renderer can observe its closed feed after the original
+        // transport failure. Neither report may mask the first diagnosis.
+        producer_lost(mut p)
+        graph_lost(mut p)
+        assert poll(mut p).code == BAD_LOOP
         assert !replace(mut p, [1f32, 0f32], false)
         assert !play(mut p, [0f32, 0f32], 0, true, .Once)
         assert !note(mut p, 60, 127, false, true, monitor_example(0.0))

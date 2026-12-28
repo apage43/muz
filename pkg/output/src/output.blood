@@ -137,22 +137,26 @@ priv const SINK_CHANGED: u64 = 11
 priv const MIDI_OVERFLOW: u64 = 13
 priv const CONFIG: u64 = 14
 priv const STARVED: u64 = 15
+priv const GRAPH_LOST: u64 = 16
+priv const FEED_LOST: u64 = 17
 pub fn describe(code: u64) -> str {
     if code == 0 { return "" }
     if code == BAD_LOOP { return "Expected nonempty stereo audio up to ten minutes · loop replacements must match length" }
     if code == SPAWN { return "Cannot launch bmz-output beside the application" }
     if code == SUBMIT { return "Could not send audio or controls to bmz-output" }
-    if code == LOST { return "Playback worker exited" }
+    if code == LOST { return "Audio output worker exited" }
     if code == PROTOCOL { return "Playback worker protocol mismatch" }
     if code == OPEN { return "Cannot open selected audio output at 48 kHz" }
     if code == WRITE { return "Audio output disconnected or stream failed" }
-    if code == STALLED { return "Playback worker stopped responding" }
+    if code == STALLED { return "Audio output worker stopped responding" }
     if code == PACER { return "Silent playback clock failed" }
     if code == BAD_NOTE { return "Expected a MIDI pitch and velocity in 0..127" }
     if code == SINK_CHANGED { return "Stop playback before changing the output device" }
     if code == MIDI_OVERFLOW { return "MIDI input overflow · stopped to release held notes" }
     if code == CONFIG { return "Invalid audio output or MIDI input unavailable in silent mode" }
     if code == STARVED { return "Live seek ran out of rendered audio" }
+    if code == GRAPH_LOST { return "Live graph worker exited" }
+    if code == FEED_LOST { return "Live graph audio feed closed" }
     "Playback failed"
 }
 
