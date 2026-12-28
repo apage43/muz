@@ -17,7 +17,7 @@ priv fn str_player_rest(mut v: PlayerInstrument) {
     for s in v.strings { if str_wave_any_non_finite(s) { return } }
     str_player_silence(mut v)
     v.performer.bridge_force = [0.0; 2]
-    v.performer.asleep = 1
+    v.performer.activity = .Asleep
 }
 
 // Grain radiated directly from the ribbon, in addition to the vibration
@@ -59,7 +59,7 @@ priv fn str_player_air(mut v: PlayerInstrument, l: f32, r: f32) -> (f32, f32) ne
 
 priv fn str_player_tick(mut v: PlayerInstrument) -> (f32, f32) needs { dsp.Math } {
     if v.performer.ticks % v.interval == 0 { str_player_control(mut v) }
-    if v.performer.asleep == 1 {
+    if v.performer.activity != .Awake {
         v.performer.ticks += 1
         return (0.0, 0.0)
     }

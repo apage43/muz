@@ -245,7 +245,7 @@ pub fn string_reset(mut v: StringVoice, values: [f64]) needs { dsp.Math } {
 
 pub fn string_active(v: StringVoice) -> bool {
     if v.end > 0 || !v.pending.is_empty() { return true }
-    for s in v.seats { if s.player.performer.asleep == 0 || str_player_driven(s.player) { return true } }
+    for s in v.seats { if s.player.performer.activity == .Awake || str_player_driven(s.player) { return true } }
     false
 }
 

@@ -1,0 +1,80 @@
+namespace voices
+
+priv fn str_idle_prepare(mut v: StringVoice, plan: perform.Plan, onset: u64) {
+    string_prepare(mut v, plan)
+    string_control(mut v, 1, 1, "color", 0.2, 0)
+    string_control(mut v, onset, 1, "expression", 0.7, 97)
+    string_control(mut v, onset, 1, "bow_turn", 1.0, 0)
+}
+
+priv fn str_idle_compare(a: StringVoice, b: StringVoice, frames: u64) {
+    assert !string_active(a) && !string_active(b)
+    assert a.gain.value == b.gain.value && a.gain.left == b.gain.left
+    for j in 0..a.players {
+        let x = a.seats[j].player
+        let y = b.seats[j].player
+        let p = x.performer
+        let q = y.performer
+        assert p.ticks == frames && p.ticks == q.ticks && p.age == q.age
+        assert p.rng == q.rng && p.drift_rng == q.drift_rng && p.air_rng == q.air_rng
+        for k in 0..5 { assert p.drift[k] == q.drift[k] }
+        for k in 0..4 { assert p.stick[k] == q.stick[k] }
+        assert p.mute_grams == q.mute_grams && x.bridge.mute_kg == y.bridge.mute_kg
+        for i in 0..x.strings.len() {
+            assert x.hands[i].coupling == y.hands[i].coupling
+            assert x.hands[i].vibrato_cents == y.hands[i].vibrato_cents
+            assert x.hands[i].vibrato_phase == y.hands[i].vibrato_phase
+            assert x.drives[i].stop_cells == y.drives[i].stop_cells && x.drives[i].bow_cells == y.drives[i].bow_cells
+            assert x.drives[i].pluck_cells == y.drives[i].pluck_cells && x.pace[i] == y.pace[i]
+            assert x.targets[i].stop_cells == y.targets[i].stop_cells && x.rates[i].dispersion == y.rates[i].dispersion
+        }
+    }
+}
+
+test "a late string entry matches full controls through attack, ringing and retrigger" {
+    provide { dsp.Math } {
+        let delays = [3u64, 65, 1027, 75]
+        for n in 0..delays.len() {
+            let onset = delays[n]
+            let dev = device.bind("synth.string_instrument", [], 120.0, roll.Site {})?
+            // HQ updates every frame; monitor can enter between two updates.
+            dev.values[3] = if n == 3 { 0.0 } else { 2.0 }
+            dev.values[4] = 2.0
+            dev.values[5] = 7.0
+            dev.values[16] = 0.25
+            let plan = string_test_plan()
+            plan.tones = [string_test_note(64.0, 1, onset.to_f64() / 48000.0),
+                string_test_note(67.0, 2, (onset + 800).to_f64() / 48000.0)]
+            plan.tones[0].release = (onset + 512).to_f64() / 48000.0
+            plan.controls = [perform.Control { kind: "ks", at: 0.0, number: 5, value: 1.0, site: roll.Site {} }]
+            if n == 1 { plan.strings = [string_test_pose(1, 1, "lh_pizz")] }
+            let fast = string_new(plan.instrument, 48000, dev.values)
+            let full = string_new(plan.instrument, 48000, dev.values)
+            // Post-performance sleep runs the original full control loop,
+            // with exactly the same cold waves, hands and seeded streams.
+            for seat in mut full.seats { seat.player.performer.activity = .Asleep }
+            str_idle_prepare(mut fast, plan, onset)
+            str_idle_prepare(mut full, plan, onset)
+            let ring = 0.0f64
+            let retrigger = 0.0f64
+            for frame in 0..(onset + 1408) {
+                if frame == onset / 3 {
+                    dev.values[0] = -7.0
+                    dev.values[9] = 0.0
+                    dev.values[10] = 35.0
+                    dev.values[12] = 2.75
+                }
+                if frame == onset - 1 { dev.values[9] = 1.2; dev.values[15] = 19.0 }
+                if frame == onset { str_idle_compare(fast, full, onset) }
+                let (l, r) = string_test_frame(mut fast, plan, dev.values, frame)
+                let (x, y) = string_test_frame(mut full, plan, dev.values, frame)
+                assert l.to_bits() == x.to_bits() && r.to_bits() == y.to_bits()
+                if frame < onset { assert l == 0.0 && r == 0.0 }
+                let power = (l * l + r * r).to_f64()
+                if frame >= onset + 512 && frame < onset + 800 { ring += power }
+                if frame >= onset + 800 { retrigger += power }
+            }
+            assert ring > 0.0 && retrigger > 0.0
+        }
+    }
+}

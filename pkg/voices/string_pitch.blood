@@ -196,6 +196,7 @@ priv fn str_player_detune(mut v: PlayerInstrument, cents: f64) needs { dsp.Math 
     let offset = cents.clamp(-15.0, 15.0)
     if (v.performer.open_detune_cents - offset).abs() <= 1.0e-12 { return }
     v.performer.open_detune_cents = offset
+    if v.performer.activity == .Primed { v.performer.activity = .Unplayed }
     let scale = dsp.Math.pow64(2.0, -offset / 1200.0)
     for i in 0..v.strings.len() { str_wave_set_nut_cells(mut v.strings[i], v.base_nut_cells[i] * scale) }
 }

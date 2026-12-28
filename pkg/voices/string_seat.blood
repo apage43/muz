@@ -248,6 +248,9 @@ priv fn str_start(mut v: StringVoice, i: u64) needs { dsp.Math } {
             v.seats[j].rng = string_stream(v.seats[j].rng ^ seed, 9)
         }
         v.lines[i].started = v.lines[i].started | bit
+        // This is the first actual gesture for a delayed seat, including
+        // left-hand plucks which don't take ownership of the bow.
+        if v.seats[j].player.performer.activity != .Awake { v.seats[j].player.performer.activity = .Asleep }
         str_sync(mut v, j, 0)
         v.seats[j].auto_bow = n.direction == 0
         if !str_plucked(n.stroke) { str_turn(mut v.seats[j], n.direction) }

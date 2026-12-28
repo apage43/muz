@@ -153,6 +153,11 @@ priv fn str_hand_take_node(mut h: Hand, pose: ResolvedPose, carry: bool) {
     h.node_step = 0.0
 }
 
+// Only a never-played chair can reuse the open-string targets. Once a
+// gesture starts, even a sleeping player may have moving fingers.
+@derive(Copy, Eq)
+priv enum StringActivity { Unplayed, Primed, Asleep, Awake }
+
 priv struct Performer {
     speed: f64 = 0.0
     force: f64 = -0.4
@@ -202,7 +207,7 @@ priv struct Performer {
     mute_grams: f64 = 0.0
     mute_target: f64 = 0.0
     ticks: u64 = 0
-    asleep: u64 = 1
+    activity: StringActivity = .Unplayed
     bridge_force: [f64; 2] = [0.0; 2]
     air_rng: u64
     air_hp_in: [f64; 2] = [0.0; 2]

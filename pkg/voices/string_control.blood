@@ -207,11 +207,15 @@ priv fn str_player_control(mut v: PlayerInstrument) needs { dsp.Math } {
     }
     if v.performer.manual == 0 { str_player_perform(mut v) }
     let normal = str_player_move_bow(mut v)
-    if v.performer.asleep == 1 && str_player_driven(v) { v.performer.asleep = 0 }
+    if v.performer.activity != .Awake && str_player_driven(v) { v.performer.activity = .Awake }
     if normal > 0.0 && v.performer.wood == 0 && v.performer.roughness > 0.0 &&
         (v.performer.air_prev_normal <= 0.0 || v.performer.speed * v.performer.air_prev_speed < -0.000001) { v.performer.air_bite = 1.0 }
     v.performer.air_prev_speed = v.performer.speed
     v.performer.air_prev_normal = normal
+    // Drift, stick motion and mute slew run even in an empty chair. With
+    // no fingers or ribbon pressure the open drives, coupling and retension
+    // are fixed after one control step, until the nuts move or a note starts.
+    if v.performer.activity == .Primed { return }
     let shares = str_ribbon_shares(str_bow_sites(v.config.tier), v.performer.tilt)
     let step = 1.0 / (v.interval * v.oversampling).to_f64()
     let coarse = str_coarse_nut(v.config.tier)
@@ -219,5 +223,8 @@ priv fn str_player_control(mut v: PlayerInstrument) needs { dsp.Math } {
         let target = str_player_target(mut v, i, normal, shares)
         str_player_drive(mut v, i, target, step, coarse)
     }
-    if v.performer.asleep == 1 { v.drives = v.targets }
+    if v.performer.activity != .Awake {
+        v.drives = v.targets
+        if v.performer.activity == .Unplayed { v.performer.activity = .Primed }
+    }
 }
