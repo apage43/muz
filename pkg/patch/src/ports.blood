@@ -50,7 +50,7 @@ priv fn fixed_port(c: Lower, m: Module, mut env: muse.Env, x: Span, port: Port, 
     let v = evaluate_fixed(c, m, mut env, x, false, mut deps)?
     if port.kind == .Fixed {
         if !(v.kind is "num" | "pitch" | "bool") || !port_unit(port.unit, dimension(v)) {
-            fail issue(m, x, "E0201", "wrong dimension for constant `${port.name}`; expected ${port.unit}")
+            fail issue(m, x, "E0201", "wrong dimension for constant `${port.name}`; expected ${diagnostic_dim(port.unit)}")
         }
         if port.unit == "cents" && v.dim == "st" { return v.n * 100.0 }
         return v.n
@@ -70,7 +70,7 @@ priv fn wired_signal(mut c: Lower, m: Module, mut env: muse.Env, x: Span, arg: S
     }
     let id = signal(mut c, m, mut env, arg, nested(place))?
     if !port_unit(port.unit, c.facts[id].dim) {
-        fail issue(m, arg, "E0201", "wrong dimension for `${port.name}`: expected `${port.unit}`, got `${c.facts[id].dim}`")
+        fail issue(m, arg, "E0201", "wrong dimension for `${port.name}`: expected `${diagnostic_dim(port.unit)}`, got `${diagnostic_dim(c.facts[id].dim)}`")
     }
     if port.unit == "ticks" {
         let scale = number(mut c, m, env, arg, roll.PPQ.to_f64(), "")?

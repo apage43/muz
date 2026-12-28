@@ -16,7 +16,7 @@ priv fn written_value(f: Fact) -> str {
     "$s${f.dim}"
 }
 
-priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, mut names: Set<str>, mut scope: str, depth: u64) fails { roll.Error } {
+priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, mut names: Set<str>, mut scope: str, depth: u64, wave_bank: bool = false) fails { roll.Error } {
     if depth >= 100 { fail issue(m, x, "E0247", "table dependency nesting exceeds 100") }
     let computed = table && word(m, x.a) != "["
     let code = if table { "E0248" } else { "E0236" }
@@ -31,7 +31,7 @@ priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mu
         if binding(c, key) is .Some(j) {
             if names.contains(key) { continue }
             let b = c.bindings[j]
-            if computed && b.table.b > 0 && b.table.b <= x.a && !b.element {
+            if (computed || wave_bank) && b.table.b > 0 && b.table.b <= x.a && !b.element {
                 names.insert(key.to_owned())
                 fixed_scope(c, m, env, b.table, true, mut deps, mut names, mut scope, depth + 1)?
                 let source = location(m, b.table)
@@ -54,12 +54,12 @@ priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mu
     }
 }
 
-priv fn evaluate_fixed(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+priv fn evaluate_fixed(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, wave_bank: bool = false) -> muse.Value needs { dsp.Math } fails { roll.Error } {
     let site = location(m, x)
     let code = if table { "E0248" } else { "E0236" }
     let scope = ""
     let names = Set.new<str>()
-    fixed_scope(c, m, env, x, table, mut deps, mut names, mut scope, 0)?
+    fixed_scope(c, m, env, x, table, mut deps, mut names, mut scope, 0, wave_bank)?
     let attempt = if scope == "" { try muse.eval(mut env, site) } else {
         let source = "{ "
         source.push(scope)
@@ -112,6 +112,9 @@ priv fn convert_table(mut c: Lower, op: Op, v: muse.Value, site: roll.Site) -> T
     let table = Table { rows: Vec.with_capacity<Vec<f64>>(v.items.len()) }
     for item in v.items {
         let n = item.items.len()
+        if op == .Wavetable && item.kind == "num" && table.rows.is_empty() {
+            fail muse.problem(site, "E0247", "wavetable needs a bank of fixed sample lists, not one flat list; wrap the frame in brackets, e.g. `let bank = [make(samples)]`, then pass `bank` to `wavetable`")
+        }
         if item.kind != "list" || n == 0 || (op == .Shape && n != 2) || (op == .Mseg && (n < 2 || n > 3)) {
             fail muse.problem(site, "E0247", "invalid table row ${table.rows.len()}")
         }
@@ -218,7 +221,7 @@ priv fn resource(mut c: Lower, m: Module, mut env: muse.Env, arg: Span, op: Op, 
         for reg in c.table_deps[id] { deps.push(reg) }
         return id
     }
-    let v = evaluate_fixed(c, m, mut env, x, true, mut deps)?
+    let v = evaluate_fixed(c, m, mut env, x, true, mut deps, op == .Wavetable)?
     if op == .ZoneReader {
         zone_records(mut v, literal, site)?
         let id = c.zone_deps.len()

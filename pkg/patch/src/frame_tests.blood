@@ -1,0 +1,64 @@
+namespace patch
+
+test "wavetable banks accept fixed frame helpers through row and bank aliases" {
+    provide { dsp.Math } {
+        let src = r#"fn make(samples) {
+  let last = samples - 1
+  map(range(samples), fn(i) => i / last)
+}
+fn half(x) = x * 0.5
+patch tone(samples = 3, gain = 0.25) {
+  let frame = make(samples)
+  let copy = frame
+  let bank = [copy, make(3)]
+  let frames = bank
+  node wave = wavetable(frames = frames)
+  out half(wave) * gain
+}"#
+        let a = front_program(src, "tone(samples = 5)")?
+        assert a.p.tables[0].rows[0] == [0.0, 0.25, 0.5, 0.75, 1.0]
+        assert a.p.tables[0].rows[1] == [0.0, 0.5, 1.0]
+        assert a.p.code[0].fixed && !a.p.code[1].fixed
+        let direct = front_program("fn make(x) = [0, x, 0, -x]\npatch p() { let frame = make(0.5); out wavetable([frame]) }", "")?
+        assert direct.p.tables[0].rows[0] == [0.0, 0.5, 0.0, -0.5]
+        front_reject(src.replace("let frame = make(samples)", "let frame = make(note.velocity)"), "E0248")
+    }
+}
+
+test "fixed frames and signal helper arity have distinct diagnostics" {
+    provide { dsp.Math } {
+        let helper = "fn make(samples) = map(range(samples), fn(i) => i / samples)\n"
+        let computed = front_program("${helper}fn build(n) = [make(n)]\npatch p() { let bank = build(4); out wavetable(bank) }", "")?
+        assert computed.p.tables[0].rows[0] == [0.0, 0.25, 0.5, 0.75]
+        let signal = try front_program("${helper}patch p(samples = 4) { out make(samples) }", "")
+        if move signal is .Err(e) {
+            assert e.code == "E0230" && e.message.contains("not a signal")
+            assert e.message.contains("let bank = [make(samples)]") && e.message.contains("wavetable")
+        } else { assert false }
+        let flat = try front_program("${helper}patch p() { out wavetable(make(4)) }", "")
+        if move flat is .Err(e) {
+            assert e.code == "E0247" && e.message.contains("bank") && e.message.contains("brackets")
+        } else { assert false }
+        let arity = try front_program("fn half(x) = x * 0.5\npatch p() { out half() }", "")
+        if move arity is .Err(e) {
+            assert e.code == "E0230" && e.message.contains("got 0") && !e.message.contains("wavetable")
+        } else { assert false }
+    }
+}
+
+test "untyped patch defaults name the unitless expectation and a matching declaration" {
+    provide { dsp.Math } {
+        let src = "patch p(cut = 1kHz) { out osc.sine(cut) }"
+        let bad = try front_program(src, "")
+        if move bad is .Err(e) {
+            assert e.code == "E0202" && e.message.contains("expected unitless, got Hz")
+            assert e.message.contains("cut: Freq = 1kHz") && src[e.site.start..e.site.end] == "cut = 1kHz"
+        } else { assert false }
+        let fixed = front_program(src.replace("cut =", "cut: Freq ="), "")?
+        assert fixed.p.params == [1000.0]
+        let port = try front_program("patch p() { out osc.sine(440) }", "")
+        if move port is .Err(e) {
+            assert e.code == "E0201" && e.message.contains("unitless")
+        } else { assert false }
+    }
+}

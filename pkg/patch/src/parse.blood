@@ -15,6 +15,7 @@ priv struct Module {
     words: Vec<Word> = []
     helpers: Map<str, Span> = Map.new<str, Span>()
     tables: Set<str> = Set.new<str>()
+    wave_banks: Set<str> = Set.new<str>()
     table_args: Set<str> = Set.new<str>()
 }
 
@@ -121,6 +122,21 @@ priv fn table_names(mut m: Module, x: Span) {
     }
 }
 
+// The outer list of a wavetable holds frames, not scalar signals. Only
+// follow names at that level: a name inside a frame may also feed live math.
+priv fn wave_bank(mut m: Module, x: Span) {
+    if x.b == x.a + 1 {
+        let _ = m.wave_banks.insert(m.words[x.a].text.clone())
+    } else if word(m, x.a) == "[" && m.words[x.a].next == x.b {
+        for item in split(m, inside(m, x.a), false) {
+            let row = ungroup(m, item)
+            if row.b == row.a + 1 && m.words[row.a].kind == "Ident" {
+                m.tables.insert(m.words[row.a].text.clone())
+            }
+        }
+    }
+}
+
 priv fn table_uses(mut m: Module, body: Span) {
     for i in body.a..body.b {
         if !(word(m, i) is "shape" | "wavetable" | "zone_reader" | "mseg") || word(m, i + 1) != "(" { continue }
@@ -133,6 +149,7 @@ priv fn table_uses(mut m: Module, body: Span) {
             else if word(m, i) == "shape" { pos == 1 } else { pos == 0 }
             let value = ungroup(m, if key { span(arg.a + 2, arg.b) } else { arg })
             if table && value.b == value.a + 1 { m.tables.insert(m.words[value.a].text.clone()) }
+            if table && word(m, i) == "wavetable" { wave_bank(mut m, value) }
             if table && call_name(m, value) != "" { table_names(mut m, value) }
             if !key { pos += 1 }
         }
@@ -156,6 +173,7 @@ priv fn table_sources(mut m: Module, body: Span) {
         }
         if !m.tables.contains(name) { continue }
         if rhs.a + 1 == rhs.b && m.words[rhs.a].kind == "Ident" { m.tables.insert(m.words[rhs.a].text.clone()) }
+        if m.wave_banks.contains(name) { wave_bank(mut m, rhs) }
         if call != "" { table_names(mut m, rhs) }
     }
 }

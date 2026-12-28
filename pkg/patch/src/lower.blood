@@ -53,6 +53,7 @@ priv fn subgroup(c: Lower, name: str) -> str {
     "${c.group}/$name"
 }
 priv fn shown_dim(dim: str) -> str { if dim == "ratio" { return "Ratio" }; dim.clone() }
+priv fn diagnostic_dim(dim: str) -> view str { if dim == "" { return "unitless" }; dim }
 
 // Reference state coordinates are part of the noise seed. Delay lines
 // occupy another arena, and some syntactic math operations lower to an
@@ -134,13 +135,22 @@ priv fn param_dim(name: str, site: roll.Site) -> str fails { roll.Error } {
         _ => fail muse.problem(site, "E0202", "`$name` is not a numeric patch type"),
     }
 }
-priv fn domain(name: str, dim: str, v: muse.Value, site: roll.Site) fails { roll.Error } {
+priv fn domain(name: str, dim: str, v: muse.Value, site: roll.Site, untyped_default: str = "") fails { roll.Error } {
     let unit = dimension(v)
     if !(v.kind is "num" | "bool" | "pitch") || (unit != "" && unit != dim && !(unit == "ratio" && dim == "")) {
-        fail muse.problem(site, "E0202", "wrong dimension for `$name`: expected $dim, got $unit")
+        let actual: view str = if v.kind is "num" | "bool" | "pitch" { diagnostic_dim(unit) } else { v.kind }
+        let message = "wrong dimension for `$name`: expected ${diagnostic_dim(dim)}, got $actual"
+        if untyped_default != "" {
+            let ty = match unit {
+                "Hz" => "Freq", "s" => "Time", "dB" => "Db", "st" => "Semitones", "beats" => "Beats",
+                "bpm" => "Bpm", "pitch" => "Pitch", "bool" => "Bool", _ => "",
+            }
+            if ty != "" { message.push("; declare `$name: $ty = $untyped_default`") }
+        }
+        fail muse.problem(site, "E0202", message)
     }
     if !v.n.is_finite() || (dim == "ratio" && (v.n < 0.0 || v.n > 1.0)) || ((dim is "s" | "Hz") && v.n < 0.0) || (dim == "bool" && v.n != 0.0 && v.n != 1.0) {
-        fail muse.problem(site, "E0347", "`$name` is outside its declared $dim domain")
+        fail muse.problem(site, "E0347", "`$name` is outside its declared ${diagnostic_dim(dim)} domain")
     }
 }
 
@@ -155,7 +165,8 @@ priv fn parameters(mut c: Lower, m: Module, mut env: muse.Env, device: muse.Valu
         let fallback = match dim { "Hz" => 1000.0, "s" => 0.1, "ratio" => 0.5, _ => 0.0 }
         let deps = Vec.new<u64>()
         let value = if eq < arg.b { evaluate_fixed(c, m, mut env, span(eq + 1, arg.b), false, mut deps)? } else { muse.num(fallback) }
-        domain(name, dim, value, site)?
+        let start = if !typed && eq + 1 < arg.b { m.words[eq + 1].site.start } else { site.end }
+        domain(name, dim, value, site, env.sources[site.file].text[start..site.end])?
         let id = c.p.params.len()
         let supplied = muse.field(device, name)
         let overridden = supplied.kind != "null" && supplied.site != site
