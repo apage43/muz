@@ -24,7 +24,11 @@ priv fn inventory_decode(path: str) -> InventorySample needs { std.sys.Fs, waves
     }
     if info.kind != .File { return InventorySample { status: "unavailable", reason: "not_file" } }
     let clip = try { waves.read(path)? } catch {
-        roll.Error { .. } => return InventorySample { status: "unavailable", reason: "decode_failed", sha256: inventory_hash(path) }
+        roll.Error { .. } => {
+            let file = inventory_hash(path)
+            let sha256: Option<str> = if file.status == "empty" { .Some(std.enc.hex_32(std.crypto.sha256(""))) } else { move file.sha256 }
+            return InventorySample { status: "unavailable", reason: "decode_failed", sha256 }
+        }
     }
     let silent = clip.pcm.find_index({ x => x != 0.0 }).is_none()
     InventorySample { status: if silent { "silent" } else { "verified" }, sha256: .Some(move clip.digest),

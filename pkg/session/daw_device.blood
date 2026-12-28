@@ -71,7 +71,7 @@ priv fn daw_finish(move s: DawNative, voice: str, program: str, asset: Option<st
     xml.push("</ClapPlugin>")
 }
 
-priv fn daw_voice(m: score.Score, r: sound.Route, d: sound.Device) -> str fails { Error } {
+priv fn daw_voice(m: score.Score, r: sound.Route, d: sound.Device) -> str {
     let mode = muse.field(d.call, "voice_mode").text
     if mode.is_empty() {
         if d.id == "synth.woodwind" { mode = "MonoLegato" }
@@ -80,12 +80,7 @@ priv fn daw_voice(m: score.Score, r: sound.Route, d: sound.Device) -> str fails 
     let voice = ""
     if mode is "Melody" | "Rap" | "Spoken" | "Choir" {
         let part = m.routing.tracks[r.track].part
-        if !part.is_empty() {
-            let pattern = score_pattern(m, part)?
-            for n in pattern.notes {
-                if !n.singer.is_empty() && !n.section_singer { voice = n.singer.clone(); break }
-            }
-        }
+        if !part.is_empty() { voice = score.vocal_voice(m, part) }
     }
     if voice.is_empty() && d.id == "vocal.synth" {
         voice = muse.field(d.call, "voice").text
@@ -126,7 +121,7 @@ priv fn daw_extra(d: sound.Device) -> bool {
 priv fn daw_native(p: Project, patches: Map<str, str>, r: sound.Route, d: sound.Device, mut next: u64,
                    mut files: Vec<DawFile>, mut result: DawDevices, mut report: Fidelity)
         needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
-    let voice = daw_voice(p.music, r, d)?
+    let voice = daw_voice(p.music, r, d)
     let path = x_authored(p.music.routing, d.path).to_owned()
     if d.graph is .Some(g) {
         let .Some(program) = patches.get_view(d.path) else { fail Error { message: "Missing patch program for ${d.path}" } }
@@ -174,8 +169,10 @@ priv fn daw_fader(m: score.Score, r: sound.Route, path: str, unity: bool, mut ne
     for param in params {
         let value = if unity { param.default_value } else if param.id == "pan" { r.pan } else { r.db }
         let slot = daw_builtin_slot(param, false, m.env.clock)
-        if unity { daw_control(mut s, m, param.index, param.id, value, slot, [], mut next, mut result.automation, mut report)? }
-        else {
+        if unity {
+            let ids = sound.lanes(m.routing, "$path.${param.id}")
+            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.automation, mut report)?
+        } else {
             let ids = if param.id == "pan" { r.balance.view_of() } else { r.gain.view_of() }
             daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.automation, mut report)?
         }

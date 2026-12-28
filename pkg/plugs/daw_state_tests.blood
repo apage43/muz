@@ -1,0 +1,82 @@
+namespace plugs
+
+priv fn test_envelope(payload: [u8]) -> str {
+    let json = "{\"format\":\"mz-plugin-state\",\"state_base64\":\""
+    std.enc.push_base64(mut json, payload, payload.len(), .Standard)
+    json.push("\"}")
+    json
+}
+
+test "a JSON-carried CLAP preset binds the host class and exports exactly one header" {
+    provide { std.sys.MemFs } {
+        let path = "/voice.raw"
+        let preset = "clap\0\0\0\x04playtone\0"
+        for input in [preset.clone(), test_envelope(preset)] {
+            std.sys.write_text(path, input)?
+            let (stream, id) = instrument_state(path, "Clap")?
+            assert id == "play" && stream.to_str()? == "tone\0"
+            assert load(path, "Clap", "play")?.to_str()? == "tone\0"
+            assert (try load(path, "Clap", "Play")).is_err()
+            let daw = daw_preset(path, "", "Clap", "play")
+            assert daw.loss.is_empty() && daw.wrapped && daw.plugin_id == "play" && daw.data.to_str()? == preset
+            assert daw_preset(path, "", "Clap", "other").loss == "device.external_state_id_mismatch"
+            assert (try instrument_state(path, "Vst3")).is_err()
+        }
+        std.sys.write_text(path, "clap\0\0\0\x04play${test_envelope("tone")}")?
+        assert load(path, "Clap", "play")?.to_str()? == "tone"
+        let daw = daw_preset(path, "", "Clap", "play")
+        assert daw.loss.is_empty() && !daw.wrapped && daw.plugin_id == "play" && daw.data.to_str()? == "tone"
+    }
+}
+
+test "conflicting identities and damaged or repeated state containers cannot reach a plugin" {
+    provide { std.sys.MemFs } {
+        let path = "/voice.raw"
+        let other = "clap\0\0\0\x05othertone"
+        let wrapped = test_envelope(other)
+        for conflict in [wrapped.replace("{", "{\"class\":\"play\","),
+                r#"{"plugin_id":"play","class":"other","state_base64":"YQ=="}"#] {
+            std.sys.write_text(path, conflict)?
+            assert (try instrument_state(path, "Clap")).is_err()
+            assert daw_preset(path, "", "Clap", "").loss == "device.external_state_id_mismatch"
+        }
+        for bad in [test_envelope("clap\0\0\0\x04no"), test_envelope("clap\0\0\0\0"),
+                test_envelope(wrapped), "clap\0\0\0\x04play$other",
+                r#"{"state_base64":"YQ==","state_base64":"Yg=="}"#,
+                r#"{"state_base64":"YQ==","component":"Yg=="}"#] {
+            std.sys.write_text(path, bad)?
+            assert (try instrument_state(path, "Clap")).is_err()
+            let daw = daw_preset(path, "", "Clap", "play")
+            assert daw.loss == "device.external_state_malformed" && daw.data.is_empty()
+        }
+    }
+}
+
+test "VST3 state stays in its own format, including inside a JSON envelope" {
+    provide { std.sys.MemFs } {
+        let path = "/voice.raw"
+        let uid = "112233445566778899AABBCCDDEEFF01"
+        let framed = frame("comp", "ctrl")?
+        let container = vst_preset(framed, uid)?
+        for input in [test_envelope(framed), test_envelope(container)] {
+            std.sys.write_text(path, input)?
+            assert (try load(path, "Clap", "play")).is_err()
+            assert daw_preset(path, "", "Clap", "play").loss == "device.external_state_container"
+            assert load(path, "Vst3", uid)?.to_str()? == "MZV3\x04\0\0\0compctrl"
+            let daw = daw_preset(path, "", "Vst3", uid)
+            assert daw.loss.is_empty() && daw.plugin_id == uid && daw.wrapped
+            let chunks = preset(daw.data, uid)?
+            assert chunks.end - chunks.comp == 4 && chunks.last - chunks.ctrl == 4
+        }
+    }
+}
+
+test "inline nih JSON is the plugin's payload, even when its fields look like an envelope" {
+    provide { std.sys.MemFs } {
+        let json = r#"{"plugin_id":"other","state_base64":"YQ=="}"#
+        let daw = daw_preset("", json, "Clap", "play")
+        assert daw.loss.is_empty() && !daw.wrapped
+        assert std.bytes.load_u64_le(daw.data, 0) == json.len()
+        assert std.text.from_utf8_slice(daw.data.view_of()[8..])? == json
+    }
+}

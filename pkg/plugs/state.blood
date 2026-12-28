@@ -62,9 +62,18 @@ pub fn same_id(written: str, plugin_id: str, format: str) -> bool {
 
 priv struct Envelope { component: std.bytes.Bytes, controller: Option<std.bytes.Bytes>, id: str }
 
+// Keep identity failures distinct from malformed bytes for the fidelity report.
+priv struct StateMismatch {}
+
+priv fn bind_id(mut id: str, move found: str, format: str) fails { StateMismatch } {
+    if found.is_empty() { return }
+    if !id.is_empty() && !same_id(found, id, format) { fail StateMismatch {} }
+    id = move found
+}
+
 // A plugin may itself persist JSON. An extra key, a missing discriminator,
 // or opaque bytes beginning with '{' must not change that state stream.
-priv fn envelope(data: [u8], format: str, plugin_id: str) -> Option<Envelope> fails { Error, std.json.Bad } {
+priv fn envelope(data: [u8], format: str, nested: bool) -> Option<Envelope> fails { Error, std.json.Bad, StateMismatch } {
     let start = 0u64
     while start < data.len() && space(data[start]) { start += 1 }
     if start == data.len() || data[start] != 123 { return .None }
@@ -74,15 +83,23 @@ priv fn envelope(data: [u8], format: str, plugin_id: str) -> Option<Envelope> fa
         let .Some(tag) = doc.get_field("format")? else { return .None }
         if tag.kind()? != .Str || tag.as_str()? != "mz-plugin-state" { return .None }
     }
+    let seen = 0u64
+    let duplicate = false
     let iter = doc
     while iter.next_field()? is .Some(field) {
         let key = field.key_str()?
-        if !(key is "format" | "version" | "plugin_id" | "class" | "component" | "controller" | "state" | "state_base64" | "controller_base64") {
-            return .None
+        let bit = match key {
+            "format" => 1u64, "version" => 2u64, "plugin_id" => 4u64, "class" => 8u64,
+            "component" | "state" | "state_base64" => 16u64, "controller" | "controller_base64" => 32u64,
+            _ => return .None
         }
+        if (seen & bit) != 0 { duplicate = true }
+        seen |= bit
     }
-    let id = text(doc, ["plugin_id", "class"])?
-    if !id.is_empty() && !plugin_id.is_empty() && !same_id(id, plugin_id, format) { fail invalid("envelope is for a different plugin") }
+    if nested { fail invalid("nested JSON envelopes") }
+    if duplicate { fail invalid("ambiguous JSON envelope fields") }
+    let id = text(doc, ["plugin_id"])?
+    bind_id(mut id, text(doc, ["class"])?, format)?
     let .Some(component) = blob(doc, ["state_base64", "component", "state"])? else { fail invalid("missing component") }
     let controller = blob(doc, ["controller_base64", "controller"])?
     .Some(Envelope { component, controller, id })
@@ -165,6 +182,75 @@ priv fn component_size(data: [u8]) -> u64 fails { Error } {
     size
 }
 
+priv struct StateFile {
+    data: std.bytes.Bytes
+    id: str = ""
+    kind: str = ""
+    offset: u64 = 0
+    controller: Option<std.bytes.Bytes> = .None
+    chunks: Chunks = Chunks {}
+}
+
+// A file may contain one JSON envelope and one CLAP preset, in either
+// order. Do not recursively peel arbitrary plugin streams. Keep a terminal
+// preset intact for interchange and expose only its payload to the host.
+priv fn unpack(move data: std.bytes.Bytes, path: str, format: str) -> StateFile fails { Error, StateMismatch } {
+    if data.len() > MAX_STATE { fail invalid("file exceeds limit") }
+    let ext = extension(path)
+    let file = StateFile { data }
+    let json = false
+    while true {
+        let bytes = file.data.view_of()[file.offset..]
+        if tag(bytes) == 0x636c6170 || (ext == "clap-preset" && file.kind.is_empty()) {
+            if format == "Vst3" { fail invalid("CLAP preset for a non-CLAP device") }
+            if file.kind == "CLAP" { fail invalid("nested CLAP presets") }
+            let (offset, id) = clap_header(bytes, "")?
+            bind_id(mut file.id, move id, "Clap")?
+            file.offset = offset
+            file.kind = "CLAP"
+            continue
+        }
+        let wrapped = try { envelope(bytes, format, json)? } catch {
+            std.json.Bad { .. } => fail invalid("invalid JSON envelope fields"),
+            _ => ?
+        }
+        let .Some(parts) = move wrapped else { break }
+        json = true
+        if file.kind.is_empty() { file.kind = "JSON envelope" }
+        bind_id(mut file.id, move parts.id, format)?
+        file.data = move parts.component
+        file.controller = move parts.controller
+        file.offset = 0
+    }
+    let magic = tag(file.data.view_of()[file.offset..])
+    if format != "" && magic == 0x43636e4b { fail invalid("legacy VST2 .fxp/.fxb presets are not supported") }
+    let clap = file.kind == "CLAP" || format == "Clap"
+    if ext == "vstpreset" && (clap || magic != 0x56535433) {
+        fail invalid("expected a VST3 preset")
+    }
+    if !clap {
+        if magic == 0x56535433 {
+            file.chunks = preset(file.data, "")?
+            let id = move file.chunks.id
+            file.chunks.id = ""
+            bind_id(mut file.id, move id, "Vst3")?
+            file.kind = "VST3"
+        } else if magic == 0x4d5a5633 {
+            let size = component_size(file.data)?
+            file.chunks = Chunks { comp: 8, end: 8 + size, ctrl: 8 + size, last: file.data.len() }
+            file.kind = "MZV3"
+        } else { file.chunks.end = file.data.len() }
+    }
+    file
+}
+
+priv fn state_file(move data: std.bytes.Bytes, path: str, format: str) -> StateFile fails { Error } {
+    try { unpack(move data, path, format)? } catch {
+        StateMismatch { .. } => fail invalid("conflicting plugin IDs in state"),
+        _ => ?
+    }
+}
+
 pub struct StateEnvelope {
     kind: str
     id: str = ""
@@ -174,35 +260,11 @@ pub struct StateEnvelope {
 /// Inspect the already-pinned bytes, without resolving an alias or starting
 /// a host. An untagged third-party stream has no inferable format or class.
 pub fn inspect_state(move data: std.bytes.Bytes, path: str) -> StateEnvelope fails { Error } {
-    if data.len() > MAX_STATE { fail invalid("file exceeds limit") }
-    let ext = extension(path)
-    let info = StateEnvelope { kind: "" }
-    if ext == "clap-preset" || tag(data) == 0x636c6170 {
-        let (offset, id) = clap_header(data, "")?
-        data.consume(offset)
-        info.kind = "CLAP"; info.id = move id
-    }
-    let wrapped = try { envelope(data, "Clap", info.id)? } catch {
-        std.json.Bad { .. } => fail invalid("invalid JSON envelope fields"),
-        _ => ?
-    }
-    if move wrapped is .Some(parts) {
-        if info.kind.is_empty() { info.kind = "JSON envelope" }
-        if !parts.id.is_empty() { info.id = move parts.id }
-        data = move parts.component
-    }
-    let magic = tag(data)
-    if ext == "vstpreset" && magic != 0x56535433 { fail invalid("expected a VST3 preset") }
-    if magic == 0x4d5a4453 {
-        info.native = move data
-    } else if info.kind != "CLAP" {
-        if magic == 0x56535433 {
-            let chunks = preset(data, info.id)?
-            info.kind = "VST3"; info.id = move chunks.id
-        } else if magic == 0x4d5a5633 {
-            let _ = component_size(data)?
-            info.kind = "MZV3"
-        }
+    let file = state_file(move data, path, "")?
+    let info = StateEnvelope { kind: move file.kind, id: move file.id }
+    if tag(file.data.view_of()[file.offset..]) == 0x4d5a4453 {
+        if file.offset != 0 { file.data.consume(file.offset) }
+        info.native = move file.data
     }
     info
 }
@@ -210,44 +272,33 @@ pub fn inspect_state(move data: std.bytes.Bytes, path: str) -> StateEnvelope fai
 /// CLAP receives the exact state stream; VST3 receives one MZV3 frame. Keep
 /// a validated frame in place rather than double-framing a re-saved state.
 pub fn normalize(move data: std.bytes.Bytes, path: str, format: str, plugin_id: str) -> std.bytes.Bytes fails { Error } {
-    let required = plugin_id.clone()
-    decode(move data, path, format, mut required)?
+    let (stream, required) = decode(move data, path, format)?
+    if !plugin_id.is_empty() && !required.is_empty() && !same_id(required, plugin_id, format) {
+        fail invalid("state is for a different plugin")
+    }
+    move stream
 }
 
-priv fn decode(move data: std.bytes.Bytes, path: str, format: str, mut plugin_id: str) -> std.bytes.Bytes fails { Error } {
-    if data.len() > MAX_STATE { fail invalid("file exceeds limit") }
-    let ext = extension(path)
-    if ext == "clap-preset" || (format == "Clap" && tag(data) == 0x636c6170) {
-        if format != "Clap" { fail invalid("CLAP preset for a non-CLAP device") }
-        let (offset, id) = clap_header(data, plugin_id)?
-        plugin_id = move id
-        data.consume(offset)
+priv fn decode(move data: std.bytes.Bytes, path: str, format: str) -> (std.bytes.Bytes, str) fails { Error } {
+    let file = state_file(move data, path, format)?
+    if format == "Clap" {
+        if file.offset != 0 { file.data.consume(file.offset) }
+        let magic = tag(file.data)
+        // The magic alone may belong to an opaque CLAP stream. A complete
+        // foreign frame, however, must never be sent to the CLAP loader.
+        if (magic == 0x4d5a5633 && (try component_size(file.data)) is .Ok(_)) ||
+                (magic == 0x56535433 && (try preset(file.data, "")) is .Ok(_)) {
+            fail invalid("VST3 state for a CLAP device")
+        }
+        return (move file.data, move file.id)
     }
-    let wrapped = try { envelope(data, format, plugin_id)? } catch {
-        std.json.Bad { .. } => fail invalid("invalid JSON envelope fields"),
-        _ => ?
-    }
-    let controller: Option<std.bytes.Bytes> = .None
-    if move wrapped is .Some(parts) {
-        data = move parts.component
-        controller = move parts.controller
-        if !parts.id.is_empty() { plugin_id = move parts.id }
-    }
-    let magic = tag(data)
-    if magic == 0x43636e4b { fail invalid("legacy VST2 .fxp/.fxb presets are not supported") }
-    if ext == "vstpreset" && (format != "Vst3" || magic != 0x56535433) { fail invalid("expected a VST3 preset") }
-    if format == "Clap" { return data }
     if format != "Vst3" { fail invalid("unknown plugin format") }
-    let chunks = Chunks { end: data.len() }
-    if magic == 0x4d5a5633 {
-        let size = component_size(data)?
-        if controller.is_none() { return data }
-        chunks = Chunks { comp: 8, end: 8 + size, ctrl: 8 + size, last: data.len() }
-    } else if magic == 0x56535433 {
-        chunks = preset(data, plugin_id)?
-        plugin_id = move chunks.id
-        chunks.id = ""
-    }
+    let id = move file.id
+    (vst_stream(move file.data, file.kind, file.chunks, file.controller)?, move id)
+}
+
+priv fn vst_stream(move data: std.bytes.Bytes, kind: str, chunks: Chunks, controller: Option<std.bytes.Bytes>) -> std.bytes.Bytes fails { Error } {
+    if kind == "MZV3" && controller.is_none() { return data }
     vst_frame(data, chunks, controller)?
 }
 
@@ -262,9 +313,7 @@ priv fn read_state(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Er
 /// Keep the required ID with the verified bytes for callers that cannot know
 /// the actual plugin until the host selects a class by name.
 pub fn instrument_state(path: str, format: str) -> (std.bytes.Bytes, str) needs { std.sys.Fs } fails { Error } {
-    let required = ""
-    let state = decode(read_state(path)?, path, format, mut required)?
-    (move state, move required)
+    decode(read_state(path)?, path, format)?
 }
 
 pub fn load(path: str, format: str, plugin_id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {

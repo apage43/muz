@@ -32,29 +32,27 @@ pub struct DawPreset {
     loss: str = ""
 }
 
-priv fn daw_stream(move data: std.bytes.Bytes, path: str, format: str, required: str) -> DawPreset fails { Error } {
-    let magic = tag(data)
-    if magic == 0x636c6170 || extension(path) == "clap-preset" {
-        if format != "Clap" { fail invalid("CLAP preset for non-CLAP device") }
-        let (_, id) = clap_header(data, "")?
-        return DawPreset { data, plugin_id: move id, wrapped: true }
+priv fn daw_stream(move data: std.bytes.Bytes, path: str, format: str, required: str) -> DawPreset fails { Error, StateMismatch } {
+    let file = unpack(move data, path, format)?
+    if !required.is_empty() && !file.id.is_empty() && !same_id(file.id, required, format) { fail StateMismatch {} }
+    if format == "Clap" {
+        // Unlike a plugin's own loader, a structural export cannot establish
+        // that a VST3 signature is incidental. Never certify or wrap it.
+        let magic = tag(file.data.view_of()[file.offset..])
+        let controller = if file.controller is .Some(ctrl) { !ctrl.is_empty() } else { false }
+        if magic == 0x56535433 || magic == 0x4d5a5633 || controller {
+            return DawPreset { loss: "device.external_state_container" }
+        }
+        return DawPreset { data: move file.data, plugin_id: move file.id, wrapped: file.offset != 0 }
     }
-    if magic == 0x56535433 {
-        if format != "Vst3" { fail invalid("VST3 preset for non-VST3 device") }
-        let chunks = preset(data, "")?
-        return DawPreset { data, plugin_id: move chunks.id, wrapped: true }
+    if format != "Vst3" { fail invalid("unknown plugin format") }
+    if file.kind == "VST3" && file.controller.is_none() {
+        return DawPreset { data: move file.data, plugin_id: move file.id, wrapped: true }
     }
-    // Decode saved component/controller frames and tagged JSON exactly as
-    // playback does. A raw component is not itself a .vstpreset.
-    let id = ""
-    let stream = decode(move data, path, format, mut id)?
-    if !required.is_empty() && !id.is_empty() && !same_id(id, required, format) {
-        return DawPreset { loss: "device.external_state_id_mismatch" }
-    }
-    if format == "Clap" { return DawPreset { data: move stream, plugin_id: move id } }
-    if id.is_empty() { id = required.clone() }
-    if id.is_empty() { return DawPreset { loss: "device.external_state_class_missing" } }
-    DawPreset { data: vst_preset(stream, id)?, plugin_id: move id, wrapped: true }
+    if file.id.is_empty() { file.id = required.clone() }
+    if file.id.is_empty() { return DawPreset { loss: "device.external_state_class_missing" } }
+    let stream = vst_stream(move file.data, file.kind, file.chunks, file.controller)?
+    DawPreset { data: vst_preset(stream, file.id)?, plugin_id: move file.id, wrapped: true }
 }
 
 pub fn daw_preset(path: str, inline: str, format: str, required: str) -> DawPreset needs { std.sys.Fs } {
@@ -64,5 +62,8 @@ pub fn daw_preset(path: str, inline: str, format: str, required: str) -> DawPres
         try { nih(inline)? } catch { Error { .. } => return DawPreset { loss: "device.external_state_malformed" } }
     }
     try { daw_stream(move data, path, format, required)? }
-    catch { Error { .. } => DawPreset { loss: "device.external_state_malformed" } }
+    catch {
+        StateMismatch { .. } => DawPreset { loss: "device.external_state_id_mismatch" },
+        Error { .. } => DawPreset { loss: "device.external_state_malformed" }
+    }
 }

@@ -16,7 +16,7 @@ priv struct MigrationReport {
     source: str, destination: str, plan: bool, verified: bool = false
     files: Vec<MigrationFile> = [], links: Vec<MigrationLink> = [], changes: Vec<LegacyChange> = []
     writes: Vec<str> = []
-    decision: str = "Compare matched renders and listen blind before adoption. Legacy reviews do not approve BMZ edits or changed sound."
+    decision: str = "Verification covers selected file bytes only. Preserve or explicitly waive excluded evidence before adoption. Compare matched renders and listen blind. Legacy receipts and reviews do not approve BMZ edits or changed sound."
     rollback: str = "Open the untouched original with mz; never merge the two stores."
 }
 
@@ -38,6 +38,56 @@ priv fn migration_media(name: str) -> bool {
         if lower.ends_with(ext) { return true }
     }
     false
+}
+
+priv const MIGRATION_RECEIPT_SUFFIX: str = ".receipt.json"
+
+priv fn migration_wav_receipt(name: str) -> bool {
+    if !name.ends_with(MIGRATION_RECEIPT_SUFFIX) { return false }
+    let lower = std.text.ascii_lower_str(name)
+    let end = lower.len() - MIGRATION_RECEIPT_SUFFIX.len()
+    lower[0..end].ends_with(".wav") || lower[0..end].ends_with(".wave")
+}
+
+// Only compare the top-level file claim. Never trust a legacy receipt for
+// provenance, playback, or review, even when the adjacent bytes match.
+priv fn migration_receipt_hash(data: [u8]) -> str fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(data)
+    if stream.next_doc()?.is_none() || stream.next_doc()?.is_some() { return "" }
+    let fields = std.json.Cursor.new(data)
+    let hash = ""
+    while fields.next_field()? is .Some(field) {
+        if field.key_str()? != "file_sha256" { continue }
+        if !hash.is_empty() { return "" }
+        hash = field.value.as_str()?
+        if !take_hex(hash) { return "" }
+    }
+    hash
+}
+
+priv fn migration_receipt(mut m: Migration, source: i32, i: u64) needs { journal.Os } fails { Error } {
+    let path = m.report.files[i].path.clone()
+    let audio = path[..path.len() - MIGRATION_RECEIPT_SUFFIX.len()].clone()
+    let link = MigrationLink { source: path.clone(), kind: "receipt audio", reference: audio.clone(), status: "missing" }
+    if m.members.lookup(audio) is .Some(j) && (m.report.files[j].kind is "media" | "review audio") {
+        let data = migration_read(source, path)?
+        let expected = migration_receipt_hash(data) ?? ""
+        link.resolved = m.report.files[j].write.clone()
+        link.status = "review"
+        link.detail = if expected.is_empty() { "missing or invalid file SHA-256; receipt unverified" }
+            else if expected != m.report.files[j].sha256 { "WAV SHA-256 mismatch; receipt unverified" }
+            else { "WAV SHA-256 matched; provenance unverified" }
+        let write = "${link.resolved}$MIGRATION_RECEIPT_SUFFIX"
+        m.report.files[i].write = write.clone()
+        m.report.files[i].sha256 = migration_hash(data)
+        m.report.writes.push(move write)
+    } else if m.report.files[i].write.is_empty() {
+        link.detail = "no selected WAV; receipt not copied, preserve or waive manually"
+    } else {
+        link.detail = "no selected WAV; retained as unverified evidence"
+    }
+    m.report.files[i].detail = link.detail.clone()
+    m.report.links.push(move link)
 }
 
 priv fn migration_state(name: str) -> bool {
@@ -79,7 +129,11 @@ priv fn migration_cache(name: str) -> bool {
 
 priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     if cache {
-        let detail = if migration_media(name) { "excluded audio; check for unique takes before rebuilding" } else { "excluded; rebuild in BMZ" }
+        if migration_media(name) || migration_wav_receipt(name) {
+            return MigrationFile { path: path.clone(), kind: "cache", status: "review",
+                detail: "excluded media or receipt; preserve unique takes and evidence before rebuilding" }
+        }
+        let detail = "excluded; rebuild in BMZ"
         return MigrationFile { path: path.clone(), kind: "cache", status: "regenerate", detail }
     }
     let desk = path.starts_with(".muzdesk/")
@@ -99,6 +153,9 @@ priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     } else {
         f.kind = "unclassified"; f.status = "review"; f.write = ""; f.detail = "not selected for copy"
     }
+    // A matching WAV can opt a sidecar into the copy. Keep any existing
+    // archival selection (e.g. .muzdesk/review) even for an orphan.
+    if migration_wav_receipt(name) { f.kind = "WAV receipt"; f.status = "review" }
     f
 }
 
@@ -328,6 +385,29 @@ priv fn migration_config_data(mut m: Migration, source: str, base: str, data: st
     else { migration_settings(mut m, source, base, "", value) }
 }
 
+priv fn migration_user_config(mut m: Migration, path: str, env: str, vocals: bool)
+        needs { std.sys.Fs, journal.Os } {
+    let origin = if env.is_empty() { "user configuration" } else { env.clone() }
+    let dir = std.path.parent(path) ?? "."
+    let fd = migration_directory(dir)
+    if fd < 0 {
+        if !env.is_empty() || fd != -2 { migration_missing(mut m, origin, "configuration", path, "missing or unsafe path") }
+        return
+    }
+    defer journal.Os.close(fd)
+    let file = std.path.file_name(path) ?? ""
+    let handle = journal.Os.open(fd, file)
+    if handle == -2 && env.is_empty() { return }
+    if handle < 0 { migration_missing(mut m, origin, "configuration", path, "missing or unsafe file"); return }
+    defer journal.Os.close(handle)
+    migration_missing(mut m, origin, "configuration", path, "external settings only; not copied or activated")
+    let data = try { migration_read_fd(handle, path, 8 * 1024 * 1024)? } catch {
+        _ => { migration_missing(mut m, origin, "configuration", path, "cannot read bounded configuration"); return }
+    }
+    let absolute = std.sys.Fs.read_link("/proc/self/fd/$fd") ?? dir.clone()
+    migration_config_data(mut m, path, absolute, std.bytes.to_str(data) ?? "", vocals)
+}
+
 priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs, journal.Os } {
     let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if !std.path.is_abs(base) {
@@ -337,30 +417,22 @@ priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs
     if (std.sys.Env.var("MZ_VOCAL_BACKEND") ?? "") != "" {
         migration_missing(mut m, "MZ_VOCAL_BACKEND", "worker", "[redacted]", "not run during migration")
     }
-    for name in ["plugins.json", "vocals.json", "voices.json"] {
-        let env = if name == "plugins.json" { "MZ_PLUGIN_CONFIG" } else { "MZ_VOCAL_CONFIG" }
-        let explicit = std.sys.Env.var(env) ?? ""
-        if !explicit.is_empty() && name == "voices.json" { continue }
-        if explicit.is_empty() && base.is_empty() { continue }
-        let path = if !explicit.is_empty() { explicit.clone() } else { "$base/mz/$name" }
-        let origin = if !explicit.is_empty() { env.clone() } else { "user configuration" }
-        let dir = std.path.parent(path) ?? "."
-        let fd = migration_directory(dir)
-        if fd < 0 {
-            if !explicit.is_empty() || fd != -2 { migration_missing(mut m, origin, "configuration", path, "missing or unsafe path") }
-            continue
+    let plugins = std.sys.Env.var("MZ_PLUGIN_CONFIG") ?? ""
+    if !plugins.is_empty() { migration_user_config(mut m, plugins, "MZ_PLUGIN_CONFIG", false) }
+    else if !base.is_empty() { migration_user_config(mut m, "$base/mz/plugins.json", "", false) }
+
+    // Unlike plugin aliases, a vocal override is only the first candidate.
+    // Profiles absent from it can still come from either legacy XDG file.
+    let vocals = (std.sys.Env.var("MZ_VOCAL_CONFIG") ?? "").trim()
+    if vocals.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if std.path.is_abs(home) { vocals = std.path.join(home, vocals[2..].clone()) }
+    }
+    if !vocals.is_empty() { migration_user_config(mut m, vocals, "MZ_VOCAL_CONFIG", true) }
+    if !base.is_empty() {
+        for name in ["vocals.json", "voices.json"] {
+            let path = "$base/mz/$name"
+            if path != vocals { migration_user_config(mut m, path, "", true) }
         }
-        defer journal.Os.close(fd)
-        let file = std.path.file_name(path) ?? ""
-        let handle = journal.Os.open(fd, file)
-        if handle == -2 && explicit.is_empty() { continue }
-        if handle < 0 { migration_missing(mut m, origin, "configuration", path, "missing or unsafe file"); continue }
-        defer journal.Os.close(handle)
-        migration_missing(mut m, origin, "configuration", path, "external settings only; not copied or activated")
-        let data = try { migration_read_fd(handle, path, 8 * 1024 * 1024)? } catch {
-            _ => { migration_missing(mut m, origin, "configuration", path, "cannot read bounded configuration"); continue }
-        }
-        let absolute = std.sys.Fs.read_link("/proc/self/fd/$fd") ?? dir.clone()
-        migration_config_data(mut m, path, absolute, std.bytes.to_str(data) ?? "", name != "plugins.json")
     }
 }

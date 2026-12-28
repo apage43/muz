@@ -67,6 +67,8 @@ priv fn review_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } 
 priv fn import_feedback(mut f: Feedback, root: str, kind: str) needs { std.sys.Fs } fails { Error } {
     let dir = std.path.join(root, ".bmz/legacy/$kind")
     for name in review_files(dir)? {
+        // Archived WAV evidence can share a directory with converted records.
+        if migration_wav_receipt(name) { continue }
         let path = std.path.join(dir, name)
         let data = text(path)?
         let id = name[0..name.len() - 5]
@@ -83,15 +85,21 @@ priv fn import_feedback(mut f: Feedback, root: str, kind: str) needs { std.sys.F
                 let r = std.json.decode<ImportedRequest>(data)?
                 if r.ulid != id { fail conflict("legacy request ID mismatch: $path") }
                 let flags = 0u64
-                for c in r.candidates { if c.recommended { flags += 1 } }
+                let audio = false
+                for c in r.candidates {
+                    if c.recommended { flags += 1 }
+                    if c.audio_path.is_some() { audio = true }
+                }
                 for c in mut r.candidates {
                     if r.blind || flags != 1 { c.recommended = false }
                     if c.audio_path is .Some(path) && path.starts_with(".muzdesk/") {
                         c.audio_path = .Some(".bmz/legacy/${path[9..path.len()]}")
                     }
                 }
+                // Open legacy attachments are external audio, not BMZ proofs.
+                // Blind requests still require explicit opt-in to unverified playback.
                 f.inbox.requests.push(RequestRecord { ulid: move r.ulid, base_revision: "legacy:${r.base_revision}", target_file: "",
-                    prompt: move r.prompt, blind: r.blind, candidates: move r.candidates })
+                    prompt: move r.prompt, blind: r.blind, unverified: audio && !r.blind, candidates: move r.candidates })
             } else {
                 let a = std.json.decode<ImportedAnswer>(data)?
                 if a.ulid != id { fail conflict("legacy answer ID mismatch: $path") }

@@ -41,7 +41,7 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
     for f in mut m.report.files {
         let index = m.members.len()
         m.members.insert(f.path.clone(), index)
-        if f.write.is_empty() { continue }
+        if f.write.is_empty() || f.kind == "WAV receipt" { continue }
         if f.kind == "source" { sources += 1 }
         let data = migration_read(source, f.path)?
         m.report.writes.push(f.write.clone())
@@ -51,6 +51,7 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
     if sources == 0 { fail conflict("$root: no .mz project sources") }
     for i in 0..m.report.files.len() {
         let kind = m.report.files[i].kind.clone()
+        if kind == "WAV receipt" { migration_receipt(mut m, source, i)?; continue }
         if !(kind is "source" | "record" | "configuration") { continue }
         let f = m.report.files[i].clone()
         let data = migration_read(source, f.path)?
@@ -207,7 +208,7 @@ priv fn migration_publish(mut m: Migration, source: i32, desk: i32)
 }
 
 priv fn migration_reply(report: MigrationReport) -> Reply {
-    let title = if report.plan { "Migration plan (no writes)" } else { "Verified copy: ${report.destination}" }
+    let title = if report.plan { "Migration plan (no writes)" } else { "Verified selected files: ${report.destination}" }
     let out = "$title\nOriginal: ${report.source}\n"
     for f in report.files { out.push("${f.status} ${f.kind}: ${f.path} ${f.detail}\n") }
     for link in report.links {

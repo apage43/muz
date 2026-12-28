@@ -60,6 +60,11 @@ class Selection(unittest.TestCase):
         self.assertTrue({'sound', 'session', 'bmz', 'desk', 'clap', 'measure'} <= owners)
         self.assertNotIn('syntax', owners)
 
+    def test_migration_only_checks_preservation(self):
+        plan = list(check.quick({'session'}, ['pkg/session/migrate_inventory.blood']))
+        self.assertIn(['python3', 'tools/check-migration.py', 'build/bmz'], plan)
+        self.assertIn('headless', plan[0])
+
 
 class Hooks(unittest.TestCase):
     def test_never_overwrite_or_remove_foreign_edited_or_symlink_hooks(self):

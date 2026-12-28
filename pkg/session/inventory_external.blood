@@ -1,19 +1,31 @@
 namespace session
 
-// File verification is intentionally not a claim about whether a third-party
-// module will load, identify the expected class or make sound.
-priv fn inventory_hash(path: str) -> Option<str> needs { std.sys.Fs } {
+priv struct InventoryFile { status: str, sha256: Option<str> = .None }
+
+// Pin the same kind of descriptor as playback. Only a completed read of
+// nonempty bytes verifies a module; neither stat nor a digest proves it loads.
+priv fn inventory_hash(path: str) -> InventoryFile needs { std.sys.Fs } {
     try {
-        let os = std.path.OsPath.from_str(path)
-        let info = std.sys.Fs.stat_follow_os(os)?
-        if info.kind != .File { return .None }
-        if info.len == 0 { return .Some(std.enc.hex_32(std.crypto.sha256(""))) }
-        let file = std.sys.Fs.mmap_ro_os(os)?
-        defer file.close()?
-        .Some(std.enc.hex_32(std.crypto.sha256(file.view_of())))
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd)?
+        if info.kind != .File { return InventoryFile { status: "unreadable" } }
+        if info.len == 0 { return InventoryFile { status: "empty" } }
+        let hash = std.crypto.Sha256.new()
+        let chunk = std.num.min(65536u64, info.len)
+        let data = std.bytes.Bytes.with_capacity(chunk)
+        let size = 0u64
+        while std.sys.Fs.read_some_max(fd, mut data, chunk)? != 0 {
+            size += data.len()
+            if size > info.len { return InventoryFile { status: "unreadable" } }
+            hash.update(data)
+            data.clear()
+        }
+        if size != info.len { return InventoryFile { status: "unreadable" } }
+        InventoryFile { status: "readable", sha256: .Some(std.enc.hex_32(hash.finish())) }
     } catch {
-        std.sys.IoError { .. } => .None,
-        std.os.Errno { .. } => .None,
+        std.sys.IoError { kind: .NotFound, .. } => InventoryFile { status: "missing" },
+        std.sys.IoError { .. } => InventoryFile { status: "unreadable" },
     }
 }
 
@@ -23,27 +35,29 @@ priv fn inventory_plugin(mut w: std.json.Writer, mut text: std.text.Builder, p: 
     let state = muse.field(d.call, "state").text
     let inline = muse.field(d.call, "state_nih_json").text
     let format = match d.id { "clap" => "Clap", "vst3" => "Vst3", _ => "" }
-    let binary: Option<str> = .None
+    let binary = InventoryFile { status: "missing" }
     let configuration = "unresolved"
-    let availability = "missing"
     if !state.is_empty() { state = book.recording(p.root, state) }
     try {
         let r = plugs.resolve(p.root, reference)?
         configuration = "resolved"
         format = r.format.clone()
         if state.is_empty() { state = r.default_state_path.clone() }
-        binary = inventory_hash(plugs.binary(r)?)
-        availability = if binary.is_some() { "readable" } else { "unreadable" }
-    } catch { plugs.Error { .. } => {} }
+        binary = inventory_hash(plugs.module_path(r)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {},
+        std.sys.IoError { .. } => binary.status = "unreadable",
+        plugs.Error { .. } => { if configuration == "resolved" { binary.status = "unreadable" } },
+    }
     w.begin_object()
     inventory_owner(mut w, p, d, node)
     w.field_bool("hosted", false)
     w.field_str("configuration", configuration)
     if format.is_empty() { w.field_null("format") } else { w.field_str("format", format) }
-    w.field("binary_sha256", binary)
-    w.field_str("binary", availability)
+    w.field("binary_sha256", binary.sha256)
+    w.field_str("binary", binary.status)
     w.field_str("playback", "unverified")
-    let available = binary.is_some()
+    let available = binary.sha256.is_some()
     let required_class: Option<str> = .None
     let state_status = "none"
     if state.is_empty() && inline.is_empty() { w.field_null("state") }
@@ -76,7 +90,7 @@ priv fn inventory_plugin(mut w: std.json.Writer, mut text: std.text.Builder, p: 
     let status = if !available { "unavailable" } else if required_class.is_some() { "readable" } else { "verified" }
     w.field_str("status", status)
     w.end_object()
-    text.push_line("plugin $node: files $status · state $state_status · not hosted")
+    text.push_line("plugin $node: files $status · binary ${binary.status} · state $state_status · not hosted")
 }
 
 // Explicit score phonetics are written by users. A string containing one

@@ -172,6 +172,9 @@ def quick(owners, paths):
             scripts.append(['python3', path, 'build/bmz'])
         else:
             goals.add('test-studio')
+    if 'test-studio' not in goals and any(p.startswith('pkg/session/migrate') for p in paths):
+        goals.add('headless')
+        scripts.append(['python3', 'tools/check-migration.py', 'build/bmz'])
     if owners:
         goals.add('load')
     if goals:

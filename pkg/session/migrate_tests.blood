@@ -51,6 +51,30 @@ test "migration withdraws private staging when another editor changes a later so
     }
 }
 
+test "a changed receipt withdraws its staged WAV without overwriting the original" {
+    provide { std.sys.Host, journal.Os } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-pair")?
+        defer tmp.close_quiet()
+        let root = tmp.join("original")?
+        let dest = tmp.join("copy")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/piece.mz", "// original\n")?
+        std.sys.write_text("$root/take.wav", "take bytes")?
+        let receipt = "$root/take.wav.receipt.json"
+        let digest = migration_hash("take bytes")
+        std.sys.write_text(receipt, "{\"file_sha256\":\"$digest\"}")?
+        let fd = journal.Os.directory(-100, root)
+        migration_check(fd, root, "open source")?
+        defer journal.Os.close(fd)
+        let m = migration_plan(fd, root, Request { job: .Migrate, path: root.clone(), into: dest.clone() })?
+        std.sys.write_text(receipt, "a new receipt")?
+        let reason = try { migration_publish(mut m, fd, -2)?; "" } catch { e => e.message.clone() }
+        assert reason.contains("take.wav.receipt.json: changed since migration plan") && !reason.contains("rollback stopped")
+        assert !std.sys.Fs.exists(dest)? && std.sys.Fs.list(std.path.parent(root)?)?.len() == 1
+        assert std.sys.Fs.read_text(receipt)? == "a new receipt" && std.sys.Fs.read_text("$root/take.wav")? == "take bytes"
+    }
+}
+
 test "copy reopens staged evidence without granting a legacy operation authority" {
     provide { std.sys.Host, journal.Os } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-store")?
@@ -85,5 +109,68 @@ test "copy reopens staged evidence without granting a legacy operation authority
         let changes = legacy_changes(dest)?
         assert changes[0].base_check == "matched" && changes[0].review.contains("scope mismatch at reed.gain_db")
         assert !std.sys.Fs.exists("$root/.bmz")? && !std.sys.Fs.exists("$dest/.muzdesk")?
+    }
+}
+
+test "migrated open pairs play archived takes without promoting sidecars or relaxing native and blind checks" {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-listen")?
+        defer tmp.close_quiet()
+        let root = tmp.join("original")?
+        let dest = tmp.join("copy")?
+        std.sys.Fs.make_dir_all("$root/.muzdesk/requests")?
+        std.sys.Fs.make_dir_all("$root/takes")?
+        std.sys.write_text("$root/piece.mz", "piece pick\nform a:1\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master\n")?
+        for name in ["A", "B"] {
+            let path = "$root/takes/$name.wav"
+            let bytes = std.bytes.Bytes.with_capacity(44 + RATE * 4)
+            bytes.push_bytes(waves.wav_header(RATE, 16, RATE))
+            for i in 0..RATE {
+                let sample = if i % 96 < 48 { 0x2000u16 } else { 0xe000u16 }
+                bytes.push_u16_le(if name == "A" { sample } else { 0u16 })
+                bytes.push_u16_le(if name == "B" { sample } else { 0u16 })
+            }
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes)?
+            if name == "A" {
+                let hash = migration_hash(bytes)
+                std.sys.write_text("$path.receipt.json", "{\"version\":1,\"file_sha256\":\"$hash\"}")?
+            }
+        }
+        let body = "base_revision = 5\nprompt = 'A/B?'\n[[candidates]]\nid = 'A'\nlabel = 'First'\naudio_path = 'takes/A.wav'\nrecommended = true\n[[candidates]]\nid = 'B'\nlabel = 'Second'\naudio_path = 'takes/B.wav'\nrecommended = false\n"
+        let visible = "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+        let hidden = "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+        std.sys.write_text("$root/.muzdesk/requests/$visible.toml", "ulid = '$visible'\nblind = false\n$body")?
+        std.sys.write_text("$root/.muzdesk/requests/$hidden.toml", "ulid = '$hidden'\nblind = true\n$body")?
+        let source = journal.Os.directory(-100, root)
+        migration_check(source, root, "open source")?
+        defer journal.Os.close(source)
+        let desk = journal.Os.lock("/proc/self/fd/$source/.muzdesk")
+        migration_check(desk, root, "lock")?
+        defer journal.Os.close(desk)
+        let m = migration_plan(source, root, Request { job: .Migrate, path: root.clone(), into: dest.clone() })?
+        migration_publish(mut m, source, desk)?
+        let receipt = "$dest/takes/A.wav.receipt.json"
+        let archived = text("$root/takes/A.wav.receipt.json")?
+        assert text(receipt)? == archived
+        let s = open("$dest/piece.mz")
+        let i = s.review.requests.find_index({ r => r.ulid == visible }).get()?
+        let j = s.review.requests.find_index({ r => r.ulid == hidden }).get()?
+        assert review(mut s, .Focus(j))
+        assert !review(mut s, .Pair { a: 0, b: 1 }) && !s.review.ready
+        assert review(mut s, .Focus(i))
+        assert review(mut s, .Pair { a: 0, b: 1 })
+        assert s.review.ready && s.review.frames == RATE && s.review.alignment.starts_with("Unverified")
+        assert s.review.pcm_a[0] > 0.0 && s.review.pcm_b[1] > 0.0 && s.review.pcm_a[1] == 0.0 && s.review.pcm_b[0] == 0.0
+        // Only the WAV contributes to this imported pair's playback identity.
+        std.sys.Fs.remove(receipt)?
+        assert review(mut s, .Reload) && s.review.ready
+        std.sys.write_text(receipt, archived)?
+        assert review(mut s, .Reload) && s.review.ready
+        assert review(mut s, .New { prompt: "Native", blind: false, candidates: ["A:First:takes/A.wav", "B:Second:takes/B.wav"] })
+        assert !review(mut s, .Pair { a: 0, b: 1 }) && s.status.contains("receipt") && !s.review.ready
+        std.sys.Fs.remove(receipt)?
+        assert review(mut s, .Pair { a: 0, b: 1 }) && s.review.alignment.starts_with("Unverified")
     }
 }

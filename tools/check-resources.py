@@ -31,11 +31,11 @@ class Probe:
             path.mkdir(mode=0o700)
             self.env[name] = str(path)
 
-    def run(self, *args, env=None, installed=False):
+    def run(self, *args, env=None, installed=False, credentials=None):
         if args[0] in ('check', 'stems'):
             args = (*args, '--no-daemon')
         proc = subprocess.run([self.exe, *args], cwd=self.root, input=b'', capture_output=True,
-                              env=self.env | (env or {}), timeout=90 if installed else 20)
+                              env=self.env | (env or {}), timeout=90 if installed else 20, **(credentials or {}))
         if proc.returncode:
             detail = 'installed probe failed' if installed else (proc.stderr[:1000], proc.stdout[:1000])
             raise AssertionError((args[0], proc.returncode, detail))
@@ -135,6 +135,50 @@ track patched = note(C4) -> SamplePatch() -> master
     assert updated['status'] == 'verified' and updated['sources'][2]['sha256'] != program['sources'][2]['sha256']
 
 
+def module_access(binary):
+    # A privileged test runner can read mode-000 files. Run the detached
+    # probe as a regular user in its own disposable home in that case.
+    with tempfile.TemporaryDirectory(prefix='bmz-module-access-') as temp:
+        root = Path(temp)
+        cli = Probe(binary, root)
+        denied, empty, unreadable = (root / f'{name}.clap' for name in ('denied', 'empty', 'unreadable'))
+        denied.touch()
+        empty.touch()
+        unreadable.write_bytes(b'not readable')
+        denied.chmod(0)
+        unreadable.chmod(0)
+        (root / 'linked.clap').symlink_to(denied.name)
+        (root / 'dangling.clap').symlink_to('absent.clap')
+        module = b'module bytes' * 7000
+        (root / 'good.clap').write_bytes(module)
+        bundle = root / 'Good.vst3/Contents/x86_64-linux'
+        bundle.mkdir(parents=True)
+        (bundle / 'Good.so').symlink_to('../../../good.clap')
+        modules = {'blocked': 'denied.clap', 'zero': 'empty.clap', 'locked': 'unreadable.clap',
+                   'linked': 'linked.clap', 'gone': 'dangling.clap', 'valid': 'Good.vst3'}
+        score = cli.score('access', ''.join(f'track {name} = note(C4) -> plugin("./{path}") -> master\n'
+                                            for name, path in modules.items()))
+        credentials = {}
+        if os.geteuid() == 0:
+            credentials = {'user': 65534, 'group': 65534, 'extra_groups': []}
+            for path in (*root.rglob('*'), root):
+                os.chown(path, 65534, 65534, follow_symlinks=False)
+        report = cli.inventory(score, credentials=credentials)
+        rows = {row['device'].split('.')[0]: row for row in report['plugins']}
+        assert rows.keys() == modules.keys()
+        assert all(not r['hosted'] and r['playback'] == 'unverified' for r in rows.values())
+        for name, reason in [('blocked', 'unreadable'), ('zero', 'empty'), ('locked', 'unreadable'),
+                             ('linked', 'unreadable'), ('gone', 'missing')]:
+            row = rows[name]
+            assert (row['status'], row['binary'], row['binary_sha256']) == ('unavailable', reason, None), row
+        valid = rows['valid']
+        assert valid['binary'] == 'readable' and valid['status'] == 'verified'
+        assert valid['binary_sha256'] == hashlib.sha256(module).hexdigest()
+        text = cli.run('check', score, '--inventory', credentials=credentials)
+        cli.redacted(text)
+        assert b'binary unreadable' in text and b'binary empty' in text and b'binary readable' in text
+
+
 def external(cli):
     root = cli.root
     marker = root / 'started'
@@ -169,6 +213,7 @@ track effect = note(C4) -> synth.studio() -> plugin("./guard.clap", state_nih_js
     state.write_bytes(b'sensitive')
     changed = cli.inventory(path, env=env)['plugins'][0]
     assert changed['status'] == 'verified' and not changed['hosted']
+    assert changed['binary'] == 'readable' and changed['playback'] == 'unverified'
     assert changed['binary_sha256'] == hashlib.sha256(module.read_bytes()).hexdigest()
     assert changed['state']['sha256'] == hashlib.sha256(state.read_bytes()).hexdigest()
     state.write_bytes(b'other')
@@ -290,6 +335,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='bmz-resources-') as temp:
         cli = Probe(args.binary.resolve(strict=True), Path(temp))
         resources(cli)
+        module_access(args.binary.resolve(strict=True))
         external(cli)
         wrappers(cli)
         print('R10: redacted preflight; O2: six detached wrapper families')

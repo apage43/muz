@@ -138,7 +138,8 @@ pub fn resolve(root: str, reference: str) -> Resolved needs { std.sys.Fs, std.sy
     Resolved { reference: reference.clone(), path: rooted(root, reference), format }
 }
 
-priv fn module_path(r: Resolved) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Locate without loading, preserving filesystem errors for the inventory.
+pub fn module_path(r: Resolved) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.path))?
     if st.kind == .File { return r.path.clone() }
     if r.format != "Vst3" || st.kind != .Dir { fail Error { message: "expected a plugin file or VST3 bundle" } }
@@ -160,7 +161,7 @@ priv fn module_path(r: Resolved) -> str needs { std.sys.Fs } fails { std.sys.IoE
     candidate
 }
 
-/// Locate the host's Linux module for a resource inventory, without dlopen.
+/// Locate the host's Linux module, reporting lookup failures as plugin errors.
 pub fn binary(r: Resolved) -> str needs { std.sys.Fs } fails { Error } {
     try { module_path(r)? } catch {
         std.sys.IoError { kind, .. } => fail Error { message: "cannot locate plugin module ${r.path} ($kind)" },

@@ -66,9 +66,7 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
     let preset_state = daw_external_state(p.root, d, cfg, if by_path { "" } else { id })
     if move preset_state is .Some(state) {
         if !state.loss.is_empty() { x_record(mut report, state.loss, path, "Dropped") }
-        else if !state.plugin_id.is_empty() && !by_path && !plugs.same_id(state.plugin_id, id, cfg.format) {
-            x_record(mut report, "device.external_state_id_mismatch", path, "Dropped")
-        } else {
+        else {
             if by_path && !state.plugin_id.is_empty() { id = move state.plugin_id }
             if vst { daw_member(mut state_xml, mut files, "vstpreset", move state.data) }
             else if state.wrapped { daw_member(mut state_xml, mut files, "clap-preset", move state.data) }
