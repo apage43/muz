@@ -32,3 +32,49 @@ automate lead.gain_db = curve([[0, 0dB], [4beats, -6dB]])
         assert (channel.level.gain - 0.5011872).abs() < 0.000001
     }
 }
+
+test "a chased strip meter and paired master keep the same limiter history as continuous playback" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let m = input_score(r#"piece aligned
+tempo 120bpm
+form a:1
+patch ringing() { out stereo(0, osc.sine(note.freq) * 0.25) }
+track lead = note(C4, 4beats) -> ringing() -> master @ 0dB
+bus master = [fx.limiter(lookahead_ms = 3ms)]
+"#)?
+        let p = prepare(mut m, "aligned")?
+        let cue = 128u64
+        let options = Options { rate: 8000, block: 64, live: true, live_seek: true, end: 215, meters: ["lead"] }
+        load(mut m, mut p, ".", "aligned", options)?
+        // Straddle a block boundary and land exactly on one, with blocks
+        // shorter and longer than the 24-frame lookahead.
+        for block in [17u64, 64] {
+            let opts = options.clone()
+            opts.block = block
+            let reference = begin(m, p, opts.clone(), [])?
+            defer close(mut reference)
+            opts.first = cue
+            let chased = begin(m, p, move opts, [])?
+            defer close(mut chased)
+            pair_master(p, mut reference)
+            pair_master(p, mut chased)
+            assert chased.latency > 0
+            let at = 0u64
+            while !reference.done {
+                let frames = step(m, p, mut reference, [])?
+                let skip = std.num.min(frames, cue.saturating_sub(at))
+                let n = step(m, p, mut chased, [])?
+                assert n == frames - skip && chased.at == reference.at
+                for j in 0..2u64 {
+                    let width = if j == 0 { 4u64 } else { 2u64 }
+                    assert chased.signals[j].pcm.len() == width * n
+                    for i in 0..width * n {
+                        assert chased.signals[j].pcm[i] == reference.signals[j].pcm[width * skip + i]
+                    }
+                }
+                at += frames
+            }
+            assert chased.done && chased.signals[1].pcm.any({ x => x.abs() > 0.01 })
+        }
+    }
+}

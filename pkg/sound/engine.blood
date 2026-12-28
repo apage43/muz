@@ -427,6 +427,40 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
     }
 }
 
+// Advance the ring even across discarded frames. Only its surviving
+// suffix needs samples; masking still happens after alignment.
+priv fn chase_tap(mut line: Delay, src: Planes, n: u64, discard: u64) {
+    let size = line.ring.len()
+    if size == 0 { return }
+    let skip = std.num.max(discard, n.saturating_sub(size))
+    if skip != 0 { line.cursor = (line.cursor + skip) % size }
+    for i in skip..n {
+        let _ = aligned(mut line, Pair { l: src.left[i], r: src.right[i] })
+    }
+}
+
+priv fn chase_readers(mut e: Engine, n: u64) -> u64 {
+    if e.at >= e.emit_from { return 0 }
+    // No tap lags by more than graph latency, and align_routes withholds
+    // every latency increase. Thus no earlier input can reach either the
+    // first emitted frame or the first frame of the quiet-tail detector.
+    let first = e.emit_from - e.latency
+    if e.auto_tail { first = std.num.min(first, e.quiet_from) }
+    let prefix = std.num.min(n, (first + e.latency).saturating_sub(e.at))
+    if prefix == 0 { return 0 }
+    let discard = std.num.min(prefix, first.saturating_sub(e.at))
+    for reader in mut e.readers {
+        if !reader.active { continue }
+        let bus = e.buses[reader.source]
+        let src = if e.pre { bus.insert } else { bus.output }
+        chase_tap(mut reader.lag, src, prefix, discard)
+    }
+    if e.paired && e.readers[0].active {
+        chase_tap(mut e.master_input, e.buses[e.readers[0].source].input, prefix, discard)
+    }
+    prefix
+}
+
 /// At most one quantum of work even during prefix replay. Zero emitted frames
 /// before the requested start is not EOF. Latency drains *after* the tail.
 pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
@@ -443,7 +477,8 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
     let changed = patch.NativeCode.audio_begin()
     defer patch.NativeCode.audio_end(changed)
     let count = 0u64
-    for i in 0..n {
+    let prefix = chase_readers(mut e, n)
+    for i in prefix..n {
         let at = e.at + i
         let emit = at >= e.emit_from
         let listening = e.auto_tail && at >= e.latency && at - e.latency >= e.quiet_from

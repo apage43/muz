@@ -54,6 +54,46 @@ test "mono PCM counted pad, trailing smpl fraction, inclusive loop and byte iden
     }
 }
 
+test "packed WAV integer extrema and single-bit steps retain channel order and duplicate mono exactly" {
+    provide { Codec } {
+        for bits in [8u64, 16, 24, 32] {
+            let bytes = wav_header(8000, bits, 2)
+            bytes[20] = 1 // The writer normally tags 32-bit audio as IEEE float.
+            let raw = match bits {
+                8 => "007f81ff",
+                16 => "0080ffff0100ff7f",
+                24 => "000080ffffff010000ffff7f",
+                _ => "00000080ffffffff01000000ffffff7f",
+            }
+            let _ = bytes.push_hex_decoded(raw)?
+            let stereo = decode("packed.wav", bytes, .Stereo)?
+            bytes[22] = 1
+            bytes.put_u32_le(28, (1000 * bits).to_u32())
+            bytes[32] = (bits / 8).to_u8()
+            let mono = decode("mono.wav", bytes, .Stereo)?
+            assert stereo.frames == 2 && stereo.pcm.len() == 4 && mono.frames == 4 && mono.pcm.len() == 8
+            let scale = (1u64 << (bits - 1)).to_f32()
+            let expected = [-1.0f32, -1.0f32 / scale, 1.0f32 / scale, (scale - 1.0f32) / scale]
+            for i in 0..4u64 {
+                assert stereo.pcm[i].to_bits() == expected[i].to_bits()
+                assert mono.pcm[2 * i].to_bits() == expected[i].to_bits()
+                assert mono.pcm[2 * i + 1].to_bits() == expected[i].to_bits()
+            }
+        }
+    }
+}
+
+test "WAV per-channel padding is not audio and partial packed frames are rejected" {
+    provide { Codec } {
+        let bytes = wav_header(8000, 24, 1)
+        bytes[34] = 16
+        let _ = bytes.push_hex_decoded("0040aa00c055")?
+        assert decode("padded.wav", bytes, .Stereo)?.pcm == [0.5f32, -0.5]
+        bytes[32] = 4
+        assert (try decode("partial.wav", bytes, .Stereo)).is_err()
+    }
+}
+
 test "PCM16 dither is deterministic across tiles; PCM24 has silent zero and clamps only over-range" {
     provide { std.sys.Host, Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-pcm")?
