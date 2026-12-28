@@ -88,8 +88,12 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     w.field("key", n.pitch)
     // G1 start/end identify the written interval, not a gated, arpeggiated
     // or displaced release. The target realization is carried separately.
+    let written_end = conductor.frame(c, n.at + n.dur, RATE)
+    let release = std.num.max(audio_frame(tone.onset) + 1, audio_frame(tone.release))
     w.field_u64("start", conductor.frame(c, n.at, RATE))
-    w.field_u64("end", conductor.frame(c, n.at + n.dur, RATE))
+    w.field_u64("end", written_end)
+    w.field_u64("written_end_frame", written_end)
+    w.field_u64("release_frame", release)
     w.field_str("source", path)
     w.field_u64("line", line)
     w.field_u64("byte_start", site.start)
@@ -144,6 +148,7 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     }
     w.end_object()
     label.push("\n${c.sections[which].id} · ${perform.realization_name(plan)} · voice ${tone.voice} · ${tone.onset}s..${tone.release}s · MIDI ${tone.pitch}")
+    label.push("\nFrames at $RATE Hz · written end $written_end · performed release $release")
     Reply { text: move label, json: w.finish() }
 }
 

@@ -98,13 +98,16 @@ priv fn event_rank(e: Event, plan: perform.Plan) -> u64 {
 }
 
 priv fn event_node(mut w: std.json.Writer, path: str, plan: perform.Plan, opts: Options, resume: bool,
-                   mut events: Vec<Event>) {
+                   mut events: Vec<Event>, mut after_last: u64) {
     order_events(mut events, plan, true)
     let opened = false
     for e in events {
         if opts.end != 0 && e.frame >= opts.end { break }
         if !opened { w.key(path); w.begin_array(); opened = true }
-        write_event(mut w, e, plan, opts, resume)
+        let duration = write_event(mut w, e, plan, opts, resume)
+        // Include the endpoint even if there is no separate set at the
+        // end of a ramp. Neither a written rest nor an audio tail is an event.
+        after_last = std.num.max(after_last, e.frame.saturating_add(duration).saturating_add(1))
     }
     if opened { w.end_array() }
 }
@@ -115,11 +118,12 @@ pub fn event_report(m: score.Score, p: Plan, opts: Options) -> str needs { dsp.M
     let w = std.json.Writer.new()
     let unsupported = Vec.new<str>()
     let automation = scheduled_parameters(m, opts, mut unsupported)
+    let after_last = 0u64
     w.begin_object()
     w.field_u64("sample_rate", opts.rate)
     w.field_u64("block_size", opts.block)
     w.field_u64("start_frame", opts.first)
-    w.field_u64("end_frame", opts.end)
+    w.field_bool("unbounded", opts.end == 0)
     w.key("nodes")
     w.begin_object()
     for r in p.routes {
@@ -134,15 +138,17 @@ pub fn event_report(m: score.Score, p: Plan, opts: Options) -> str needs { dsp.M
         if automation.remove(d.path) is .Some(params) {
             for e in restored_parameters(move params, opts.first) { s.events.push(e) }
         }
-        event_node(mut w, d.path, plan, opts, d.hosted && !d.legato_notes, mut s.events)
+        event_node(mut w, d.path, plan, opts, d.hosted && !d.legato_notes, mut s.events, mut after_last)
     }
     let empty = perform.Plan { part: "", mode: "", instrument: "" }
     for path in automation.keys() {
         let .Some(params) = automation.remove(path) else { continue }
         let events = restored_parameters(move params, opts.first)
-        event_node(mut w, path, empty, opts, false, mut events)
+        event_node(mut w, path, empty, opts, false, mut events, mut after_last)
     }
     w.end_object()
+    w.field_bool("has_events", after_last != 0)
+    w.field_u64("end_frame", if opts.end == 0 { after_last } else { opts.end })
     w.field("unsupported", unsupported)
     w.end_object()
     w.finish()

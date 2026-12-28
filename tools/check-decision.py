@@ -27,6 +27,69 @@ def run(root, *args, error=0):
     return reply
 
 
+def event_evidence(root):
+    src = root / 'timing.mz'
+    score = '''piece timing
+meter 4/4
+tempo 120bpm
+form a:1
+part melody in a : Poly = note(C4, 4beats, gate = 0.5)
+track keys = melody -> synth.studio() -> master
+'''
+    src.write_text(score)
+
+    def events(*args):
+        report = run(root, 'eval', src.name, '--events', '--block-size', '127', *args)
+        assert not report['unsupported']
+        return report
+
+    def trace(node, error=0):
+        return run(root, 'trace', src.name, '--section', 'a#1', '--node', node, error=error)
+
+    note = trace('keys')
+    assert note['start'] == 0 and note['end'] == note['written_end_frame'] == 96_000
+    assert note['release_s'] == 1 and note['release_frame'] == 48_000
+    assert 'keys' in trace('melody', error=3)['error']['message']
+    whole = events()
+    assert whole['unbounded'] is True and whole['has_events'] is True
+    assert (whole['start_frame'], whole['end_frame']) == (0, 48_001)
+    rows, = whole['nodes'].values()
+    assert [(at, offset, next(iter(tag))) for at, offset, tag in rows] == [
+        (0, 0, 'NoteOn'), (48_000, 48_000 % 127, 'NoteOff')]
+    assert rows[-1][2]['NoteOff']['tone_id'] == note['tone_id']
+    bounded = events('--frames', '0:96000')
+    assert bounded['unbounded'] is False and bounded['end_frame'] == 96_000
+    assert bounded['nodes'] == whole['nodes']
+    before, = events('--frames', '0:48000')['nodes'].values()
+    assert before == rows[:1]
+    sought, = events('--frames', '47999:48001')['nodes'].values()
+    assert sought == [[47_999, 0, rows[0][2]], [48_000, 1, rows[1][2]]]
+    quiet = events('--frames', '48001:96000')
+    assert quiet['unbounded'] is False and quiet['has_events'] is False and not quiet['nodes']
+    assert (quiet['start_frame'], quiet['end_frame']) == (48_001, 96_000)
+
+    src.write_text(score + '''track layer = melody -> synth.studio() -> master
+automate keys.instrument.gain_db = curve([[0beats, -9dB], [3beats, -6dB]], "smooth_step")
+''')
+    hint = trace('melody', error=3)['error']['message']
+    assert 'keys' in hint and 'layer' in hint
+    # A final smooth step has a 4 ms ramp but no separate endpoint row.
+    motion = events('--sample-rate', '44100')
+    assert motion['end_frame'] == 66_150 + 176 + 1
+
+    # Both times round to frame zero; dispatch still holds for one frame.
+    src.write_text(score.replace('4beats, gate = 0.5', '0.001beats, gate = 0.015'))
+    brief = trace('keys')
+    assert brief['release_s'] * 48_000 < 0.5
+    short, = events()['nodes'].values()
+    assert short[-1][0] == brief['release_frame'] == 1
+
+    src.write_text(score.replace('note(C4, 4beats, gate = 0.5)', 'rest(4beats)'))
+    silent = events()
+    assert silent['unbounded'] is True and silent['has_events'] is False
+    assert silent['end_frame'] == 0 and not silent['nodes']
+
+
 def stage(root, scope):
     return run(root, 'stage', '.', '--node', 'reed', '--param', 'gain_db', '--from=-12',
                '--to=-9', scope, '--summary', 'Bring out the reply')
@@ -115,6 +178,10 @@ def decision(root):
     run(root, *render, '-o', 'reopened.wav')
     assert (root / 'reopened.wav').read_bytes() == reviewed
     print('Decision passed: exact second occurrence, A/B, stale inputs, apply, retry and byte-identical reopen')
+
+
+with tempfile.TemporaryDirectory(prefix='bmz-events-') as directory:
+    event_evidence(Path(directory))
 
 
 with tempfile.TemporaryDirectory(prefix='bmz-decision-') as directory:

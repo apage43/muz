@@ -100,13 +100,27 @@ def field_value(kind, name, value):
     return value if name in ('pitch_midi', 'target_pitch_midi') else F32.pack(value)
 
 
-def header(report):
-    if not isinstance(report, dict) or report.keys() != {*HEADER, 'nodes', 'unsupported'}:
+def header(report, side):
+    keys = {*HEADER, 'nodes', 'unsupported'}
+    if side == 'bmz':
+        keys.update(('unbounded', 'has_events'))
+    if not isinstance(report, dict) or report.keys() != keys:
         raise ValueError
     rate, block, start, end = (report[key] for key in HEADER)
     if not unsigned(rate, 32) or not unsigned(block, 32):
         raise ValueError
-    if unsigned(start, 64) >= unsigned(end, 64) and (start or end):
+    unsigned(start, 64)
+    unsigned(end, 64)
+    if side == 'bmz':
+        if type(report['unbounded']) is not bool or type(report['has_events']) is not bool:
+            raise ValueError
+        # The detached oracle still uses 0:0 for the request. Compare that
+        # separately from the effective end, checked against the rows below.
+        if report['unbounded']:
+            end = 0
+        elif not end:
+            raise ValueError
+    if start >= end and (start or end):
         raise ValueError
     nodes, unsupported = report['nodes'], report['unsupported']
     if not isinstance(nodes, dict) or not all(isinstance(k, str) and k for k in nodes):
@@ -122,6 +136,7 @@ class Differences(Counter):
         self.first = None
         self.totals = {'bmz': Counter(), 'reference': Counter()}
         self.at_start = Counter()
+        self.after_last = 0
 
     def add(self, reason, node=None, index=None, actual=None, expected=None, count=1):
         self[reason] += count
@@ -167,6 +182,9 @@ def events(rows, settings, differences, side, node):
         totals[kind] += 1
         if side == 'reference' and frame == start:
             differences.at_start[kind] += 1
+        if side == 'bmz' and not end:
+            duration = payload.get('duration_frames', payload.get('glide_frames', 0))
+            differences.after_last = max(differences.after_last, frame + duration + 1)
         yield frame, offset, kind, values
 
 
@@ -176,7 +194,7 @@ def compare(bmz, reference, *, requested=None):
     settings = {}
     for side, report in (('bmz', bmz), ('reference', reference)):
         try:
-            settings[side] = header(report)
+            settings[side] = header(report, side)
         except ValueError:
             d.add(side + '.invalid_report')
             continue
@@ -186,12 +204,14 @@ def compare(bmz, reference, *, requested=None):
             d.add(side + '.unsupported', count=len(report['unsupported']))
     if len(settings) != 2:
         return d
-    for key in HEADER:
-        if bmz[key] != reference[key]:
+    for key, actual, expected in zip(HEADER, settings['bmz'], settings['reference']):
+        if actual != expected:
             d.add('header.' + key)
     if Counter(bmz['unsupported']) != Counter(reference['unsupported']):
         d.add('unsupported.different')
     left, right = bmz['nodes'], reference['nodes']
+    if bmz['has_events'] != bool(left):
+        d.add('bmz.has_events')
     for node in sorted(left.keys() | right.keys()):
         if node not in left or node not in right:
             d.add('node.missing' if node not in left else 'node.extra', node)
@@ -215,6 +235,8 @@ def compare(bmz, reference, *, requested=None):
             for field, p, q in zip(FIELDS[actual], x[3], y[3]):
                 if p != q:
                     d.add(actual + '.' + field, node, i, actual, expected)
+    if bmz['unbounded'] and bmz['end_frame'] != d.after_last:
+        d.add('bmz.effective_end')
     return d
 
 
@@ -431,10 +453,11 @@ def self_check():
         add(126, 'NoteOff', voice_slot=0, tone_id=a, release_velocity=0.0)
         add(152, 'NoteOff', voice_slot=1, tone_id=c, release_velocity=0.0)
         return dict(sample_rate=44_100, block_size=7, start_frame=111, end_frame=153,
-                    nodes={'private.instrument': rows}, unsupported=[])
+                    unbounded=False, has_events=True, nodes={'private.instrument': rows}, unsupported=[])
 
     bmz = sample(200, 90, 76, 321, 0.700000001)
     ref = sample(200, 90, 76, 321, 0.7)
+    del ref['unbounded'], ref['has_events']
     before = deepcopy((bmz, ref))
     if compare(bmz, ref) or (bmz, ref) != before or first_difference(bmz, ref) is not None:
         raise AssertionError('literal identity or f32 rounding')
@@ -460,6 +483,8 @@ def self_check():
 
     changed('header.sample_rate', ('sample_rate',), 48_000)
     changed('bmz.outside_range', ('end_frame',), 152)
+    changed('bmz.invalid_report', ('unbounded',), 0)
+    changed('bmz.has_events', ('has_events',), False)
     changed('unsupported.different', ('unsupported',), ['private'])
     changed('node.missing', ('nodes',), {})
     changed('event.frame', (10, 0), 133)  # identical offset one block later
@@ -480,8 +505,24 @@ def self_check():
     rows = bmz['nodes']['private.instrument']
     changed('event.kind', ('nodes', 'private.instrument'), [rows[1], rows[0], *rows[2:]])
     changed('event.missing', ('nodes', 'private.instrument'), rows[:-1])
-    if not compare(ref, ref, requested=DEFAULT) or not compare(bmz | {'unsupported': ['x']}, ref | {'unsupported': ['x']}):
+    if not compare(bmz, ref, requested=DEFAULT)['bmz.wrong_request'] or not compare(
+            bmz | {'unsupported': ['x']}, ref | {'unsupported': ['x']}):
         raise AssertionError('wrong invocation or unsupported projection accepted')
+
+    # The final ramp finishes after the last note. Its endpoint, not just
+    # the last row, must be inside the effective half-open range.
+    oracle = dict(zip(HEADER, DEFAULT), nodes={'private.instrument': [
+        [111, 111, rows[3][2]], [126, 126, rows[10][2]]]}, unsupported=[])
+    whole = oracle | dict(unbounded=True, has_events=True, end_frame=143)
+    if compare(whole, oracle, requested=DEFAULT):
+        raise AssertionError('unbounded request versus oracle sentinel')
+    if not compare(whole | {'end_frame': 142}, oracle)['bmz.effective_end']:
+        raise AssertionError('excluded ramp endpoint')
+    if not compare(whole | {'unbounded': False}, oracle)['header.end_frame']:
+        raise AssertionError('wrong request hidden by matching rows')
+    empty = oracle | {'nodes': {}}
+    if compare(empty | dict(unbounded=True, has_events=False), empty, requested=DEFAULT):
+        raise AssertionError('empty unbounded schedule')
 
 
 class PrivateParser(argparse.ArgumentParser):

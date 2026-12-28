@@ -15,8 +15,9 @@ priv fn end_row(mut w: std.json.Writer) {
     w.end_array()
 }
 
-priv fn write_note(mut w: std.json.Writer, t: perform.Tone, e: Event, opts: Options, resume: Glide) {
+priv fn write_note(mut w: std.json.Writer, t: perform.Tone, e: Event, opts: Options, resume: Glide) -> u64 {
     let link = t.legato && !e.chased
+    let duration = 0u64
     row(mut w, e, opts, if link { "NoteGlide" } else { "NoteOn" })
     w.field_u64("voice_slot", t.voice)
     w.field_u64("voicing_id", t.group)
@@ -24,11 +25,12 @@ priv fn write_note(mut w: std.json.Writer, t: perform.Tone, e: Event, opts: Opti
     if link {
         w.field_u64("predecessor_tone_id", t.tie_from)
         w.field_f64("target_pitch_midi", t.pitch)
-        w.field_u64("glide_frames", std.num.min(4294967295u64, sample_at(t.glide_s, opts.rate)))
+        duration = std.num.min(4294967295u64, sample_at(t.glide_s, opts.rate))
+        w.field_u64("glide_frames", duration)
     } else { w.field_f64("pitch_midi", resume.value) }
     w.field_f64("velocity", t.velocity.to_f32().to_f64())
     end_row(mut w)
-    if resume.left == 0 { return }
+    if resume.left == 0 { return duration }
     row(mut w, e, opts, "NoteGlide")
     w.field_u64("voice_slot", t.voice)
     w.field_u64("voicing_id", t.group)
@@ -38,15 +40,17 @@ priv fn write_note(mut w: std.json.Writer, t: perform.Tone, e: Event, opts: Opti
     w.field_u64("glide_frames", resume.left)
     w.field_f64("velocity", t.velocity.to_f32().to_f64())
     end_row(mut w)
+    resume.left
 }
 
-priv fn write_event(mut w: std.json.Writer, e: Event, plan: perform.Plan, opts: Options, resume: bool) {
+// Return the programmed duration of the emitted gesture, including a
+// resumed glide's second row. The reporter need not project it again.
+priv fn write_event(mut w: std.json.Writer, e: Event, plan: perform.Plan, opts: Options, resume: bool) -> u64 {
     if e.order == 3 {
         let t = plan.tones[e.index]
         let pitch = if e.chased && t.legato && resume { attack_pitch(plan, e.index, e.frame, opts.rate) }
                     else { Glide { value: t.pitch } }
-        write_note(mut w, t, e, opts, pitch)
-        return
+        return write_note(mut w, t, e, opts, pitch)
     }
     if e.order == 0 {
         let t = plan.tones[e.index]
@@ -102,6 +106,7 @@ priv fn write_event(mut w: std.json.Writer, e: Event, plan: perform.Plan, opts: 
         }
     }
     end_row(mut w)
+    e.duration
 }
 
 priv fn write_target(mut w: std.json.Writer, e: Event) {
