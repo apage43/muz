@@ -132,6 +132,57 @@ test "audition lead covers nearby pressure but never withholds more than four se
     assert seek_required(slow, later) == 4 * RATE
 }
 
+test "live lead responds to burst cost, not just the average speed of a chase" {
+    let steady = BatchCost {}
+    let burst = BatchCost {}
+    let b = SeekBudget { buffered: 5 * DIRECT_BATCH, total: 20 * RATE, ratio: 0.6 }
+    let cold = seek_required(b, [])
+    // Same 60 ms of work per 100 ms of music. Split the smooth case into
+    // single-period replies and put one 32 ms stall in the bursty chase.
+    for i in 0..5u64 {
+        time_batch(mut steady, output.LIVE_FRAMES, 6_000_000)
+        time_batch(mut steady, output.LIVE_FRAMES, 6_000_000)
+        time_batch(mut burst, DIRECT_BATCH, if i == 1 { 32_000_000u64 } else { 7_000_000u64 })
+        if i == 0 {
+            b.batch_ns = batch_peak(steady)
+            assert seek_required(b, []) == cold
+        }
+    }
+    b.batch_ns = batch_peak(steady)
+    let fast = seek_required(b, [])
+    assert fast >= MIN_LEAD && fast < cold && fast % output.LIVE_FRAMES == 0
+    b.batch_ns = batch_peak(burst)
+    assert seek_required(b, []) == cold
+    // A healthy run eventually gives the extra reserve back.
+    for _ in 0..(2 * COST_WINDOW / DIRECT_BATCH + 2) { time_batch(mut burst, DIRECT_BATCH, 12_000_000) }
+    b.batch_ns = batch_peak(burst)
+    assert seek_required(b, []) == fast
+    // Neither a rising overload nor loop preparation can use that discount.
+    b.ratio = 0.85
+    let rise = Vec.filled<u64>(40, 8)
+    rise[0] = 1
+    let pressure = seek_required(b, rise)
+    assert pressure > seek_required(b, [])
+    b.batch_ns = 0
+    assert seek_required(b, rise) == pressure
+    b.ratio = 0.6; b.replay = RATE; b.intro = b.buffered
+    let restart = seek_required(b, [])
+    b.batch_ns = batch_peak(steady)
+    assert restart > cold && seek_required(b, []) == restart
+}
+
+test "a dry direct feed recovers from the undiscounted reserve" {
+    let q = SeekPass { cue: RATE, total: 20 * RATE, planned: 21 * RATE, once: true, mix: "",
+        setup_ns: 0, load: [], engine: .None, frames: MIN_LEAD, inflight: true }
+    price_audio(mut q, RATE, 600_000_000, 12_000_000)
+    let startup = render_ahead(q)
+    q.sent = q.frames; q.delivery = .Direct
+    let normal = seek_required(SeekBudget { buffered: q.frames, total: q.total, ratio: q.ratio }, [])
+    assert startup < normal && render_ahead(q) == startup
+    recover_lead(mut q, output.Status { starved: output.LIVE_FRAMES })
+    assert render_ahead(q) >= 2 * normal
+}
+
 test "cancelling, seeking, releasing transport or changing the mix retires automatic playback before publication" {
     provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-auto")?

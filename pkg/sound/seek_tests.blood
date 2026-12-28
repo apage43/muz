@@ -78,3 +78,104 @@ bus master = [fx.limiter(lookahead_ms = 3ms)]
         }
     }
 }
+
+test "live peak taps match the wet and dry pass through muted lag, retiming and the last partial window" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let m = input_score(r#"piece peaks
+tempo 120bpm
+meter 1/4
+form a:1
+track a = note(C4) -> synth.studio() -> master pan = -100%
+track b = note(G4) -> synth.studio() -> master pan = 100%
+bus master = [fx.limiter(lookahead_ms = 3ms)]
+"#)?
+        let p = prepare(mut m, "peaks")?
+        let opts = Options { rate: 8000, block: 61, first: 123, live: true, live_seek: true, meters: ["a", "b"] }
+        load(mut m, mut p, ".", "peaks", opts)?
+        let full = begin(m, p, opts.clone(), [])?
+        defer close(mut full)
+        let fast = begin(m, p, move opts, [])?
+        defer close(mut fast)
+        pair_master(p, mut full)
+        pair_master(p, mut fast)
+        let peaks = Vec.filled<f32>(6, 0.0)
+        let at = 17u64
+        let changed = false
+        let heard = false
+        while !full.done {
+            if at > 210 && !changed {
+                // The live host can increase its alignment between packets.
+                for c in mut full.channels { if c.route == p.master { c.stages[0].latency += 11 } }
+                for c in mut fast.channels { if c.route == p.master { c.stages[0].latency += 11 } }
+                align_routes(mut full)
+                align_routes(mut fast)
+                assert full.latency == 35 && fast.latency == 35
+                changed = true
+            }
+            full.readers[1].masked = at >= 60 && at < 180
+            fast.readers[1].masked = full.readers[1].masked
+            let n = step(m, p, mut full, [])?
+            std.slice.fill(mut peaks, 0f32)
+            let start = at % 37
+            assert step_metered(m, p, mut fast, [], mut peaks, start, 37, 3)? == n
+            assert full.signals[0].pcm == fast.signals[0].pcm && full.done == fast.done
+            let expected = Vec.filled<f32>(6, 0.0)
+            for j in 1..3u64 {
+                let x = full.signals[j].pcm
+                for i in 0..n {
+                    let slot = (j - 1) * 3 + (start + i) / 37
+                    expected[slot] = expected[slot].max(x[2 * i].abs()).max(x[2 * i + 1].abs())
+                }
+            }
+            assert expected == peaks
+            if changed && peaks[0] > 0.001 && peaks[3] > 0.001 { heard = true }
+            at += n
+        }
+        assert heard && full.end == fast.end && at - 17 == full.end - full.first
+    }
+}
+
+test "Fast sampler spans match a continuous scalar pass through a rest, bend, sustain and release" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-sample-seek")?
+        defer dir.close_quiet()
+        let wav = waves.begin(dir.join("tone.wav")?, 8000, 32, false)?
+        defer waves.cancel(mut wav)
+        let pcm = Vec.new<f32>()
+        for i in 0..512 {
+            let x = (i % 13).to_f32() / 32.0
+            pcm.push(x); pcm.push(-x)
+        }
+        waves.append(mut wav, pcm)?
+        let _ = waves.finish(mut wav)?
+        std.sys.write_text(dir.join("tone.sfz")?, "<control> set_cc7=127 <region> sample=tone.wav key=60 ampeg_release=0.003")?
+        let m = input_score(r#"piece spans
+form a:1
+track lead = note(C4) -> sampler.sfz("tone.sfz") -> master @ 0dB
+bus master = [fx.limiter(lookahead_ms = 3ms)]
+"#)?
+        let p = prepare(mut m, "spans")?
+        let opts = Options { rate: 8000, block: 64, end: 352, live: true }
+        load(mut m, mut p, dir.path(), "spans", opts)?
+        m.tracks[0].tones[0].onset = 77.0 / 8000.0
+        m.tracks[0].tones[0].release = 105.0 / 8000.0
+        m.tracks[0].controls = [
+            perform.Control { kind: "bend", at: 37.0 / 8000.0, duration: 0.008, value: 2.0, site: roll.Site {} },
+            perform.Control { kind: "expression", lane: "pan", tone: m.tracks[0].tones[0].id,
+                at: 77.0 / 8000.0, value: -0.25, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 64, at: 96.0 / 8000.0, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 64, at: 198.0 / 8000.0, value: 0.0, site: roll.Site {} }]
+        // An explicit live control at its existing value keeps the reference
+        // on the per-frame device automation path without altering the mix.
+        let scalar = opts.clone()
+        let d = p.devices[p.routes[0].source]
+        scalar.changes.push(Change { path: "${d.path}.${d.knobs[0].id}", value: d.values[0] })
+        let full = listen_to(m, p, move scalar)?
+        opts.live_seek = true
+        opts.first = 137
+        let result = listen_to(m, p, move opts)?
+        assert result.len() == 2 * (352 - 137) && result[..80].any({ x => x.abs() > 0.01 })
+        assert !result[2 * (300 - 137)..].any({ x => x != 0.0 })
+        for i in 0..result.len() { assert result[i].to_bits() == full[2 * 137 + i].to_bits() }
+    }
+}

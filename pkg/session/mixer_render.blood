@@ -4,7 +4,7 @@ namespace session
 // share meter windows. Keep all per-strip peaks in one flat allocation.
 priv struct MixPage {
     cue: u64, total: u64, planned: u64, setup_ns: u64
-    work: u64 = 0, runtime: u64 = 0, seam: bool = false
+    work: u64 = 0, runtime: u64 = 0, batch_ns: u64 = 0, seam: bool = false
     gate: u64 = 0, switched_at: u64 = 0
     limiter: Option<[f64; 4]> = .None
     pcm: Vec<f32> = [], meters: Vec<f32> = [], stride: u64 = 0, profiles: Vec<u64> = []
@@ -73,6 +73,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
     let frames = 0u64
     let gate = 0u64
     let switched_at = 0u64
+    let cost = BatchCost {}
     let feed: Option<Feed> = .None
     defer close_feed(feed.take())
     loop {
@@ -100,12 +101,13 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
             }
             // Deliver small batches even while recovering. A near-budget
             // graph must not spend its entire lead before publishing PCM.
-            let batch = ((frames - port.skip) / output.LIVE_FRAMES + 2) * output.LIVE_FRAMES
+            let batch = (frames - port.skip) / output.LIVE_FRAMES * output.LIVE_FRAMES + DIRECT_BATCH
             target = port.skip + std.num.min(batch, end)
             if target <= frames { continue }
         }
         target = std.num.min(target, total)
         let started = std.perf.now_ns()
+        let sampled = 0u64
         let base = frames
         let size = target - base + opts.block
         let stride = (base % METER_PERIOD + size + METER_PERIOD - 1) / METER_PERIOD
@@ -153,15 +155,22 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 seam = false
             }
             let before = e.at
-            let n = render_block(queue, graph, mut e)?
+            let n = sound.step_metered(graph.music, graph.rig, mut e, graph.cuts, mut page.meters,
+                frames - base + base % METER_PERIOD, METER_PERIOD, stride)?
+            render_position(queue, e)
             page.work += e.at - before
             if n != 0 {
                 page.pcm.append_copy(e.signals[0].pcm)
-                for i in 1..e.signals.len() {
-                    let row = page.meters.slice_mut((i - 1) * stride, i * stride)
-                    merge_meter(mut row, frames - base + base % METER_PERIOD, e.signals[i].pcm)
-                }
                 frames += n
+            }
+            // The first pull can include seconds of pre-roll. Sample it on
+            // the same scale as direct writes, never across a parked wait.
+            if opts.end == 0 && frames < target && cost.frames + page.work - sampled >= DIRECT_BATCH {
+                let now = std.perf.now_ns()
+                time_batch(mut cost, page.work - sampled, now - started)
+                page.runtime += now - started
+                sampled = page.work
+                started = now
             }
             if opts.end == 0 && e.done && e.end < cue + total {
                 planned -= cue + total - e.end
@@ -169,7 +178,12 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 break
             }
         }
-        page.runtime += std.perf.now_ns() - started
+        let elapsed = std.perf.now_ns() - started
+        page.runtime += elapsed
+        if opts.end == 0 {
+            time_batch(mut cost, page.work - sampled, elapsed)
+            page.batch_ns = batch_peak(cost)
+        }
         page.total = total; page.planned = planned; page.seam = seam
         page.gate = gate; page.switched_at = switched_at
         let parked = false
@@ -225,7 +239,7 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
     }
     for i in 0..page.profiles.len() { s.devices[i].live_ns = page.profiles[i] }
     remember_seek(mut q, page.pcm)
-    price_audio(mut q, page.work, page.runtime)
+    price_audio(mut q, page.work, page.runtime, page.batch_ns)
     move q
 }
 

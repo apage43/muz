@@ -373,9 +373,14 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
             c.bus.insert.right[i] = if k < audio.len() { audio[k + 1] } else { 0.0 }
         }
     } else {
-        sum_inputs(mut c.bus.insert, mut c.feeds, buses, times, n, elapsed)
-        trim_input(mut c.trim, mut c.bus.insert, times, c.bus.offset, elapsed, n)
-        if !c.bus.input.left.is_empty() { copy_block(mut c.bus.input, c.bus.insert, n) }
+        // Direct sample strips overwrite both planes, including rests.
+        // Materialize the input only for a real feed, trim or input tap.
+        if c.player.kind != .Sample || !c.feeds.is_empty() || !c.bus.input.left.is_empty() ||
+                !constant(c.trim.level) || !constant(c.trim.pan) {
+            sum_inputs(mut c.bus.insert, mut c.feeds, buses, times, n, elapsed)
+            trim_input(mut c.trim, mut c.bus.insert, times, c.bus.offset, elapsed, n)
+            if !c.bus.input.left.is_empty() { copy_block(mut c.bus.input, c.bus.insert, n) }
+        }
         if c.player.kind != .None {
             let start = if q.profile { std.perf.now_ns() } else { 0u64 }
             let plan: view perform.Plan = if key is .Some(k) { k } else { score.playing(m, r.track, r.id) }
@@ -465,6 +470,54 @@ priv fn chase_readers(mut e: Engine, n: u64) -> u64 {
 /// before the requested start is not EOF. Latency drains *after* the tail.
 pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    let none: Vec<f32> = []
+    step_quantum(m, p, mut e, cuts, mut none, 0, 0, 0)?
+}
+
+/// Desk's first output is the master (including the optional dry pair).
+/// Subsequent outputs are peak-only taps. Rows can span adjacent quanta.
+pub fn step_metered(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut], mut peaks: [f32],
+        offset: u64, period: u64, stride: u64) -> u64
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    assert period != 0 && e.readers[0].source == p.master && peaks.len() == (e.readers.len() - 1) * stride
+    step_quantum(m, p, mut e, cuts, mut peaks, offset, period, stride)?
+}
+
+// Keep delay history even while masked. Read each plane contiguously instead
+// of interleaving every tap into scratch PCM and scanning it a second time.
+priv fn peak_tap(mut r: Reader, src: Planes, prefix: u64, start: u64, count: u64,
+        mut peaks: [f32], offset: u64, period: u64) {
+    if !r.active { return }
+    let delayed = !r.lag.ring.is_empty()
+    if delayed {
+        let through = if r.masked { start + count } else { start }
+        for i in prefix..through { let _ = aligned(mut r.lag, Pair { l: src.left[i], r: src.right[i] }) }
+    }
+    if r.masked { return }
+    let i = 0u64
+    while i < count {
+        let slot = (offset + i) / period
+        let stop = std.num.min(count, (slot + 1) * period - offset)
+        let peak = peaks[slot]
+        if delayed {
+            while i < stop {
+                let x = aligned(mut r.lag, Pair { l: src.left[start + i], r: src.right[start + i] })
+                peak = peak.max(x.l.abs()).max(x.r.abs())
+                i += 1
+            }
+        } else {
+            while i < stop {
+                peak = peak.max(src.left[start + i].abs()).max(src.right[start + i].abs())
+                i += 1
+            }
+        }
+        peaks[slot] = peak
+    }
+}
+
+priv fn step_quantum(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut], mut peaks: [f32],
+        offset: u64, period: u64, stride: u64) -> u64
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
     for out in mut e.signals { out.pcm.clear() }
     if e.done { return 0 }
     // Prime the graph separately, including a possible short last block.
@@ -478,12 +531,13 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
     defer patch.NativeCode.audio_end(changed)
     let count = 0u64
     let prefix = chase_readers(mut e, n)
+    let outputs = if period == 0 { e.readers.len() } else { 1u64 }
     for i in prefix..n {
         let at = e.at + i
         let emit = at >= e.emit_from
         let listening = e.auto_tail && at >= e.latency && at - e.latency >= e.quiet_from
         let quiet = false
-        for j in 0..e.readers.len() {
+        for j in 0..outputs {
             let x = Pair {}
             if e.readers[j].active {
                 let bus = e.buses[e.readers[j].source]
@@ -511,6 +565,17 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
                 e.end = at + 1 - e.latency
                 break
             }
+        }
+    }
+    if period != 0 && prefix < n {
+        // The master sets the stopping frame, including a short quiet tail.
+        // Accumulate before any latency changes retime the delay lines.
+        let start = std.num.min(n, e.emit_from.saturating_sub(e.at))
+        for j in 1..e.readers.len() {
+            let bus = e.buses[e.readers[j].source]
+            let src = if e.pre { bus.insert } else { bus.output }
+            peak_tap(mut e.readers[j], src, prefix, start, count,
+                mut peaks[(j - 1) * stride..j * stride], offset, period)
         }
     }
     e.at += n

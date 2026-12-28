@@ -147,7 +147,17 @@ priv fn sample_voice_tick(mut v: SampleVoice, b: Bank, cc: [f64], rate: f64, ben
     (left.to_f32() * (1.0 - pan).sqrt(), right.to_f32() * (1.0 + pan).sqrt())
 }
 
-priv fn sample_render(mut p: Player, b: Bank, params: [f64]) -> (f32, f32) needs { dsp.Math } {
+@derive(Copy)
+priv struct SampleGain { gain: f32, left: f32, right: f32 }
+
+priv fn sample_gain(b: Bank, params: [f64]) -> SampleGain needs { dsp.Math } {
+    let gain = if b.zones { zone_gain(params[0]) } else { sample_db(params[0]).to_f32() }
+    let pan = if b.studio || params.len() < 2 { 0.0f32 } else { params[1].to_f32().clamp(-1.0, 1.0) }
+    if b.kit { return SampleGain { gain, left: 1.0 - pan.max(0.0), right: 1.0 + pan.min(0.0) } }
+    SampleGain { gain, left: (1.0 - pan).sqrt(), right: (1.0 + pan).sqrt() }
+}
+
+priv fn sample_render(mut p: Player, b: Bank, params: [f64], fixed: Option<SampleGain> = .None) -> (f32, f32) needs { dsp.Math } {
     let left = 0.0f32
     let right = 0.0f32
     for i in b.timeline {
@@ -179,10 +189,8 @@ priv fn sample_render(mut p: Player, b: Bank, params: [f64]) -> (f32, f32) needs
     p.frame += 1
     advance_sample_ramp(mut p.bend)
     if p.count == 0 && b.timeline.is_empty() { return (0.0, 0.0) }
-    let gain = if b.zones { zone_gain(params[0]) } else { sample_db(params[0]).to_f32() }
-    let pan = if b.studio || params.len() < 2 { 0.0f32 } else { params[1].to_f32().clamp(-1.0, 1.0) }
-    if b.kit { return (left * gain * (1.0 - pan.max(0.0)), right * gain * (1.0 + pan.min(0.0))) }
-    (left * gain * (1.0 - pan).sqrt(), right * gain * (1.0 + pan).sqrt())
+    let g = fixed ?? sample_gain(b, params)
+    (left * g.gain * g.left, right * g.gain * g.right)
 }
 
 pub fn tick(mut state: Player, bank: Bank, params: [f64]) -> (f32, f32) needs { dsp.Math } {
@@ -193,4 +201,26 @@ pub fn tick(mut state: Player, bank: Bank, params: [f64]) -> (f32, f32) needs { 
         return sample_render(mut state, bank, unity)
     }
     sample_render(mut state, bank, values)
+}
+
+/// Render up to the next gesture with constant device parameters. An empty
+/// voice list is authoritative only after the last dirty rebuild. Timeline
+/// clips play independently of that list, and bends advance even in rests.
+pub fn render_span(mut state: Player, bank: Bank, params: [f64], mut left: [f32], mut right: [f32]) needs { dsp.Math } {
+    if !state.dirty && state.count == 0 && bank.timeline.is_empty() {
+        state.frame += left.len()
+        let bending = std.num.min(left.len(), state.bend.frames)
+        for _ in 0..bending { advance_sample_ramp(mut state.bend) }
+        std.slice.fill(mut left, 0f32)
+        std.slice.fill(mut right, 0f32)
+        return
+    }
+    let unity: [f64; 2] = [0.0, 0.0]
+    let values: [f64] = if state.pad { unity[..] } else if params.is_empty() { bank.defaults[..] } else { params }
+    let fixed = sample_gain(bank, values)
+    for i in 0..left.len() {
+        let (l, r) = sample_render(mut state, bank, values, .Some(fixed))
+        left[i] = l
+        right[i] = r
+    }
 }

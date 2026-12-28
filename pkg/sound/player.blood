@@ -360,13 +360,15 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
         }
     }
     let moving = !s.bank.moves.is_empty()
-    for i in 0..count {
+    let i = 0u64
+    while i < count {
         let t = times[i]
         if moving { automate(mut s.bank, t) }
         if s.kind == .Kit {
             let g = stereo(s.bank.values[0], s.bank.values[1])
             bus.left[i] *= g.l
             bus.right[i] *= g.r
+            i += 1
             continue
         }
         while s.cursor < s.events.len() && s.events[s.cursor].frame <= t.frame {
@@ -375,8 +377,19 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
             if d.bank is .Some(bank) { sample_event(mut s, bank, plan, event) }
             else { voice_event(mut s, d, plan, event, s.bank.values, mut kernels) }
         }
+        // All events at this frame, including a chased attack and its
+        // expression, have landed. Never batch across the next one or a
+        // moving device control; the sampler still ticks every active voice.
+        if !moving && d.bank is .Some(bank) {
+            let end = if s.cursor == s.events.len() { count }
+                else { std.num.min(count, s.events[s.cursor].frame - times[0].frame) }
+            sampling.render_span(mut s.samples[0], bank, s.bank.values, mut bus.left[i..end], mut bus.right[i..end])
+            i = end
+            continue
+        }
         let pair = voice_frame(mut s, d, s.bank.values, t, mut kernels)
         bus.left[i] = pair.l
         bus.right[i] = pair.r
+        i += 1
     }
 }

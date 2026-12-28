@@ -1,17 +1,58 @@
 namespace session
 
 // The transport speaks in 10 ms periods. Half-second storage pages are not
-// a latency setting. Prime four periods before the direct producer takes over.
-priv const FIRST_PULL: u64 = 2 * output.LIVE_FRAMES
+// a latency setting. The writer publishes at most two periods per batch.
+priv const DIRECT_BATCH: u64 = 2 * output.LIVE_FRAMES
+priv const FIRST_PULL: u64 = DIRECT_BATCH
 priv const MIN_LEAD: u64 = 4 * output.LIVE_FRAMES
 priv const MAX_LEAD: u64 = 4 * RATE
 priv const HORIZON: u64 = 8 * RATE
+priv const COST_WINDOW: u64 = RATE / 3
+priv const COST_MARGIN: f64 = 1.04
+priv const VOICE_RISK: f64 = 0.25
 
 priv fn periods(frames: u64) -> u64 { (frames + output.LIVE_FRAMES - 1) / output.LIVE_FRAMES }
+
+// Time actual batches of DSP, including those hidden in a long first chase.
+// Keep the peak over the current and preceding pricing windows. A slow run
+// straddling two batches owes the next batch the time it couldn't recover.
+priv struct BatchCost {
+    frames: u64 = 0, elapsed: u64 = 0, debt: u64 = 0
+    window: u64 = 0, peak: u64 = 0, prior: u64 = 0
+}
+
+priv fn time_batch(mut c: BatchCost, work: u64, ns: u64) {
+    c.frames += work
+    c.elapsed += ns
+    if c.frames < DIRECT_BATCH { return }
+    if c.window >= COST_WINDOW {
+        c.prior = c.peak
+        c.peak = 0
+        c.window = 0
+    }
+    c.window += c.frames
+    let busy = c.debt + c.elapsed
+    c.peak = std.num.max(c.peak, busy)
+    c.debt = busy.saturating_sub(c.frames * 1_000_000_000 / RATE)
+    c.frames = 0
+    c.elapsed = 0
+}
+
+priv fn batch_peak(c: BatchCost) -> u64 {
+    // A single quick pull isn't enough to relax the startup reserve.
+    if c.prior == 0 && c.window < MIN_LEAD { return 0 }
+    std.num.max(std.num.max(c.prior, c.peak), c.debt + c.elapsed)
+}
 
 priv struct SeekBudget {
     buffered: u64, total: u64, ratio: f64
     replay: u64 = 0, setup_ns: u64 = 0, intro: u64 = 0
+    batch_ns: u64 = 0
+}
+
+priv fn seek_margin(ratio: f64) -> u64 {
+    if ratio < 0.5 { MIN_LEAD } else if ratio < 0.75 { 6 * output.LIVE_FRAMES }
+        else if ratio < 0.9 { 10 * output.LIVE_FRAMES } else { 20 * output.LIVE_FRAMES }
 }
 
 // Project only work that cannot fit in the time before consumption. Most
@@ -19,11 +60,18 @@ priv struct SeekBudget {
 // in voices as a risk, not a linear multiplier on the entire graph. The
 // second graph at a loop seam, unlike normal setup, is due during playback.
 priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
-    let margin = if b.ratio < 0.5 { MIN_LEAD } else if b.ratio < 0.75 { 6 * output.LIVE_FRAMES }
-        else if b.ratio < 0.9 { 10 * output.LIVE_FRAMES } else { 20 * output.LIVE_FRAMES }
-    let cost = b.ratio * 1.04
+    let margin = seek_margin(b.ratio)
+    let cost = b.ratio * COST_MARGIN
     let restart = b.setup_ns.to_f64() * RATE.to_f64() / 1_000_000_000.0 + cost * b.replay.to_f64()
-    if restart == 0.0 && cost * 1.25 <= 1.0 { return margin }
+    if restart == 0.0 && cost * (1.0 + VOICE_RISK) <= 1.0 {
+        if b.batch_ns == 0 || margin == MIN_LEAD { return margin }
+        // Even the busiest forecast fits in real time. Budget the measured
+        // worst batch at that density, plus a period each for request and
+        // pickup. Never shorten the initial four-period socket handoff.
+        let peak = b.batch_ns.to_f64() * RATE.to_f64() / 1_000_000_000.0 * COST_MARGIN * (1.0 + VOICE_RISK)
+        let needed = (2 + periods(peak.ceil().to_u64())) * output.LIVE_FRAMES
+        return std.num.min(margin, std.num.max(MIN_LEAD, needed))
+    }
     let until = std.num.min(b.total, b.buffered + HORIZON)
     let page = output.PAGE_FRAMES
     let at = b.buffered
@@ -42,7 +90,7 @@ priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
         let scale = 1.0f64
         if !load.is_empty() {
             let density = load[i].to_f64() / load[b.buffered.saturating_sub(1) / page].to_f64()
-            scale += 0.25 * (density - 1.0).clamp(0.0, 1.0)
+            scale += VOICE_RISK * (density - 1.0).clamp(0.0, 1.0)
         }
         deficit += (end - at).to_f64() * (cost * scale - 1.0)
         worst = worst.max(deficit)
@@ -53,10 +101,10 @@ priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
 
 // Price active DSP time only. A parked producer and a paused transport must
 // not teach the next block that the graph is slower than real time.
-priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64) {
+priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64, batch_ns: u64 = 0) {
     q.work += frames
     q.run_ns += ns
-    let window = std.num.min(q.work, frames + RATE / 3)
+    let window = std.num.min(q.work, frames + COST_WINDOW)
     let cost = ns.to_f64() * RATE.to_f64() / 1_000_000_000.0
     q.ratio += (cost - q.ratio * frames.to_f64()) / window.to_f64()
     let at = q.frames
@@ -64,7 +112,7 @@ priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64) {
     // at the loop head. Include the cost of the whole passage here.
     let seam = q.repeat.is_some() || q.seam
     let cost = if seam { q.ratio.max(q.run_ns.to_f64() * RATE.to_f64() / (q.work.to_f64() * 1_000_000_000.0)) } else { q.ratio }
-    let b = SeekBudget { buffered: at, total: q.total, ratio: cost,
+    let b = SeekBudget { buffered: at, total: q.total, ratio: cost, batch_ns,
         replay: if seam { q.planned.saturating_sub(q.work + q.total - at) } else { 0u64 },
         setup_ns: if seam { q.setup_ns } else { 0u64 }, intro: q.intro }
     q.required = seek_required(b, q.load)
@@ -78,7 +126,9 @@ priv fn recover_lead(mut q: SeekPass, now: output.Status) {
         // Starvation describes the write cursor. The sink can still be
         // playing older periods, including across repeated polls of one ack.
         if q.hold_until == 0 || now.consumed > q.hold_until {
-            q.guard = std.num.min(output.REFILL_FRAMES, 2 * std.num.max(q.guard, q.required))
+            // A dry writer has disproved its measured discount.
+            let reserve = std.num.max(q.required, seek_margin(q.ratio))
+            q.guard = std.num.min(output.REFILL_FRAMES, 2 * std.num.max(q.guard, reserve))
         }
         q.hold_until = now.consumed + now.queued + MIN_LEAD
         q.starved = now.starved

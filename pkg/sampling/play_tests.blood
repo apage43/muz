@@ -496,6 +496,12 @@ test "stereo WavPack playback follows bends, ignores a stale slur release and al
         for _ in 0..3 { let (l, r) = tick(mut transport, timeline, params); assert l == 0.0 && r == 0.0 }
         let (l, r) = tick(mut transport, timeline, params)
         assert l == pcm[0] && r == pcm[1]
+        let span = start(timeline, 48000)
+        let left = [1.0f32; 5]
+        let right = [1.0f32; 5]
+        render_span(mut span, timeline, params, mut left, mut right)
+        for i in 0..3 { assert left[i] == 0.0 && right[i] == 0.0 }
+        assert left[3] == pcm[0] && right[3] == pcm[1] && left[4] == pcm[2] && right[4] == pcm[3]
     }
 }
 
@@ -586,12 +592,21 @@ test "a routed sample pad ignores source key bounds and transposition, and choke
         let (body, _) = tick(mut p, b, [])
         assert start_l == -0.25 && body == 0.25
         choke(mut p)
+        let span = p.clone()
+        let left = [1.0f32; 65]
+        let right = [1.0f32; 65]
+        render_span(mut span, b, [-12.0, 1.0], mut left, mut right)
+        assert left[0] == 0.25 && left[32] == 0.125 && left[64] == 0.0
+        for i in 0..65 { assert right[i] == left[i] }
         for _ in 0..32 { let _ = tick(mut p, b, []) }
         let (middle, _) = tick(mut p, b, [])
         assert middle == 0.125
         for _ in 0..31 { let _ = tick(mut p, b, []) }
         let (end, _) = tick(mut p, b, [])
         assert end == 0.0
+        render_span(mut span, b, [], mut left, mut right)
+        assert span.frame == p.frame + 65
+        for i in 0..65 { assert left[i] == 0.0 && right[i] == 0.0 }
     }
 }
 
