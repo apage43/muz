@@ -3,6 +3,7 @@ namespace wire
 @derive(Copy)
 priv struct Window { start: u64, end: u64 }
 priv struct Schedule {
+    site: roll.Site
     target: str
     target_site: roll.Site
     windows: Vec<Window>
@@ -65,7 +66,7 @@ priv fn schedule_line(env: muse.Env, site: roll.Site) -> Schedule fails { roll.E
         }
         if windows.is_empty() { fail issue(scope_site, "E0343", "Unknown automation section `$section`.") }
     }
-    if token(w, i) == "=" { return Schedule { target, target_site, windows, first: span(w, i + 1, n) } }
+    if token(w, i) == "=" { return Schedule { site, target, target_site, windows, first: span(w, i + 1, n) } }
     let arrow = stop(w, i + 1, n, "->", false)
     if token(w, i) != ":" || arrow >= n || arrow + 1 >= n { fail issue(site, "E0338", "Expected two ramp endpoints or `= curve(...)`.") }
     let end = n
@@ -74,7 +75,7 @@ priv fn schedule_line(env: muse.Env, site: roll.Site) -> Schedule fails { roll.E
         end -= 1
         shape = token(w, end).to_owned()
     }
-    Schedule { target, target_site, windows, first: span(w, i + 1, arrow), last: span(w, arrow + 1, end), shape }
+    Schedule { site, target, target_site, windows, first: span(w, i + 1, arrow), last: span(w, arrow + 1, end), shape }
 }
 
 priv fn beat_offset(v: muse.Value, site: roll.Site, code: str) -> i64 fails { roll.Error } {
@@ -84,8 +85,8 @@ priv fn beat_offset(v: muse.Value, site: roll.Site, code: str) -> i64 fails { ro
     (v.n * roll.PPQ.to_f64()).round().to_i64()
 }
 
-priv fn automate(mut env: muse.Env, c: Catalog, site: roll.Site, mut r: Routing) needs { dsp.Math } fails { roll.Error } {
-    let spec = schedule_line(env, site)?
+priv fn automate(mut env: muse.Env, c: Catalog, spec: Schedule, mut r: Routing) needs { dsp.Math } fails { roll.Error } {
+    let site = spec.site
     let t = if choose(c, spec.target, spec.target_site, mut r.warnings)? is .Some(hit) { hit }
     else {
         let root = std.text.split(spec.target, ".")[0].clone()

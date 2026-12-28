@@ -31,11 +31,17 @@ priv fn review(mut v: ui.View<Msg>, s: Studio) {
             }
             if live.staged {
                 caption(mut v, "range", "Listening loop   ·   ${section_title(live.clock, live.section)}   ·   Matched LUFS")
+                if live.wide_review {
+                    text_block(mut v, "impact", "This edit affects the whole piece. Compare plays only the selected section.", 14.0, AMBER, ui.FACE_MEDIUM)
+                }
                 let a = if live.heard is .Saved | .Both { "played" } else { "not played" }
                 let b = if live.heard is .Staged | .Both { "played" } else { "not played" }
                 v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     button(mut v, "compare", "C  Compare", true, .Act(.Compare))
-                    if live.heard == .Both { button(mut v, "apply", "A  Apply", false, .Act(.Apply)) }
+                    if live.heard == .Both {
+                        let title = if live.wide_review { "Shift+A  Apply to whole piece" } else { "A  Apply" }
+                        button(mut v, "apply", title, false, .Act(.Apply(live.wide_review)))
+                    }
                     label(mut v, "scope", "A  Saved · $a        B  Staged · $b", 13.0, DIM, ui.FACE_MEDIUM)
                 }
             }

@@ -26,6 +26,7 @@ priv fn step_result(p: Project, base: str, id: str) -> (Project, ChangeStep)
         needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !pending(p.root, id)? { fail conflict("change $id is no longer staged") }
     let old = load_change(p.root, id)?
+    if old.version != 3 { require_control_scope(p)? }
     if old.base != base { fail conflict("saved score or patch changed; rebase or restage the change") }
     let c = old.clone()
     let next = replay_change(p, mut c, old)?
@@ -80,10 +81,14 @@ priv fn restage(p: Project, id: str, mut edits: Vec<journal.Edit>) -> ChangeStep
         needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !pending(p.root, id)? { fail conflict("no longer pending") }
     let old = load_change(p.root, id)?
-    if old.base == p.revision { return ChangeStep { id: id.clone(), status: "current" } }
-    if old.version == 1 { fail conflict("no stored scope; review again before staging") }
+    if old.version != 3 { require_control_scope(p)? }
+    if old.base != p.revision && old.version == 1 { fail conflict("no stored scope; review again before staging") }
     let c = old.clone()
-    let _ = replay_change(p, mut c, old)?
+    let next = replay_change(p, mut c, old)?
+    if old.base == p.revision {
+        if next.revision != old.target { fail conflict("staged source differs from the approved edit") }
+        return ChangeStep { id: id.clone(), status: "current" }
+    }
     let data = std.json.encode(c)
     let by = digest(data)
     retire(p, id, by, mut edits)?
@@ -126,20 +131,62 @@ priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs,
 }
 
 @derive(std.Json)
-priv struct Publication { change: str, revision: str, reviewed: Receipt }
+priv struct Publication { change: str, revision: str, reviewed: Receipt, whole_piece_acknowledged: bool }
 
-priv fn apply(p: Project, id: str, receipt: Receipt) -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
-    apply_checked(p, id, receipt, .None)?
+// A pinned source may feed another part in a different occurrence. Compare
+// the same canonical events used for exact replay, not just track owners.
+priv fn outside_review(p: Project, start: u64, end: u64) -> str needs { dsp.Math } {
+    let shape = cache_shape(p, sound.Options {}, Vec.filled<bool>(p.rig.routes.len(), true))
+    let h = std.hash.Blake3.new()
+    h.update(shape.graph)
+    let i = 0u64
+    while i < shape.events.len() {
+        let frame = std.bytes.load_u64_le(shape.events, i)
+        if frame < start || frame >= end { h.update(shape.events.view_of()[i..i + EVENT_BYTES]) }
+        i += EVENT_BYTES
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn whole_piece_change(p: Project, next: Project, c: Change) -> bool needs { dsp.Math } fails { Error } {
+    if p.music.env.clock.sections.len() < 2 { return false }
+    let .Some(r) = c.rewrite else { return true }
+    if !r.needs_generalize { return true }
+    let (start, end) = bounds(p.music, r.draft.section)?
+    outside_review(p, start, end) != outside_review(next, start, end)
+}
+
+priv fn check_review_scope(p: Project, next: Project, ids: [str], receipt: Receipt, acknowledged: bool)
+        needs { std.sys.Fs, dsp.Math } fails { Error } {
+    if receipt.section.is_empty() { return }
+    for key in ids {
+        let c = load_change(p.root, key)?
+        if c.rewrite is .Some(r) && r.needs_generalize &&
+                section(p.music, r.draft.section)? != section(p.music, receipt.section)? {
+            fail conflict("Reviewed ${receipt.section}, but the edit is in ${r.draft.section}. Review that occurrence or the whole piece.")
+        }
+        if !acknowledged && whole_piece_change(p, next, c)? {
+            fail conflict("Reviewed only ${receipt.section}; ${c.node} also changes outside that section. Review a full render or explicitly approve the wider edit with --acknowledge-whole-piece.")
+        }
+    }
+}
+
+priv fn apply(p: Project, id: str, receipt: Receipt, acknowledged: bool) -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
+    apply_checked(p, id, receipt, acknowledged, .None)?
 }
 
 // Only Desk can supply the independent rendering from its authenticated
 // worker. CLI receipts, including operation retries, never fill this slot.
-priv fn apply_checked(p: Project, id: str, receipt: Receipt, move verified: Option<Receipt>)
+priv fn apply_checked(p: Project, id: str, receipt: Receipt, acknowledged: bool, move verified: Option<Receipt>)
         -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     let ids = std.text.split(id, ",")
     unique_changes(ids)?
     if receipt.change != id { fail conflict("receipt is for a different change or batch order") }
-    let applied = Publication { change: id.clone(), revision: receipt.revision.clone(), reviewed: receipt.clone() }
+    if receipt.identity.patch_tuning != (if p.music.stepped_tuning { "stepped" } else { "smooth" }) {
+        fail conflict("Patch tuning differs from the reviewed recording")
+    }
+    let applied = Publication { change: id.clone(), revision: receipt.revision.clone(), reviewed: receipt.clone(),
+        whole_piece_acknowledged: acknowledged }
     let data = std.json.encode(applied)
     let edits = Vec.new<journal.Edit>()
     let installed = 0u64
@@ -165,6 +212,7 @@ priv fn apply_checked(p: Project, id: str, receipt: Receipt, move verified: Opti
     }
     if receipt.base != p.revision { fail conflict("receipt is for a different base") }
     let next = resolve(p, id)?
+    check_review_scope(p, next, ids, receipt, acknowledged)?
     let proof = match move verified {
         .Some(check) => {
             if check.base != p.revision || check.change != id || check.revision != next.revision ||

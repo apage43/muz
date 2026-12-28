@@ -124,9 +124,63 @@ test "SFZ latches, fades and switches separate note-on controls from live contro
     }
 }
 
+test "legacy SFZ LFOs drive numbered LFO rates with padded base and controller depths" {
+    provide { std.sys.MemFs, waves.Codec } {
+        sfz_test_wave("/dc.wav", 2048)?
+        for name in ["pitchlfo", "amplfo", "fillfo"] {
+            std.sys.write_text("/rate.sfz", "<control> set_cc7=127\n<group> sample=dc.wav ${name}_wave=3 lfo01_volume=20\n<region> ${name}_freq_lfo01=250\n<region> ${name}_freq_lfo01_oncc1=250\n<region> ${name}_freq_lfo01=0 ${name}_freq_lfo01cc1=250\n<region> lfo01_freq_lfo10=250")?
+            let bank = sfz("/rate.sfz", muse.Value {})?
+            let dc = bank.clips[0].pcm[0].to_f64()
+            let cc = bank.cc.clone()
+            for depth in [0.0f64, 1.0] {
+                cc[1] = depth
+                for i in 0..4 {
+                    let m = Mod {}
+                    let r: view Region = bank.regions[i]
+                    let (first, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.0, false, (dc, dc))
+                    let (second, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.001, false, (dc, dc))
+                    // A constant +1 source advances the triangle by a quarter cycle.
+                    assert first == 0.0625
+                    assert second == (if i == 0 || (i < 3 && depth == 1.0) { 0.625 } else { 0.0625 })
+                }
+            }
+        }
+    }
+}
+
+test "SFZ numbered envelopes hold the arrived pitch through zero-time sustain and release from it" {
+    provide { std.sys.MemFs, waves.Codec } {
+        std.sys.write_text("/eg.sfz", r#"<group> sample=*silence ampeg_release=1 eg1_pitch=1200 eg1_level0=0.25 eg1_level1=1 eg1_sustain=1 eg1_level2=-0.25
+<region> eg1_time1cc1=0.002
+<region> eg01_time1_oncc1=0.002
+<region> eg1_time1cc1=0.002 eg1_level1=0 eg1_level1cc1=1
+"#)?
+        let bank = sfz("/eg.sfz", muse.Value {})?
+        let cc = bank.cc.clone()
+        for r in bank.regions {
+            for depth in [0.0f64, 1.0] {
+                let m = Mod {}
+                for frame in 0..6 {
+                    // Removing the route at arrival must not rewrite a held level.
+                    cc[1] = if frame < 2 { depth } else { 0.0 }
+                    let _ = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, frame.to_f64() / 1000.0, frame >= 4, (1.0, 1.0))
+                    let expected: f64 = match frame {
+                        5 => -3.0, 0 => 3.0, _ if depth == 0.0 => 3.0, 1 => 7.5, _ => 12.0,
+                    }
+                    assert (m.pitch - expected).abs() < 0.000001
+                }
+            }
+        }
+    }
+}
+
 test "SFZ malformed inherited DSP and selection values identify the region source" {
     provide { std.sys.MemFs, waves.Codec } {
-        for op in ["seq_length=0", "loop_mode=bad", "sw_down=Y0", "on_locc130=2", "locc7=40 hicc7=39", "ampeg_dynamic=5", "cutoff=1200 fil_type=oops", "lfo1_freq_lfo2=1 lfo2_freq_lfo1=2", "eg1_level8=1", "volume_cc1=6 volume_curvecc1=22", "pitch_cc130=1", "xfin_lovel=90 xfin_hivel=81"] {
+        for op in ["seq_length=0", "loop_mode=bad", "sw_down=Y0", "on_locc130=2", "locc7=40 hicc7=39", "ampeg_dynamic=5", "cutoff=1200 fil_type=oops",
+                   "lfo1_freq_lfo2=1 lfo2_freq_lfo1=2", "lfo01_freq_lfo01=1", "lfo01_freq_lfo2=1 lfo1_freq_lfo02=2",
+                   "pitchlfo_freq_lfo01=bad", "amplfo_freq_lfo02_cc130=1", "fillfo_freq_lfo03_oncc1=1 fillfo_freq_lfo03_curvecc1=22",
+                   "eg1_level8=1", "eg1_time8_oncc1=1", "eg1_level1=1 eg1_time1cc1=bad", "eg1_level1=1 eg1_time1cc130=1", "eg1_time1cc1=1 eg1_sustain=1",
+                   "volume_cc1=6 volume_curvecc1=22", "pitch_cc130=1", "xfin_lovel=90 xfin_hivel=81"] {
             std.sys.write_text("/bad.sfz", "<group> sample=*silence $op\n\n<region> key=C4")?
             let .Err(err) = try sfz("/bad.sfz", muse.Value {}) else { assert false; return }
             assert err.message.contains("/bad.sfz:3:")

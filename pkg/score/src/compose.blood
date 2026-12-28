@@ -1,12 +1,80 @@
 namespace score
 
+pub struct VocalVoice { voice: str, mode: str }
+
+priv struct VocalOverride { start: u64, end: u64, value: VocalVoice }
+
+// The last declaration sets the part/device default. The active voice at
+// an attack belongs to its section, even when that section started on a rest.
+priv struct VocalScore {
+    headers: Vec<VocalVoice> = []
+    sections: Map<u64, u64> = Map.new<u64, u64>()
+    overrides: Map<u64, Vec<VocalOverride>> = Map.new<u64, Vec<VocalOverride>>()
+}
+
+priv fn vocal_score(clock: conductor.Clock, blocks: [Block], order: [Window]) -> VocalScore {
+    let book = VocalScore {}
+    let place = 0u64
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if !vocal_mode(b.mode) { continue }
+        let id = book.headers.len()
+        book.headers.push(VocalVoice { voice: b.voice.clone(), mode: b.mode.clone() })
+        if b.defaults { continue }
+        // A pattern header covers its declared sections independently of
+        // placement; a section body contributes only where it is lowered.
+        if b.rank == 0 || b.inputs.any({ e => e.kind == "pattern" }) {
+            for j in 0..clock.sections.len() {
+                if applies(b, clock.sections[j]) { book.sections.insert(j, id) }
+            }
+        } else {
+            while place < order.len() && order[place].block < i { place += 1 }
+            while place < order.len() && order[place].block == i {
+                book.sections.insert(order[place].section, id)
+                place += 1
+            }
+        }
+    }
+    book
+}
+
+priv fn selected_voice(book: VocalScore, section: u64, at: u64) -> Option<view VocalVoice> from { book } {
+    if book.overrides.get_view(section) is .Some(changes) {
+        // Latest start, then narrowest enclosing range. A more specific
+        // occurrence is lowered last and wins when the spans are identical.
+        let best = changes.len()
+        for i in 0..changes.len() {
+            let c = changes[i]
+            if c.start <= at && at < c.end && (best == changes.len() || c.start > changes[best].start ||
+                (c.start == changes[best].start && c.end <= changes[best].end)) { best = i }
+        }
+        if best != changes.len() { return .Some(changes[best].value) }
+    }
+    if book.sections.lookup(section) is .Some(i) { return .Some(book.headers[i]) }
+    .None
+}
+
+pub fn vocal_voice(s: Score, part: str) -> str {
+    if s.index.reads.get_view(part) is .Some(r) && r.vocal is .Some(book) {
+        return book.headers[book.headers.len() - 1].voice.clone()
+    }
+    ""
+}
+
+pub fn section_voice(s: Score, part: str, at: u64) -> Option<VocalVoice> {
+    if at < s.env.clock.end && s.index.reads.get_view(part) is .Some(r) && r.vocal is .Some(book) &&
+            selected_voice(book, occurrence(s.env.clock, at), at) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
 // Keep each declaration's settings independently of its attacks. An
 // override can start on a rest or replace the entire enclosing section.
 priv struct VocalLayer {
     start: u64 = 0
     end: u64 = std.u64.MAX
     singer: str = ""
-    section_singer: bool = false
     fields: Vec<roll.Arg> = []
     depends: Vec<str> = []
 }
@@ -46,7 +114,6 @@ priv fn vocal_options(mut layer: VocalLayer, value: muse.Value, site: roll.Site)
                 if a.text.is_empty() { continue }
                 if a.name == "voice" {
                     layer.singer = move a.text
-                    layer.section_singer = true
                     continue
                 }
             },
@@ -107,20 +174,14 @@ priv fn apply_vocal(mut pat: roll.Pattern, layer: VocalLayer, start: u64) {
         if n.at + start < layer.start || n.at + start >= layer.end { continue }
         if n.singer.is_empty() && !layer.singer.is_empty() {
             n.singer = layer.singer.clone()
-            n.section_singer = layer.section_singer
+            n.section_singer = true
         }
         for a in layer.fields {
-            match a.name {
-                "take" => if !n.has_take { n.take = a.value.to_u64(); n.has_take = true },
-                "seed" => if !n.has_seed { n.seed = a.value.to_u64(); n.has_seed = true },
-                "style" => if n.style.is_empty() { n.style = a.text.clone() },
-                "prompt" => if n.prompt.is_empty() { n.prompt = a.text.clone() },
-                "control" => if n.control.is_empty() { n.control = a.text.clone() },
-                _ => if !has_vocal_setting(n.vocal_options, a.name) {
-                    if a.name == "depends" { n.vocal_depends = layer.depends.clone() }
-                    n.vocal_options.push(a.clone())
-                },
-            }
+            if (a.name == "take" && n.has_take) || (a.name == "seed" && n.has_seed) ||
+               (a.name == "style" && !n.style.is_empty()) || (a.name == "prompt" && !n.prompt.is_empty()) ||
+               (a.name == "control" && !n.control.is_empty()) || has_vocal_setting(n.vocal_options, a.name) { continue }
+            if a.name == "depends" { n.vocal_depends = layer.depends.clone() }
+            n.vocal_options.push(a.clone())
         }
     }
 }
@@ -164,24 +225,27 @@ priv fn evaluate(mut env: muse.Env, b: Block, w: Window, voicing: roll.Site,
         }
     }
     if !placed && !b.replacement { fail issue(b.site, "E0373", "'${b.name}' has no music") }
-    if !b.voice.is_empty() {
-        layer.singer = b.voice.clone()
-        layer.section_singer = b.rank != 0
-    }
     let policy = if b.replacement { roll.Site {} } else { voicing }
     for e in b.inputs { if e.kind == "voicing" { policy = e.site } }
     if policy.end != 0 { notate.voicing(mut pat, env.sources[policy.file].text, policy)? }
     notate.resolve(mut pat, env.clock, b.name, w.start)?
     for e in b.inputs {
-        if e.kind == "lyrics" {
-            let v = muse.eval(mut env, e.site)?
-            if v.kind != "str" { fail issue(e.site, "E0346", "lyrics must evaluate to text") }
+        if e.kind is "lyric_text" | "lyrics" {
+            let words = if e.kind == "lyric_text" {
+                // The declaration parser already scanned this complete token,
+                // including physical newlines allowed only after `lyrics`.
+                syntax.unquote(env.sources[e.site.file].text[e.site.start..e.site.end])
+            } else {
+                let v = muse.eval(mut env, e.site)?
+                if v.kind != "str" { fail issue(e.site, "E0303", "`lyrics` expects a string, found ${v.kind}") }
+                move v.text
+            }
             // Syllable text is also stamped onto the pattern for subsequent
             // placements. It is not a vocal option on the original attack.
             for i in 0..pat.notes.len() {
                 if !pat.notes[i].lyric.is_empty() { lyrics.insert(scoped(scope, i + 1), std.mem.take(mut pat.notes[i].lyric)) }
             }
-            notate.lyrics(mut pat, v.text, e.site, env.clock, b.name, w.start, mut env.warnings)
+            notate.lyrics(mut pat, words, e.site, env.clock, b.name, w.start, mut env.warnings)
             for i in 0..pat.notes.len() {
                 let id = scoped(scope, i + 1)
                 if !pat.notes[i].lyric.is_empty() && !lyrics.contains(id) { lyrics.insert(id, "") }
@@ -217,14 +281,40 @@ priv fn remove_window(out: roll.Pattern, w: Window, clip: bool, mut overlay: Ove
     }
 }
 
+priv fn trim_note(mut n: roll.Note, room: u64) {
+    n.gate = perform.clipped_gate(n.gate, n.dur, room)
+    n.dur = room
+}
+
+// A self-read sees the earlier music, not the placement graph. Keep even
+// hidden rows in that graph until prepare_local has linked the original ties.
+priv fn self_snapshot(out: roll.Pattern, overlay: Overlay) -> roll.Pattern {
+    let prior = roll.Pattern {
+        span: out.span, notes: Vec.with_capacity<roll.Note>(out.notes.len() - overlay.hidden.len()),
+        controls: out.controls.clone(), lanes: out.lanes.clone(), modifiers: out.modifiers.clone(),
+        bars: out.bars.clone(), music: out.music.clone()
+    }
+    let ordered = true
+    let previous = 0u64
+    for n in out.notes {
+        if overlay.hidden.contains(n.identity) { continue }
+        let note = n.clone()
+        if overlay.trims.lookup(n.identity) is .Some(room) { trim_note(mut note, room) }
+        if n.at < previous { ordered = false }
+        previous = n.at
+        prior.notes.push(move note)
+    }
+    if !ordered { prior.notes.sort_by { a, b => a.at.cmp(b.at) } }
+    prior
+}
+
 priv fn apply_overlay(mut out: roll.Pattern, mut events: Vec<perform.Atom>, overlay: Overlay) {
     let next = 0u64
     for i in 0..out.notes.len() {
         let id = out.notes[i].identity
         if overlay.hidden.contains(id) { continue }
         if overlay.trims.lookup(id) is .Some(room) {
-            out.notes[i].gate = perform.clipped_gate(out.notes[i].gate, out.notes[i].dur, room)
-            out.notes[i].dur = room
+            trim_note(mut out.notes[i], room)
             events[i].gate = perform.clipped_gate(events[i].gate, events[i].dur, room)
             events[i].dur = room
         }
@@ -305,7 +395,7 @@ priv fn append(mut out: roll.Pattern, move p: roll.Pattern, env: muse.Env, block
 priv fn defaults(mut env: muse.Env, mut out: roll.Pattern, b: Block, scope: u64, vocal: bool) needs { dsp.Math } fails { roll.Error } {
     env.part = b.name.clone()
     let first = out.modifiers.len()
-    let layer = VocalLayer { singer: b.voice.clone() }
+    let layer = VocalLayer {}
     for e in b.inputs {
         if e.kind != "with" { continue }
         let v = muse.eval_modifier(mut env, e.site)?
@@ -335,8 +425,8 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
     }
     let out = roll.Pattern {}
     let extra: Vec<roll.Error> = []
-    let vocal = false
-    for block in blocks { if block.mode is "Melody" | "Rap" | "Spoken" | "Choir" { vocal = true; break } }
+    let book = vocal_score(env.clock, blocks, order)
+    let vocal = !book.headers.is_empty()
     let layers = Map.new<u64, Vec<VocalLayer>>()
     for i in 0..order.len() {
         let w = order[i]
@@ -346,9 +436,23 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
         let label = "$what ${ordinal[w.block]} in $place_name"
         if b.replacement && b.clip { binding.clips.push(w.start) }
         let layer = VocalLayer {}
+        // Every occurrence of a declaration reads the same earlier music.
+        if b.read_self && (i == 0 || order[i - 1].block != w.block) {
+            if i == 0 { fail issue(b.site, "E0372", "circular part dependency involving '${b.name}'") }
+            let prior = muse.pattern(mut env, self_snapshot(out, overlay))
+            prior.site = blocks[order[i - 1].block].site
+            prior.dim = b.mode.clone()
+            muse.bind(mut env, b.site.file, b.name, move prior)
+        }
         let p = evaluate(mut env, b, w, voicing, i + 1, label, mut places, mut binding.lyrics, vocal, mut layer)?
         apply_vocal(mut p, layer, w.start)
         if b.replacement {
+            if vocal && (!layer.singer.is_empty() || !layer.fields.is_empty()) {
+                let value = if selected_voice(book, w.section, w.start) is .Some(enclosing) { enclosing.to_owned() }
+                    else { book.headers[book.headers.len() - 1].clone() }
+                if !layer.singer.is_empty() { value.voice = layer.singer.clone() }
+                book.overrides.push_entry(w.section, VocalOverride { start: w.start, end: w.end, value })
+            }
             // The placement pass orders generic overrides before specific
             // ones. Inherit their fields before the section and whole form.
             for key in [w.section, std.u64.MAX] {
@@ -374,6 +478,16 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
     out.notes.sort_by { a, b => a.at.cmp(b.at) }
     binding.events = perform.prepare_local(binding.part, out, places)?
     if !overlay.hidden.is_empty() || !overlay.trims.is_empty() { apply_overlay(mut out, mut binding.events, overlay) }
+    if vocal {
+        let fallback = book.headers[book.headers.len() - 1]
+        for n in mut out.notes {
+            if (open_end || n.at < env.clock.end) && selected_voice(book, n.occurrence, n.at) is .Some(v) && !v.voice.is_empty() {
+                n.singer = v.voice.clone()
+                n.section_singer = true
+            } else if n.singer.is_empty() { n.singer = fallback.voice.clone() }
+        }
+        binding.vocal = .Some(move book)
+    }
     binding.clips.sort()
     // Written gestures retain declaration order. The performer orders
     // their placed events, including same-frame ties, independently.

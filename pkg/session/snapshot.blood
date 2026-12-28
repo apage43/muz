@@ -14,6 +14,8 @@ priv struct SnapshotJob {
     files: Vec<roll.Source>
     members: Option<Vec<str>>
     siblings: Vec<book.Sibling>
+    lookups: Vec<book.Lookup>
+    stepped_tuning: bool
     generation: u64
     rig: str
     task: str
@@ -41,6 +43,8 @@ priv fn snapshot_message(s: Desk, req: Request, tag: str, extra: str) -> str {
     out.field("files", p.music.env.sources)
     out.field("members", p.members)
     out.field("siblings", p.siblings)
+    out.field("lookups", p.lookups)
+    out.field_bool("stepped_tuning", p.music.stepped_tuning)
     out.field_u64("generation", p.generation)
     out.field_str("rig", p.rig.digest)
     out.field_str("task", tag)
@@ -59,13 +63,14 @@ pub fn run_snapshot(payload: str) -> Reply
         fail conflict("Unsupported operation in an offline snapshot")
     }
     let snap = book.Snapshot { root: move job.root, files: move job.files, entry: job.entry, isolated: job.isolated,
-        members: move job.members, siblings: move job.siblings }
+        members: move job.members, siblings: move job.siblings, lookups: move job.lookups }
     if snap.isolated {
         snap.assumed_parts = snap.files[snap.entry].assumed_parts.clone()
         snap.assumed_tracks = snap.files[snap.entry].assumed_tracks.clone()
         snap.assumed_buses = snap.files[snap.entry].assumed_buses.clone()
     }
     let p = structural(move snap, job.generation, .None)?
+    if p.music.stepped_tuning != job.stepped_tuning { fail conflict("Patch tuning changed · reopen before running this job") }
     if p.revision != job.revision { fail conflict("Snapshot inputs changed · reopen before running this job") }
     if !job.task.is_empty() {
         if !(req.job is .Render) { fail conflict("Invalid audio worker request") }

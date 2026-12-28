@@ -57,8 +57,8 @@ def headless(root, cli):
     copies = [(root / path).read_bytes() for path in invite['files']]
     assert len(copies) == 2 and copies[0] != copies[1] and all(len(x) == len(b) + 56 for x in copies)
     # This fixture publishes a predetermined candidate. No vote is invented.
-    published = cli('apply', change, '--as-reviewed', 'trial.wav.receipt.json')
-    assert published['reviewed'] == trial
+    published = cli('apply', change, '--as-reviewed', 'trial.wav.receipt.json', '--acknowledge-whole-piece')
+    assert published['reviewed'] == trial and published['whole_piece_acknowledged']
     reopened = cli('eval', '.')
     assert reopened['revision'] == trial['revision'] and [t['gain_db'] for t in reopened['tracks']] == [-9, -12]
     requests = cli('request', '.')

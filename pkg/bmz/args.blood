@@ -195,6 +195,7 @@ priv enum Args {
         @cli.Command(positional: true, value_name: "ID[,ID...]") change: str
         @cli.Command(default: ".") path: str
         @cli.Command(value_name: "RECEIPT") as_reviewed: str
+        @cli.Command(long: "acknowledge-whole-piece", help: "Approve a whole-piece edit after reviewing only a section") ack_whole_piece: bool
         op_id: Option<str>
         expected_revision: Option<str>
         daemon: bool
@@ -388,8 +389,8 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
             session.Request { job: .Check, path, change: change ?? "", audio: acoustic, section: section ?? "",
                 baseline: baseline ?? "", save_baseline: save_baseline ?? "", references, inventory, resources: resources ?? "" }
         },
-        .Apply { path, change, as_reviewed, .. } =>
-            session.Request { job: .Apply, path, change, reviewed: as_reviewed },
+        .Apply { path, change, as_reviewed, ack_whole_piece, .. } =>
+            session.Request { job: .Apply, path, change, reviewed: as_reviewed, ack_whole_piece },
         .Eval { path, expr, change, events, rate, block, frames, .. } => {
             if events && expr.is_some() { fail cli.refuse("eval: choose an expression or --events") }
             let r = session.Request { job: .Eval, path, expr: expr ?? "", change: change ?? "" }

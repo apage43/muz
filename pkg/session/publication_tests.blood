@@ -1,0 +1,125 @@
+namespace session
+
+priv fn publish_change(base: Project, candidate: Project) -> u64 needs { journal.Os } fails { Error } {
+    let edits: Vec<journal.Edit> = []
+    publish(base, "reviewed-change:${base.generation}", mut edits, .Some(candidate))?
+}
+
+test "a reviewed project rejects a nearer import or a new feeder even after the initial base check" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-publication")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        let original = "piece review\nuse \"sub/helper.mz\" as h\nform a:1\ncheck h.value == 2\nbus air = [fx.gain(-3dB)] -> master\n"
+        let changed = original.replace("-3dB", "-2dB")
+        let common = "let amount = 2\n"
+        std.sys.write_text("$root/spine.mz", original)?
+        std.sys.write_text("$root/common.mz", common)?
+        std.sys.write_text("$root/sub/helper.mz", "use \"common\" as shared\nlet value = shared.amount\n")?
+        std.sys.write_text("$root/lead.mz", "part line = note(C4)\ntrack lead = line -> synth.studio() -> air\n")?
+        let p = read_project(root, .None)?
+        journal.check_base(root, p.generation, guards(p))?
+        let next = revise(p, p.music.entry, changed)?
+        let unchanged = revise(p, p.music.entry, original)?
+        journal.check_sources(root, guards(unchanged))?
+        // Even identical bytes select a different file. None of these paths
+        // was in the compiled source set or the root .mz membership.
+        for path in ["sub/common", "sub/common.mz", "common"] {
+            std.sys.write_text("$root/$path", common)?
+            let stale = try publish_change(p, next)
+            assert stale is .Err(e) && e.code == 4 && e.message.contains(path)
+            assert (try journal.check_sources(root, guards(unchanged))).is_err()
+            assert std.sys.Fs.read_text("$root/spine.mz")? == original
+            assert !std.sys.Fs.exists("$root/.bmz/journal/redo")?
+            std.sys.Fs.remove("$root/$path")?
+        }
+        std.sys.write_text("$root/extra.mz", "part other = note(E4)\ntrack extra = other -> synth.studio() -> air\n")?
+        let wider = try publish_change(p, next)
+        assert wider is .Err(e) && e.code == 4 && e.message.contains("member added")
+        assert std.sys.Fs.read_text("$root/spine.mz")? == original
+        std.sys.Fs.remove("$root/extra.mz")?
+        std.sys.Fs.remove("$root/common.mz")?
+        assert (try publish_change(p, next)).is_err()
+        assert !std.sys.Fs.exists("$root/.bmz/journal/revision")?
+        std.sys.write_text("$root/common.mz", common)?
+        std.sys.Fs.make_dir_all("$root/sub/common")?
+        std.sys.write_text("$root/sub/unrelated.mz", "let other = 1\n")?
+        assert publish_change(p, next)? == 1
+        assert std.sys.Fs.read_text("$root/spine.mz")? == changed
+        assert std.sys.Fs.read_text("$root/common.mz")? == common
+    }
+}
+
+test "read-only external helpers retain their own import priority without expanding the write boundary" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-external-publication")?
+        defer dir.close_quiet()
+        let root = dir.join("piece")?
+        let shared = dir.join("shared")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(shared)?
+        let original = "piece outside\nuse \"../shared/helper.mz\" as h\nform a:1\ncheck h.value == 2\n"
+        std.sys.write_text("$root/main.mz", original)?
+        std.sys.write_text("$root/common.mz", "let amount = 2\n")?
+        let helper = "$shared/helper.mz"
+        std.sys.write_text(helper, "use \"common.mz\" as shared\nlet value = shared.amount\n")?
+        {
+            let fd = std.sys.Fs.open(helper, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 0o444)?
+        }
+        let before = std.sys.Fs.stat(helper)?
+        let p = read_project("$root/main.mz", .None)?
+        let changed = original.replace("a:1", "a:2")
+        let next = revise(p, p.music.entry, changed)?
+        std.sys.write_text("$shared/common.mz", "let amount = 3\n")?
+        assert (try publish_change(p, next)).is_err()
+        std.sys.Fs.remove("$shared/common.mz")?
+        std.sys.Fs.symlink("$root/common.mz", "$shared/common.mz")?
+        assert (try publish_change(p, next)).is_err()
+        assert std.sys.Fs.read_text("$root/main.mz")? == original
+        std.sys.Fs.remove("$shared/common.mz")?
+        assert publish_change(p, next)? == 1
+        assert std.sys.Fs.read_text("$root/main.mz")? == changed
+        // Reopen with a nearer winner. Removing it must not fall through
+        // silently, but a change below that winner is not a dependency.
+        std.sys.write_text("$shared/common.mz", "let amount = 2\n")?
+        let nearer = read_project("$root/main.mz", .None)?
+        let restored = revise(nearer, nearer.music.entry, original)?
+        std.sys.Fs.remove("$shared/common.mz")?
+        assert (try publish_change(nearer, restored)).is_err()
+        std.sys.write_text("$shared/common.mz", "let amount = 2\n")?
+        std.sys.write_text("$root/common.mz", "let amount = 7\n")?
+        assert publish_change(nearer, restored)? == 2
+        assert std.sys.Fs.read_text("$root/main.mz")? == original
+        assert std.sys.Fs.read_text("$root/common.mz")? == "let amount = 7\n"
+        let after = std.sys.Fs.stat(helper)?
+        assert before.file_id() == after.file_id() && before.changed.ns == after.changed.ns
+    }
+}
+
+test "a selected file alias can be read but retargeting it cannot authorize a write to the old winner" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-alias-publication")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let original = "piece selected\nform a:1\n"
+        std.sys.write_text("$root/one.mz", original)?
+        std.sys.write_text("$root/two.mz", original)?
+        std.sys.Fs.symlink("one.mz", "$root/alias.mz")?
+        let p = read_project("$root/alias.mz", .None)?
+        assert p.file == "one.mz"
+        let changed = original.replace("a:1", "a:2")
+        let next = revise(p, p.music.entry, changed)?
+        std.sys.Fs.remove("$root/alias.mz")?
+        std.sys.Fs.symlink("two.mz", "$root/alias.mz")?
+        assert (try publish_change(p, next)).is_err()
+        assert std.sys.Fs.read_text("$root/one.mz")? == original && std.sys.Fs.read_text("$root/two.mz")? == original
+        assert journal.recover(root)? == 0
+        let current = read_project("$root/two.mz", .None)?
+        let approved = revise(current, current.music.entry, changed)?
+        assert publish_change(current, approved)? == 1
+        assert std.sys.Fs.read_text("$root/two.mz")? == changed && std.sys.Fs.read_text("$root/one.mz")? == original
+    }
+}

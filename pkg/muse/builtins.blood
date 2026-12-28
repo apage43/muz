@@ -69,7 +69,6 @@ priv fn run_builtin(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Va
         "section" | "sections" | "harmony" | "at" | "window" => timeline(env.clock, name, args, site)?,
         "audio_info" | "audio_onsets" => audio_query(env.audio, name, args, site)?,
         "plate_body_ir" | "modal_ir" | "minphase_ir" => procedural_ir(name, args, site)?,
-        _ if higher_order_known(name) => higher_order(mut env, name, args, site)?,
         "len" | "flatten" | "concat" | "zip" | "enumerate" | "reverse" | "take" | "drop" | "slice" | "sum" | "contains" | "has_tag" | "merge" | "keys" | "values" | "has" | "get" | "join" => collection(mut env, name, args, site)?,
         _ => math_call(mut env, name, args, site)?,
     }
@@ -247,111 +246,187 @@ priv fn higher_order_known(name: str) -> bool {
     name is "map" | "flat_map" | "filter" | "fold" | "reduce" | "any" | "all" | "find" | "sort_by" | "group_by" | "group_entries" | "index_by"
 }
 
-// These signatures are positional-only. Share the ordinary binder, while
-// retaining the caller's immutable collection and closure as views.
-priv fn lend_builtin(mut env: Env, name: str, local: Local, args: [Arg], site: roll.Site, count_only: bool) -> Value needs { dsp.Math } fails {roll.Error} {
+// Preserve collection loans while the callback runs. Only the current
+// accumulator and index belong to the callback's frame; the collection and
+// captures live until this iteration has returned its result.
+priv struct Traversal {
+    name: str
+    site: roll.Site
+    count_only: bool
+    first: u64
+    values: u64
+    boundary: u64
+    id: u64
+    xs: Address
+    size: u64
+    i: u64 = 0
+    out: Vec<Value> = []
+    matches: u64 = 0
+    slots: Map<str, u64> = Map.new<str, u64>()
+    keyed: Vec<SortItem> = []
+    string_key: bool = false
+    index: Value = Value { kind: "record" }
+    acc: Value = Value {}
+}
+
+priv fn start_traversal(mut env: Env, move name: str, move args: Vec<Arg>, site: roll.Site, count_only: bool,
+                        mut local: Local, mut run: Run) fails { roll.Error } {
     let spec = builtin_signature(name) ?? fail problem(site, "E0321", "Unknown function `$name`")
     let _ = check_args(name, spec, args, site, .Some(CallFrame { env, local }))?
-    let first = call_operand(args[0], local)
-    if name == "len" { return collection_length(env, loan_value(env, first)) }
-    higher_values(mut env, name, first.value, call_operand(args[1], local).value, call_operand(args[args.len() - 1], local).value, site, count_only)?
-}
-
-priv fn higher_order(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
-    higher_values(mut env, name, args[0].value, args[1].value, args[args.len() - 1].value, site)?
-}
-
-priv fn higher_values(mut env: Env, name: str, first: Value, second: Value, last: Value, site: roll.Site, count_only: bool = false) -> Value needs { dsp.Math } fails {roll.Error} {
-    let reversed = first.kind == "fn"
-    let xs: view Value = if reversed { second } else { first }
-    let f: view Value = if reversed { first } else { last }
-    if !(xs.kind is "list" | "global_list") || f.kind != "fn" { fail problem(site, "E0327", "`$name` expects a list and a function") }
-    let size = loan_value(env, Loan { value: xs }).items.len()
-    if name == "fold" || name == "reduce" {
-        let acc = own_loan(mut env, Loan { value: second }, site)?
-        for i in 0..size { acc = invoke_two(mut env, f, Loan { value: acc }, item_loan(xs, i), site)? }
-        return acc
+    let reversed = call_operand(args[0], local).value.kind == "fn"
+    let list_at = if reversed { 1u64 } else { 0u64 }
+    let fn_at = if reversed { 0u64 } else { args.len() - 1 }
+    if loan_value(env, call_operand(args[list_at], local)).kind != "list" || call_operand(args[fn_at], local).value.kind != "fn" {
+        fail problem(site, "E0327", "`$name` expects a list and a function")
     }
-    let out = Vec.with_capacity<Value>(if name == "map" || name == "sort_by" { size } else { 0u64 })
-    let matches = 0u64
-    let slots = Map.new<str, u64>()
-    let keyed = Vec.with_capacity<SortItem>(if name == "sort_by" { size } else { 0u64 })
-    let string_key = false
-    let index = record()
-    for i in 0..size {
-        let item = item_loan(xs, i)
-        if name == "map" {
-            let index = num(i.to_f64())
-            out.push(invoke_two(mut env, f, item, Loan { value: index }, site)?)
-            continue
+    let values = local.values.len()
+    let boundary = local.bindings.len()
+    let xs = store_argument(mut local, std.mem.replace(mut args[list_at].value, Value {}))
+    let size = loan_value(env, loan_at(local, xs)).items.len()
+    let f = store_argument(mut local, std.mem.replace(mut args[fn_at].value, Value {}))
+    let id = loan_at(local, f).value.id
+    let acc = Value {}
+    if name == "fold" || name == "reduce" { acc = own_loan(mut env, call_operand(args[1], local), site)? }
+    if size > 0 {
+        // Reuse captures across callbacks, including a large captured list.
+        if f.member != std.u64.MAX && !loan_at(local, f).value.items.is_empty() {
+            let owned = own_loan(mut env, loan_at(local, f), site)?
+            f = store(mut local, move owned)
         }
-        let v = invoke_one(mut env, f, item, site)?
-        match name {
-            "flat_map" => {
-                let count = if v.kind == "list" { v.items.len() } else { 1u64 }
-                if out.len() + count > 1048576 { fail problem(site, "E0357", "Collection expansion exceeds 1048576 items") }
-                check_cost(mut env, count, site)?
-                if v.kind == "list" { out.append_move(move v.items) } else { out.push(move v) }
-            },
-            "sort_by" => {
-                if i == 0 { string_key = v.kind == "str" }
-                if (string_key && v.kind != "str") || (!string_key && !arg_accepts("num", v)) {
-                    fail problem(site, "E0327", "`sort_by` keys must be all numbers or all strings")
-                }
-                keyed.push(SortItem { n: v.n, text: if string_key { v.text.clone() } else { "" }, index: i })
-            },
-            "group_by" | "group_entries" => {
-                let key = group_key(env, v)
-                let slot = slots.lookup(key) ?? out.len()
-                if slot == out.len() {
-                    slots.insert(move key, slot)
-                    if name == "group_by" { out.push(list([])) }
-                    else {
-                        let entry = record()
-                        put(mut entry, "key", move v)
-                        put(mut entry, "items", list([]))
-                        out.push(move entry)
-                    }
-                }
-                check_cost(mut env, 1, site)?
-                let copy = own_loan(mut env, item, site)?
-                if name == "group_by" { out[slot].items.push(move copy) }
-                else { out[slot].items[1].items.push(move copy) }
-            },
-            "index_by" => {
-                check_cost(mut env, 1, site)?
-                let copy = own_loan(mut env, item, site)?
-                put(mut index, group_key(env, v), move copy)
-            },
-            _ => {
-                if v.kind != "bool" { fail problem(site, "E0327", "`$name` predicate must return a boolean") }
-                if v.n != 0.0 {
-                    if name == "any" { return boolean(true) }
-                    if name == "find" { return own_loan(mut env, item, site)? }
-                    if count_only { matches += 1; continue }
-                    if name == "filter" {
-                        check_cost(mut env, 1, site)?
-                        out.push(own_loan(mut env, item, site)?)
-                    }
-                } else if name == "all" {
-                    if asserted_clause(env, site) {
-                        let bad = loan_value(env, item)
-                        let source = if bad.site.end > bad.site.start { bad.site } else { loan_value(env, Loan { value: xs }).site }
-                        let evidence = AssertionEvidence.Element { index: i, value: render(env, bad), source: if source.end > source.start { source } else { site } }
-                        env.assertion_failure = .Some(FailedAssertion { clause: site, evidence: move evidence })
-                    }
-                    return boolean(false)
-                }
-            },
+        let captures = loan_at(local, f).value.keys.len()
+        for i in 0..captures {
+            let key = loan_at(local, f).value.keys[i].clone()
+            let address = f
+            address.member = i
+            local.bindings.push(Binding { name: move key, address })
         }
     }
-    if count_only { return num(matches.to_f64()) }
-    if name == "sort_by" {
-        keyed.sort_by(compare_item)
-        for k in keyed { out.push(own_loan(mut env, item_loan(xs, k.index), site)?) }
+    let t = Traversal { name: move name, site, count_only, first: env.patterns.len(), values, boundary, xs, id, size, acc: move acc }
+    traversal_step(mut env, move t, mut local, mut run)?
+}
+
+priv fn accept_item(mut env: Env, mut t: Traversal, local: Local, move v: Value) -> Option<Value> fails { roll.Error } {
+    let i = t.i - 1
+    let site = t.site
+    let address = t.xs
+    address.index = i
+    let item = loan_at(local, address)
+    match t.name {
+        "map" => t.out.push(move v),
+        "fold" | "reduce" => t.acc = move v,
+        "flat_map" => {
+            let count = if v.kind == "list" { v.items.len() } else { 1u64 }
+            if t.out.len() + count > 1048576 { fail problem(site, "E0357", "Collection expansion exceeds 1048576 items") }
+            check_cost(mut env, count, site)?
+            if v.kind == "list" { t.out.append_move(move v.items) } else { t.out.push(move v) }
+        },
+        "sort_by" => {
+            if i == 0 { t.string_key = v.kind == "str" }
+            if (t.string_key && v.kind != "str") || (!t.string_key && !arg_accepts("num", v)) {
+                fail problem(site, "E0327", "`sort_by` keys must be all numbers or all strings")
+            }
+            t.keyed.push(SortItem { n: v.n, text: if t.string_key { v.text.clone() } else { "" }, index: i })
+        },
+        "group_by" | "group_entries" => {
+            let key = group_key(env, v)
+            let slot = t.slots.lookup(key) ?? t.out.len()
+            if slot == t.out.len() {
+                t.slots.insert(move key, slot)
+                if t.name == "group_by" { t.out.push(list([])) }
+                else {
+                    let entry = record()
+                    put(mut entry, "key", move v)
+                    put(mut entry, "items", list([]))
+                    t.out.push(move entry)
+                }
+            }
+            check_cost(mut env, 1, site)?
+            let copy = own_loan(mut env, item, site)?
+            if t.name == "group_by" { t.out[slot].items.push(move copy) }
+            else { t.out[slot].items[1].items.push(move copy) }
+        },
+        "index_by" => {
+            check_cost(mut env, 1, site)?
+            let copy = own_loan(mut env, item, site)?
+            put(mut t.index, group_key(env, v), move copy)
+        },
+        _ => {
+            if v.kind != "bool" { fail problem(site, "E0327", "`${t.name}` predicate must return a boolean") }
+            if v.n != 0.0 {
+                if t.name == "any" { return .Some(boolean(true)) }
+                if t.name == "find" { return .Some(own_loan(mut env, item, site)?) }
+                if t.count_only { t.matches += 1 }
+                else if t.name == "filter" {
+                    check_cost(mut env, 1, site)?
+                    t.out.push(own_loan(mut env, item, site)?)
+                }
+            } else if t.name == "all" {
+                if asserted_clause(env, site) {
+                    let bad = loan_value(env, item)
+                    let source = if bad.site.end > bad.site.start { bad.site } else { loan_value(env, loan_at(local, t.xs)).site }
+                    let evidence = AssertionEvidence.Element { index: i, value: render(env, bad), source: if source.end > source.start { source } else { site } }
+                    env.assertion_failure = .Some(FailedAssertion { clause: site, evidence: move evidence })
+                }
+                return .Some(boolean(false))
+            }
+        },
     }
-    if name == "index_by" { return index }
-    if name == "find" { return Value {} }
-    if name == "all" || name == "any" { return boolean(name == "all") }
-    list(move out)
+    .None
+}
+
+priv fn traversal_result(mut env: Env, move t: Traversal, local: Local) -> Value fails { roll.Error } {
+    if t.count_only { return num(t.matches.to_f64()) }
+    if t.name == "sort_by" {
+        t.keyed.sort_by(compare_item)
+        for k in t.keyed {
+            let address = t.xs
+            address.index = k.index
+            t.out.push(own_loan(mut env, loan_at(local, address), t.site)?)
+        }
+    }
+    if t.name == "fold" || t.name == "reduce" { return move t.acc }
+    if t.name == "index_by" { return move t.index }
+    if t.name == "find" { return Value {} }
+    if t.name == "all" || t.name == "any" { return boolean(t.name == "all") }
+    list(move t.out)
+}
+
+priv fn traversal_step(mut env: Env, move t: Traversal, mut local: Local, mut run: Run) fails { roll.Error } {
+    let site = t.site
+    let early: Option<Value> = .None
+    if t.i > 0 { early = accept_item(mut env, mut t, local, take_result(mut run))? }
+    if t.i == t.size || early.is_some() {
+        let values = t.values
+        let boundary = t.boundary
+        let first = t.first
+        run.value = match move early {
+            .Some(v) => move v,
+            .None => traversal_result(mut env, move t, local)?,
+        }
+        local.values.truncate(values)
+        local.bindings.truncate(boundary)
+        pattern_origin(mut env, mut run.value, first, site)?
+        return
+    }
+    let id = t.id
+    let fold = t.name == "fold" || t.name == "reduce"
+    let indexed = t.name == "map" && env.nodes[id].labels.len() >= 2
+    let address = t.xs
+    let index = t.i
+    address.index = index
+    let item_site = loan_value(env, loan_at(local, address)).site
+    let item = CallArg { address, site: item_site }
+    let acc = std.mem.replace(mut t.acc, Value {})
+    t.i += 1
+    run.iterations.push(move t)
+    run.todo.push(.Traverse)
+    enter_call(mut env, id, site, local, mut run)?
+    let p = Parameters {}
+    if fold {
+        let at = acc.site
+        p.args.push(CallArg { address: store(mut local, move acc), site: at })
+    }
+    p.args.push(item)
+    if indexed { p.args.push(CallArg { address: store(mut local, num(index.to_f64())), site: roll.Site {} }) }
+    run.todo.push(.Parameters(move p))
 }

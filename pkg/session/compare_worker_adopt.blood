@@ -41,10 +41,11 @@ priv fn listen(mut s: Desk)
     accept_listen(mut s, move pair, input.generation)?
 }
 
-priv fn verify_comparison(mut s: Desk) needs { journal.Os, relay.Os } fails { Error } {
+priv fn verify_comparison(mut s: Desk, acknowledged: bool) needs { journal.Os, relay.Os } fails { Error } {
     if comparison_pending(s) { fail conflict("Finish or cancel the comparison before applying") }
     if s.worker_failed || s.heard != .Both { fail conflict("Compare both saved and staged audio before applying") }
     let input = comparison_input(s, "verify")?
+    input.ack_whole_piece = acknowledged
     if !same_comparison(s, input) { fail conflict("Pending edits changed · compare again") }
     start_comparison(mut s, move input)?
 }
@@ -59,7 +60,7 @@ priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: Compari
     if p.generation != input.generation || client.edit == 0 { fail conflict("Approval expired · compare again") }
     let error = relay.acquire(mut client, false)
     if !error.is_empty() { fail conflict(error) }
-    let _ = apply_checked(p, input.change, pair.receipt, .Some(move check))?
+    let _ = apply_checked(p, input.change, pair.receipt, input.ack_whole_piece, .Some(move check))?
     stop(mut s)
     forget_comparison(mut s)
     s.staged = false; s.change = ""; s.diff = ""; s.scope = ""; s.summary = ""

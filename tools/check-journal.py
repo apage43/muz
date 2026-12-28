@@ -79,9 +79,59 @@ def replay(root):
     assert not (journal / 'redo').exists()
 
 
+def promoted_selection(root):
+    spine = root / 'spine.mz'
+    lead = root / 'lead.mz'
+    spine.write_text('piece ensemble\nform a:1\n')
+    lead.write_text('part melody = note(C4)\ntrack lead = melody -> synth.studio() -> master @ -12dB\n')
+    current = root / 'current'
+    journal = root / '.bmz' / 'journal'
+    options = ('--node=lead', '--param=gain_db', '--from=-12', '--to=-9', '--local',
+               '--summary=Lift', '--op-id=selected', '--no-daemon', '--json')
+    for target in (lead, spine):
+        current.symlink_to(target.name)
+        refusal = json.loads(run(root, 'stage', current.name, *options, status=4))
+        assert 'current' in refusal['error']['message']
+        assert not (journal / 'redo').exists() and not (journal / 'revision').exists()
+        assert not list(journal.glob('user-*')) and not list((root / '.bmz').glob('change-*'))
+        current.unlink()
+    # A refused alias must not reserve the operation or block a direct retry.
+    direct = ('stage', lead.name, *options)
+    staged = json.loads(run(root, *direct))
+    assert staged['change'] and staged['draft']['primary_file'] == spine.name
+    assert json.loads(run(root, *direct)) == staged
+    assert (journal / 'revision').read_text() == '1' and len(list(journal.glob('user-*'))) == 1
+
+
+def import_priority(root):
+    # Publication itself must not be allowed to create a file at a higher
+    # priority than the dependency used to compile the proposed addition.
+    sub = root / 'sub'
+    sub.mkdir()
+    (root / 'spine.mz').write_text('piece guarded\nuse "sub/helper.mz" as h\nform a:1\n'
+                                  'part line = note(h.pitch, 1beats)\n'
+                                  'track lead = line -> synth.studio() -> master\n')
+    (sub / 'helper.mz').write_text('use "common.mz" as shared\nlet pitch = shared.key_note\n')
+    common = root / 'common.mz'
+    common.write_text('let key_note = C4\n')
+    common.chmod(0o444)
+    before = common.stat()
+    run(root, 'dawproject', '.', '-o', 'line.mid')
+    args = ('import', 'midi', 'line.mid', '--piece', '.', '--part', 'copy', '--no-daemon', '-o')
+    run(root, *args, 'sub/common.mz', status=4)
+    journal = root / '.bmz' / 'journal'
+    assert not (sub / 'common.mz').exists()
+    assert not (journal / 'redo').exists() and not (journal / 'revision').exists()
+    run(root, *args, 'sub/copy.mz')
+    assert 'part copy' in (sub / 'copy.mz').read_text()
+    assert (journal / 'revision').read_text() == '1' and not (journal / 'redo').exists()
+    assert common.read_text() == 'let key_note = C4\n'
+    assert (common.stat().st_ino, common.stat().st_ctime_ns) == (before.st_ino, before.st_ctime_ns)
+
+
 with tempfile.TemporaryDirectory(prefix='bmz-journal-') as base:
-    for case in (metadata, replay):
+    for case in (metadata, replay, promoted_selection, import_priority):
         project = Path(base) / case.__name__
         project.mkdir()
         case(project)
-print('Journal passed: metadata, alias refusal, displaced editor save, replay and command conflict')
+print('Journal passed: metadata, alias refusal, displaced editor save, replay, command conflict and import priority')

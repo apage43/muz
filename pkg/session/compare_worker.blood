@@ -7,6 +7,7 @@ priv struct ComparisonInput {
     mode: str, path: str, revision: str, installed: u64, generation: u64
     unsaved: bool, change: str, staged: bool, section: u64
     name: str = "", start: u64 = 0, end: u64 = 0
+    ack_whole_piece: bool = false
     draft: Option<Draft> = .None, row: Option<RequestRecord> = .None
     a: u64 = 0, b: u64 = 0, stamp: str = "", ask: Option<Request> = .None
 }

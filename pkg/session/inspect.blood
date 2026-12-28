@@ -43,6 +43,7 @@ priv struct RecordingIdentity {
     timeline_sha256: str
     audio_build: str
     dsp: str
+    patch_tuning: str = "smooth"
 }
 
 priv fn recording_identity(p: Project) -> RecordingIdentity needs { dsp.Math } {
@@ -66,7 +67,8 @@ priv fn identities(p: Project, timeline: str) -> RecordingIdentity {
     RecordingIdentity {
         source_sha256: group_hash("recording-source", mut sources),
         imports_sha256: group_hash("recording-imports", mut imports),
-        timeline_sha256: timeline.clone(), audio_build: p.engine.clone(), dsp: "blood/0.0.23"
+        timeline_sha256: timeline.clone(), audio_build: p.engine.clone(), dsp: "blood/0.0.23",
+        patch_tuning: if p.music.stepped_tuning { "stepped" } else { "smooth" }
     }
 }
 

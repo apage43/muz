@@ -1,0 +1,110 @@
+namespace score
+
+test "pattern lookup: direct calls and callbacks contribute independent producer stamps" {
+    provide { dsp.Math } {
+        let src = r#"piece callbacks
+form verse:1
+let tones = chord([C4,E4])
+fn size(s) = len(notes(s))
+part left = note(C4)
+part right = tones
+part spare = note(A2)
+part answer = note(60 + size("left") + sum(map(["right"], size)))
+"#
+        // A callback without a statically enumerable input must not inherit
+        // the single known input from the direct call, either.
+        let indirect = src.replace("fn size", "let targets = [\"right\"]\nfn size").replace("map([\"right\"], size)", "map(targets, size)")
+        let prefix = src.replace("part right = tones\n", "")
+        for text in [src, indirect] {
+            let before = reading(text, .None)?
+            assert lookup_pitches(before, "answer")? == [63]
+            let changed = text.replace("[C4,E4]", "[C4,E4,G4]")
+            let warm = reading(changed, .Some(before))?
+            assert warm.reused == 2 && lookup_pitches(warm, "answer")? == [64]
+            assert std.json.encode(warm.parts) == std.json.encode(reading(changed, .None)?.parts)
+            let restored = reading(text, .Some(warm))?
+            assert restored.reused == 2 && std.json.encode(restored.parts) == std.json.encode(before.parts)
+            assert reading(text, .Some(restored))?.reused == 4
+        }
+        let forward = "${prefix}part right = tones\n"
+        let initial = reading(forward, .None)?
+        assert lookup_pitches(initial, "answer")? == [63]
+        let edit = forward.replace("note(A2)", "note(B2)")
+        let warm = reading(edit, .Some(initial))?
+        assert warm.reused == 3 && std.json.encode(warm.parts) == std.json.encode(reading(edit, .None)?.parts)
+    }
+}
+
+priv fn module_reading(expr: str, voices: str, prior: Option<view Score>) -> Score needs { dsp.Math } fails { roll.Error } {
+    let src = "piece imported\nuse \"voices.mz\" as src\nform verse:1\npart answer = note(60 + len($expr))\npart dry = note(D4)\n"
+    let unit = roll.Source { path: "entry.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+    unit.imports.push(roll.Import { file: 1, alias: "src", site: area(0, unit.decls[1]) })
+    let imported = roll.Source { path: "voices.mz", role: "import", active: true, clock: false,
+        text: voices.clone(), decls: syntax.declarations(voices, 1)? }
+    compile([move unit, move imported], 0, false, [], prior)?
+}
+
+test "pattern lookup: module get and indexing order forward reads and invalidate warm consumers" {
+    provide { dsp.Math } {
+        let voices = "part lead = chord([C4,E4])\npart spare = note(A2)\n"
+        let changed = voices.replace("[C4,E4]", "[C4,E4,G4]")
+        for expr in ["get(src, \"lead\")", "src[\"lead\"]", "get(src, \"le\" + \"ad\")", "src[\"le\" + \"ad\"]"] {
+            let before = module_reading(expr, voices, .None)?
+            assert lookup_pitches(before, "answer")? == [62]
+            let warm = module_reading(expr, changed, .Some(before))?
+            assert warm.reused == 2 && lookup_pitches(warm, "answer")? == [63]
+            assert std.json.encode(warm.parts) == std.json.encode(module_reading(expr, changed, .None)?.parts)
+            let restored = module_reading(expr, voices, .Some(warm))?
+            assert restored.reused == 2 && std.json.encode(restored.parts) == std.json.encode(before.parts)
+            if expr.contains("lead") {
+                let unrelated = voices.replace("note(A2)", "note(B2)")
+                let same = module_reading(expr, unrelated, .Some(restored))?
+                assert same.reused == 3 && std.json.encode(same.parts) == std.json.encode(module_reading(expr, unrelated, .None)?.parts)
+            }
+        }
+        let shadow = module_reading("get(src, \"lead\")", "let lead = [1,2,3]\n$voices", .None)?
+        assert lookup_pitches(shadow, "answer")? == [63]
+    }
+}
+
+test "pattern lookup: dead branches and supplied defaults are not scheduling cycles" {
+    provide { dsp.Math } {
+        let head = "piece lazy\nform verse:1\nfn choose(tune = transpose(\"lead\", 12st)) = tune\npart lead = "
+        for body in [
+            "if true { note(C4) } else { transpose(\"lead\", 12st) }",
+            "if false { choose() } else { note(C4) }",
+            "if true || len(notes(\"lead\")) > 0 { note(C4) } else { note(D4) }",
+            "choose(note(C4))", "choose(tune = note(C4))"
+        ] {
+            let src = "$head$body\n"
+            let before = reading(src, .None)?
+            assert lookup_pitches(before, "lead")? == [60]
+            let moved = reading("// moved\n$src", .Some(before))?
+            assert moved.reused == 1 && lookup_pitches(moved, "lead")? == [60]
+        }
+        for body in ["if false { note(C4) } else { transpose(\"lead\", 12st) }", "choose()"] {
+            let cycle = try reading("$head$body\n", .None)
+            assert cycle is .Err(e) && e.code == "E0372"
+        }
+    }
+}
+
+test "pattern lookup: conditional forward reads stay warm-safe without closing a dead back edge" {
+    provide { dsp.Math } {
+        let src = r#"piece conditional
+form verse:1
+part answer = if 1 < 2 { transpose("lead", 12st) } else { note(A3) }
+part lead = note(C4)
+part spare = note(F3)
+"#
+        let before = reading(src, .None)?
+        assert lookup_pitches(before, "answer")? == [72]
+        let changed = src.replace("note(C4)", "note(D4)")
+        let warm = reading(changed, .Some(before))?
+        assert warm.reused == 1 && lookup_pitches(warm, "answer")? == [74]
+        assert std.json.encode(warm.parts) == std.json.encode(reading(changed, .None)?.parts)
+        let back = src.replace("if 1 < 2", "if 2 < 1").replace("part lead = note(C4)", "part lead = transpose(\"answer\", 12st)")
+        let dead = reading(back, .None)?
+        assert lookup_pitches(dead, "answer")? == [57] && lookup_pitches(dead, "lead")? == [69]
+    }
+}

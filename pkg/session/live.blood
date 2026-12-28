@@ -62,6 +62,7 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
     // score belongs to this Desk even if its intended destination now exists.
     let .Some(base) = s.saved else { fail conflict("No installed score to restore") }
     let snap = book.Snapshot { root: base.root.clone(), entry: base.music.entry, files: base.music.env.sources.clone(), isolated: base.music.isolated,
+        members: base.members.clone(), siblings: base.siblings.clone(), lookups: base.lookups.clone(), imported_by: base.music.imported_by.clone(),
         assumed_parts: base.music.assumed_parts.clone(), assumed_tracks: base.music.assumed_tracks.clone(), assumed_buses: base.music.assumed_buses.clone() }
     let checked = from_snapshot(move snap, base.generation, .None)?
     if checked.revision != base.revision || checked.rig.digest != base.rig.digest {

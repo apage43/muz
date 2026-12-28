@@ -132,10 +132,13 @@ test "a float WavPack sustain fits at its root, runs out an octave up and needs 
         let route = wire.Routing { tracks: [track("keys", move dev)] }
         let root = perform_notes([roll.Note { pitch: 60, dur: 2 * roll.PPQ }])?
         let high = perform_notes([roll.Note { pitch: 72, dur: 2 * roll.PPQ }])?
-        let fit = inspect(mut env, dir.path(), route, [], [root.clone()])?
+        // The same generic part is bound in every case. Its routed player
+        // determines whether this device runs out of sample.
+        let parts = [root.clone()]
+        let fit = inspect(mut env, dir.path(), route, parts, [root.clone()])?
         assert fit.readings[0].gate_id == "sample.overrun" && fit.readings[0].status == "Passed"
         assert fit.readings[1].status == "Passed"
-        let over = inspect(mut env, dir.path(), route, [], [move high])?
+        let over = inspect(mut env, dir.path(), route, parts, [move high])?
         assert over.readings[0].status == "Failed" && over.readings[0].value == 1.0
         assert over.readings[0].notes[0].pitch_midi == 72.0 && over.readings[1].status == "Passed"
         assert env.warnings.is_empty()
@@ -145,7 +148,7 @@ test "a float WavPack sustain fits at its root, runs out an octave up and needs 
         let last = data.len() - 1
         data[last] = data[last] ^ 0x80
         std.sys.Fs.write(path, data)?
-        let bad = inspect(mut env, dir.path(), route, [], [move root])?
+        let bad = inspect(mut env, dir.path(), route, parts, [move root])?
         assert bad.readings[0].status == "Unverified" && bad.readings[0].reason == "SampleUnreadable"
         assert bad.readings[1].status == "Passed"
         assert env.warnings.len() == 1 && env.warnings[0].code == "W0350"

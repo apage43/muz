@@ -166,18 +166,51 @@ priv fn part_body(mut p: Parser) fails { roll.Error } {
     }
     close(mut p, start, "}", .Block)?
 }
+// Grouping parentheses may surround a literal, not a call, tuple or
+// computed value that happens to evaluate to the same text.
+priv fn vocal_literal(p: Parser, first: u64, voice: bool) -> bool {
+    let i = first
+    while i < p.tokens.len() && (p.tokens[i].kind == "LParen" || ignored(p.tokens[i].kind)) { i += 1 }
+    if i == p.tokens.len() { return false }
+    let atom = p.tokens[i]
+    i += 1
+    while i < p.tokens.len() && (p.tokens[i].kind == "RParen" || ignored(p.tokens[i].kind)) { i += 1 }
+    if i != p.tokens.len() { return false }
+    if voice { return atom.kind == "StringLit" }
+    p.src[atom.start..atom.end] is "Melody" | "Spoken" | "Rap" | "Choir"
+}
+
+priv fn vocal_argument(mut p: Parser, seen: u64) -> u64 fails { roll.Error } {
+    let start = p.at
+    let named = is_name(scan(p.src, start).0) && after(p) == "="
+    let bit = if named { match peek(p) { "voice" => 1u64, "mode" => 2u64, _ => 0u64 } } else { 1u64 }
+    if bit == 0 {
+        let end = scan(p.src, start).1
+        problem(mut p, start, end, "E0137", "Unknown Vocal argument; expected `voice` or `mode`.")
+    }
+    if named {
+        bump(mut p, .Label)
+        bump(mut p, .Plain)
+    }
+    let value = p.at
+    let first = p.tokens.len()
+    expr(mut p, false, 1)?
+    if (seen & bit) != 0 {
+        problem(mut p, start, p.last, "E0137", "Vocal argument is given more than once.")
+    } else if bit == 1 && !vocal_literal(p, first, true) {
+        problem(mut p, value, p.last, "E0137", "Vocal voice must be a string literal, such as `\"alto\"`.")
+    } else if bit == 2 && !vocal_literal(p, first, false) {
+        problem(mut p, value, p.last, "E0137", "Vocal mode must be Melody, Rap, Spoken or Choir.")
+    }
+    seen | bit
+}
+
 priv fn vocal(mut p: Parser) fails { roll.Error } {
     if peek(p) != "(" { return }
     bump(mut p, .Call)
-    let voice = false
-    let mode = false
-    while peek(p) != ")" {
-        let slot = "voice"
-        if after(p) == "=" { slot = name(mut p, false)?; bump(mut p, .Plain) }
-        if slot == "voice" && !voice && scan(p.src, p.at).0 == "StringLit" { voice = true }
-        else if slot == "mode" && !mode && peek(p) is "Melody" | "Spoken" | "Rap" | "Choir" { mode = true }
-        else { fail here(p, "E0137", "Vocal takes one quoted voice and an optional mode (Melody, Rap, Spoken or Choir).") }
-        bump(mut p, .Plain)
+    let seen = 0u64
+    while p.at < p.src.len() && peek(p) != ")" {
+        seen = vocal_argument(mut p, seen)?
         if !eat(mut p, ",") { break }
     }
     expect(mut p, ")")?

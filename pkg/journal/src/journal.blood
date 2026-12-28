@@ -31,6 +31,7 @@ pub shareable extern service Os {
     fn rmdir(root: i32, path: [u8]) -> i32 = "bmz_journal_rmdir"
     fn open(root: i32, path: [u8]) -> i32 = "bmz_journal_open"
     fn external(path: [u8]) -> i32 = "bmz_journal_external"
+    fn probe(root: i32, path: [u8], resolved: [u8]) -> i32 = "bmz_journal_probe"
     fn chunk(fd: i32, mut data: [u8]) -> i32 = "bmz_journal_chunk"
     fn size(fd: i32) -> i64 = "bmz_journal_size"
     fn writable(root: i32, path: [u8], exists: i32, probe_dir: [u8]) -> i32 = "bmz_journal_writable"
@@ -194,8 +195,18 @@ priv fn finish(root: i32, base: u64, edits: [Edit], guards: Guards, receipts: Pu
             let installed = verify(root, edits[i], true, true)?
             if !guard(edits[i]) { let _ = inspect_slot(root, edits[i], slot_for(base, i), installed)? }
         }
+    } else {
+        // The durable redo write is a scheduling point for outside editors.
+        // Resolution can change through new names or new provider bytes.
+        verify_inputs(root, guards, edits, false)?
     }
     for i in 0..edits.len() { install(root, edits[i], slot_for(base, i))? }
+    seal(root, base, edits, guards, receipts)?
+}
+
+// The last barrier observes the complete postimage. Do not publish a
+// receipt or advance the generation on behalf of a different source graph.
+priv fn seal(root: i32, base: u64, edits: [Edit], guards: Guards, receipts: Publication) needs { Os } fails { Error } {
     for i in 0..edits.len() {
         let edit = edits[i]
         if !matches_after(read(root, edit.path)?, edit) {

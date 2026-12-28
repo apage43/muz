@@ -93,8 +93,8 @@ track clicks = line -> sampler.zones([{path: recording, root_midi: 60, end_s: le
     }
 }
 
-test "inspected vocal metadata keeps explicit numeric settings but not backend inputs" {
-    let n = roll.Note { vocal_options: [
+test "direct voice metadata stays separate from inherited singer settings and backend inputs" {
+    let n = roll.Note { has_seed: true, seed: 0, style: "soft", vocal_options: [
         roll.Arg { name: "steps", value: 14.0 }, roll.Arg { name: "vibrato_delay_s", value: 0.0 },
         roll.Arg { name: "prompt_text", text: "private transcript" }, roll.Arg { name: "depends" }
     ], vocal_depends: ["private resource"] }
@@ -104,6 +104,7 @@ test "inspected vocal metadata keeps explicit numeric settings but not backend i
     w.end_object()
     let data = w.finish()
     let vocal = std.json.Cursor.new(data).field("vocal")?
-    assert vocal.field("steps")?.as_f64()? == 14.0 && vocal.field("vibrato_delay_s")?.as_f64()? == 0.0
+    assert vocal.field("seed")?.as_u64()? == 0 && vocal.field("style")?.as_str()? == "soft"
+    assert !data.contains("steps") && !data.contains("vibrato_delay_s")
     assert !data.contains("private") && !data.contains("prompt_text") && !data.contains("depends")
 }

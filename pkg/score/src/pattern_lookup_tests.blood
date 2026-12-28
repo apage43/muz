@@ -1,0 +1,147 @@
+namespace score
+
+priv fn lookup_pitches(s: Score, part: str) -> Vec<i32> fails { roll.Error } {
+    let pitches = Vec.new<i32>()
+    for note in pattern(s, part)?.notes { pitches.push(note.pitch) }
+    pitches
+}
+
+test "pattern lookup: a score splice reads the named part and invalidates only its consumers" {
+    provide { dsp.Math } {
+        let literal = r#"piece repair_probe
+meter 4/4
+tempo 120bpm
+key C major
+form a:2 b:2
+part lead in a : Poly { score { | c4:w | d4:w | } }
+part echo in b : Poly { score { | #{transpose("lead", 12st)} | } }
+part caption = note(G3, tag = "lead")
+"#
+        let bound = literal.replace("part lead", "let who = \"lead\"\npart lead").replace("\"lead\", 12st", "who, 7st")
+        for src in [literal, bound] {
+            let shift = if src.contains("let who") { 7i32 } else { 12i32 }
+            let first = reading(src, .None)?
+            assert lookup_pitches(first, "echo")? == [60 + shift, 62 + shift]
+            assert pattern(first, "echo")?.notes[0].at == 8 * roll.PPQ
+            assert pattern(first, "echo")?.notes[1].at == 12 * roll.PPQ
+            let moved = "// moved\n$src"
+            let same = reading(moved, .Some(first))?
+            assert same.reused == 3
+            assert std.json.encode(same.parts) == std.json.encode(reading(moved, .None)?.parts)
+            let edited = moved.replace("c4:w", "f4:w")
+            let warm = reading(edited, .Some(same))?
+            let cold = reading(edited, .None)?
+            assert warm.reused == 1 && lookup_pitches(warm, "echo")? == [65 + shift, 62 + shift]
+            assert pattern(warm, "caption")?.notes[0].tags == ["lead"]
+            assert std.json.encode(warm.parts) == std.json.encode(cold.parts)
+            assert std.json.encode(warm.env.warnings) == std.json.encode(cold.env.warnings)
+            let restored = reading(src, .Some(warm))?
+            assert restored.reused == 1 && std.json.encode(restored.parts) == std.json.encode(first.parts)
+        }
+    }
+}
+
+test "pattern lookup: a later section reads one snapshot of the part so far" {
+    provide { dsp.Math } {
+        let src = r#"piece repair_probe
+meter 4/4
+tempo 120bpm
+key C major
+form a:2 b:2
+part lead in a : Poly { score { | c4:w | d4:w | } }
+part lead in b : Poly = transpose("lead", 12st)
+"#
+        let first = reading(src, .None)?
+        assert lookup_pitches(first, "lead")? == [60, 62, 72, 74]
+        let moved = reading("// moved\n$src", .Some(first))?
+        assert moved.reused == 1 && lookup_pitches(moved, "lead")? == [60, 62, 72, 74]
+        let edited = src.replace("d4:w", "e4:w")
+        let changed = reading(edited, .Some(moved))?
+        assert changed.reused == 0 && lookup_pitches(changed, "lead")? == [60, 64, 72, 76]
+        assert std.json.encode(changed.parts) == std.json.encode(reading(edited, .None)?.parts)
+        let repeated = src.replace("b:2", "b:2 b:2").replace("part lead in a", "let who = \"lead\"\npart lead in a").replace("transpose(\"lead\"", "transpose(who")
+        assert lookup_pitches(reading(repeated, .None)?, "lead")? == [60, 62, 72, 74, 72, 74]
+    }
+}
+
+test "pattern lookup: forward names through a function, a local and a deferred let stay lexical" {
+    provide { dsp.Math } {
+        let src = r#"piece reads
+form verse:1
+let who = "answer"
+fn raised(who) {
+    let target = who
+    transpose(target, 7st)
+}
+let line = raised("lead")
+part answer = line
+part guest = raised(who = "other")
+part lead = note(C4, tag = "answer")
+part other = note(A3)
+"#
+        let initial = reading(src, .None)?
+        assert lookup_pitches(initial, "answer")? == [67] && lookup_pitches(initial, "guest")? == [64]
+        let changed = src.replace("note(C4", "note(D4")
+        let warm = reading(changed, .Some(initial))?
+        assert warm.reused == 2 && lookup_pitches(warm, "answer")? == [69] && lookup_pitches(warm, "guest")? == [64]
+        assert std.json.encode(warm.parts) == std.json.encode(reading(changed, .None)?.parts)
+        let redirected = changed.replace("raised(\"lead\")", "raised(\"other\")")
+        let updated = reading(redirected, .Some(warm))?
+        assert updated.reused == 3 && lookup_pitches(updated, "answer")? == [64]
+        assert std.json.encode(updated.parts) == std.json.encode(reading(redirected, .None)?.parts)
+    }
+}
+
+test "pattern lookup: a computed name and a transitive field reader cannot reuse stale notes" {
+    provide { dsp.Math } {
+        let src = r#"piece indirect
+form verse:1
+let who = "echo"
+part copy = from_notes(who.notes, who.span)
+part lead = note(C4, 2beats)
+part echo = transpose("le" + "ad", 12st)
+"#
+        let initial = reading(src, .None)?
+        assert lookup_pitches(initial, "copy")? == [72]
+        let changed = src.replace("C4, 2beats", "F4, 3beats")
+        let warm = reading(changed, .Some(initial))?
+        assert lookup_pitches(warm, "copy")? == [77] && pattern(warm, "copy")?.span == 3 * roll.PPQ
+        assert std.json.encode(warm.parts) == std.json.encode(reading(changed, .None)?.parts)
+    }
+}
+
+test "pattern lookup: builtin shadows keep text while real lookups reject missing parts and cycles" {
+    provide { dsp.Math } {
+        let head = "piece shadow\nform a:1 b:1\n"
+        let shadow = reading("${head}fn transpose(name, by) = note(C4, tag = name)\npart answer = transpose(\"answer\", 7st)\n", .None)?
+        assert pattern(shadow, "answer")?.notes[0].tags == ["answer"]
+        let missing = try reading("${head}part answer = transpose(\"absent\", 12st)\n", .None)
+        assert missing is .Err(e) && e.code == "E0327"
+        for body in [
+            "part lead = transpose(\"lead\", 1st)\n",
+            "let who = \"right\"\npart left = transpose(who, 1st)\npart right = transpose(\"left\", 1st)\n",
+            "let delayed = transpose(\"lead\", 1st)\npart lead in a = note(C4)\npart lead in b = delayed\n"
+        ] {
+            let cycle = try reading("$head$body", .None)
+            assert cycle is .Err(e) && e.code == "E0372"
+        }
+    }
+}
+
+test "pattern lookup: a lexical pattern shadows the identifier but not an explicit part name" {
+    provide { dsp.Math } {
+        let src = r#"piece shadow
+form verse:1
+let lead = note(E4)
+part lead = note(C4)
+part named = transpose("lead", 12st)
+part lexical = transpose(lead, 12st)
+"#
+        let first = reading(src, .None)?
+        assert lookup_pitches(first, "named")? == [72] && lookup_pitches(first, "lexical")? == [76]
+        let changed = src.replace("note(C4)", "note(D4)")
+        let warm = reading(changed, .Some(first))?
+        assert warm.reused == 1 && lookup_pitches(warm, "named")? == [74] && lookup_pitches(warm, "lexical")? == [76]
+        assert std.json.encode(warm.parts) == std.json.encode(reading(changed, .None)?.parts)
+    }
+}

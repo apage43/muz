@@ -19,6 +19,8 @@ pub struct Route {
     track: u64 = std.u64.MAX
     note: u64 = std.u64.MAX
     choke: u64 = 0
+    compact_pad: bool = false
+    choke_keys: [u64; 2] = [0u64; 2]
     site: roll.Site
     db: f64 = 0.0
     pan: f64 = 0.0

@@ -209,8 +209,10 @@ priv fn oversample(mut c: Lower, m: Module, mut env: muse.Env, x: Span) needs { 
 priv fn outputs(mut c: Lower, m: Module, mut env: muse.Env, expr: Span) needs { dsp.Math } fails { roll.Error } {
     let x = ungroup(m, expr)
     let args: Vec<Span> = if call_name(m, x) == "stereo" { arguments(m, x) } else { [x] }
+    for arg in args {
+        if named(m, arg) { fail issue(m, span(arg.a, arg.a + 1), "E0232", "unknown argument `${word(m, arg.a)}` for `stereo`") }
+    }
     if args.is_empty() || args.len() > 2 { fail issue(m, x, "E0212", "stereo takes one or two signals") }
-    for arg in args { if named(m, arg) { fail issue(m, arg, "E0232", "stereo takes positional signals") } }
     let l = signal(mut c, m, mut env, args[0], .Nested)?
     let r = if args.len() == 2 { signal(mut c, m, mut env, args[1], .Nested)? } else { l }
     for side in 0..2 {

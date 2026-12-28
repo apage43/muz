@@ -90,6 +90,7 @@ test-compat: headless
 	python3 tools/check-schedule.py "$(BUILD)/bmz" --reference "$(MZ_EVENTS)" --probes
 	python3 tools/check-midi-events.py "$(BUILD)/bmz" --reference "$(MZ)"
 	python3 tools/check-audio-compat.py "$(BUILD)/bmz" --reference "$(MZ)"
+	python3 tools/check-migration.py "$(BUILD)/bmz" --reference "$(MZ)"
 
 test-studio: studio
 	$(MAKE) -C pkg/host fixtures

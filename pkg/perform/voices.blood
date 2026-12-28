@@ -186,6 +186,18 @@ priv fn syllables(mut out: Plan, pattern: roll.Pattern) {
         }
         start = k + 1
     }
+    // Keep written membership (and thus the split of a melisma's phones)
+    // intact. Every generated hit takes the principal's normalized text,
+    // even for a flam before it or a release of another generated hit.
+    if order.len() < out.tones.len() {
+        let source = Vec.filled(pattern.notes.len(), out.tones.len())
+        for i in order { source[out.tones[i].index] = i }
+        for i in 0..out.tones.len() {
+            if out.tones[i].extra.is_empty() { continue }
+            let parent = source[out.tones[i].index]
+            if parent < out.tones.len() { out.tones[i].lyric = out.tones[parent].lyric.clone() }
+        }
+    }
 }
 
 priv fn wind_plan(mut out: Plan, pattern: roll.Pattern, player: Player) fails { roll.Error } {

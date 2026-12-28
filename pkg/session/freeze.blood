@@ -52,7 +52,7 @@ priv fn freeze_options(move opts: sound.Options, g: FreezeGraph, target: u64, sc
 
 priv fn freeze_key(p: Project, opts: sound.Options) -> str {
     let hash = std.hash.Blake3.new()
-    hash.update("bmz-freeze-v2:stereo-f32-le:${opts.rate}:${opts.block}:${opts.interpreted}:")
+    hash.update("bmz-freeze-v3:stereo-f32-le:${opts.rate}:${opts.block}:${opts.interpreted}:${p.music.stepped_tuning}:")
     hash.update("${p.root.len()}:${p.root}:${p.file.len()}:${p.file}:")
     hash.update("${p.revision}:${p.engine.len()}:${p.engine}:")
     // A freeze owns its captured singing take. Warming/replacing a phrase

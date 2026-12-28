@@ -4,16 +4,63 @@ priv fn pin_song() -> str {
     "piece test\nmeter 4/4\ntempo 120bpm\nform a:1 a:1\npart line in a : Poly { score { | c4:q r:h. | } }\ntrack lead = line -> synth.studio() -> master @ -6dB\n"
 }
 
-priv fn pin_draft(p: Project, midi: u64, direct: bool) -> Draft needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
+priv fn pin_draft(p: Project, midi: u64, direct: bool, occurrence: u64 = 1) -> Draft needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let clock = p.music.env.clock
-    let start = if direct { 0u64 } else { clock.sections[1].start }
-    let a = try { sketch.window(clock, "line", start, clock.end, direct)? } catch { e => fail invalid(e) }
+    let start = if direct { 0u64 } else { clock.sections[occurrence].start }
+    let end = if direct { clock.end } else { clock.sections[occurrence].end }
+    let a = try { sketch.window(clock, "line", start, end, direct)? } catch { e => fail invalid(e) }
     let saved = sketch.Passage { direct, notes: [sketch.Strike { start, end: start + roll.PPQ, midi }] }
     let pad = sketch.resume(a, score_pattern(p.music, "line")?.notes, saved)
     let body = try { sketch.rewrite(pad, p.source, 0)? } catch { e => fail invalid(e) }
     let target = revise(p, 0, body)?.revision.clone()
     Draft { base: p.revision.clone(), target, path: p.file.clone(), part: "line", track: "lead", section: a.occurrence.clone(),
         start, end: a.end, body, passage: .Some(move saved) }
+}
+
+test "section approval must cover the pinned occurrence even with wider consent" {
+    provide { Rendering, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pin-review")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, pin_song())?
+        let base = project(path)?
+        let id = stage_override(base, pin_draft(base, 62, false)?)?
+        let now = project(path)?
+        let next = resolve(now, id)?
+        let wrong = evidence(next, render(next, "a#1")?, "a#1", now.revision, id)
+        for wide in [false, true] {
+            let result = try apply(now, id, wrong, wide)
+            assert result is .Err(e) && e.message.contains("a#2")
+            assert pending(tmp.path(), id)? && text(path)? == pin_song()
+        }
+        let right = evidence(next, render(next, "a#2")?, "a#2", now.revision, id)
+        let _ = apply(now, id, right, false)?
+        assert text(path)? == next.source && !pending(tmp.path(), id)?
+    }
+}
+
+test "a pinned edit reused by another section needs matching review and wider consent" {
+    provide { Rendering, std.sys.Host, journal.Os, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pin-echo")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let source = pin_song().replace("form a:1 a:1", "form a:1 b:1")
+        source.push("part echo in b = transpose(\"line\", 12st)\ntrack reply = echo -> synth.studio() -> master\n")
+        std.sys.write_text(path, source)?
+        let base = project(path)?
+        let id = stage_override(base, pin_draft(base, 62, false, 0)?)?
+        let p = project(path)?
+        let next = resolve(p, id)?
+        assert p.music.tracks[1].tones[0].pitch == 72.0 && next.music.tracks[1].tones[0].pitch == 74.0
+        let other = evidence(next, render(next, "b#1")?, "b#1", p.revision, id)
+        assert (try apply(p, id, other, true)).is_err()
+        let proof = evidence(next, render(next, "a#1")?, "a#1", p.revision, id)
+        let refused = try apply(p, id, proof, false)
+        assert refused is .Err(e) && e.message.contains("--acknowledge-whole-piece")
+        assert pending(tmp.path(), id)? && text(path)? == source
+        let _ = apply(p, id, proof, true)?
+        assert text(path)? == next.source && !pending(tmp.path(), id)?
+    }
 }
 
 test "pinned Sketch supersedes, reopens and publishes only the previewed bytes after a safe rebase" {

@@ -70,12 +70,12 @@ priv fn strip(mut controls: Vec<Knob>, owner: str, route: roll.Site, level: roll
     controls.push(Knob { node: owner.clone(), owner: owner.clone(), schema: "bus.stereo", param: "pan", index: 1,
         value: pan, route, site: level, fader: true })
     for send in sends {
-        let node = "$owner.send.${send.bus}"
+        let node = send.address
         controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "fx.gain", param: "gain_db",
             index: 0, value: send.db, unit: "dB", route, site: send.site })
         controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "fx.gain", param: "invert",
             index: 1, value: 0.0, route, site: send.site })
-        controls.push(Knob { node: move node, owner: owner.clone(), schema: "fx.gain", param: "gain_linear",
+        controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "fx.gain", param: "gain_linear",
             index: 2, value: 1.0, route, site: send.site })
     }
 }
@@ -83,8 +83,11 @@ priv fn strip(mut controls: Vec<Knob>, owner: str, route: roll.Site, level: roll
 pub fn controls(s: Score) -> Vec<Knob> fails { roll.Error } {
     let result = Vec.new<Knob>()
     for t in s.routing.tracks {
-        let site = if t.instrument.site.end > 0 { t.instrument.site } else { t.device_site }
-        bank(s, mut result, t.id, "${t.id}.instrument", t.site, site, t.instrument, t.args)?
+        if t.expanded { input_controls(mut result, t.id, "${t.id}.kit_sum", t.site) }
+        else {
+            let site = if t.instrument.site.end > 0 { t.instrument.site } else { t.device_site }
+            bank(s, mut result, t.id, "${t.id}.instrument", t.site, site, t.instrument, t.args)?
+        }
         inserts(s, mut result, t.id, t.site, t.effects)?
         strip(mut result, t.id, t.site, t.level, t.db, t.pan, t.sends)
         for pad in t.pads {
@@ -94,10 +97,20 @@ pub fn controls(s: Score) -> Vec<Knob> fails { roll.Error } {
         }
     }
     for b in s.routing.buses {
+        if !b.effects.is_empty() { input_controls(mut result, b.id, "${b.id}.in", b.site) }
         inserts(s, mut result, b.id, b.site, b.effects)?
         strip(mut result, b.id, b.site, b.level, b.db, b.pan, b.sends)
     }
     result
+}
+
+// These levels can be automated or auditioned, but they have no constructor
+// or @ literal. They must never redirect an edit to the strip's output.
+priv fn input_controls(mut controls: Vec<Knob>, owner: str, node: str, route: roll.Site) {
+    controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "bus.stereo", param: "gain_db",
+        index: 0, value: 0.0, unit: "dB", route })
+    controls.push(Knob { node: node.clone(), owner: owner.clone(), schema: "bus.stereo", param: "pan",
+        index: 1, value: 0.0, route })
 }
 
 pub fn knob(rows: [Knob], node: str, param: str, index: u64) -> u64 fails { roll.Error } {

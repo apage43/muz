@@ -5,7 +5,11 @@ namespace journal
 priv const LIMIT: u64 = 67108864
 priv const MAGIC: str = "BMZredo1"
 priv const GUARDED: str = "BMZredo2"
+priv const RESOLVED: str = "BMZredo3"
 priv const MAX_EDITS: u64 = 4096
+
+@derive(std.Json)
+priv struct GuardedInputs { members: Option<Vec<str>>, inputs: Vec<Input> }
 
 priv struct Transaction {
     operation: str
@@ -44,17 +48,30 @@ priv fn put(mut out: std.bytes.Bytes, data: [u8]) {
     out.push_bytes(data)
 }
 
+// Preserve the exact v2 bytes (and therefore operation identity) for old
+// transactions. A v2 reader must not silently drop v3 resolution evidence.
+priv fn guard_data(guards: Guards) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("members", guards.members)
+    out.field("inputs", guards.inputs)
+    if !guards.lookups.is_empty() { out.field("lookups", guards.lookups) }
+    out.end_object()
+    out.finish()
+}
+
 priv fn encode(operation: str, base: u64, edits: [Edit], guards: Guards, user: Option<Receipt>) -> Vec<u8> fails { Error } {
     let size = validate(operation, base, edits, user)?
-    let extended = !guards.inputs.is_empty() || guards.members is .Some(_) || user is .Some(_)
-    let dependencies = if extended { std.json.encode(guards) } else { "" }
+    let resolved = !guards.lookups.is_empty()
+    let extended = resolved || !guards.inputs.is_empty() || guards.members is .Some(_) || user is .Some(_)
+    let data = if extended { guard_data(guards) } else { "" }
     if extended {
-        size += 16 + dependencies.len()
+        size += 16 + data.len()
         if user is .Some(command) { size += command.text.len() }
         if size > LIMIT { fail problem(STORE, "journal exceeds 64 MiB") }
     }
     let out = std.bytes.Bytes.with_capacity(size)
-    out.push_str(if extended { GUARDED } else { MAGIC })
+    out.push_str(if resolved { RESOLVED } else if extended { GUARDED } else { MAGIC })
     put(mut out, operation)
     out.push_u64_le(base)
     out.push_u64_le(edits.len())
@@ -67,7 +84,7 @@ priv fn encode(operation: str, base: u64, edits: [Edit], guards: Guards, user: O
         put(mut out, edit.after)
     }
     if extended {
-        put(mut out, dependencies)
+        put(mut out, data)
         if user is .Some(command) { put(mut out, command.text) } else { put(mut out, "") }
     }
     let digest = std.hash.blake3(out)
@@ -86,7 +103,8 @@ priv fn decode(record: [u8]) -> Option<Transaction> {
     if std.bytes.cmp(std.hash.blake3(record[..end]), record[end..]) != .Equal { return .None }
     let r = std.bytes.Reader.new(record[..end])
     let magic = r.take(MAGIC.len())?
-    let extended = std.bytes.cmp(magic, GUARDED) == .Equal
+    let resolved = std.bytes.cmp(magic, RESOLVED) == .Equal
+    let extended = resolved || std.bytes.cmp(magic, GUARDED) == .Equal
     if !extended && std.bytes.cmp(magic, MAGIC) != .Equal { return .None }
     let operation = std.bytes.to_str(field(mut r)?) ?? ""
     let base = r.u64_le()?
@@ -107,7 +125,14 @@ priv fn decode(record: [u8]) -> Option<Transaction> {
     let user: Option<Receipt> = .None
     if extended {
         let dependencies = std.bytes.to_str(field(mut r)?) ?? ""
-        guards = try { std.json.decode<Guards>(dependencies)? } catch { std.json.Bad { .. } => return .None }
+        if resolved {
+            guards = try { std.json.decode<Guards>(dependencies)? } catch { std.json.Bad { .. } => return .None }
+            if guards.lookups.is_empty() { return .None }
+        } else {
+            let old = try { std.json.decode<GuardedInputs>(dependencies)? } catch { std.json.Bad { .. } => return .None }
+            guards.members = old.members.take()
+            guards.inputs = std.mem.take(mut old.inputs)
+        }
         let raw = field(mut r)?
         if !raw.is_empty() {
             let text = std.bytes.to_str(raw) ?? ""

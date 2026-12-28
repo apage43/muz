@@ -74,6 +74,9 @@ pub struct Source {
     text: str
     role: str = "entry"
     active: bool = true
+    // An aliased external helper can contribute music without declaring
+    // names in this project's shared part namespace.
+    project_scope: bool = true
     spine: u64 = std.u64.MAX
     clock: bool = true
     assets: Vec<Asset> = []

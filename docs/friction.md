@@ -11,6 +11,4 @@ Record anything that makes an ordinary musical task brittle or hard to express, 
 
 ## Active friction log
 
-### A partial listening decision can be mistaken for a whole-piece review
-
-A repeated passage can be auditioned in isolation even though its fader affects every occurrence. A section receipt identifies the section, not the other passes. Workaround: review the linked control impact first, render the other occurrences or the full staged mix, and put the exact approved scope in the response note. A useful acceptance case is a two-pass form with an extra voice only in the first pass: a reviewer hearing only the second must see the wider edit scope before publishing it.
+No open entries. See `bmz docs check` for the approval rules when comparing one passage of a wider edit.

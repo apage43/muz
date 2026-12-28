@@ -1,0 +1,144 @@
+namespace score
+
+test "ordinary multiline lyrics, escaped breaks and triple quotes reach the same attacks" {
+    provide { dsp.Math } {
+        let header = "meter 2/4\nform a:1\npart singer in a : Vocal(voice = \"alto\", mode = Melody)"
+        for literal in ["\"la\n la\"", "\"la\r\n la\"", "\"la la\"", "\"la\\nla\"", "\"\"\"\n  la\n  la\n  \"\"\""] {
+            let s = reading("$header { score { | c4:q c4:q | }\n lyrics $literal\n with gate(80%) }\n", .None)?
+            let p = pattern(s, "singer")?
+            let plan = s.parts[0]
+            assert p.notes.len() == 2 && p.notes[0].lyric == "la" && p.notes[1].lyric == "la"
+            assert plan.syllables.len() == 2 && plan.syllables[0].text == "la" && plan.syllables[1].text_at == roll.PPQ
+            assert plan.tones[0].release < plan.tones[1].onset && plan.tones[1].lyric == "la"
+            assert !s.env.warnings.any({ w => w.code == "W0302" })
+        }
+    }
+}
+
+test "modal lyrics survive forward score splices, escaped quotes, bar boundaries and pattern placements" {
+    provide { dsp.Math } {
+        let src = r#"piece sung
+meter 2/4
+form a:2
+part singer in a : Vocal("alto") {
+  score { | #{intro} | f4:h | }
+  lyrics "one two |
+          thr\"ee"
+}
+part intro in a { score { | c4:q e4:q | } }
+part echo in a : Vocal("alto") = intro lyrics "four
+                                              five"
+"#
+        let s = reading(src, .None)?
+        let line = pattern(s, "singer")?.notes
+        assert line.len() == 3 && line[0].pitch == 60 && line[1].pitch == 64 && line[2].at == 2 * roll.PPQ
+        assert line[0].lyric == "one" && line[1].lyric == "two" && line[2].lyric == "thr\"ee"
+        let echo = pattern(s, "echo")?.notes
+        assert echo.len() == 2 && echo[0].lyric == "four" && echo[1].lyric == "five"
+        assert !s.env.warnings.any({ w => w.code == "W0302" })
+        let changed = reading(src.replace("four\n", "six\n"), .Some(s))?
+        assert pattern(changed, "echo")?.notes[0].lyric == "six"
+    }
+}
+
+test "a lyric expression still evaluates its suffix and reports non-text or mismatch at its own site" {
+    provide { dsp.Math } {
+        let src = "form a:1\nlet ender = \"two\"\npart line { score { | c4:h e4:h | } lyrics \"one \" + ender }\n"
+        let s = reading(src, .None)?
+        assert s.parts[0].tones[1].lyric == "two"
+        let wrong = src.replace("\"one \" + ender", "42")
+        let result = try reading(wrong, .None)
+        assert result is .Err(e) && e.code == "E0303" && wrong[e.site.start..e.site.end] == "42"
+        let misspelled = src.replace("\"one \" + ender", "edner")
+        let missing = try reading(misspelled, .None)
+        assert missing is .Err(e) && e.code == "E0320" && misspelled[e.site.start..e.site.end] == "edner"
+        let mismatch = src.replace("\"one \" + ender", "\"one\n two three\"")
+        let short = reading(mismatch, .None)?
+        assert short.env.warnings.any({ w => w.code == "W0302" && mismatch[w.site.start..w.site.end] == "\"one\n two three\"" })
+    }
+}
+
+test "Vocal slots support positional and named voices but never evaluate a voice expression" {
+    provide { dsp.Math } {
+        for args in ["\"alto\"", "voice = \"alto\"", "mode = Melody, \"alto\",", "(\"alto\"), mode = (Melody)"] {
+            let s = reading("form a:1\npart singer : Vocal($args) = note(C4)\n", .None)?
+            assert vocal_voice(s, "singer") == "alto" && s.parts[0].mode == "Melody"
+            assert pattern(s, "singer")?.notes[0].singer == "alto"
+        }
+        let implicit = reading("form a:1\npart singer : Vocal(mode = Choir) = note(C4)\n", .None)?
+        assert vocal_voice(implicit, "singer") == "default" && implicit.parts[0].mode == "Choir"
+        for args in ["\"a\", \"b\"", "voice = \"a\", \"b\"", "\"a\", voice = \"b\"", "mode = Rap, mode = Choir",
+                     "voice = name", "voice = \"a\" + \"b\"", "mode = \"Rap\"", "mode = Unknown", "tone = \"a\""] {
+            let result = try reading("form a:1\nlet name = \"alto\"\npart singer : Vocal($args) = note(C4)\n", .None)
+            assert result is .Err(e) && e.code == "E0137"
+        }
+    }
+}
+
+test "section Vocal modes survive repeats and overrides independently of the final part and device default" {
+    provide { dsp.Math } {
+        let src = r#"piece changing
+form verse:1 hook:2 verse:1
+part singer in verse : Vocal("alto", mode = Melody) { score { | c4:w | } lyrics "go" }
+part singer in hook : Vocal(mode = Rap, voice = "alto") { score { | r:w | d4:w | } lyrics "on" }
+override hook / singer [bars 1..2] { score { | g4:w | } lyrics "now" with { voice: "tenor" } }
+track vox = singer -> vocal.synth() -> master
+"#
+        let s = reading(src, .None)?
+        let bar = 4 * roll.PPQ
+        assert s.parts[0].mode == "Rap" && s.tracks[0].mode == "Rap" && s.routing.tracks[0].role == "Rap"
+        assert vocal_voice(s, "singer") == "alto"
+        assert section_voice(s, "singer", bar - 1) is .Some(a) && a.mode == "Melody" && a.voice == "alto"
+        assert section_voice(s, "singer", bar) is .Some(b) && b.mode == "Rap" && b.voice == "tenor"
+        assert section_voice(s, "singer", 2 * bar) is .Some(c) && c.mode == "Rap" && c.voice == "alto"
+        assert section_voice(s, "singer", 3 * bar) is .Some(d) && d.mode == "Melody" && d.voice == "alto"
+        assert section_voice(s, "singer", 4 * bar).is_none()
+        let notes = pattern(s, "singer")?.notes
+        assert notes.len() == 4 && notes[0].singer == "alto" && notes[1].singer == "tenor" && notes[2].singer == "alto"
+        assert notes[1].control.is_empty() && notes[2].control.is_empty()
+        let revised = reading(src.replace("mode = Rap, voice = \"alto\"", "mode = Spoken, voice = \"bass\""), .Some(s))?
+        assert vocal_voice(revised, "singer") == "bass" && revised.tracks[0].mode == "Spoken"
+        assert section_voice(revised, "singer", bar) is .Some(v) && v.mode == "Spoken" && v.voice == "tenor"
+        assert pattern(revised, "singer")?.notes[2].singer == "bass"
+        for kind in ["Mono", "Poly", "Drums"] {
+            let result = try reading(src.replace("Vocal(mode = Rap, voice = \"alto\")", kind), .None)
+            assert result is .Err(e) && e.code == "E0366" && !e.related.is_empty()
+        }
+    }
+}
+
+test "a Poly vibrato still bends the tone without generating singer options" {
+    provide { dsp.Math } {
+        let src = "form a:1\npart line : Poly { score { | c4:w | } with vibrato(5Hz, 25c, 70ms) }\n"
+        let s = reading(src, .None)?
+        assert pattern(s, "line")?.notes[0].vocal_options.is_empty() && section_voice(s, "line", 0).is_none()
+        let tone = s.parts[0].tones[0]
+        assert tone.vibrato_rate == 5.0 && tone.vibrato_depth == 25.0 && (tone.vibrato_delay - 0.07).abs() < 0.00001
+        assert s.parts[0].controls.any({ c => c.kind == "bend" && c.value != 0.0 })
+        let sung = reading(src.replace("Poly", "Vocal(\"alto\")"), .None)?
+        assert pattern(sung, "line")?.notes[0].vocal_options.any({ a => a.name == "vibrato_rate_hz" && a.value == 5.0 })
+    }
+}
+
+test "Vocal synthesis defaults do not become note fields or replace explicit zeroes" {
+    provide { dsp.Math } {
+        let src = r#"form a:1
+let first = note(C4, 2beats).map_notes(fn(n) => { seed: 0, take: 0, style: "solo", prompt: "line.wav", control: "score" })
+part singer : Vocal("alto") {
+  score { | #{first} e4:h | }
+  with { seed: 41, take: 2, style: "soft", prompt: "guide.wav", control: "melody" }
+}
+"#
+        let s = reading(src, .None)?
+        let notes = pattern(s, "singer")?.notes
+        let solo = notes[0]
+        assert solo.has_seed && solo.seed == 0 && solo.has_take && solo.take == 0
+        assert solo.style == "solo" && solo.prompt == "line.wav" && solo.control == "score"
+        let next = notes[1]
+        assert !next.has_seed && !next.has_take && next.style.is_empty() && next.prompt.is_empty() && next.control.is_empty()
+        assert next.vocal_options.any({ a => a.name == "seed" && a.value == 41.0 })
+        assert next.vocal_options.any({ a => a.name == "take" && a.value == 2.0 })
+        assert next.vocal_options.any({ a => a.name == "prompt" && a.text == "guide.wav" })
+        assert next.vocal_options.any({ a => a.name == "control" && a.text == "melody" })
+    }
+}

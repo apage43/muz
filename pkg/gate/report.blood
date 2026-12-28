@@ -174,17 +174,18 @@ priv fn detail_json(report: Report, r: Reading) -> str {
     "null"
 }
 
-pub fn json(report: Report) -> str {
-    rows_json(report, false)
-}
+priv enum ReportRows { All, Failures, Baseline }
 
-pub fn failing_json(report: Report) -> str { rows_json(report, true) }
+pub fn json(report: Report) -> str { rows_json(report, .All) }
 
-priv fn rows_json(report: Report, failures: bool) -> str {
+pub fn failing_json(report: Report) -> str { rows_json(report, .Failures) }
+
+priv fn rows_json(report: Report, rows: ReportRows) -> str {
     let out = "["
     for i in 0..report.readings.len() {
         let r = report.readings[i]
-        if failures && r.severity != "Fail" { continue }
+        if rows is .Failures && r.severity != "Fail" { continue }
+        if rows is .Baseline && r.skipped.is_some() { continue }
         if out.len() > 1 { out.push(",") }
         let span = Span { start: r.site.start, end: r.site.end }
         let value = if r.skipped.is_some() { "null" } else if r.value.is_finite() { std.json.encode(r.value) } else { std.json.encode(special(r.value)) }

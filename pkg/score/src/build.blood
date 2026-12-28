@@ -53,13 +53,16 @@ priv fn group(env: muse.Env, index: Index, part: str) -> Group fails { roll.Erro
         let u = index.units[i]
         if u.kind != "part" && u.kind != "override" { continue }
         let b = header(env.sources[u.site.file].text, part, u.site)?
-        if !b.replacement && !b.defaults {
-            if mode.is_empty() { mode = b.mode.clone(); first = u.site }
-            else if mode != b.mode {
+        if !b.replacement && (!b.defaults || b.explicit_mode) {
+            if mode.is_empty() { first = u.site }
+            else if mode != b.mode && !(vocal_mode(mode) && vocal_mode(b.mode)) {
                 let error = issue(u.site, "E0366", "part '$part' changes voice mode from $mode to ${b.mode}")
                 error.related.push(first)
                 fail error
             }
+            // Section voices are retained separately. The last declaration
+            // supplies the part's default voice, as in the source compiler.
+            mode = b.mode.clone()
         }
         pieces.push(move b)
     }
@@ -67,8 +70,8 @@ priv fn group(env: muse.Env, index: Index, part: str) -> Group fails { roll.Erro
 }
 
 priv fn bind_one(mut env: muse.Env, mut index: Index, part: str, group: Group, ids: [u64],
-                 prior: Option<view Score>) -> bool needs { dsp.Math } fails { roll.Error } {
-    let stamp = signature(index, ids)
+                 needs_parts: Option<muse.PartReads>, prior: Option<view Score>) -> bool needs { dsp.Math } fails { roll.Error } {
+    let stamp = signature(index, ids, needs_parts)
     let previous: Option<(roll.Pattern, Reading)> = .None
     if prior is .Some(saved) && index.explicit && env.audio.is_empty() {
         previous = reuse(saved, index, part, stamp, env.next_group, ids)
@@ -103,7 +106,7 @@ priv struct PartBuild {
     name: str
     group: Group
     closure: Closure
-    needs: Option<Set<str>> = .None
+    needs: Option<muse.PartReads> = .None
 }
 
 priv fn ready(env: muse.Env, names: Set<str>) -> bool {
@@ -113,15 +116,28 @@ priv fn ready(env: muse.Env, names: Set<str>) -> bool {
     true
 }
 
-priv fn linked_parts(mut env: muse.Env, g: Group, parts: Set<str>) -> Set<str> fails { roll.Error } {
+priv fn inputs_ready(env: muse.Env, part: PartBuild, allow_lazy: bool) -> bool {
+    if part.needs is .Some(reads) {
+        return ready(env, reads.names) && (allow_lazy || ready(env, reads.possible))
+    }
+    true
+}
+
+priv fn linked_parts(mut env: muse.Env, mut g: Group, parts: Set<str>) -> muse.PartReads fails { roll.Error } {
     let globals = Set.new<u64>()
-    let needed = Set.new<str>()
-    for block in g.blocks {
+    let needed = muse.PartReads {}
+    let prior = false
+    for i in 0..g.blocks.len() {
+        let block = g.blocks[i]
+        let reads_previous = false
         for input in block.inputs {
-            if input.kind is "pattern" | "score" | "drums" | "lyrics" | "with" | "pickup" | "spill" | "voice" {
-                muse.part_dependencies(mut env, input.site, input.kind == "with", parts, mut globals, mut needed)?
+            if input.kind is "pattern" | "score" | "drums" | "lyrics" | "with" | "pickup" | "spill" {
+                if muse.part_dependencies(mut env, input.site, input.kind == "with", parts, mut globals,
+                        mut needed, if prior { block.name } else { "" })? { reads_previous = true }
             }
         }
+        if !block.defaults && !block.replacement { prior = true }
+        g.blocks[i].read_self = reads_previous
     }
     needed
 }
@@ -142,23 +158,28 @@ priv fn place(mut env: muse.Env, mut index: Index, prior: Option<view Score>) ->
     }
     let count = 0u64
     let hits = 0u64
+    let allow_lazy = false
     while count < pending.len() {
         let changed = false
         for part in mut pending {
             if env.parts.contains(part.name) { continue }
-            // Most parts have no unresolved candidate. Only parse/link a
-            // second time when the cache's overapproximation would block it.
-            if !ready(env, part.closure.candidates) {
-                if part.needs.is_none() { part.needs = .Some(linked_parts(mut env, part.group, names)?) }
-                if part.needs is .Some(needs) && !ready(env, needs) { continue }
+            // Resolve possible part references once, before deciding whether
+            // to defer the part or reuse an earlier reading.
+            if part.closure.lookups {
+                if part.needs.is_none() { part.needs = .Some(linked_parts(mut env, mut part.group, names)?) }
+                if !inputs_ready(env, part, allow_lazy) { continue }
             }
             for block in mut part.group.blocks { header_options(mut env, mut block)? }
-            if bind_one(mut env, mut index, part.name, part.group, part.closure.ids, prior)? { hits += 1 }
+            if bind_one(mut env, mut index, part.name, part.group, part.closure.ids, part.needs, prior)? { hits += 1 }
+            allow_lazy = false
             if deferred { deferred = muse.bind_available(mut env, names)? }
             changed = true
             count += 1
         }
         if !changed {
+            // Give forward reads in conditional code their normal ordering.
+            // Only a cycle of required edges is proof that no part can run.
+            if !allow_lazy { allow_lazy = true; continue }
             for part in pending {
                 if !env.parts.contains(part.name) {
                     fail issue(part.group.site, "E0372", "circular part dependency involving '${part.name}'")
@@ -238,7 +259,8 @@ priv fn pad_atoms(source: roll.Pattern, atoms: [perform.Atom], by_id: Map<u64, u
 }
 
 priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<str, Vec<perform.Atom>>,
-                     mut sample_parts: Map<str, u64>) -> (Vec<perform.Plan>, Vec<perform.Plan>, Map<str, perform.Plan>) needs { dsp.Math } fails { roll.Error } {
+                     mut sample_parts: Map<str, u64>, stepped_tuning: bool)
+        -> (Vec<perform.Plan>, Vec<perform.Plan>, Map<str, perform.Plan>) needs { dsp.Math } fails { roll.Error } {
     let generic: Vec<perform.Plan> = []
     let specialized: Vec<perform.Plan> = []
     let pads = Map.new<str, perform.Plan>()
@@ -269,7 +291,7 @@ priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<st
             let .Some(atoms) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing kit source `${t.part}`") }
             let rows = pad_atoms(pattern, atoms[0..], by_id, p)?
             let plan = perform.realize(pad.id, "Poly", pad.source.text, env.clock, p, device_player(pad.source), rows,
-                perform.PatchRouting { direct: pad.origin.end != 0 })?
+                perform.PatchRouting { direct: pad.origin.end != 0, stepped_tuning })?
             collect_performance(mut env.warnings, mut reported, plan)
             pads.insert(pad.id.clone(), move plan)
             writing.insert(pad.id.clone(), move rows)
@@ -289,8 +311,8 @@ priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<st
         if env.parts.get_view(t.part) is .Some(source) {
             let mode = if source.dim.is_empty() { "Poly" } else { source.dim.clone() }
             let .Some(rows) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing written part `${t.part}`") }
-            let patches = perform.PatchRouting { direct: t.origin.end != 0 }
-            if !t.expanded && !t.pads.is_empty() {
+            let patches = perform.PatchRouting { direct: t.origin.end != 0, stepped_tuning }
+            if !stepped_tuning && !t.expanded && !t.pads.is_empty() {
                 for pad in t.pads { if pad.origin.end != 0 { let _ = patches.keys.set(pad.midi_note) } }
                 // Layering a raw sample on a patch key must not send the
                 // patch's ramps to a receiver that only accepts steps.
@@ -330,7 +352,8 @@ priv fn insert(mut s: Score) {
 
 /// Pure compilation. The resolver and optional recording inspection run before
 /// this boundary; changing membership or an import cannot return an old plan.
-pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move media: Vec<roll.Audio>, prior: Option<view Score>) -> Score needs { dsp.Math } fails { roll.Error } {
+pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move media: Vec<roll.Audio>, prior: Option<view Score>,
+               stepped_tuning: bool = false, directory: str = "") -> Score needs { dsp.Math } fails { roll.Error } {
     let index = scan(files)
     let env = muse.initialize(move files, conductor.Clock {})?
     env.audio = move media
@@ -369,18 +392,22 @@ pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move me
     }
     if !holds.is_empty() { conductor.holds(mut env.clock, holds)? }
     muse.validate(mut env)?
-    let routing = wire.build(mut env)?
+    let routing = wire.build(mut env, isolated)?
     collect(mut env.warnings, routing.warnings)
     let sample_parts = Map.new<str, u64>()
-    let (parts, tracks, pads) = performances(mut env, routing, mut writing, mut sample_parts)?
+    let (parts, tracks, pads) = performances(mut env, routing, mut writing, mut sample_parts, stepped_tuning)?
     let piece = ""
     for source in env.sources {
         if !source.clock { continue }
-        for d in source.decls { if d.kind == "piece" { piece = d.name.clone(); break } }
-        if !piece.is_empty() { break }
+        for d in source.decls { if d.kind == "piece" { piece = d.name.clone() } }
     }
-    if piece.is_empty() { piece = std.path.file_name(env.sources[entry].path) ?? "Untitled" }
-    let result = Score { piece, entry, isolated, env, routing, parts, writing, tracks, pads, sample_parts, reused, index }
+    if piece.is_empty() {
+        let name = if directory.is_empty() { std.path.file_name(env.sources[entry].path) ?? "untitled" }
+            else { std.path.file_name(directory) ?? "untitled" }
+        let dot = std.text.rfind(name, ".") ?? 0
+        piece = if dot == 0 { move name } else { name[0..dot].clone() }
+    }
+    let result = Score { piece, entry, isolated, stepped_tuning, env, routing, parts, writing, tracks, pads, sample_parts, reused, index }
     insert(mut result)
     result
 }

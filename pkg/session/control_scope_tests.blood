@@ -1,0 +1,49 @@
+namespace session
+
+priv fn raise_air(mut s: Desk) -> ControlPoint needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let .Some(d) = s.devices.find_index({ row => row.path == "air.gain" }) else { fail conflict("Missing air gain") }
+    let .Some(k) = s.devices[d].controls.find_index({ row => row.id == "gain_db" }) else { fail conflict("Missing gain slot") }
+    knob(mut s, d, k, -2.0)?
+    .Knob { device: d, control: k }
+}
+
+test "Desk previews every bus feeder from an isolated mixer but stages only on the reviewed project" {
+    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-whole-bus")?
+        defer tmp.close_quiet()
+        let spine = tmp.join("spine.mz")?
+        let member = tmp.join("lead.mz")?
+        let src = "piece ensemble\nform a:1\nbus air = [fx.gain(-3dB)] -> master\n"
+        std.sys.write_text(spine, src)?
+        std.sys.write_text(member, "part melody = note(C4)\ntrack lead = melody -> synth.studio() -> air\n")?
+        std.sys.write_text(tmp.join("copy.mz")?, "part harmony = note(E4)\ntrack copy = harmony -> synth.studio() -> air\n")?
+        let isolated = open(member)
+        assert isolated.playable && isolated.tracks.len() == 1 && isolated.tracks[0].name == "lead"
+        let point = raise_air(mut isolated)?
+        let preview = control_review(isolated, point, false)?
+        assert preview.buses == ["air"] && preview.detail.contains("inputs: copy, lead")
+        assert preview.detail.contains("project directory")
+        let .Err(refusal) = try control_stage(mut isolated, preview, ["air"]) else { assert false; return }
+        assert refusal.message.contains("project directory") && review_drafts(isolated, true)?.is_empty()
+
+        let whole = open(tmp.path())
+        assert whole.playable && whole.tracks.len() == 2
+        let dial = raise_air(mut whole)?
+        let reviewed = control_review(whole, dial, false)?
+        assert reviewed.buses == ["air"] && reviewed.detail.contains("inputs: copy, lead")
+        assert (try control_stage(mut whole, reviewed, [])).is_err()
+        std.sys.write_text(tmp.join("third.mz")?, "part bass = note(C3)\ntrack low = bass -> synth.studio() -> air\n")?
+        assert (try control_stage(mut whole, reviewed, ["air"])).is_err()
+        assert review_drafts(whole, true)?.is_empty() && std.sys.Fs.read_text(spine)? == src
+
+        let updated = open(tmp.path())
+        let current = raise_air(mut updated)?
+        let approved = control_review(updated, current, false)?
+        assert approved.detail.contains("inputs: copy, lead, low")
+        control_stage(mut updated, approved, ["air"])?
+        assert updated.staged && updated.scope.contains("inputs: copy, lead, low")
+        assert std.sys.Fs.read_text(spine)? == src
+        resume(mut isolated, updated.change)
+        assert !isolated.staged && isolated.status.contains("project directory")
+    }
+}

@@ -115,21 +115,26 @@ priv fn list_values(mut c: Lower, m: Module, mut env: muse.Env, expr: Span, plac
     move out
 }
 
+priv fn list_index(c: Lower, m: Module, mut env: muse.Env, x: Span, mut deps: Vec<u64>, depth: u64 = 0) -> f64 needs { dsp.Math } fails { roll.Error } {
+    let at = evaluate_fixed(c, m, mut env, x, false, mut deps, false, depth)?
+    if at.kind != "num" || at.dim != "" || at.n.trunc() != at.n { fail issue(m, x, "E0230", "list index must be a whole number") }
+    at.n
+}
+
 priv fn indexed(mut c: Lower, m: Module, mut env: muse.Env, x: Span) -> u64 needs { dsp.Math } fails { roll.Error } {
     let open = path_end(m, x)
     if !c.helpers.is_empty() || open >= x.b || word(m, open) != "[" || m.words[open].next != x.b { fail issue(m, x, "E0230", "index a named list, not a signal") }
     let deps = Vec.new<u64>()
-    let at = evaluate_fixed(c, m, mut env, inside(m, open), false, mut deps)?
+    let at = list_index(c, m, mut env, inside(m, open), mut deps)?
     fix_inputs(mut c, deps)
-    if at.kind != "num" || at.dim != "" || at.n.trunc() != at.n { fail issue(m, x, "E0230", "list index must be a whole number") }
     let base = span(x.a, open)
     if binding(c, word(m, x.a)) is .Some(j) {
         if c.bindings[j].reg != NO_REG || c.bindings[j].table.b != 0 { fail issue(m, base, "E0230", "index a signal list") }
-        return c.bindings[j].list[position(m, x, at.n, c.bindings[j].list.len())?]
+        return c.bindings[j].list[position(m, x, at, c.bindings[j].list.len())?]
     }
     let list = muse.eval(mut env, location(m, base))?
     if list.kind != "list" || list.items.len() > 256 { fail issue(m, base, "E0230", "expected a module list of at most 256 numbers") }
-    let item = list.items[position(m, x, at.n, list.items.len())?]
+    let item = list.items[position(m, x, at, list.items.len())?]
     if item.kind != "num" { fail issue(m, x, "E0230", "the indexed element is not numeric") }
     number(mut c, m, env, x, item.n, item.dim)?
 }
@@ -166,14 +171,9 @@ priv fn statement(mut c: Lower, m: Module, mut env: muse.Env, stmt: Span, allow_
     if !(kind is "node" | "let") {
         let call = call_name(m, stmt)
         if call == "oversample" {
-            let args = arguments(m, stmt)
-            if args.len() != 1 { fail issue(m, stmt, "E0243", "oversample needs one factor") }
-            let arg = args[0]
-            if named(m, arg) {
-                if word(m, arg.a) != "factor" { fail issue(m, arg, "E0232", "oversample expects factor") }
-                arg.a += 2
-            }
-            oversample(mut c, m, mut env, arg)?
+            let factor = Port { name: "factor", kind: .Fixed, required: true }
+            let bound = bind_ports(m, stmt, call, [factor], arguments(m, stmt))?
+            oversample(mut c, m, mut env, bound[0])?
         } else {
             let place: Placement = if call == "delay.write" && allow_state { .Write } else { .Pure }
             let _ = signal(mut c, m, mut env, stmt, place)?

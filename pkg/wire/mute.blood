@@ -1,6 +1,8 @@
 namespace wire
 
-priv fn mute_spec(env: muse.Env, site: roll.Site) -> (Vec<str>, roll.Site) fails { roll.Error } {
+priv struct MuteSpec { targets: Vec<str>, at: roll.Site, site: roll.Site }
+
+priv fn mute_spec(env: muse.Env, site: roll.Site) -> MuteSpec fails { roll.Error } {
     let w = words(env, site)
     let targets = Vec.new<str>()
     let many = token(w, 1) == "["
@@ -15,7 +17,7 @@ priv fn mute_spec(env: muse.Env, site: roll.Site) -> (Vec<str>, roll.Site) fails
     }
     if many { i += 1 }
     if targets.is_empty() || !(token(w, i) is "during" | "in" | "=") { fail issue(site, "E0308", "Mute needs targets and a window.") }
-    (move targets, span(w, i + 1, w.marks.len()))
+    MuteSpec { targets, at: span(w, i + 1, w.marks.len()), site }
 }
 
 priv fn mute_tick(v: muse.Value, site: roll.Site) -> u64 fails { roll.Error } {
@@ -47,8 +49,9 @@ priv fn one_mute(target: str, v: muse.Value, site: roll.Site) -> Mute fails { ro
     cut
 }
 
-priv fn mute(mut env: muse.Env, c: Catalog, site: roll.Site, mut cuts: Vec<Mute>) needs { dsp.Math } fails { roll.Error } {
-    let (targets, at) = mute_spec(env, site)?
+priv fn mute(mut env: muse.Env, c: Catalog, spec: MuteSpec, mut cuts: Vec<Mute>) needs { dsp.Math } fails { roll.Error } {
+    let at = spec.at
+    let site = spec.site
     let v = try { muse.eval(mut env, at)? } catch {
         roll.Error { code, message, site: origin, related, recording, mono } => {
             if !recording.is_empty() { fail roll.Error { code, message, site: origin, related, recording, mono } }
@@ -56,7 +59,7 @@ priv fn mute(mut env: muse.Env, c: Catalog, site: roll.Site, mut cuts: Vec<Mute>
         },
     }
     let several = v.kind == "list" && !(v.items.len() == 2 && v.items[0].kind == "num" && v.items[1].kind == "num")
-    for target in targets {
+    for target in spec.targets {
         let known = c.routes.contains(target)
         if !known && !assumed_route(env, target) { fail issue(site, "E0308", "Unknown mute target `$target`. Available: ${std.text.join(c.routes, ", ")}.") }
         if several {

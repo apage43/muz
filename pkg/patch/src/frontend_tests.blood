@@ -56,6 +56,149 @@ patch tint(a: Float = 0.25, b: Float = a * 2, c: Float = b) : Instrument {
     }
 }
 
+test "frontend named patch ports reserve their slots before positional operands" {
+    provide { dsp.Math } {
+        let cases: Vec<(str, f64, f64)> = [
+            ("input = o, 2kHz", 2000.0, 0.707), ("o, cutoff = 3kHz, 0.9", 3000.0, 0.9),
+            ("2kHz, input = o", 2000.0, 0.707), ("o, 0.9, cutoff = 3kHz", 3000.0, 0.9),
+            ("q = 0.9, 3kHz, input = o", 3000.0, 0.9), ("o, 2kHz", 2000.0, 0.707),
+            ("cutoff = 3kHz, q = 0.9, input = o", 3000.0, 0.9)]
+        for (args, hz, q) in cases {
+            let c = front_program("patch p() : Instrument { node o = osc.saw(note.freq); out stereo(filter.svf_lp($args)) }", "")?
+            let id = c.p.code[c.p.left].args[0]
+            let f = c.p.code[id]
+            assert c.p.code[c.p.right].args[0] == id && f.op == .SvfLp && f.count == 3
+            assert c.p.code[f.args[0]].op == .Osc && c.p.code[f.args[0]].constants[0] == 1.0
+            assert c.p.code[f.args[1]].op == .Number && c.p.code[f.args[1]].value == hz
+            assert c.p.code[f.args[2]].op == .Number && c.p.code[f.args[2]].value == q
+            assert c.p.graph.nodes[id].ports == ["input", "cutoff", "q"] && c.p.slots == 2
+        }
+    }
+}
+
+test "frontend mixed calls preserve helper inputs, variadics, hidden ports and aliases" {
+    provide { dsp.Math } {
+        let src = r#"fn trim(x) = clamp(src = max(a = x, -1, -0.5), -0.25, 0.25)
+patch p() {
+  node d = delay.read(delay = 1ms, 4ms)
+  node o = osc.square(freq = note.freq, 0.75)
+  delay.write(dl = d, trim(o), 0.5)
+  out stereo(d, lfo.sync(waveform = "triangle", 1beats, 0.125))
+}"#
+        let c = front_program(src, "")?
+        let d = c.p.code[c.p.left].args[0]
+        let w = c.p.code[c.p.graph.nodes[d].feedback[0]]
+        assert w.op == .DelayWrite && w.index == d && w.slot == c.p.code[d].slot && c.p.slots == 2
+        assert c.p.code[d].constants[0] == 0.004 && c.p.code[w.args[1]].value == 0.5
+        let clip = c.p.code[w.args[0]]
+        let last = c.p.code[clip.args[0]]
+        let first = c.p.code[last.args[0]]
+        let o = c.p.code[first.args[0]]
+        assert clip.op == .Clamp && last.op == .Max && first.op == .Max
+        assert o.op == .Osc && o.count == 2 && o.constants[0] == 2.0 && c.p.code[o.args[1]].value == 0.75
+        let lfo = c.p.code[c.p.code[c.p.right].args[0]]
+        assert lfo.op == .Lfo && lfo.constants[0] == 3.0 && c.p.code[lfo.args[1]].value == 0.125
+    }
+}
+
+test "frontend table discovery and operator lowering agree on reserved slots" {
+    provide { dsp.Math } {
+        let src = r#"patch p(scale = 0.5) {
+  let points = [[-1, -scale], [1, scale]]
+  let freq = note.freq * 2
+  let frames = [[0, 1, 0, -1]]
+  let attack = [[1ms, 1]]
+  let release = [[2ms, 0]]
+  node o = wavetable(freq, frames = frames)
+  out stereo(shape(src = o, points, false), env.mseg(attack = attack, release, 0.25))
+}"#
+        let c = front_program(src, "")?
+        let shape = c.p.code[c.p.code[c.p.left].args[0]]
+        let wave = c.p.code[shape.args[0]]
+        let env = c.p.code[c.p.code[c.p.right].args[0]]
+        assert wave.op == .Wavetable && c.p.code[wave.args[0]].op == .Mul
+        assert c.p.tables[wave.index].rows[0] == [0.0, 1.0, 0.0, -1.0]
+        assert shape.op == .Shape && shape.constants[0] == 0.0 && c.p.code[0].fixed
+        assert c.p.tables[shape.index].rows[1] == [1.0, 0.5]
+        assert env.op == .Mseg && env.constants[0] == 0.25
+        assert c.p.tables[env.index].rows[0][1] == 1.0 && c.p.tables[env.second].rows[0][1] == 0.0
+    }
+}
+
+test "frontend fixed list operands freeze the selector and selected value only" {
+    provide { dsp.Math } {
+        let src = r#"patch p(which = -1, fast: Time = 125ms, slow: Time = 250ms) {
+  let times = [note.age, fast, slow]
+  let indices = [which]
+  out env.adsr(attack = times[indices[0]] * pow(2, base = 2), 50ms)
+}"#
+        let a = front_program(src, "")?
+        let b = front_program(src, "p(which = 1, fast = 500ms)")?
+        let first = a.p.code[a.p.code[a.p.left].args[0]]
+        let second = b.p.code[b.p.code[b.p.left].args[0]]
+        assert first.op == .Adsr && first.constants[0] == 1.0 && first.constants[1] == 0.05
+        assert second.constants[0] == 2.0 && second.constants[1] == 0.05
+        assert a.p.code[0].fixed && !a.p.code[1].fixed && a.p.code[2].fixed
+        assert b.p.code[0].fixed && b.p.code[1].fixed && !b.p.code[2].fixed
+        front_reject(src.replace("which = -1", "which = 0"), "E0236")
+        front_reject(src.replace("indices[0]", "note.gate"), "E0236")
+        front_reject(src.replace("indices[0]", "3"), "E0230")
+        front_reject(src.replace("indices[0]", "0.5"), "E0230")
+        front_reject(src.replace("2, base = 2", "base = 2, base = 3"), "E0233")
+    }
+}
+
+test "frontend nested mapped calls keep distinct state and bind fixed math in port order" {
+    provide { dsp.Math } {
+        let src = r#"patch p(limit = 3) {
+  oversample(factor = 2)
+  let limits = [limit, note.velocity]
+  let cutoffs = [1kHz, 2kHz]
+  node bands = map(range(2), fn(i) => clip(src = filter.svf_lp(input = note.gate, cutoffs[i]), 0, pow(2, base = max(2, a = limits[0]))))
+  out stereo(bands[0], bands[1])
+}"#
+        let c = front_program(src, "")?
+        assert c.p.factor == 2 && c.p.slots == 2 && c.p.code[0].fixed
+        for k in 0..2 {
+            let output = if k == 0 { c.p.left } else { c.p.right }
+            let clip = c.p.code[c.p.code[output].args[0]]
+            let filter = c.p.code[clip.args[0]]
+            assert clip.op == .Clip && clip.constants[0] == 0.0 && clip.constants[1] == 9.0
+            assert filter.op == .SvfLp && filter.slot == k.to_i64()
+            assert c.p.code[filter.args[1]].value == (k + 1).to_f64() * 1000.0
+        }
+        front_reject(src.replace("limits[0]", "limits[1]"), "E0236")
+        front_reject(src.replace("base =", "bogus ="), "E0232")
+    }
+}
+
+test "frontend mixed calls reject duplicate, unknown, surplus, missing and unsafe operands" {
+    provide { dsp.Math } {
+        for (call, code) in [("filter.svf_lp(0, cutoff = 1kHz, cutoff = 2kHz)", "E0233"),
+                             ("filter.svf_lp(0, cutof = 2kHz)", "E0232"), ("filter.svf_lp(cutoff = 1kHz)", "E0235"),
+                             ("filter.svf_lp(input = 0, 2kHz, 0.7, 9)", "E0234"), ("filter.svf_lp(input = 0, 1ms)", "E0201"),
+                             ("filter.svf_lp(0, cutoff = 2kHz, 0)", "E0246"), ("osc.sine(freq = 2Hz, 3)", "E0234"),
+                             ("osc.saw()", "E0235"), ("osc.sine(waveform = 1, 2Hz)", "E0232"),
+                             ("env.adsr(attack = 2ms, note.age)", "E0236"),
+                             ("shape(src = 0, [[-1, -1], [1, 1]], false, quality = 1)", "E0233"),
+                             ("stereo(osc.saw(note.freq), q = 3)", "E0232")] {
+            front_reject("patch p() { out $call }", code)
+        }
+        let duplicate = "patch p() { out lfo.sync(wave = 1, waveform = 2) }"
+        let result = try front_program(duplicate, "")
+        if move result is .Err(e) {
+            assert e.code == "E0233" && e.message.contains("`wave`") && duplicate[e.site.start..e.site.end] == "waveform"
+        } else { assert false }
+        front_reject("fn f(x) = x\npatch p() { out f(x = 1) }", "E0230")
+        // Make the helper valid in the score language as well, so an
+        // undefined global can't mask the patch-specific violation.
+        front_reject("let filter = {svf_lp: fn(x, cutoff) => x}\nfn f(x) = filter.svf_lp(input = x, 2kHz)\npatch p() { out f(1) }", "E0210")
+        front_reject("let clip = fn(x,lo,hi) => x\nfn f(x) = clip(src = x, 0, x)\npatch p() { out f(1) }", "E0236")
+        front_reject("patch p() { node d = delay.read(1ms); delay.write(delay = d, 1); delay.write(2, delay = d); out d }", "E0240")
+        front_reject("patch p() { oversample(2, factor = 4); out 1 }", "E0234")
+    }
+}
+
 test "frontend map elements, delay ownership, helper call paths and indexed signals" {
     provide { dsp.Math } {
         let src = r#"fn blend(a, b) = a * a + b

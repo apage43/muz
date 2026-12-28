@@ -271,8 +271,10 @@ test "render-only automatic instruments use part roles and retain the authored m
             assert t.part == t.id && t.instrument.text == "synth.studio" && t.db == -3.0 && t.output == "master"
         }
         assert r.ports[0].address == "a.inst" && r.ports[2].address == "z.inst"
+        let count = r.ports.len()
+        assert r.ports.any({ p => p.address == "master.in" && p.kind == "input" })
         assert lookup(r, "master.gain.gain_db", 0) == .Some(-9.0)
         auto_route(env, mut r)?
-        assert r.tracks.len() == 2 && r.ports.len() == 6
+        assert r.tracks.len() == 2 && r.ports.len() == count
     }
 }

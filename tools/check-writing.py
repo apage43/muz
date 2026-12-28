@@ -587,6 +587,63 @@ track second = lead -> synth.studio() -> master
     cli.error('eval', 'absent.mz', status=4)
 
 
+def static_gate_inputs(cli):
+    # REF X_perform_repairs: generated releases still belong to their source
+    # syllables, even when the release starts in the next bar or after the form.
+    breath = '''piece breath
+meter 4/4
+tempo 120bpm
+key C major
+form a:3
+part vox in a : Vocal(voice = "alto", mode = Melody) {
+  score { | c4:q d4:q e4:q f4:q | r:h r:h | c4:q d4:q e4:q f4:q | }
+  lyrics "one two three four five six se ven"
+  with gate(100%)
+}
+check vox: prosody(max_phrase = 2.5s)
+'''
+    for joined in (False, True):
+        source = breath.replace('gate(100%)', 'gate(100%), releases(0, 0.5, 2s)') if joined else breath
+        path = cli.write('breath.mz', source)
+        rows = cli.check(path, status=int(joined))
+        phrase = metric(rows, 'prosody.max_phrase')
+        coda = metric(rows, 'prosody.syllable_coda')
+        assert phrase['value'] == (8 if joined else 2) and phrase['threshold'] == 2.5
+        assert coda['value'] == (6 if joined else 0) and coda['threshold'] == 0
+        assert phrase['status'] == coda['status'] == ('Failed' if joined else 'Passed')
+        assert metric(rows, 'prosody.stress_meter')['status'] == 'Passed'
+        assert metric(rows, 'prosody.consonant_cluster')['status'] == 'Passed'
+        inspection = cli.evaluate(path)
+        assert len(rows) == 4 and inspection['warnings'] == []
+        assert inspection['failing_checks'] == ([phrase, coda] if joined else [])
+        tones = inspection['performed']['vox']['tones']
+        written = {t['tone_id']: t for t in tones if not t['extra']}
+        generated = [t for t in tones if t['extra']]
+        assert len(written) == 8 and len(generated) == (8 if joined else 0)
+        for hit in generated:
+            original = written[hit['score_tone_id']]
+            assert hit['lyric'] == original['lyric'] and hit['lyric']
+            assert hit['phones'] == original['phones'] and hit['phones']
+
+    rule = 'check t: overrun, zone_coverage'
+    for bound in (False, True):
+        route = ('part keys in a = note(C4, 4beats)\ntrack t = keys -> ' if bound else 'track t = ')
+        path = cli.write('binding.mz', f'piece binding\nform a:1\n{route}synth.studio() -> master\n{rule}\n')
+        rows = cli.check(path, status=0 if bound else 1)
+        inspection = cli.evaluate(path)
+        assert inspection['warnings'] == []
+        assert inspection['failing_checks'] == ([] if bound else rows)
+        if bound:
+            assert [r['gate_id'] for r in rows] == ['sample.overrun', 'zone_coverage']
+            for row in rows:
+                assert row['status'] == 'Unverified' and row['detail'] == {'Unevaluated': 'NotZoneSampler'}
+        else:
+            row, = rows
+            assert row['gate_id'] == 'target.unresolved' and row['target'] == 't' and row['status'] == 'Failed'
+            assert row['value'] == 2 and row['threshold'] is None and row['detail'] == {'Unevaluated': 'NoBoundPart'}
+            assert snippet(row['location'], path).strip() == rule
+
+
 def samples(cli):
     # One second of non-silent PCM. With the same held duration only the octave-up note runs out.
     with wave.open(str(cli.root / 'test.wav'), 'wb') as wav:
@@ -657,5 +714,6 @@ if __name__ == '__main__':
         projects(cli)
         performances(cli)
         gates(cli)
+        static_gate_inputs(cli)
         samples(cli)
         print('Writing passed: tokens, fmt, imports, expressions, clocks, origins, performance and static gates')

@@ -237,6 +237,11 @@ pub fn lookup(mut env: Env, v: Value, key: Value, site: roll.Site) -> Option<Val
 }
 
 priv fn access(mut env: Env, v: Value, key: Value, dot: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if dot && v.kind == "str" && (key.text is "notes" | "span") {
+        if named_pattern(mut env, v.text, site) is .Some(part) {
+            if pattern_field(mut env, part, key.text)? is .Some(value) { return move value }
+        }
+    }
     if key.kind == "range" && v.kind == "list" {
         let bounds = slice_bounds(v.items.len(), key, site)?
         let cost = slice_cost(v.items, bounds, env.limit - env.steps)

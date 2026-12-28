@@ -1,13 +1,13 @@
 namespace wire
 
-priv fn expanded(r: Routing, track: Track) -> bool {
+priv fn expanded(r: Routing, track: Track, autos: [Schedule], cuts: [MuteSpec]) -> bool {
     for pad in track.pads {
         if !pad.sends.is_empty() || !pad.effects.is_empty() { return true }
         if !pad.sample && pad.origin.end == 0 { return true }
         for e in r.edges { if e.kind == "sidechain" && e.from == pad.id { return true } }
-        for cut in r.mutes { if cut.target == pad.id { return true } }
+        for cut in cuts { if cut.targets.contains(pad.id) { return true } }
         let prefix = "${pad.id}."
-        for lane in r.automation { if lane.name.starts_with(prefix) { return true } }
+        for lane in autos { if lane.target.starts_with(prefix) { return true } }
     }
     false
 }
@@ -56,8 +56,7 @@ priv fn split_pads(p: roll.Pattern, pads: [Pad]) -> Vec<roll.Pattern> {
 
 priv fn bind_pads(mut env: muse.Env, mut r: Routing) {
     for n in 0..r.tracks.len() {
-        if !expanded(r, r.tracks[n]) { continue }
-        r.tracks[n].expanded = true
+        if !r.tracks[n].expanded { continue }
         let track: view Track = r.tracks[n]
         let .Some(source) = env.parts.lookup(track.part) else { continue }
         let parts = split_pads(env.patterns[source.id], track.pads)

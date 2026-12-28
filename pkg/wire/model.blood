@@ -43,7 +43,7 @@ pub struct Stage {
 }
 
 @derive(std.Json)
-pub struct Send { bus: str, db: f64, pre: bool = false, site: roll.Site }
+pub struct Send { bus: str, address: str, db: f64, pre: bool = false, site: roll.Site }
 
 @derive(std.Json)
 pub struct Pad {

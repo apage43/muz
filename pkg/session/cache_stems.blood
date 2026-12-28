@@ -147,7 +147,7 @@ priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, cache: Cac
         if !reason.is_empty() { row.reasons.push(move reason); work.rows.push(move row); continue }
         let upstream = cache_shape(p, tap, move scope)
         if upstream.opaque { row.kind = "plugin_stem" }
-        row.key = digest("bmz/stem/2:$layout:${upstream.graph}:${upstream.realization}")
+        row.key = digest("bmz/stem/3:$layout:${upstream.graph}:${upstream.realization}")
         // A hit must span the whole graph plus latency. Do not hash a
         // multi-minute slot when the remaining PCM budget rules it out.
         if !fresh && work.end > work.remaining / 8 {

@@ -181,6 +181,32 @@ int bmz_journal_external(const char *s, size_t n) {
     return open_regular(AT_FDCWD, s, n, 1);
 }
 
+// Import lookup tests file *kind*, not readability or directory existence.
+// O_PATH never opens a device or blocks on a FIFO. Keep the original spelling
+// (including parents before "..") and the same no-alias rule as byte guards.
+static int probe_file(int root, const char *s, size_t n, struct stat *st) {
+    char buf[PATH_MAX];
+    int rc = name(buf, s, n);
+    if (rc < 0) return rc;
+    int fd = buf[0] == '/' ? absolute(buf, O_PATH) : beneath(root, buf, O_PATH);
+    if (fd == -ENOENT || fd == -ENOTDIR) return 0;
+    if (fd < 0) return fd;
+    rc = fstat(fd, st) ? -errno : S_ISREG(st->st_mode);
+    close(fd);
+    return rc;
+}
+
+int bmz_journal_probe(int root, const char *path, size_t n, const char *resolved, size_t len) {
+    struct stat actual, expected;
+    int rc = probe_file(root, path, n, &actual);
+    if (rc < 0) return rc;
+    if (!len) return !rc;
+    if (!rc) return 0;
+    rc = probe_file(root, resolved, len, &expected);
+    if (rc <= 0) return rc;
+    return actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
+}
+
 int bmz_journal_chunk(int fd, unsigned char *out, size_t n) {
     if (n > INT_MAX) return -EINVAL;
     ssize_t got;

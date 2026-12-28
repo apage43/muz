@@ -7,6 +7,14 @@ pub fn cache_routes(m: score.Score, p: Plan, opts: Options, cuts: [Cut]) -> Vec<
     move choice.active
 }
 
+// The manifest is shared by bounded requests and full renders, so include
+// the natural stopping boundary even when this request ends before it.
+pub fn cache_quiet_start(m: score.Score, p: Plan, opts: Options) -> Option<u64> needs { dsp.Math } {
+    if !p.implicit_tail || opts.pre || opts.tail.is_some() { return .None }
+    let form = conductor.frame(m.env.clock, m.env.clock.end, opts.rate)
+    .Some(quiet_start(m, opts.rate, form))
+}
+
 pub fn cache_setup(d: Device) -> str {
     let hash = std.hash.Blake3.new()
     hash.update(std.json.encode(d.mods))

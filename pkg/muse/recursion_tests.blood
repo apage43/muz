@@ -1,0 +1,87 @@
+namespace muse
+
+test "recursive score checks and probes retain operands, block bindings and callback frames" {
+    provide { dsp.Math } {
+        let text = r#"fn count(n) = if n <= 0 { 0 } else { 1 + count(n - 1) }
+fn deep(n) {
+  let m = n - 1
+  if m <= 0 { [0] } else { concat([m], deep(m)) }
+}
+fn via_map(n) = if n <= 0 { 0 } else { 1 + sum(map([n], fn(k) => via_map(k - 1))) }
+"#
+        let start = text.len() + 6
+        text.push("check count(100) == 100 && count(4000) == 4000 && len(deep(3000)) == 3000 && via_map(2000) == 2000")
+        let env = core_env(text)?
+        assert eval_assertion(mut env, roll.Site { start, end: text.len() })?.is_none()
+        let result = probe(mut env, 0, "[count(100), deep(4), via_map(100)]")?
+        assert json(env, result) == "[100,[3,2,1,0],100]"
+    }
+}
+
+test "recursion counts active calls, including the base case, rather than total calls or syntax levels" {
+    provide { dsp.Math } {
+        let text = "fn down(n, acc = 0) = if n == 0 { acc } else { down(acc = acc + 1, n = n - 1) }\n"
+        let env = core_env(text)?
+        assert probe(mut env, 0, "down(4999) + down(2)")?.n == 5001.0
+        let error = expression_error(mut env, "down(5000)")
+        assert error.code == "E0357" && error.message.contains("`down`") && error.message.contains("5000")
+        assert text[error.site.start..error.site.end] == "down(acc = acc + 1, n = n - 1)"
+        assert probe(mut env, 0, "down(3)")?.n == 3.0
+    }
+}
+
+test "runaway direct, mutual and higher-order recursion blame a written call and unwind lazy globals" {
+    provide { dsp.Math } {
+        let bodies = ["fn forever(n) = forever(n + 1)\nlet x = forever(0)\n",
+                      "fn forever(n) = sum(map([n], fn(k) => forever(k)))\nlet x = forever(0)\n",
+                      "fn ping(n) = pong(n)\nfn pong(n) = ping(n)\nlet x = ping(0)\n"]
+        for text in bodies {
+            let env = core_env(text)?
+            let result = try validate(mut env)
+            assert result.is_err()
+            if move result is .Err(e) {
+                let name = if text.contains("ping") { "ping" } else { "forever" }
+                assert e.code == "E0357" && e.message.contains("`$name`") && e.message.contains("5000")
+                assert text[e.site.start..e.site.end].starts_with("$name(")
+            }
+            assert probe(mut env, 0, "map([2], fn(x) => x + 1)[0]")?.n == 3.0
+        }
+    }
+}
+
+test "recursive calls share expansion costs and cannot create unbounded nested values" {
+    provide { dsp.Math } {
+        let env = core_env("fn tree(n) = if n == 0 { 1 } else { tree(n - 1) + tree(n - 1) }\nfn wrap(n) = if n == 0 { 1 } else { [wrap(n - 1)] }\n")?
+        env.limit = 512
+        assert probe(mut env, 0, "tree(5)")?.n == 32.0
+        let work = expression_error(mut env, "tree(12)")
+        assert work.code == "E0357" && work.message.contains("expansion limit")
+        env.limit = 10000
+        assert expression_error(mut env, "wrap(300)").code == "E0357"
+        assert probe(mut env, 0, "wrap(3)[0][0][0]")?.n == 1.0
+    }
+}
+
+test "native note callbacks count reentries, not the syntax in each caller" {
+    provide { dsp.Math } {
+        let env = core_env("fn grow(n) = if n == 0 { note(C4) } else { flat_map_notes(note(C4), fn(x) => grow(n - 1)) }\n")?
+        assert probe(mut env, 0, "notes(grow(32))[0].pitch")?.n == 60.0
+        assert expression_error(mut env, "grow(200)").code == "E0357"
+        assert probe(mut env, 0, "len(notes(grow(32)))")?.n == 1.0
+    }
+}
+
+test "unrelated expression nesting and lazy dependencies retain independent depth guards" {
+    provide { dsp.Math } {
+        let src = "let item0 = 1\n"
+        for i in 1..=127 { src.push("let item$i = item${i - 1}\n") }
+        let env = core_env(src)?
+        let error = expression_error(mut env, "item127")
+        assert error.code == "E0357" && error.message.contains("expression expansion is too deep")
+        assert probe(mut env, 0, "item126")?.n == 1.0
+        let nested = "2"
+        for _ in 0..99 { nested = "($nested)" }
+        assert probe(mut env, 0, nested)?.n == 2.0
+        assert expression_error(mut env, "($nested)").code == "E0140"
+    }
+}

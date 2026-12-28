@@ -21,6 +21,7 @@ priv struct Channel {
     player: Player = Player {}
     compensate: Delay = Delay {}
     effects: Vec<u64> = []
+    trim: InputTrim = InputTrim {}
     level: Fader
     stages: Vec<Processor> = []
     kernels: Vec<patch.State> = []
@@ -86,7 +87,6 @@ pub fn report_unanswered(mut e: Engine, m: score.Score, p: Plan) {
         if c.level.muted { continue }
         if c.player.kind == .Kit {
             let track = m.routing.tracks[p.routes[c.route].track]
-            if track.expanded { continue }
             for pad in track.pads { let _ = c.player.kit_keys.set(pad.midi_note) }
         } else if c.player.kind != .Sample { continue }
         c.player.report_misses = true
@@ -114,7 +114,9 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
     let r = p.routes[c.route]
     if key.is_some() { c.level.windows = false }
     if c.cut != std.u64.MAX { return }
-    if r.source != std.u64.MAX {
+    if r.kind == "track" && m.routing.tracks[r.track].expanded {
+        c.trim = input_trim(m, opts, p.devices[r.source].path)
+    } else if r.source != std.u64.MAX {
         if key is .Some(single) {
             if r.track == track {
                 c.player = player(m, single, p, r, opts, origin, true, mut c.kernels, meter)?
@@ -132,7 +134,7 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
             }
             c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts, meter)?
         } else { c.counts.latency = c.player.latency }
-    }
+    } else if !r.chain.is_empty() { c.trim = input_trim(m, opts, "${r.id}.in") }
     for feed in inputs {
         if feed.key { c.detectors.push(feed.source); continue }
         let edge = m.routing.edges[feed.edge]
@@ -365,6 +367,7 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
         }
     } else {
         sum_inputs(mut c.bus.insert, mut c.feeds, buses, times, n, elapsed)
+        trim_input(mut c.trim, mut c.bus.insert, times, c.bus.offset, elapsed, n)
         if !c.bus.input.left.is_empty() { copy_block(mut c.bus.input, c.bus.insert, n) }
         if c.player.kind != .None {
             let start = if q.profile { std.perf.now_ns() } else { 0u64 }

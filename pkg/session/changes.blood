@@ -101,6 +101,55 @@ priv fn load_change(root: str, id: str) -> Change needs { std.sys.Fs } fails { E
     c
 }
 
+// A form suppresses implicit inheritance, not an explicit import. Even
+// through a helper, the local spine is the same editable project source.
+priv fn partial_piece(root: str, isolated: bool, members: bool, files: [roll.Source]) -> bool {
+    if isolated || members { return isolated }
+    let spine = std.path.join(root, "spine.mz")
+    for file in files { if file.role == "spine" || file.path == spine { return true } }
+    false
+}
+
+priv fn narrow_controls(p: Project) -> bool {
+    partial_piece(p.root, p.music.isolated, p.members.is_some(), p.music.env.sources)
+}
+
+priv fn control_directory_hint(p: Project) -> str {
+    "Open the project directory ${p.root} to stage, compare or apply mix changes with all inputs"
+}
+
+priv fn require_control_scope(p: Project) fails { Error } {
+    if narrow_controls(p) { fail conflict(control_directory_hint(p)) }
+}
+
+// Run inside the project's generation bracket, before compilation, so a
+// spine referring to a member also works when it cannot compile by itself.
+// Sketch rewrites instead bind to the exact file view in which they were made.
+priv fn promote_controls(mut snap: book.Snapshot, selection: str)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let entry = snap.files[snap.entry]
+    if !partial_piece(snap.root, snap.isolated, snap.members.is_some(), snap.files) { return }
+    if !selection.is_empty() {
+        let rewrites = for id in std.text.split_views(selection, ",") {
+            // Leave malformed and missing IDs for the ordered batch report.
+            let .Ok(c) = try load_change(snap.root, id) else { break false }
+            if c.version != 3 { break false }
+        } else { true }
+        if rewrites { return }
+    }
+    let whole = try { book.load(snap.root)? } catch { e => fail invalid(e) }
+    if whole.root != snap.root || whole.files[whole.entry].role != "spine" ||
+            !whole.files.any({ f => f.path == entry.path && f.text == entry.text }) {
+        fail conflict("Project membership changed while opening · reopen the project directory")
+    }
+    // Directory discovery cannot see a selected alias such as `current`.
+    // Retain the original spelling and winner, not a second resolution.
+    for item in snap.lookups {
+        if item.resolved == entry.path && item.path != item.resolved { whole.lookups.push(item.clone()) }
+    }
+    snap = move whole
+}
+
 priv fn impacts(p: Project, node: str, linked: bool) -> Vec<str> fails { Error } {
     if !linked { return [node.clone()] }
     try { score.impact(p.music, node)? } catch { e => fail invalid(e) }
@@ -159,6 +208,7 @@ priv fn review_key(c: Change) -> str {
 // propagating an assumed delta down the audio graph. A derived reader may move
 // in the opposite direction, or not at all. Both endpoints belong to review.
 priv fn project_change(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
+    require_control_scope(p)?
     if !c.primary_file.is_empty() && c.primary_file != p.file {
         fail conflict("change belongs to ${c.primary_file}, not ${p.file}")
     }
@@ -209,6 +259,7 @@ priv fn project_change(p: Project, mut c: Change) -> Project needs { dsp.Math, s
 
 priv fn check_scope(old: Change, now: Change) fails { Error } {
     if old.version == 1 {
+        if !now.buses.is_empty() { fail conflict("No stored shared-bus approval · review again") }
         if old.impact != now.impact || old.target != now.target { fail conflict("legacy gain scope changed; review again") }
         return
     }
@@ -239,5 +290,8 @@ priv fn scope_text(c: Change) -> str {
 priv fn stage_reply(result: StageReport) -> Reply {
     let body = if result.preview { "${scope_text(result.draft)}\nUse --local to detach or --linked --review-id ${result.review} for this scope" }
         else if result.withdrawn { result.diff.clone() } else { "${result.change}\n${result.diff}" }
+    if result.preview {
+        for bus in result.draft.buses { body.push("\nShared bus requires --acknowledge-bus $bus") }
+    }
     Reply { text: body, json: std.json.encode(result) }
 }

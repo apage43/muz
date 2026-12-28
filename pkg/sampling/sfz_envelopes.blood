@@ -112,7 +112,9 @@ priv fn sfz_multi(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str) -
         for stem in ["time", "level", "curve"] {
             if !field.starts_with(stem) { continue }
             let end = field.find_from("_", stem.len()) ?? field.len()
-            let index = std.num.parse_u64(field[stem.len()..end]) ?? 8
+            // Direct legacy CC suffixes (time1cc1, level1cc1) modulate
+            // existing points through sfz_param; they do not declare points.
+            let index = std.num.parse_u64(field[stem.len()..end]) ?? continue
             if index >= 8 { fail sfz_error(s, "$k: envelope point exceeds supported bound 7") }
             count = std.num.max(index + 1, count)
         }
@@ -137,10 +139,13 @@ priv fn sfz_multi_step(mut state: SfzMultiState, e: SfzMulti, cc: [f64], v: SfzS
     while state.point < e.points.len() {
         let p: view SfzPoint = e.points[state.point]
         let time = sfz_get(p.time, cc, v)
+        // Hold the value already reached, including the preceding level
+        // when the sustain segment has zero duration.
+        if state.point == e.sustain && !state.released && state.elapsed >= time { break }
         let target = sfz_get(p.level, cc, v).clamp(-1.0, 1.0)
         if state.elapsed + 1.0e-9 >= time {
             state.value = target
-            if state.point == e.sustain && !released { break }
+            if state.point == e.sustain && !state.released { break }
             state.origin = target
             state.point += 1
             state.elapsed = 0.0

@@ -208,26 +208,39 @@ priv fn phonetics(syllables: [perform.Syllable]) -> Vec<Sung> {
     out
 }
 
-/// The attack belongs to the first tone (possibly a grace), the release to
-/// the last. Every intervening tone sustains just the first nucleus.
+@derive(Copy)
+priv struct PhoneSpan { word: u64, start: u64, end: u64 }
+
+priv fn phone_span(word: u64, shape: Sounds, pos: u64, count: u64) -> PhoneSpan {
+    PhoneSpan { word, start: if pos == 0 { 0 } else { shape.onset },
+        end: if pos + 1 == count { shape.onset + 1 + shape.coda } else { shape.onset + 1 } }
+}
+
+/// Split consonants between the first and last written tones of a melisma.
+/// A modifier's hits inherit their source's phones, not a new division of them.
 pub fn phones(plan: perform.Plan) -> Map<u64, Vec<str>> {
     let result = Map.new<u64, Vec<str>>()
     let songs = phonetics(plan.syllables)
     for i in 0..plan.syllables.len() {
         let ids = plan.syllables[i].tones
         if ids.is_empty() { continue }
-        let nucleus_at = songs[i].shape.onset
+        let shape = songs[i].shape
         let symbols = std.mem.take(mut songs[i].symbols)
         if ids.len() == 1 { result.insert(ids[0], move symbols); continue }
         for j in 0..ids.len() {
-            let start = if j == 0 { 0u64 } else { nucleus_at }
-            let end = if j + 1 == ids.len() { symbols.len() } else { nucleus_at + 1 }
-            let group = Vec.with_capacity<str>(end - start)
-            for k in start..end {
-                if k == nucleus_at && j + 1 != ids.len() { group.push(symbols[k].clone()) }
+            let span = phone_span(i, shape, j, ids.len())
+            let group = Vec.with_capacity<str>(span.end - span.start)
+            for k in span.start..span.end {
+                if k == shape.onset && j + 1 != ids.len() { group.push(symbols[k].clone()) }
                 else { group.push(std.mem.take(mut symbols[k])) }
             }
             result.insert(ids[j], move group)
+        }
+    }
+    if !result.is_empty() {
+        for t in plan.tones {
+            if t.extra.is_empty() { continue }
+            if result.lookup(plan.written_ids[t.index]) is .Some(group) { result.insert(t.id, move group) }
         }
     }
     result
@@ -241,13 +254,26 @@ priv fn position_in_bar(clock: conductor.Clock, part: str, at: u64) -> i32 {
     if (at - bar.start) * bar.den % pulse == 0 { 1 } else { 2 }
 }
 
-/// Keep a melisma's separate performed tones: a long breath between its notes
-/// still breaks the phrase. Only the last tone sings the release consonants.
+/// A syllable covers every performed attack in its written tick span. The
+/// inherited phones, however, can put its coda on more than the final attack.
 priv fn prosody(mut report: Report, sources: [roll.Source], r: Rule, clock: conductor.Clock, plan: perform.Plan) {
     let sounds = phonetics(plan.syllables)
-    let by_id = Map.new<u64, u64>()
-    for i in 0..plan.tones.len() { by_id.insert(plan.tones[i].id, i) }
-    let sung = Vec.filled(plan.tones.len(), false)
+    let assigned = Map.new<u64, PhoneSpan>()
+    for i in 0..plan.syllables.len() {
+        let ids = plan.syllables[i].tones
+        for j in 0..ids.len() { assigned.insert(ids[j], phone_span(i, sounds[i].shape, j, ids.len())) }
+    }
+    // Plans are chronological in seconds. Break equal ticks in that same
+    // order, retaining the original sequence for the breath measurement.
+    let count = if plan.syllables.is_empty() { 0u64 } else { plan.tones.len() }
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let x = plan.tones[a].at
+        let y = plan.tones[b].at
+        if x == y { a.cmp(b) } else { x.cmp(y) }
+    }
+    let sung = Vec.filled(count, false)
     let inversions = 0u64
     let misplaced = 0u64
     let cluster_s = std.f64.MAX
@@ -255,39 +281,52 @@ priv fn prosody(mut report: Report, sources: [roll.Source], r: Rule, clock: cond
     let prior_release = 0.0
     let prior_stress = -1i32
     let prior_meter = -1i32
+    let first = 0u64
     for i in 0..plan.syllables.len() {
         let s = plan.syllables[i]
         let phon = sounds[i].shape
-        let valid = !s.tones.is_empty()
-        let principal = false
-        let last_at = s.start
-        for j in 0..s.tones.len() {
-            let .Some(index) = by_id.lookup(s.tones[j]) else { valid = false; continue }
+        while first < order.len() && plan.tones[order[first]].at < s.start { first += 1 }
+        let end = first
+        while end < order.len() && plan.tones[order[end]].at < s.end { end += 1 }
+        if first == end { prior_stress = -1; continue }
+        let attack = plan.tones[order[first]]
+        let latest = attack.release
+        let valid = true
+        let vowel = sounds[i].symbols[phon.onset].trim_matches("012")
+        for j in first..end {
+            let index = order[j]
             let tone = plan.tones[index]
-            if sung[index] || tone.at < last_at || tone.at >= s.end { valid = false }
-            if tone.at == s.text_at && tone.lyric == s.text { principal = true }
-            last_at = tone.at
             sung[index] = true
-            let attack = if j == 0 { phon.onset } else { 0u64 }
-            let release = if j + 1 == s.tones.len() { phon.coda } else { 0u64 }
-            if attack + release >= 3 { cluster_s = cluster_s.min((tone.release - tone.onset).max(0.0)) }
+            latest = latest.max(tone.release)
+            let onset = if j == first { phon.onset } else { 0u64 }
+            let coda = if j + 1 == end { phon.coda } else { 0u64 }
+            let consonants = onset + coda
+            if assigned.lookup(plan.written_ids[tone.index]) is .Some(span) {
+                let actual = sounds[span.word].symbols[span.start..span.end]
+                if actual.find_index({ p => p.trim_matches("012") == vowel }) is .Some(k) {
+                    consonants = actual.len() - 1
+                    let tail = phon.onset + 1
+                    if actual[k + 1..] != sounds[i].symbols[tail..tail + coda] { valid = false }
+                } else { valid = false }
+            } else if coda > 0 { valid = false }
+            if consonants >= 3 { cluster_s = cluster_s.min((tone.release - tone.onset).max(0.0)) }
         }
-        if phon.coda > 0 && (!valid || !principal) { misplaced += 1 }
-        let meter = position_in_bar(clock, plan.part, s.start)
-        if prior_stress >= 0 && phon.accent >= 0 && prior_meter >= 0 && meter >= 0 && s.onset - prior_release < 0.15 - 1.0e-9 {
+        if !valid { misplaced += 1 }
+        let meter = position_in_bar(clock, plan.part, attack.at)
+        if prior_stress >= 0 && phon.accent >= 0 && prior_meter >= 0 && meter >= 0 && attack.onset - prior_release < 0.15 - 1.0e-9 {
             compared = true
             if (prior_stress == 0 && prior_meter == 0 && phon.accent == 1 && meter == 2) || (prior_stress == 1 && prior_meter == 2 && phon.accent == 0 && meter == 0) { inversions += 1 }
         }
         prior_meter = meter
         prior_stress = phon.accent
-        prior_release = s.release
+        prior_release = latest
     }
     let phrase: f64 = 0.0
     let start: f64 = 0.0
     let end = -std.f64.MAX
-    for i in 0..plan.tones.len() {
+    for i in 0..count {
         let t = plan.tones[i]
-        if !sung[i] || t.release <= t.onset { continue }
+        if t.release <= t.onset || (!sung[i] && !assigned.contains(plan.written_ids[t.index])) { continue }
         if t.onset - end >= 0.15 - 1.0e-9 { start = t.onset }
         end = end.max(t.release)
         phrase = phrase.max(end - start)

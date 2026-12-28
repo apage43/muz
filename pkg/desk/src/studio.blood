@@ -204,7 +204,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 if action is .StageLinked { approval_linked(mut s) } else { approval_enter(mut s) }
                 return
             }
-            if action is .Apply && !claim_edit(mut s) { return }
+            if action is .Apply(_) && !claim_edit(mut s) { return }
             if (action is .Play | .Compare | .Audition(_) | .Restart) && !claim_transport(mut s) { return }
             let i = s.live.selected
             if action is .Audition(_) { approval_before(mut s, .Level(i)) }
@@ -213,7 +213,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if action is .Audition(_) { approval_touch(mut s, .Level(i)) }
             if action is .Revert { s.approval = Approval {} }
             if action is .Stop { let _ = relay.release(mut s.client, true) }
-            if action is .Apply && !s.live.staged {
+            if action is .Apply(_) && !s.live.staged {
                 cancel_open(mut s)
                 pin_scope(mut s)
                 bind_score(mut s)
@@ -385,6 +385,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('l'), m, .Act(.StageLinked))
     if live.staged {
         v.key(.Char('c'), m, .Act(.Compare))
-        if s.page == .Review && live.heard == .Both { v.key(.Char('a'), m, .Act(.Apply)) }
+        if s.page == .Review && live.heard == .Both {
+            v.key(.Char('a'), ui.Mods { shift: live.wide_review }, .Act(.Apply(live.wide_review)))
+        }
     }
 }

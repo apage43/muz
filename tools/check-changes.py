@@ -54,6 +54,8 @@ def independent_gestures(root):
     gain = ('lead', 'gain_db', -10)
     first = stage(root, *gain, -8, '--local', path=a)['change']
     second = stage(root, *gain, -7, '--local', path=b)['change']
+    # A neighbouring project appearing later does not own either song.
+    (root / 'spine.mz').write_text(SCORE)
     assert history(root, path=a)[first]['primary_file'] == a
     assert history(root, path=b)[second]['primary_file'] == b
     assert stage(root, *gain, -10, '--local', path=b)['withdrawn']
@@ -84,6 +86,146 @@ def independent_gestures(root):
     assert rows[older]['stale'] and not rows[newer]['stale']
     assert stage(root, *bus, -3, *options, path=a)['withdrawn']
     assert history(root, path=a)[older]['status'] == 'staged'
+
+
+def project_scope(root):
+    spine = root / 'spine.mz'
+    lead = root / 'lead.mz'
+    copy = root / 'copy.mz'
+    source = ('piece ensemble\ntempo 180bpm\nform reply:1\ntail 0s\n'
+              'let trim = -10dB\nbus air = [fx.gain(-3dB)] -> master\n')
+    first = 'part melody = note(C4)\ntrack lead = melody -> synth.studio() -> air @ trim\n'
+    second = 'part harmony = note(E4)\ntrack copy = harmony -> synth.studio() -> air @ trim\n'
+    spine.write_text(source)
+    lead.write_text(first)
+    bus = ('air.gain', 'gain_db', -3, -2)
+    ack = ('--local', '--acknowledge-bus', 'air')
+    # A single contributor is not shared. A new file after listening must
+    # invalidate both the printed candidate and the proposed scope.
+    solo = stage(root, *bus, '--local', path=lead.name)
+    assert solo['draft']['buses'] == [] and solo['draft']['controls'][0]['inputs'] == ['lead']
+    own = solo['change']
+    run(root, 'render', lead.name, '--change', own, '--receipt', '-o', 'solo.wav')
+    copy.write_text(second)
+    run(root, 'apply', own, '--path', lead.name, '--as-reviewed', 'solo.wav.receipt.json', error=4)
+    run(root, 'render', spine.name, '--change', own, '-o', 'stale.wav', error=4)
+    assert not (root / 'stale.wav').exists()
+    failed = run(root, 'changes', 'rebase', lead.name, '--change', own)
+    assert not failed['complete'] and 'shared-bus inputs' in failed['steps'][0]['reason']
+    assert history(root, path=spine.name)[own]['stale']
+    assert spine.read_text() == source
+
+    narrow = run(root, 'eval', lead.name)
+    assert narrow['isolated'] and [t['node'] for t in narrow['tracks']] == ['lead']
+    base = run(root, 'eval', '.')["revision"]
+    assert narrow['revision'] != base
+    paths = (lead.name, spine.name, '.', copy.name)
+    for path in paths:
+        preview = stage(root, *bus, path=path)
+        draft = preview['draft']
+        assert preview['preview'] and draft['base'] == base
+        assert draft['primary_file'] == draft['target_file'] == spine.name
+        assert draft['buses'] == ['air']
+        movement, = draft['controls']
+        assert movement['inputs'] == ['copy', 'lead']
+        refusal = stage(root, *bus, '--local', path=path, error=4)['error']['message']
+        assert 'inputs: copy, lead' in refusal and '--acknowledge-bus air' in refusal
+    stage(root, *bus, '--local', '--acknowledge-bus', 'other', path=lead.name, error=4)
+    stage(root, *bus, *ack, '--expected-revision', narrow['revision'], path=lead.name, error=4)
+    assert set(history(root)) == {own}
+    # A track's own level remains local. A binding preview, in contrast,
+    # must find its reader in the other member.
+    level = ('lead', 'gain_db', -10, -8)
+    linked = stage(root, *level, path=lead.name)
+    assert set(linked['impact']) == {'copy', 'lead'}
+    local = stage(root, *level, '--local', path=lead.name)
+    assert local['impact'] == ['lead'] and local['draft']['target_file'] == lead.name
+    staged = run(root, 'eval', spine.name, '--change', local['change'])
+    assert {t['node']: t['gain_db'] for t in staged['tracks']} == {'lead': -8, 'copy': -10}
+    run(root, 'changes', 'discard', local['change'], '--path', lead.name)
+
+    approved = stage(root, *bus, *ack, '--expected-revision', base, path=lead.name)
+    key = approved['change']
+    for path in paths:
+        assert stage(root, *bus, *ack, path=path)['change'] == key
+        assert not history(root, path=path)[key]['stale']
+        combined = run(root, 'changes', 'preview', path, '--change', key)
+        assert combined['complete'] and combined['base'] == base
+        assert combined['target'] == approved['draft']['target']
+    proof = run(root, 'render', lead.name, '--change', key, '--receipt', '-o', 'both.wav')
+    full = run(root, 'render', '.', '--change', key, '--receipt', '-o', 'full.wav')
+    assert proof['base'] == base and proof['revision'] == approved['draft']['target']
+    assert proof['pcm_blake3'] == full['pcm_blake3']
+    apply = ('apply', key, '--path', spine.name, '--as-reviewed', 'both.wav.receipt.json')
+    copy.unlink()
+    run(root, *apply, error=4)
+    assert not run(root, 'changes', 'rebase', spine.name, '--change', key)['complete']
+    copy.write_text('part harmony { score { | e4:q\n')
+    assert run(root, 'eval', lead.name)['isolated']
+    assert history(root, path=lead.name)[key]['applicability'] == 'unknown'
+    stage(root, *bus, *ack, path=lead.name, error=3)
+    run(root, 'render', spine.name, '--change', key, '-o', 'broken.wav', error=3)
+    run(root, *apply, error=3)
+    assert spine.read_text() == source and lead.read_text() == first
+
+    # A harmless sibling edit still needs an explicit rebase. The new
+    # record and proof can be used through any alias of the same piece.
+    copy.write_text('// shifted\n' + second)
+    run(root, *apply, error=4)
+    rebased = run(root, 'changes', 'rebase', lead.name, '--change', key)
+    step, = rebased['steps']
+    assert rebased['complete'] and step['status'] == 'rebased'
+    current = step['by']
+    assert not history(root, path=spine.name)[current]['stale']
+    reviewed = run(root, 'render', spine.name, '--change', current, '--receipt', '-o', 'reviewed.wav')
+    assert reviewed['base'] == run(root, 'eval', '.')['revision']
+    reviewed_apply = ('apply', current, '--as-reviewed', 'reviewed.wav.receipt.json')
+    published = run(root, *reviewed_apply, '--path', copy.name)
+    assert published['reviewed'] == reviewed and run(root, *reviewed_apply, '--path', '.') == published
+    assert spine.read_text() == source.replace('gain(-3dB)', 'gain(-2dB)')
+    assert lead.read_text() == first and copy.read_text() == '// shifted\n' + second
+    reopened = run(root, 'eval', '.')
+    assert reopened['revision'] == reviewed['revision']
+    assert {(t['node'], t['part'], t['output']) for t in reopened['tracks']} == {
+        ('lead', 'melody', 'air'), ('copy', 'harmony', 'air')}
+
+
+def imported_spine(root):
+    spine = root / 'spine.mz'
+    lead = root / 'lead.mz'
+    copy = root / 'copy.mz'
+    source = 'piece ensemble\nbus air = [fx.gain(-3dB)] -> master\n'
+    first = ('use "spine.mz"\nform a:1\npart melody = note(C4)\n'
+             'track lead = melody -> synth.studio() -> air\n')
+    second = 'part harmony = note(E4)\ntrack copy = harmony -> synth.studio() -> air\n'
+    spine.write_text(source)
+    lead.write_text(first)
+    copy.write_text(second)
+    view = run(root, 'eval', lead.name)
+    assert not view['isolated'] and [t['node'] for t in view['tracks']] == ['lead']
+    base = run(root, 'eval', '.')['revision']
+    bus = ('air.gain', 'gain_db', -3, -2)
+    denied = stage(root, *bus, '--local', path=lead.name, error=4)['error']['message']
+    assert 'inputs: copy, lead' in denied and '--acknowledge-bus air' in denied
+    assert not history(root) and spine.read_text() == source
+    staged = stage(root, *bus, '--local', '--acknowledge-bus', 'air', path=lead.name)
+    draft = staged['draft']
+    assert draft['base'] == base and draft['primary_file'] == draft['target_file'] == spine.name
+    assert draft['buses'] == ['air'] and draft['controls'][0]['inputs'] == ['copy', 'lead']
+    change = staged['change']
+    proof = run(root, 'render', lead.name, '--change', change, '--receipt', '-o', 'mix.wav')
+    assert proof['base'] == base and proof['revision'] == draft['target']
+    assert proof['pcm_blake3'] == run(root, 'render', '.', '--change', change, '-o', 'full.wav')['pcm_blake3']
+    apply = ('apply', change, '--path', lead.name, '--as-reviewed', 'mix.wav.receipt.json',
+             '--op-id', 'imported-bus')
+    copy.unlink()
+    run(root, *apply, error=4)
+    assert spine.read_text() == source
+    copy.write_text(second)
+    result = run(root, *apply)
+    assert result['reviewed'] == proof and run(root, *apply) == result
+    assert spine.read_text() == source.replace('-3dB', '-2dB')
+    assert lead.read_text() == first and copy.read_text() == second
 
 
 def lifecycle(root):
@@ -243,7 +385,7 @@ def devices(root):
     assert {s['status'] for s in history(root, '--all').values()} == {'applied'}
 
 
-for qualify in (independent_gestures, lifecycle, broken_score, devices):
+for qualify in (independent_gestures, project_scope, imported_spine, lifecycle, broken_score, devices):
     with tempfile.TemporaryDirectory(prefix='bmz-changes-') as directory:
         qualify(Path(directory))
 print('Changes passed: native slots, units, linked review, bus inputs, history, conflicts and ordered receipt replay')

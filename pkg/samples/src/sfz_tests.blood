@@ -39,6 +39,36 @@ test "SFZ disk includes inherit scopes and use program options before local defi
     }
 }
 
+test "SFZ include search skips directories but never skips selected content or explicit overlays" {
+    provide { std.sys.MemFs } {
+        let path = "/p/main.sfz"
+        let empty = Map.new<str, str>()
+        std.sys.Fs.make_dir_all("/p/parts/layer.inc")?
+        std.sys.Fs.make_dir_all("/p/audio")?
+        std.sys.write_text(path, "<control> default_path=audio/\n#include \"parts/map.inc\"")?
+        std.sys.write_text("/p/parts/map.inc", "// nested\n#include \"layer.inc\"")?
+        let missing = inspect_sfz(path, empty, empty)
+        assert missing.failure == "IncludeNotFound"
+        assert missing.origin.path == "/p/parts/map.inc" && missing.origin.line == 2
+
+        std.sys.write_text("/p/audio/layer.inc", "<region> sample=*silence key=60")?
+        let fallback = sfz(path, empty, empty)?
+        assert answers(fallback, 60, 100) && !answers(fallback, 61, 100)
+        std.sys.write_text("/p/layer.inc", "<region> sample=*silence key=61")?
+        let root = sfz_program(path, empty, empty)?
+        assert root.files[2].path == "/p/layer.inc" && root.regions[0].keys.low == 61
+
+        std.sys.write_text("/p/layer.inc", "<region> sample=*silence key=128")?
+        let invalid = inspect_sfz(path, empty, empty)
+        assert invalid.failure == "InvalidProgram" && invalid.origin.path == "/p/layer.inc"
+        let overlays = Map.new<str, str>()
+        overlays.insert("parts/layer.inc", "<region> sample=*silence key=62")
+        let selected = sfz_program(path, empty, overlays)?
+        assert selected.files[2].overlay && selected.files[2].path == "/p/parts/layer.inc"
+        assert selected.regions[0].keys.low == 62
+    }
+}
+
 test "SFZ include recursion is located and a new revision reads the replaced source" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/p/parts")?

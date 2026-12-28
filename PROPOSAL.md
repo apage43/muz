@@ -109,7 +109,7 @@ Click a folder heading to fold that level. **G** toggles the nearest folder; **A
 
 Pitch rises up the lane. Curved notes show bends, slides and vibrato; thickness and brightness follow expression. **D** opens Curves. Click a lane label or press **E** to cycle the selected track through velocity, automation, MIDI controllers and note expression. **Shift+E** cycles bus automation. **5 Sketch** keeps the performed shapes visible while you select, move and resize notes.
 
-**Space** starts or pauses playback. While **Preparing** is visible you can navigate, change the loop or press **Space** again to cancel. On the Reed strip, press **=** six times for +3 dB, then **S** to review a local edit or **L** to review the shared binding. Check the affected controls before staging. **V** discards live adjustments instead. In **4 Review**, press **C** to hear the staged passage; once it starts, **C** switches to the saved one. **A** applies after both sides have played through an audible output. **O** reopens. Staging alone never changes the score.
+**Space** starts or pauses playback. While **Preparing** is visible you can navigate, change the loop or press **Space** again to cancel. On the Reed strip, press **=** six times for +3 dB, then **S** to review a local edit or **L** to review the shared binding. Check the affected controls before staging. **V** discards live adjustments instead. In **4 Review**, press **C** to hear the staged passage; once it starts, **C** switches to the saved one. After both have played through an audible output, **Shift+A** approves the level change across the whole piece, not just this passage. **O** reopens. Staging alone never changes the score.
 
 Playback defaults to PulseAudio. Choose `BMZ_OUTPUT=pipewire` or `BMZ_OUTPUT=alsa` for native output, `bmz desk . --midi-in` for a MIDI input port, or specify its source. `--silent` uses a paced null sink. Silent, image and engine checks reject hardware MIDI and never count as listening. After output loss, **Ctrl+R** resets the engine; press **Space** when ready. Held keys and blind trials are not replayed. The project’s `.bmz/` holds drafts, listening keys and recovery records. Overwritten files remain named under `.bmz/journal/before-<revision>-<entry>` so a late editor save is recoverable.
 
@@ -228,11 +228,11 @@ bmz check . --audio --change "$change" --json
 bmz request . --blind --prompt 'Which balance makes the reply easier to follow?' \
   --candidate A:First:saved.wav --candidate B:Second:trial.wav
 # Listen first. Match the chosen file number to the ID in .bmz/listen-<request>.json.
-# Only if the chosen ID is B (not necessarily file 2):
-bmz apply "$change" --path . --as-reviewed trial.wav.receipt.json
+# Only if B won and the composer approves the level change in both refrains:
+bmz apply "$change" --path . --as-reviewed trial.wav.receipt.json --acknowledge-whole-piece
 ```
 
-`eval`, `check` and `render` currently take one `--change` ID. No flag means saved source, **not** every pending experiment. The target design extends this to stems, export and ordered sets sharing a base. `--as-reviewed` checks the candidate's change, source, patch and audio before publication. A passage receipt vouches for that passage only. It cannot certify the rest of the piece, an opaque plugin's private inputs or a human preference. A vote is not an apply operation.
+`eval`, `check`, `render` and `stems` take a `--change` ID or comma-separated ordered batch. No flag means saved source, **not** every pending experiment. `--as-reviewed` checks the candidate’s changes, source, patch, tuning policy and audio before publication. A passage receipt vouches for that passage only. It cannot certify the rest of the piece, an opaque plugin’s private inputs or a human preference. A vote is not an apply operation.
 
 Keep the familiar command families, machine reports and failure classes. Make `stage --json` return the scoped impact and a review token when a choice is required, rather than making an agent scrape prose. Add a **Copy command** action for any reproducible Desk job. When its inputs are still private drafts, offer to stage them first. Never silently substitute the saved piece.
 

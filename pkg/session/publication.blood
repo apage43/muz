@@ -1,5 +1,17 @@
 namespace session
 
+// Pin project-local probes to the journal's directory descriptor. Do not
+// normalize away an intermediate component before the OS checks it.
+priv fn lookup_path(root: str, path: str) -> str {
+    if path.len() > root.len() && path.starts_with(root) && (root == "/" || path.byte(root.len()) == '/') &&
+            std.path.is_under_in(.Posix, std.path.normalize(path), root) {
+        let start = root.len()
+        while start < path.len() && path.byte(start) == '/' { start += 1 }
+        if start < path.len() { return path[start..].clone() }
+    }
+    path.clone()
+}
+
 // Byte guards describe the graph we actually compiled. A later directory
 // walk cannot distinguish a newly added part from one we opened initially.
 priv fn guards(p: Project) -> journal.Guards {
@@ -11,23 +23,35 @@ priv fn guards(p: Project) -> journal.Guards {
         inputs.push(journal.input(path, source.text))
     }
     for extra in p.siblings {
-        inputs.push(journal.Input { path: extra.path.clone(), digest: extra.digest.clone() })
+        inputs.push(journal.Input { path: lookup_path(p.root, extra.path), digest: extra.digest.clone() })
     }
-    journal.Guards { inputs, members: p.members.clone() }
+    let lookups: Vec<journal.Lookup> = []
+    for item in p.lookups {
+        // A direct winner is guarded above, including consulted siblings.
+        if item.path == item.resolved { continue }
+        lookups.push(journal.Lookup { path: lookup_path(p.root, item.path), resolved: lookup_path(p.root, item.resolved) })
+    }
+    journal.Guards { inputs, members: p.members.clone(), lookups }
 }
 
 priv fn stored_reply(data: str) -> Reply fails { Error } {
     try { std.json.decode<Reply>(data)? } catch { _ => fail conflict("Invalid command receipt · no changes made") }
 }
 
-priv fn operation(req: Request) -> journal.Operation {
+@derive(std.Json)
+priv struct ApplyOperation { command: Request, stepped_tuning: bool }
+
+priv fn operation(req: Request, stepped: bool) -> journal.Operation {
     if req.operation.is_empty() { return journal.Operation {} }
     let command = req.clone()
     // Reconnecting via a different transport is not a new decision. Keep the
     // expected base, selection, precautions and every command argument bound.
     command.daemon = "auto"
     command.path = std.path.normalize(req.path)
-    journal.Operation { id: command.operation.clone(), payload: std.json.encode(command) }
+    let id = command.operation.clone()
+    let payload = if req.job is .Apply { std.json.encode(ApplyOperation { command: move command, stepped_tuning: stepped }) }
+        else { std.json.encode(command) }
+    journal.Operation { id, payload }
 }
 
 priv fn replayed(root: str, user: journal.Operation) -> Option<Reply> needs { journal.Os } fails { Error } {
@@ -38,15 +62,16 @@ priv fn replayed(root: str, user: journal.Operation) -> Option<Reply> needs { jo
 }
 
 // A lost reply must still be readable when the next edit doesn't compile.
-priv fn replay_before_load(req: Request) -> Option<Reply> needs { std.sys.Fs, journal.Os } fails { Error } {
+priv fn replay_before_load(req: Request) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, journal.Os } fails { Error } {
     if req.operation.is_empty() { return .None }
-    replayed(project_root(req.path)?, operation(req))?
+    let stepped = req.job is .Apply && stepped_tuning()?
+    replayed(project_root(req.path)?, operation(req, stepped))?
 }
 
 priv fn begin_request(mut p: Project, req: Request) -> Option<Reply> needs { journal.Os } fails { Error } {
     if req.job is .Check | .Eval | .Trace | .Render | .Stems | .Vocals | .Requests ||
         (req.job is .Changes && (req.action is "list" | "preview")) || (req.job is .Note && req.action != "add") { return .None }
-    p.operation = operation(req)
+    p.operation = operation(req, p.music.stepped_tuning)
     if replayed(p.root, p.operation)? is .Some(reply) { return .Some(move reply) }
     if !req.expected.is_empty() && req.expected != p.revision && req.expected != "${p.generation}" {
         fail conflict("Expected revision ${req.expected}; found ${p.generation} (${p.revision}) · reopen before editing")

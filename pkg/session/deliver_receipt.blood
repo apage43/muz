@@ -74,6 +74,8 @@ priv struct Receipt {
     exactness: Exactness
     sections: Vec<Section> = []
     cache: CacheProof
+    // Delivery history is reported, never certified by an independent replay.
+    cache_claims: str = "unverified"
     reviewable: bool
     review_reasons: Vec<str> = []
     format: str
@@ -282,7 +284,7 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
 // A sidecar supplies claims, never a verification flag. Validate both the
 // recording and per-file claims before recomputing the candidate independently.
 priv fn review_evidence(r: Receipt) -> bool {
-    if r.schema != RENDER_SCHEMA || !r.reviewable || !r.review_reasons.is_empty() || r.preview || r.profiled ||
+    if r.schema != RENDER_SCHEMA || r.cache_claims != "unverified" || !r.reviewable || !r.review_reasons.is_empty() || r.preview || r.profiled ||
             r.interpreted || !r.only.is_empty() || r.tail_override.is_some() || !(r.scope is "full" | "section") ||
             r.lost != 0 || r.files.len() != 1 ||
             r.frames == 0 || r.frames > MAX_FRAMES || r.end <= r.start || r.end - r.start != r.frames ||

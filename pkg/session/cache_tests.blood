@@ -144,6 +144,36 @@ test "a symlink at the checkpoint root cannot redirect private audio" {
     }
 }
 
+priv fn control_manifest(move controls: Vec<perform.Control>) -> CacheShape {
+    let plan = perform.Plan { part: "reed", mode: "Poly", instrument: "synth.woodwind", controls }
+    let shape = CacheShape {}
+    let performed = std.crypto.Sha256.new()
+    cache_plan(mut shape, mut performed, plan, "reed", 8000)
+    shape.realization = std.enc.hex_32(performed.finish())
+    shape
+}
+
+test "the last of two controls rounded to one frame owns the level, even after an erased gesture" {
+    let low = perform.Control { kind: "cc", number: 11, value: 0.25, at: 511.875 / 8000.0, site: roll.Site {} }
+    let high = perform.Control { kind: "cc", number: 11, value: 1.0, at: 512.125 / 8000.0, sequence: 1, site: roll.Site {} }
+    let loud = control_manifest([low.clone(), high.clone()])
+    // This step starts slightly before takeover but rounds onto it. It
+    // changes both later sequence numbers, not the performed controller.
+    let erased = perform.Control { kind: "expression", lane: "volume", value: 0.75, at: 511.75 / 8000.0,
+        takeover: 512.0 / 8000.0, site: roll.Site {} }
+    low.sequence = 1
+    high.sequence = 2
+    let same = control_manifest([move erased, low.clone(), high.clone()])
+    assert loud.realization == same.realization && std.bytes.eq(loud.events, same.events)
+    // Keep the two exact timestamps and reverse only their program order.
+    high.sequence = 0
+    let quiet = control_manifest([move low, move high])
+    assert quiet.realization != loud.realization
+    let key = digest("same graph")
+    assert cache_prefix(key, quiet.events, 512) == cache_prefix(key, loud.events, 512)
+    assert cache_prefix(key, quiet.events, 513) != cache_prefix(key, loud.events, 513)
+}
+
 test "prefix validation covers the compensated final block, not just the requested output frames" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("bmz-prefix-lookahead")?

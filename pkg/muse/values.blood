@@ -45,6 +45,7 @@ pub struct Env {
     steps: u64 = 0
     visits: u64 = 0
     calls: u64 = 0
+    native_callbacks: u64 = 0
     limit: u64 = 10000000
     assertion_root: u64 = std.u64.MAX
     assertion_failure: Option<FailedAssertion> = .None

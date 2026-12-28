@@ -1,6 +1,6 @@
 namespace sound
 
-priv fn lanes(r: wire.Routing, path: str) -> Vec<u64> {
+pub fn lanes(r: wire.Routing, path: str) -> Vec<u64> {
     let lo = 0u64
     let hi = r.automation.len()
     while lo < hi {
@@ -41,8 +41,7 @@ priv fn attach(mut p: Plan, mut env: muse.Env, r: wire.Routing, revision: str, s
     let d = Device { id: call.text.clone(), path: path.clone(), strip, call: call.clone(), site, origin: site, instrument }
     if muse.patch_site(env, call) is .Some(origin) {
         d.origin = origin
-        let route = p.routes[strip]
-        d.compact_pad = instrument && route.kind == "pad" && !r.tracks[route.track].expanded
+        d.compact_pad = instrument && p.routes[strip].compact_pad
         let graph = patch.analyze(mut env, origin, call, path, revision)?
         if graph.instrument != instrument { fail issue(site, "E0242", "`$path` is the wrong kind of patch for this port") }
         patch_knobs(mut d, move graph, r)?
@@ -99,7 +98,11 @@ priv fn bind_routes(mut env: muse.Env, r: wire.Routing, revision: str) -> Plan n
     for i in 0..r.tracks.len() {
         let t = r.tracks[i]
         p.routes.push(Route { id: t.id.clone(), kind: "track", track: i, site: t.site, db: t.db, pan: t.pan, output: t.output.clone() })
-        let source = attach(mut p, mut env, r, revision, i, wire.instrument_path(t), t.instrument, t.device_site, true)?
+        let source = if t.expanded {
+            // The pad chains feed a stereo sum, not another synth.kit.
+            let sum = muse.Value { kind: "device", text: "bus.stereo", dim: "Fx", site: t.device_site }
+            attach(mut p, mut env, r, revision, i, "${t.id}.kit_sum", sum, t.device_site, false)?
+        } else { attach(mut p, mut env, r, revision, i, wire.instrument_path(t), t.instrument, t.device_site, true)? }
         let chain = inserts(mut p, mut env, r, revision, i, t.effects)?
         p.routes[i].source = source
         p.routes[i].chain = move chain
@@ -108,8 +111,17 @@ priv fn bind_routes(mut env: muse.Env, r: wire.Routing, revision: str) -> Plan n
         let t = r.tracks[i]
         for pad in t.pads {
             let j = p.routes.len()
-            p.routes.push(Route { id: pad.id.clone(), kind: "pad", track: i, note: pad.midi_note, choke: pad.choke_group,
-                site: pad.site, db: pad.db, pan: pad.pan, output: t.id.clone() })
+            let route = Route { id: pad.id.clone(), kind: "pad", track: i, note: pad.midi_note, choke: pad.choke_group,
+                site: pad.site, db: pad.db, pan: pad.pan, output: t.id.clone(), compact_pad: !t.expanded }
+            if route.compact_pad && route.choke != 0 {
+                for other in t.pads {
+                    if other.choke_group == route.choke {
+                        let key = other.midi_note
+                        route.choke_keys[key / 64] |= 1u64 << (key % 64)
+                    }
+                }
+            }
+            p.routes.push(move route)
             let source = attach(mut p, mut env, r, revision, j, "${pad.id}.instrument", pad.source, pad.site, true)?
             let chain = inserts(mut p, mut env, r, revision, j, pad.effects)?
             p.routes[j].source = source

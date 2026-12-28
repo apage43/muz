@@ -263,13 +263,11 @@ priv fn statement(mut p: Parser, raw: str, here: Origin, dir: str, overlays: Map
     }
     for base in [dir.clone(), p.root.clone(), p.base.clone()] {
         let path = sfz_path(base, name)
-        if overlay(overlays, p.root, path).is_none() { path = case_path(path) }
+        // Only a file or an explicit overlay wins the search. A directory
+        // at the local spelling must not hide a root/default_path include.
         if overlay(overlays, p.root, path).is_none() {
-            let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
-                std.sys.IoError { kind: .NotFound, .. } => continue,
-                std.sys.IoError { .. } => fail invalid(here, "cannot read include: $path"),
-            }
-            if info.kind != .File { fail invalid(here, "not an SFZ file: $path") }
+            path = case_path(path)
+            if overlay(overlays, p.root, path).is_none() && kind(path) != .File { continue }
         }
         load(mut p, path, overlays, here)?
         return

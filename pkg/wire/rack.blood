@@ -106,9 +106,16 @@ priv fn name_fx(parent: str, mut chain: Vec<Stage>, mut names: Map<str, Occurren
     }
 }
 
-priv fn address_fx(owner: str, mut chain: Vec<Stage>) {
+priv fn address_fx(owner: str, mut chain: Vec<Stage>, reserved: str = "") {
     if chain.is_empty() { return }
     let names = Map.new<str, Occurrences>()
+    // A summing stage can have the same written name as a user insert.
+    // The unqualified target is ambiguous, not a shared control.
     count_fx(chain, mut names)
+    if !reserved.is_empty() && names.lookup(reserved) is .Some(previous) {
+        let count = previous
+        count.total += 1
+        names.insert(reserved.clone(), count)
+    }
     name_fx(owner, mut chain, mut names)
 }

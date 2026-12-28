@@ -16,27 +16,75 @@ priv fn written_value(f: Fact) -> str {
     "$s${f.dim}"
 }
 
-priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, mut names: Set<str>, mut scope: str, depth: u64, wave_bank: bool = false) fails { roll.Error } {
-    if depth >= 100 { fail issue(m, x, "E0247", "table dependency nesting exceeds 100") }
+// Score math is positional. Normalize named patch math in fixed operands
+// with the same signatures as live signals, not the score builtin binder.
+priv fn fixed_order(m: Module, x: Span, name: str) -> Option<Vec<Span>> fails { roll.Error } {
+    let .Some(spec) = schema(name) else { return .None }
+    if spec.state { return .None }
+    for p in spec.args { if p.kind != .Signal { return .None } }
+    let args = arguments(m, x)
+    for arg in args {
+        if named(m, arg) { return .Some(bind_ports(m, x, name, spec.args, args, spec.variadic)?) }
+    }
+    .None
+}
+
+priv fn fixed_scope(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, mut names: Set<str>,
+                    mut scope: str, mut expr: str, depth: u64, wave_bank: bool = false) needs { dsp.Math } fails { roll.Error } {
+    if depth >= 100 { fail issue(m, x, "E0247", "compile-time dependency nesting exceeds 100") }
     let computed = table && word(m, x.a) != "["
     let code = if table { "E0248" } else { "E0236" }
+    let site = location(m, x)
+    let cursor = site.start
+    let next = x.a
     for i in x.a..x.b {
+        if i < next { continue }
         if i > x.a && word(m, i - 1) == "." { continue }
         let key = word(m, i)
         if i + 1 < x.b && (word(m, i + 1) is ":" | "=") { continue }
         if key == "recip" && word(m, i + 1) == "(" {
             if !names.contains(key) { names.insert("recip"); scope.push("let recip = fn(x) => 1.0 / x; ") }
-            continue
+        }
+        if !computed && i + 1 < x.b && word(m, i + 1) == "(" {
+            let call = span(i, m.words[i + 1].next)
+            if fixed_order(m, call, key)? is .Some(bound) {
+                expr.push(env.sources[site.file].text[cursor..m.words[i].site.start])
+                expr.push(key)
+                expr.push("(")
+                for k in 0..bound.len() {
+                    if k > 0 { expr.push(", ") }
+                    fixed_scope(c, m, mut env, bound[k], false, mut deps, mut names, mut scope, mut expr, depth + 1)?
+                }
+                expr.push(")")
+                next = call.b
+                cursor = m.words[next - 1].site.end
+                continue
+            }
         }
         if binding(c, key) is .Some(j) {
             if names.contains(key) { continue }
-            let b = c.bindings[j]
+            if !c.helpers.is_empty() { fail issue(m, span(i, i + 1), "E0236", "signal helper argument `$key` is not a compile-time constant") }
+            let b: view Binding = c.bindings[j]
+            // Select only the referenced register. Other list elements may
+            // be live signals, or controls unrelated to this fixed operand.
+            if !computed && b.reg == NO_REG && b.table.b == 0 && i + 1 < x.b && word(m, i + 1) == "[" {
+                let index = inside(m, i + 1)
+                let at = list_index(c, m, mut env, index, mut deps, depth + 1)?
+                let id = b.list[position(m, index, at, b.list.len())?]
+                next = m.words[i + 1].next
+                if !c.facts[id].known { fail issue(m, span(i, next), code, "this list element is not a compile-time constant") }
+                if !deps.contains(id) { deps.push(id) }
+                expr.push(env.sources[site.file].text[cursor..m.words[i].site.start])
+                expr.push("(${written_value(c.facts[id])})")
+                cursor = m.words[next - 1].site.end
+                continue
+            }
             if (computed || wave_bank) && b.table.b > 0 && b.table.b <= x.a && !b.element {
                 names.insert(key.to_owned())
-                fixed_scope(c, m, env, b.table, true, mut deps, mut names, mut scope, depth + 1)?
-                let source = location(m, b.table)
+                let value = ""
+                fixed_scope(c, m, mut env, b.table, true, mut deps, mut names, mut scope, mut value, depth + 1)?
                 scope.push("let $key = (")
-                scope.push(env.sources[source.file].text[source.start..source.end])
+                scope.push(value)
                 scope.push("); ")
                 continue
             }
@@ -52,19 +100,22 @@ priv fn fixed_scope(c: Lower, m: Module, env: muse.Env, x: Span, table: bool, mu
             fail issue(m, x, "E0230", "pass `$key` explicitly to the signal helper")
         }
     }
+    // Unchanged top-level expressions can still use their original site.
+    if depth != 0 || cursor != site.start { expr.push(env.sources[site.file].text[cursor..site.end]) }
 }
 
-priv fn evaluate_fixed(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, wave_bank: bool = false) -> muse.Value needs { dsp.Math } fails { roll.Error } {
+priv fn evaluate_fixed(c: Lower, m: Module, mut env: muse.Env, x: Span, table: bool, mut deps: Vec<u64>, wave_bank: bool = false, depth: u64 = 0) -> muse.Value needs { dsp.Math } fails { roll.Error } {
     let site = location(m, x)
     let code = if table { "E0248" } else { "E0236" }
     let scope = ""
     let names = Set.new<str>()
-    fixed_scope(c, m, env, x, table, mut deps, mut names, mut scope, 0, wave_bank)?
-    let attempt = if scope == "" { try muse.eval(mut env, site) } else {
+    let expr = ""
+    fixed_scope(c, m, mut env, x, table, mut deps, mut names, mut scope, mut expr, depth, wave_bank)?
+    let attempt = if scope == "" && expr == "" { try muse.eval(mut env, site) } else {
         let source = "{ "
         source.push(scope)
         source.push("(")
-        source.push(env.sources[site.file].text[site.start..site.end])
+        if expr == "" { source.push(env.sources[site.file].text[site.start..site.end]) } else { source.push(expr) }
         source.push(") }")
         try muse.probe(mut env, site.file, source)
     }

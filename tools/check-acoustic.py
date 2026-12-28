@@ -50,6 +50,23 @@ def check(cli, *args, status=0, comparison_error=False):
     return rows, p.stderr.decode()
 
 
+def saved_baseline(cli, name, rows, skipped=()):
+    saved = json.loads((cli.root / name).read_bytes(), parse_constant=writing['reject_constant'])
+    # Only out-of-scope declarations are absent. Every other row, including
+    # diagnostics, assertions and non-finite measurements, keeps its wire form.
+    assert sorted(r['target'] for r in rows if r['status'] == 'Skipped') == sorted(skipped), rows
+    assert saved['metrics'] == [r for r in rows if r['status'] != 'Skipped'], saved
+    return saved
+
+
+def unchanged_audio(cli, name, rows):
+    current, stderr = check(cli, '--baseline', name)
+    assert 'scope did not match' not in stderr, stderr
+    expected = [dict(r, baseline_delta=0) if r['analysis'] and type(r['value']) in (int, float) else r
+                for r in rows]
+    assert current == expected, (name, current)
+
+
 def metric(rows, name, target=None):
     found = [r for r in rows if r['gate_id'] == name and r['status'] != 'Skipped' and (target is None or r['target'] == target)]
     assert len(found) == 1, (name, target, rows)
@@ -101,7 +118,7 @@ bus master = [probe_tone()]
 
     # Change one axis per observation without changing section or piece. An
     # untouched measurement must still compare, even in this mixed report.
-    baseline = json.loads((cli.root / 'probe.json').read_bytes())
+    baseline = saved_baseline(cli, 'probe.json', rows)
     edits = {'telemetry.lufs': 'sample_rate', 'telemetry.crest_db': 'start_frame',
              'telemetry.true_peak_dbtp': 'frames'}
     for name, key in edits.items():
@@ -161,8 +178,8 @@ def scopes(cli):
     cli.error('check', SOURCE, '--section', 'a#2', '--preview', status=2)
     full, _ = check(cli, '--save-baseline', 'full.json')
     window(full, None, 0, 198000)
-    base = json.loads((cli.root / 'full.json').read_bytes())
-    assert base['piece'] == 'balance' and base['metrics'] == full, base
+    base = saved_baseline(cli, 'full.json', full, ('low', 'right', 'high'))
+    assert base['piece'] == 'balance', base
     for key in ('source_sha256', 'engine_sha256'):
         assert re.fullmatch('[0-9a-f]{64}', base[key]), key
     assert {r['target'] for r in full if r['analysis']} == {'master', 'left', 'bottom'}
@@ -170,6 +187,10 @@ def scopes(cli):
     assert skipped == {'low': {'scope': 'section', 'section': None},
                        'right': {'scope': 'named', 'section': 'a'},
                        'high': {'scope': 'named', 'section': 'a#2'}}, skipped
+    # Earlier BMZ versions persisted the entire live report, including the
+    # three null-valued Skipped rows. These files must still be comparable.
+    cli.write('legacy-full.json', json.dumps(dict(base, metrics=full)))
+    unchanged_audio(cli, 'legacy-full.json', full)
     text = cli.run('check', SOURCE, '--audio').stdout.decode()
     assert '| SKIPPED | high | lufs (scope = "a#2") | - |' in text, text
     gain = metric(full, 'true_peak', 'bottom')['value'] - metric(full, 'true_peak', 'left')['value']
@@ -195,11 +216,13 @@ def scopes(cli):
 
     mix(cli, *BANDS, *CORR)
     for occurrence, start, extra in [('a#1', 0, set()), ('a#2', 96000, {'high'})]:
-        rows, stderr = check(cli, '--section', occurrence, '--baseline', 'full.json')
+        path = f'section-{start}.json'
+        rows, stderr = check(cli, '--section', occurrence, '--baseline', 'full.json', '--save-baseline', path)
         window(rows, occurrence, start, 48000)
         assert {r['target'] for r in rows if r['analysis']} == {'master', 'left', 'low', 'right'} | extra
         omitted = {r['target'] for r in rows if r['status'] == 'Skipped'}
         assert omitted == {'bottom', 'high'} - extra, omitted
+        saved_baseline(cli, path, rows, omitted)
         assert metric(rows, 'true_peak', 'left')['value'] == metric(rows, 'true_peak', 'low')['value']
         assert all(r['baseline_delta'] is None for r in rows), rows
         assert stderr.count('frames') == 1 and '198000' in stderr and '48000' in stderr, stderr
@@ -236,6 +259,7 @@ check master: stem_null(< -100dB, scope = section)
 
     refs = reference('ref.wav', 2)
     original, _ = check(cli, *refs, '--save-baseline', 'stem.json')
+    saved_baseline(cli, 'stem.json', original, ('master',))
     assert isclose(metric(original, 'stem_null', 'lead')['value'], -240, abs_tol=1e-7)
     track = metric(original, 'stem_null', 'heard')
     assert -25 < track['value'] < 0, track
@@ -263,7 +287,8 @@ def diagnoses(cli):
 check lead: true_peak(< 0dBTP)
 check heard: true_peak(< 0dBTP), stem_null(< -90dB)
 ''')
-    rows, _ = check(cli, '--audio', status=1)
+    rows, _ = check(cli, '--audio', '--save-baseline', 'diagnostics.json', status=1)
+    saved_baseline(cli, 'diagnostics.json', rows)
     assert {r['status'] for r in rows} == {'Passed', 'Warned', 'Failed', 'Unverified', 'Measured'}, rows
     failed = metric(rows, 'target.unresolved', 'lead')
     assert failed['status'] == 'Failed' and failed['detail']['Unevaluated'] == 'PartNotOnOneTrack', failed
@@ -277,12 +302,19 @@ check heard: true_peak(< 0dBTP), stem_null(< -90dB)
     positions = [text.index(s) for s in labels]
     assert positions == sorted(positions) and '--reference heard=' in text and 'track' in text, text
 
+    cli.write(SOURCE, SHORT)
+    rows, _ = check(cli, '--save-baseline', 'plain.json')
+    window(rows, None, 0, 24000)
+    saved_baseline(cli, 'plain.json', rows)
+    unchanged_audio(cli, 'plain.json', rows)
+
     silent = SHORT.replace('c4:h', 'r:h')
     cli.write(SOURCE, silent)
     rows, _ = check(cli, '--save-baseline', 'quiet.json')
     assert metric(rows, 'telemetry.lufs')['value'] == '-inf'
     assert metric(rows, 'telemetry.mid_side_db')['value'] == 'NaN'
-    quiet = json.loads((cli.root / 'quiet.json').read_bytes())
+    quiet = saved_baseline(cli, 'quiet.json', rows)
+    unchanged_audio(cli, 'quiet.json', rows)
     peak = metric(rows, 'telemetry.true_peak_dbtp')
     assert isclose(peak['value'], -240, abs_tol=1e-7)
     for bad, clue in [(dict(quiet, piece='other'), 'other'), (rows, '--save-baseline'),

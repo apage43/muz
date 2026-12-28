@@ -8,9 +8,8 @@ pub fn patch_site(env: Env, v: Value) -> Option<roll.Site> {
     .None
 }
 
-// A direct loan points into an immutable caller frame. A list owned by Env
-// instead travels by global slot, optionally with a callback's item index:
-// callbacks may force other globals, so no view into Env spans evaluation.
+// Slots are stable across calls. Borrow only while consuming a value; a
+// global list still travels by slot because evaluation can force globals.
 priv struct Loan {
     value: view Value
     index: u64 = std.u64.MAX
@@ -38,14 +37,9 @@ priv fn item_loan(xs: Value, index: u64) -> Loan from { xs } {
     Loan { value: xs.items[index] }
 }
 
-priv struct CallArg {
-    loan: Loan
-    name: view str
-    site: roll.Site
-    start: u64 = 0
-}
+priv struct CallArg { address: Address, site: roll.Site }
 
-priv fn arg_slots(node: Expr, args: [CallArg], site: roll.Site) -> Vec<u64> fails { roll.Error } {
+priv fn arg_slots(node: Expr, args: [Arg], site: roll.Site) -> Vec<u64> fails { roll.Error } {
     let size = node.labels.len()
     let patch = node.kind == "patch"
     let slots = Vec.filled<u64>(size + (if patch { 1u64 } else { 0u64 }), args.len())
@@ -100,66 +94,96 @@ priv fn patch_baseline(ty: str) -> Value {
     }
 }
 
-priv fn function_body(mut env: Env, f: Value, args: [CallArg], positional: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    let id = f.id
-    let slots = if positional { [] } else { arg_slots(env.nodes[id], args, site)? }
-    let local = Local { capture_keys: f.keys, captures: f.items, args }
+priv struct Activation {
+    id: u64
+    site: roll.Site
+    first: u64
+    warnings: u64
+    boundary: u64
+    values: u64
+    depth: u64
+}
+
+priv struct Parameters {
+    args: Vec<CallArg> = []
+    slots: Vec<u64> = []
+    positional: bool = true
+    i: u64 = 0
+}
+
+priv fn argument_index(p: Parameters, i: u64) -> u64 {
+    if p.positional { i } else { p.slots[i] }
+}
+
+priv fn parameter_step(mut env: Env, move p: Parameters, mut local: Local, mut run: Run) fails { roll.Error } {
+    let frame = run.frames[run.frames.len() - 1]
+    let id = frame.id
+    let site = frame.site
+    let boundary = frame.boundary
     let count = env.nodes[id].labels.len()
     let patch = env.nodes[id].kind == "patch"
-    for i in 0..count {
-        let param = env.nodes[id].children[i]
-        let arg = if positional { i } else { slots[i] }
-        if arg < args.len() && !patch {
-            annotation(env.nodes[param].text, env.nodes[param].ty, loan_value(env, args[arg].loan), args[arg].site)?
-            local.bindings.push(Binding { name: env.nodes[param].text.clone(), slot: arg, argument: true })
-            continue
-        }
-        if env.nodes[param].children.is_empty() {
-            if !patch || arg >= args.len() { fail problem(site, "E0326", "`${f.text}` requires argument `${env.nodes[param].text}`") }
-            bind_value(mut local, env.nodes[param].text, patch_baseline(env.nodes[param].ty))
-            continue
-        }
+    if p.i != 0 {
+        // Resume just after evaluating an omitted argument's default.
+        let param = env.nodes[id].children[p.i - 1]
         let expr = env.nodes[param].children[0]
-        let v = evaluate(mut env, expr, mut local)?
+        let v = take_result(mut run)
         if patch {
             patch_argument(env.nodes[param], mut v, env.nodes[expr].site)?
-            // An alias may carry the earlier value's source location.
-            // Mark this declaration, not the value it happened to read.
             v.site = env.nodes[param].site
         } else { annotation(env.nodes[param].text, env.nodes[param].ty, v, env.nodes[expr].site)? }
         bind_value(mut local, env.nodes[param].text, move v)
     }
+    while p.i < count {
+        let param = env.nodes[id].children[p.i]
+        let arg = argument_index(p, p.i)
+        p.i += 1
+        if arg < p.args.len() && !patch {
+            let address = p.args[arg].address
+            annotation(env.nodes[param].text, env.nodes[param].ty, loan_value(env, loan_at(local, address)), p.args[arg].site)?
+            local.bindings.push(Binding { name: env.nodes[param].text.clone(), address })
+            continue
+        }
+        if env.nodes[param].children.is_empty() {
+            if !patch || arg >= p.args.len() { fail problem(site, "E0326", "`${env.nodes[id].text}` requires argument `${env.nodes[param].text}`") }
+            bind_value(mut local, env.nodes[param].text, patch_baseline(env.nodes[param].ty))
+            continue
+        }
+        let expr = env.nodes[param].children[0]
+        run.todo.push(.Parameters(move p))
+        run.todo.push(.Eval(expr))
+        return
+    }
     if patch {
         // Unlike ordinary function defaults, patch defaults form a bank
         // independent of the call. Overlay explicit arguments only now.
+        let params = local.bindings.len() - count
         for i in 0..count {
-            let arg = if positional { i } else { slots[i] }
-            if arg >= args.len() { continue }
-            let v = own_loan(mut env, args[arg].loan, args[arg].site)?
-            v.site = args[arg].site
-            patch_argument(env.nodes[env.nodes[id].children[i]], mut v, args[arg].site)?
-            local.values[i] = move v
+            let arg = argument_index(p, i)
+            if arg >= p.args.len() { continue }
+            let v = own_loan(mut env, loan_at(local, p.args[arg].address), p.args[arg].site)?
+            v.site = p.args[arg].site
+            patch_argument(env.nodes[env.nodes[id].children[i]], mut v, p.args[arg].site)?
+            let slot = local.bindings[params + i].address.slot
+            local.values[slot] = move v
         }
-        let device = Value { kind: "device", dim: f.dim.clone(), text: f.text.clone(), id: id + 1, site }
-        for i in 0..f.keys.len() {
-            device.keys.push(f.keys[i].clone())
-            device.items.push(own_value(mut env, f.items[i], site)?)
+        let device = Value { kind: "device", dim: env.nodes[id].ty.clone(), text: env.nodes[id].text.clone(), id: id + 1, site }
+        for i in boundary..local.bindings.len() {
+            let a = local.bindings[i].address
+            device.keys.push(local.bindings[i].name.clone())
+            if i < params { device.items.push(own_loan(mut env, loan_at(local, a), site)?) }
+            else { device.items.push(std.mem.replace(mut local.values[a.slot], Value {})) }
         }
-        for binding in move local.bindings { device.keys.push(move binding.name) }
-        for v in move local.values { device.items.push(move v) }
-        if !positional && slots[count] < args.len() {
-            let mode: view Value = loan_value(env, args[slots[count]].loan)
+        if !p.positional && p.slots[count] < p.args.len() {
+            let mode: view Value = loan_value(env, loan_at(local, p.args[p.slots[count]].address))
             if mode.kind != "str" || !(mode.text is "Mono" | "MonoLegato" | "Poly" | "PolyLegato") {
-                fail problem(site, "E0327", "expected a voice mode for `${f.text}`")
+                fail problem(site, "E0327", "expected a voice mode for `${env.nodes[id].text}`")
             }
             put(mut device, "voice_mode", mode.to_owned())
         }
-        return move device
+        run.value = move device
+        return
     }
-    let body = env.nodes[id].children[count]
-    let result = evaluate(mut env, body, mut local)?
-    if env.nodes[id].ty != "" { annotation("${f.text}(...)", env.nodes[id].ty, result, site)? }
-    move result
+    run.todo.push(.Eval(env.nodes[id].children[count]))
 }
 
 priv fn pattern_origin(mut env: Env, mut result: Value, first: u64, site: roll.Site) fails { roll.Error } {
@@ -178,34 +202,58 @@ priv fn pattern_origin(mut env: Env, mut result: Value, first: u64, site: roll.S
     for n in mut env.patterns[result.id].notes { roll.record_call(mut n, site) }
 }
 
-priv fn apply_fn(mut env: Env, f: Value, args: [CallArg], positional: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
-    if env.calls >= 96 { fail problem(site, "E0357", "recursion limit reached in `${f.text}`") }
+priv const CALL_LIMIT: u64 = 5000
+
+priv fn enter_call(mut env: Env, id: u64, site: roll.Site, local: Local, mut run: Run) fails { roll.Error } {
+    if env.calls >= CALL_LIMIT {
+        let name = if env.nodes[id].text.is_empty() { "function" } else { env.nodes[id].text.clone() }
+        fail problem(site, "E0357", "calling `$name` exceeded the ${CALL_LIMIT}-call recursion limit; check for unbounded recursion")
+    }
     check_cost(mut env, 1, site)?
     env.calls += 1
-    defer env.calls -= 1
-    let first = env.patterns.len()
-    let warnings = env.warnings.len()
-    defer {
-        for i in warnings..env.warnings.len() {
-            if env.warnings[i].site.file != site.file && !env.warnings[i].related.contains(site) {
-                env.warnings[i].related.push(site)
-            }
+    run.frames.push(Activation { id, site, first: env.patterns.len(), warnings: env.warnings.len(),
+        boundary: local.bindings.len(), values: local.values.len(), depth: env.depth })
+    run.todo.push(.Return)
+    env.depth = run.base
+}
+
+priv fn leave_call(mut env: Env, frame: Activation) {
+    env.calls -= 1
+    env.depth = frame.depth
+    for i in frame.warnings..env.warnings.len() {
+        if env.warnings[i].site.file != frame.site.file && !env.warnings[i].related.contains(frame.site) {
+            env.warnings[i].related.push(frame.site)
         }
     }
-    let result = try { function_body(mut env, f, args, positional, site)? } catch {
-        e => {
-            if e.site != site && !e.related.contains(site) { e.related.push(site) }
-            let file = env.nodes[f.id].site.file
-            if e.code == "E0325" && file != site.file && file < env.sources.len() && env.sources[file].role == "spine" && (builtin_known(f.text) || pattern_known(f.text)) {
-                e.message.push("; the built-in `${f.text}` is shadowed by the declaration in ${env.sources[file].path}")
-                e.related.push(env.nodes[f.id].site)
-            }
-            fail move e
-        },
+}
+
+priv fn trace_call(env: Env, frame: Activation, mut e: roll.Error) {
+    let site = frame.site
+    if e.site != site && !e.related.contains(site) { e.related.push(site) }
+    let node = env.nodes[frame.id]
+    let file = node.site.file
+    if e.code == "E0325" && file != site.file && file < env.sources.len() && env.sources[file].role == "spine" && (builtin_known(node.text) || pattern_known(node.text)) {
+        e.message.push("; the built-in `${node.text}` is shadowed by the declaration in ${env.sources[file].path}")
+        e.related.push(node.site)
     }
-    pattern_origin(mut env, mut result, first, site)?
-    move result
+}
+
+priv fn return_step(mut env: Env, mut local: Local, mut run: Run) fails { roll.Error } {
+    let at = run.frames.len() - 1
+    let frame = run.frames[at]
+    let node = env.nodes[frame.id]
+    if node.kind != "patch" && node.ty != "" { annotation("${node.text}(...)", node.ty, run.value, frame.site)? }
+    // A recursive wrapper can nest results without reading or copying them.
+    // Keep such values within the same depth bound as materialized inputs.
+    if !run.checked && !run.value.items.is_empty() && copy_cost(run.value, env.limit) > env.limit {
+        fail problem(frame.site, "E0357", "evaluation expansion limit exceeded; split large generated values")
+    }
+    run.checked = !run.value.items.is_empty()
+    pattern_origin(mut env, mut run.value, frame.first, frame.site)?
+    local.bindings.truncate(frame.boundary)
+    local.values.truncate(frame.values)
+    leave_call(mut env, frame)
+    run.frames.truncate(at)
 }
 
 /// Higher-order builtins offer optional trailing context (e.g. index).
@@ -213,40 +261,53 @@ priv fn apply_fn(mut env: Env, f: Value, args: [CallArg], positional: bool, site
 pub fn invoke(mut env: Env, f: Value, args: [Value], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
     if env.depth == 0 && env.calls == 0 { reset_cost(mut env) }
     if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
-    let count = std.num.min(args.len(), env.nodes[f.id].labels.len())
-    let actual = Vec.with_capacity<CallArg>(count)
-    let name = ""
-    for i in 0..count { actual.push(CallArg { name, loan: Loan { value: args[i] }, site: args[i].site }) }
-    apply_fn(mut env, f, actual, true, site)?
-}
-
-priv fn invoke_one(mut env: Env, f: Value, item: Loan, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    let name = ""
-    let args = [CallArg { name, loan: item, site: loan_value(env, item).site }]
-    apply_fn(mut env, f, args, true, site)?
-}
-
-priv fn invoke_two(mut env: Env, f: Value, a: Loan, b: Loan, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    let name = ""
-    let args = [CallArg { name, loan: a, site: loan_value(env, a).site }, CallArg { name, loan: b, site: loan_value(env, b).site }]
-    apply_fn(mut env, f, args, true, site)?
+    // Pattern and curve transforms call back from native helpers. Keep
+    // these re-entries bounded independently of the heap call stack.
+    if env.native_callbacks >= 96 { fail problem(site, "E0357", "too many nested pattern or curve callbacks") }
+    env.native_callbacks += 1
+    defer env.native_callbacks -= 1
+    let local = Local { captures: f.items, args }
+    let run = Run { base: env.depth }
+    enter_call(mut env, f.id, site, local, mut run)?
+    for i in 0..f.keys.len() {
+        local.bindings.push(Binding { name: f.keys[i].clone(), address: Address { place: .Capture, slot: i } })
+    }
+    let p = Parameters {}
+    for i in 0..std.num.min(args.len(), env.nodes[f.id].labels.len()) {
+        p.args.push(CallArg { address: Address { place: .Argument, slot: i }, site: args[i].site })
+    }
+    run.todo.push(.Parameters(move p))
+    execute(mut env, mut run, mut local)?
 }
 
 priv fn dispatch(mut env: Env, name: str, receiver: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
     let free = receiver.kind == "null"
-    let pattern_free = free && pattern_known(name) && (name != "slice" || (args.len() > 0 && args[0].value.kind == "pattern"))
+    let pattern_free = free && pattern_known(name) && (name != "slice" || pattern_receiver(env, args))
     if receiver.kind == "pattern" || pattern_free { return pattern_call(mut env, name, receiver, args, site)? }
     builtin_call(mut env, name, receiver, args, site)?
 }
 
-priv fn frame_arg(a: Arg, local: Local) -> CallArg from { a, local } {
-    CallArg { name: a.name, loan: call_operand(a, local), site: a.site, start: a.start }
+priv fn store_argument(mut local: Local, move value: Value) -> Address {
+    if value.kind == "local" { return address_of(local, value.text) }
+    store(mut local, move value)
 }
 
-priv fn user_call(mut env: Env, f: Value, local: Local, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    let call = Vec.with_capacity<CallArg>(args.len())
-    for i in 0..args.len() { call.push(frame_arg(args[i], local)) }
-    apply_fn(mut env, f, call, false, site)?
+priv fn user_call(mut env: Env, move f: Value, move args: Vec<Arg>, site: roll.Site, mut local: Local, mut run: Run) fails { roll.Error } {
+    if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
+    enter_call(mut env, f.id, site, local, mut run)?
+    let p = Parameters { slots: arg_slots(env.nodes[f.id], args, site)?, positional: false, args: Vec.with_capacity<CallArg>(args.len()) }
+    // Resolve every alias in the caller before installing any capture or
+    // parameter that might shadow it.
+    for a in move args {
+        let address = store_argument(mut local, move a.value)
+        p.args.push(CallArg { address, site: a.site })
+    }
+    let i = 0u64
+    for v in move f.items {
+        bind_value(mut local, f.keys[i], move v)
+        i += 1
+    }
+    run.todo.push(.Parameters(move p))
 }
 
 priv fn global_argument(mut env: Env, child: u64) -> Value needs { dsp.Math } fails { roll.Error } {
@@ -263,63 +324,104 @@ priv fn global_argument(mut env: Env, child: u64) -> Value needs { dsp.Math } fa
     move value
 }
 
-priv fn eval_call(mut env: Env, id: u64, move receiver: Value, mut local: Local, count_only: bool = false) -> Value needs { dsp.Math } fails { roll.Error } {
+priv struct Calling {
+    id: u64
+    name: str
+    method: bool
+    builtin: bool
+    receiver: Value
+    args: Vec<Arg>
+    count_only: bool
+}
+
+priv fn start_call(mut env: Env, id: u64, move receiver: Value, mut run: Run, count_only: bool = false) needs { dsp.Math } fails { roll.Error } {
     let site = env.nodes[id].site
     let callee = env.nodes[id].children[0]
     let count = env.nodes[id].labels.len()
-    let f = Value {}
     let method = env.nodes[callee].kind == "field"
     let builtin = env.nodes[callee].kind == "builtin"
     let name = env.nodes[callee].text.clone()
     if method {
         if receiver.kind == "null" { fail problem(site, "E0322", "null has no method `$name`") }
         if receiver.kind == "module" || (receiver.kind == "record" && has_field(receiver, name)) {
-            f = access(mut env, receiver, string(name), true, site)?
+            receiver = access(mut env, receiver, string(name), true, site)?
             method = false
         }
-    } else if !builtin { f = std.mem.replace(mut receiver, Value {}) }
-    let args = Vec.with_capacity<Arg>(count)
-    let higher = builtin && (name == "len" || higher_order_known(name))
-    let can_lend = higher || (!method && !builtin)
-    let lending = count_only
-    for i in 0..count {
+    }
+    run.todo.push(.Arguments(Calling { id, method, builtin, name: move name, receiver: move receiver,
+        args: Vec.with_capacity<Arg>(count), count_only }))
+}
+
+priv fn call_step(mut env: Env, move c: Calling, mut local: Local, mut run: Run) needs { dsp.Math } fails { roll.Error } {
+    let id = c.id
+    let site = env.nodes[id].site
+    let count = env.nodes[id].labels.len()
+    let higher = c.builtin && (c.name == "len" || higher_order_known(c.name))
+    let can_lend = higher || (!c.method && !c.builtin)
+    if !c.args.is_empty() {
+        let i = c.args.len() - 1
+        c.args[i].value = take_result(mut run)
+    }
+    while c.args.len() < count {
+        let i = c.args.len()
         let child = env.nodes[id].children[i + 1]
         // A count consumes every predicate result in order, but never needs
         // an owned copy of the selected records.
-        if builtin && name == "len" && count == 1 && env.nodes[id].labels[0] == "" && env.nodes[child].kind == "call" {
+        if c.builtin && c.name == "len" && count == 1 && env.nodes[id].labels[0] == "" && env.nodes[child].kind == "call" {
             let inner = env.nodes[child].children[0]
             if env.nodes[inner].kind == "builtin" && env.nodes[inner].text == "filter" {
-                if env.depth >= 256 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
+                if env.depth >= 256 || run.depth >= 80000 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
                 visit(mut env, env.nodes[child].site)?
                 env.depth += 1
-                defer env.depth -= 1
-                return eval_call(mut env, child, Value {}, mut local, true)?
+                run.depth += 1
+                run.todo.push(.End(id))
+                start_call(mut env, child, Value {}, mut run, true)?
+                return
             }
         }
         // A list loan addresses one item level. Materialize that item if it
         // becomes the input to another traversal, not the enclosing list.
-        let value = if can_lend && env.nodes[child].kind == "global" {
-            let arg = global_argument(mut env, child)?
-            if arg.kind == "global_list" { lending = true }
-            move arg
-        } else if can_lend && env.nodes[child].kind == "local" && (!higher || name == "len" || local_loan(local, env.nodes[child].text).index == std.u64.MAX) {
+        let arg = Arg { name: env.nodes[id].labels[i].clone(), value: Value {}, site: env.nodes[child].site, start: env.nodes[child].arg_start }
+        if can_lend && env.nodes[child].kind == "global" {
+            arg.value = global_argument(mut env, child)?
+        } else if can_lend && env.nodes[child].kind == "local" && (!higher || c.name == "len" || address_of(local, env.nodes[child].text).index == std.u64.MAX) {
             if env.depth >= 256 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
             visit(mut env, env.nodes[child].site)?
-            lending = true
             // Defer the read, not evaluation: other arguments can grow the
             // frame while they run. Resolve all loans after it is stable.
-            Value { kind: "local", text: env.nodes[child].text.clone() }
-        } else { evaluate(mut env, child, mut local)? }
-        args.push(Arg { name: env.nodes[id].labels[i].clone(), value: move value, site: env.nodes[child].site, start: env.nodes[child].arg_start })
+            arg.value = Value { kind: "local", text: env.nodes[child].text.clone() }
+        } else {
+            c.args.push(move arg)
+            run.todo.push(.Arguments(move c))
+            run.todo.push(.Eval(child))
+            return
+        }
+        c.args.push(move arg)
     }
-    if method || builtin {
-        let first = env.patterns.len()
-        let result = if higher && lending { lend_builtin(mut env, name, local, args, site, count_only)? }
-            else { dispatch(mut env, name, receiver, args, site)? }
-        pattern_origin(mut env, mut result, first, site)?
-        return move result
+    if !c.method && !c.builtin {
+        user_call(mut env, move c.receiver, move c.args, site, mut local, mut run)?
+        return
     }
-    user_call(mut env, f, local, args, site)?
+    if higher_order_known(c.name) && (c.builtin || (c.receiver.kind is "list" | "record")) {
+        if c.method {
+            let args = Vec.with_capacity<Arg>(count + 1)
+            let at = c.receiver.site
+            args.push(Arg { value: move c.receiver, site: at })
+            args.append_move(move c.args)
+            c.args = move args
+        }
+        start_traversal(mut env, move c.name, move c.args, site, c.count_only, mut local, mut run)?
+        return
+    }
+    if higher {
+        let spec = builtin_signature(c.name) ?? fail problem(site, "E0321", "Unknown function `${c.name}`")
+        let _ = check_args(c.name, spec, c.args, site, .Some(CallFrame { env, local }))?
+        run.value = collection_length(env, loan_value(env, call_operand(c.args[0], local)))
+        return
+    }
+    let first = env.patterns.len()
+    run.value = dispatch(mut env, c.name, c.receiver, c.args, site)?
+    pattern_origin(mut env, mut run.value, first, site)?
 }
 
 pub fn user_modifier(env: Env, v: Value, site: roll.Site) -> roll.Modifier fails { roll.Error } {
@@ -330,13 +432,13 @@ pub fn user_modifier(env: Env, v: Value, site: roll.Site) -> roll.Modifier fails
     perform.compile(f, site)?
 }
 
-priv fn eval_notation(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+priv fn notation_step(mut env: Env, id: u64, next: u64, move splices: Vec<notate.Splice>, mut run: Run) needs { dsp.Math } fails { roll.Error } {
     let site = env.nodes[id].site
     let count = env.nodes[id].children.len()
-    let splices = Vec.with_capacity<notate.Splice>(count)
-    for i in 0..count {
+    if next != 0 {
+        let i = next - 1
         let child = env.nodes[id].children[i]
-        let v = evaluate(mut env, child, mut local)?
+        let v = take_result(mut run)
         let at = env.nodes[child].site
         let splice = env.nodes[id].labels[i] == "splice"
         let input = notate.Splice { site: at, kind: "number", value: v.n, unit: v.dim.clone() }
@@ -361,8 +463,13 @@ priv fn eval_notation(mut env: Env, id: u64, mut local: Local) -> Value needs { 
         } else { fail problem(at, if splice { "E0375" } else { "E0376" }, "invalid ${v.kind} inside notation") }
         splices.push(move input)
     }
+    if next < count {
+        run.todo.push(.Splice { id, next: next + 1, splices: move splices })
+        run.todo.push(.Eval(env.nodes[id].children[next]))
+        return
+    }
     let text = if env.nodes[id].source != "" { env.nodes[id].source } else { env.sources[site.file].text }
     let named = env.calls > 0
     let p = notate.grouped_block(text, site, env.clock, if named { "" } else { env.part }, if named { 0u64 } else { env.start }, splices, mut env.warnings, mut env.next_group)?
-    pattern(mut env, move p)
+    run.value = pattern(mut env, move p)
 }

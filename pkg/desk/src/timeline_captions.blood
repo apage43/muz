@@ -4,6 +4,7 @@ priv fn tl_annotation(n: roll.Note) -> view str from { n } {
     if !n.articulation.is_empty() { return n.articulation }
     if !n.tags.is_empty() { return n.tags[0] }
     if !n.style.is_empty() { return n.style }
+    for a in n.vocal_options { if a.name == "style" { return a.text } }
     if n.flam { return "flam" }
     if n.grace { return "grace" }
     if n.ks >= 0 { return "keyswitch" }

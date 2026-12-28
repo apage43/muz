@@ -137,21 +137,22 @@ priv fn wave_bank(mut m: Module, x: Span) {
     }
 }
 
-priv fn table_uses(mut m: Module, body: Span) {
+priv fn table_uses(mut m: Module, body: Span) fails { roll.Error } {
     for i in body.a..body.b {
         if !(word(m, i) is "shape" | "wavetable" | "zone_reader" | "mseg") || word(m, i + 1) != "(" { continue }
-        let args = split(m, inside(m, i + 1), false)
-        let pos = 0u64
-        for arg in args {
-            let key = named(m, arg)
-            let table = if key { word(m, arg.a) is "frames" | "points" | "attack" | "release" | "zones" }
-            else if word(m, i) == "mseg" { pos < 2 }
-            else if word(m, i) == "shape" { pos == 1 } else { pos == 0 }
-            let value = ungroup(m, if key { span(arg.a + 2, arg.b) } else { arg })
-            if table && value.b == value.a + 1 { m.tables.insert(m.words[value.a].text.clone()) }
-            if table && word(m, i) == "wavetable" { wave_bank(mut m, value) }
-            if table && call_name(m, value) != "" { table_names(mut m, value) }
-            if !key { pos += 1 }
+        let mseg = word(m, i) == "mseg"
+        if mseg && (i < body.a + 2 || word(m, i - 2) != "env" || word(m, i - 1) != ".") { continue }
+        if !mseg && i > body.a && word(m, i - 1) == "." { continue }
+        let x = span(if mseg { i - 2 } else { i }, m.words[i + 1].next)
+        let name = call_name(m, x)
+        let .Some(spec) = schema(name) else { continue }
+        let bound = bind_ports(m, x, name, spec.args, arguments(m, x))?
+        for n in 0..spec.args.len() {
+            if !(spec.args[n].kind is .Table | .Zones) || bound[n].b == 0 { continue }
+            let value = ungroup(m, bound[n])
+            if value.b == value.a + 1 { m.tables.insert(m.words[value.a].text.clone()) }
+            if spec.op == .Wavetable { wave_bank(mut m, value) }
+            if call_name(m, value) != "" { table_names(mut m, value) }
         }
     }
 }
@@ -187,7 +188,7 @@ priv fn module(env: muse.Env, site: roll.Site) -> (Module, Span) fails { roll.Er
     let body = if word(m, m.words[2].next) == ":" || word(m, m.words[2].next) == "->" { m.words[2].next + 2 } else { m.words[2].next }
     if word(m, body) != "{" { fail muse.problem(site, "E0114", "expected a patch body") }
     let block = inside(m, body)
-    table_uses(mut m, block)
+    table_uses(mut m, block)?
     table_sources(mut m, block)
     // Only materialize local helpers reachable from an actual call. Imported
     // functions remain available to the score evaluator for computed tables.

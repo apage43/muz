@@ -138,6 +138,64 @@ automate drums.hat.send.room.gain_db: -10dB -> -20dB
     }
 }
 
+test "bus input, named inserts and output shorthand keep separate targets" {
+    provide { dsp.Math } {
+        let base = "bus band = [fx.gain().id(\"out\")] -> master\n"
+        let r = compiled("${base}automate band.in.level: -6dB -> 0dB\nautomate band.out.gain_db: -3dB -> 0dB\nautomate band.gain_db: -1dB -> 0dB")?
+        assert lookup(r, "band.in.gain_db", 0) == .Some(-6.0)
+        assert lookup(r, "band.out.gain_db", 0) == .Some(-3.0)
+        assert lookup(r, "band.gain_db", 0) == .Some(-1.0)
+        assert failure("${base}automate band.out.pan: 0 -> 1") == "E0306"
+        assert failure("${base}automate band.in.invert: 0 -> 1") == "E0306"
+        assert failure("bus band = -> master\nautomate band.in.gain_db: 0 -> 1") == "E0305"
+        assert failure("bus band = [gain().id(\"in\")] -> master\nautomate band.in.gain_db: 0 -> 1") == "E0305"
+        let track = "track t = synth.studio() -> gain().id(\"out\") -> master\n"
+        assert failure("${track}automate t.out.gain_db: 0 -> 1") == "E0305"
+        let direct = compiled("${track}automate t.gain_db: -2dB -> 0dB")?
+        assert lookup(direct, "t.gain_db", 0) == .Some(-2.0) && lookup(direct, "t.out.gain_db", 0).is_none()
+        assert failure("track t = note(36) -> kit({kick: {source: synth.drums(), fx: [gain().id(\"out\")]}}) -> master\nautomate t.kick.out.pan: 0 -> 1") == "E0305"
+        let alias = compiled("bus band = [gain()] -> master\nautomate band.out.pan: -25% -> 50%")?
+        assert lookup(alias, "band.pan", 0) == .Some(-0.25)
+    }
+}
+
+test "different taps can share a static return but not an automation address" {
+    provide { dsp.Math } {
+        let src = r#"track t = synth.studio() -> band, sends = [{bus: "room", gain: -1dB}, {bus: "room", pre: true, gain: -3dB}]
+bus band = [gain()] -> master, sends = [{bus: "room", pre: true, gain: -6dB}, {bus_id: "room", gain_db: -9dB}]
+bus room = -> master
+"#
+        let r = compiled(src)?
+        assert r.tracks[0].sends[0].address == "t.send.room#1" && r.tracks[0].sends[1].address == "t.send.room#2"
+        assert r.edges.any({ e => e.stage == "band.send.room#1" && e.tap == "input" && e.db == -6.0 })
+        assert r.edges.any({ e => e.stage == "band.send.room#2" && e.tap == "output" && e.db == -9.0 })
+        assert failure("${src}automate t.send.room: 0 -> 1") == "E0305"
+        assert failure("${src}automate band.send.room.gain_db: 0 -> 1") == "E0305"
+        assert failure(src.replace("pre: true", "pre: false")) == "E0324"
+        assert failure(src.replace("gain: -1dB", "gain: -1dB, pre: true")) == "E0324"
+        assert failure(src.replace("gain: -3dB}", "gain: -3dB}, {bus: \"room\"}")) == "E0324"
+    }
+}
+
+test "pad references select the parent kit sum before resolving any automation" {
+    provide { dsp.Math } {
+        let src = "track t = note(36) -> kit({hit: {path: \"hit.wav\", midi_note: 36}}, gain_db = -8dB) -> master\n"
+        let parent = "automate t.instrument.gain_db: -2dB -> 0dB\n"
+        let sum = "automate t.kit_sum.pan: -25% -> 25%\n"
+        let pad = "automate t.hit.gain_db: -4dB -> -3dB\n"
+        let compact = compiled("$src$parent")?
+        assert !compact.tracks[0].expanded && lookup(compact, "t.instrument.gain_db", 0) == .Some(-2.0)
+        assert failure("$src$sum") == "E0305"
+        assert failure("$src$parent$pad") == "E0305"
+        let split = compiled("$src$sum$pad")?
+        assert split.tracks[0].expanded && lookup(split, "t.kit_sum.pan", 0) == .Some(-0.25)
+        assert lookup(split, "t.hit.gain_db", 0) == .Some(-4.0)
+        assert !split.ports.any({ p => p.address == "t.instrument" })
+        let muted = compiled("$src${sum}mute t.hit during window(0beats, 1beats)")?
+        assert muted.tracks[0].expanded && lookup(muted, "t.kit_sum.pan", 0) == .Some(-0.25)
+    }
+}
+
 test "backward clock lookup crosses a tempo step, the tail and pre-score time" {
     provide { dsp.Math } {
         let env = fixture("form a:1 b:1\ntempo 120bpm, b: 60bpm\n")?

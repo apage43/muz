@@ -84,7 +84,8 @@ pub fn execute(req: Request) -> Reply
     if req.job is .Migrate { return migrate(req)? }
     if replay_before_load(req)? is .Some(prior) { return prior }
     if req.job is .Changes && req.action == "list" { return list_changes(req.path, req.history)? }
-    let p = try { read_project(req.path, .None)? } catch { e => {
+    let controls = req.job is .Stage || !req.change.is_empty() || (req.job is .Changes && req.action == "rebase")
+    let p = try { read_project(req.path, .None, controls, req.change)? } catch { e => {
         if req.inventory { fail Error { message: "Resource inventory: project could not be read or compiled", code: e.code } }
         fail move e
     } }
@@ -100,7 +101,7 @@ pub fn execute(req: Request) -> Reply
                 cached_singing(mut p)
                 prepare_audio(mut p, sound.Options {})?
             }
-            apply(p, req.change, proof)?
+            apply(p, req.change, proof, req.ack_whole_piece)?
         }
         .Request | .Note | .Requests | .Answer | .Migrate => fail Error { message: "wrong command dispatcher", code: 2 }
         .Trace | .Render | .Stems | .Eval | .Check => {

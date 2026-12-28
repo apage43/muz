@@ -103,13 +103,6 @@ priv fn schedule(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: 
 }
 
 priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
-    let pad = r.note != std.u64.MAX && !routing.tracks[r.track].expanded
-    let chokes = [false; 128]
-    if pad && r.choke != 0 {
-        for other in routing.tracks[r.track].pads {
-            if other.choke_group == r.choke { chokes[other.midi_note] = true }
-        }
-    }
     voice_policy(mut out, routing, r)
     let owners = [std.u64.MAX; 16]
     let held = Map.new<u64, u64>()
@@ -127,9 +120,11 @@ priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routin
         let note = plan.tones[i]
         let attack = sample_at(note.onset, out.rate)
         let release = std.num.max(attack + 1, sample_at(note.release, out.rate))
-        if pad {
+        if r.compact_pad {
             let pitch = note.pitch.round().clamp(0.0, 127.0).to_u64()
-            if chokes[pitch] && attack >= start { out.events.push(Event { frame: attack, order: 2, index: i }) }
+            if attack >= start && (r.choke_keys[pitch / 64] & (1u64 << (pitch % 64))) != 0 {
+                out.events.push(Event { frame: attack, order: 2, index: i })
+            }
             if pitch != r.note { continue }
         }
         let off = !note.sustained && release >= start

@@ -25,7 +25,7 @@ pub struct Lane {
 @derive(Copy)
 pub enum Action {
     Select { track: u64 }, Loop { index: u64 }, Trace { event: u64 },
-    Audition { db: f64 }, Revert, Stage, StageLinked, Compare, Apply,
+    Audition { db: f64 }, Revert, Stage, StageLinked, Compare, Apply { whole_piece: bool },
     Mute { track: u64 }, Solo { track: u64 }, Seek { frame: u64 }, Range { start: u64, end: u64 },
     Play, Stop, Unloop, Refresh, Restart
 }
@@ -98,6 +98,7 @@ pub struct Desk {
     summary: str = ""
     candidate_db: f64 = 0.0
     staged: bool = false
+    wide_review: bool = false
     heard: Heard = .Neither
     requested: bool = false
     playing: bool = false
@@ -247,6 +248,7 @@ priv fn discover(mut s: Desk, p: Project) needs { dsp.Math, std.sys.Fs, std.sys.
         let id = name[7..71]
         let c = load_change(p.root, id)?
         if c.base != p.revision || !pending(p.root, id)? { continue }
+        if c.version != 3 && narrow_controls(p) { s.status = control_directory_hint(p); continue }
         if !found.is_empty() { s.status = "Multiple drafts · reopen with --change ID"; return }
         found = id.clone()
     }
@@ -474,7 +476,7 @@ priv fn decide(mut s: Desk, action: Action)
     }
     if action is .Stop | .Play | .Audition(_) | .Revert | .Seek(_) | .Restart | .Unloop | .Loop(_) | .Range { .. } { cancel_comparison(mut s) }
     if auto_preparing(s) && (action is .Play | .Stop | .Seek(_) | .Loop(_) | .Unloop | .Range { .. } |
-            .Compare | .Restart | .Audition(_) | .Revert | .Stage | .StageLinked | .Apply) {
+            .Compare | .Restart | .Audition(_) | .Revert | .Stage | .StageLinked | .Apply(_)) {
         record_command(mut s, .Cancel)?
         if action is .Play { return }
     }
@@ -529,17 +531,17 @@ priv fn decide(mut s: Desk, action: Action)
             if !s.requested && !updating(s) && s.history_playing.is_empty() && db != s.tracks[i].db { play_saved(mut s)? }
             if s.history_playing.is_empty() { s.status = "Audition · ${s.tracks[i].name} $db dB · V returns to saved" }
         }
-        .Stage | .StageLinked | .Compare | .Apply => {
+        .Stage | .StageLinked | .Compare | .Apply(_) => {
             if s.writing.is_some() { fail conflict("Save or discard the pending score rewrite before staging a mix change") }
-            if action is .Apply { refresh(mut s) }
+            if action is .Apply(_) { refresh(mut s) }
             if action is .Compare { listen(mut s)?; return }
-            if action is .Apply && s.supervised { verify_comparison(mut s)?; return }
+            if action is .Apply(wide) && s.supervised { verify_comparison(mut s, wide)?; return }
             let p = fresh(s)?
             if s.comparison.is_some() && s.review_generation != p.generation { forget_comparison(mut s) }
-            if action is .Apply {
+            if action is .Apply(wide) {
                 if s.heard != .Both { fail conflict("Compare both saved and staged audio before applying") }
                 let .Some(pair) = s.comparison else { fail conflict("Compare the staged passage before applying") }
-                let _ = apply(p, s.change, pair.receipt)?
+                let _ = apply(p, s.change, pair.receipt, wide)?
                 let opened = open(s.project)
                 if !opened.playable { fail conflict(opened.status) }
                 activate(mut s, move opened, true, "Applied · reopened saved source")?
@@ -563,7 +565,7 @@ priv fn decide(mut s: Desk, action: Action)
 pub fn act(mut s: Desk, action: Action)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, Rendering, relay.Os, waves.Codec } {
     try { decide(mut s, action)? } catch { e => {
-        if e.code == 4 || action is .Compare | .Apply { forget_comparison(mut s) }
+        if e.code == 4 || action is .Compare | .Apply(_) { forget_comparison(mut s) }
         s.status = e.message.clone()
     } }
 }

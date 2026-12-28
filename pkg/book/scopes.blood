@@ -71,24 +71,25 @@ priv fn duplicate(name: str, site: roll.Site, other: roll.Site, origin: str) -> 
     roll.Error { code: "E0367", site, message: "`$name` is already declared $origin", related: [other] }
 }
 
-priv fn check_names(snap: Snapshot) fails { roll.Error } {
+priv fn check_names(mut snap: Snapshot) fails { roll.Error } {
     let parts = Map.new<str, roll.Site>()
     for file in 0..snap.files.len() {
-        if !project_file(snap, file) { continue }
+        let project = project_file(snap, file)
+        snap.files[file].project_scope = project
+        if !project { continue }
         for d in snap.files[file].decls {
             if d.kind == "part" { parts.insert(d.name.clone(), location(file, d)) }
         }
     }
     for file in 0..snap.files.len() {
         let source = snap.files[file]
-        let project = project_file(snap, file)
         let names = Map.new<str, roll.Site>()
         for d in source.decls {
             if !value(d.kind) && !(d.kind == "use" && d.name != "") { continue }
             let site = location(file, d)
             if names.lookup(d.name) is .Some(first) { fail duplicate(d.name, site, first, "in ${source.path}") }
             names.insert(d.name.clone(), site)
-            if !project { continue }
+            if !source.project_scope { continue }
             if parts.lookup(d.name) is .Some(first) {
                 let is_import = source.role == "import" && first.file != file
                 if is_import {
@@ -142,7 +143,7 @@ priv fn index_imports(mut snap: Snapshot) {
 priv fn classify(mut snap: Snapshot, spine: u64, directory: bool) fails { roll.Error } {
     index_imports(mut snap)
     clocks(mut snap, spine, directory)?
-    check_names(snap)?
+    check_names(mut snap)?
     if spine == NONE { return }
     for file in 0..snap.files.len() {
         let source = snap.files[file]

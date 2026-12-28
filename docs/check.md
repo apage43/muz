@@ -53,6 +53,8 @@ The JSON gate report is an **array**, not the saved baseline object. Read `gate_
 
 `Skipped` means the declared scope did not match this audio run. `detail.Skipped` gives the required scope and optional name; `value`, `analysis` and `baseline_delta` are null. It is neither a pass nor an unavailable measurement. Run the corresponding full or section check. A track rule measures that signal, not the downstream mix of a `render --only` command.
 
+`--save-baseline` omits skipped rules so Rust `mz` can read the file. The live report still lists them. Keep that report separately if you need the reasons a rule did not run.
+
 ## Render and capture
 
 ```sh
@@ -83,11 +85,15 @@ bmz stems study.mz --only lead --format both -o player
 
 `bmz note`, `request`, `stage`, `changes` and `apply` work with durable project records. Without `--change`, normal reads use saved source. Use `changes preview PATH --change ID` to inspect a draft. `eval`, `check`, `render` and `stems` accept `--change ID[,ID...]` in review order. `apply ID --path PATH --as-reviewed FILE.wav.receipt.json` is a publication, not a listening vote. For retries use the original `--op-id` with unchanged arguments. See `bmz docs skills` before editing.
 
+**Review range and edit scope are different.** A section receipt certifies just that occurrence. A level, device or whole-part edit can affect the whole piece. A pinned Sketch change can also affect other sections when another part reuses the passage. Review a full `render --change ID --receipt` without `--section`, or explicitly approve the wider effect with `--acknowledge-whole-piece` alongside the section receipt. That flag never authorizes a pinned edit in a different occurrence. Include the same flag and `BMZ_PATCH_TUNING` setting on retries.
+
+Replaying the mix checks the reviewed audio, not the original machine’s cache history. The receipt’s `cache_claims: "unverified"` applies to cache hits, misses and freshness, not to the PCM or file hashes.
+
 `bmz changes list PATH --all --json` remains available if the score is broken. Read `source_error`; pending `applicability` is `unknown`, not current, and `stale` is null. Repair the score before previewing, rebasing, discarding or applying a draft.
 
 `bmz devices list --json` enumerates built-ins. `bmz devices inspect ID` shows parameters, aliases and units. `devices list --scan PATH`, `devices inspect PATH --class ID` and `devices state PATH --load INPUT --out OUTPUT` can run native code. `bmz vocals PATH --track TRACK --warm` prepares phrases without writing takes; use `-o DIRECTORY` instead of `--warm` to export, `--fresh` to regenerate. A configured singer failure stops the job unless explicitly allowed on render, stems or audio checks with `--allow-vocal-fallback`. A substitute is not approval of the intended singer. See `bmz docs packs` for configuration.
 
-Plan a migration with `bmz migrate OLD --plan --json`, then use `bmz migrate OLD --into NEW` with a new destination. Inspect `NEW/.bmz/migration.json`, recheck dependencies and listen before adopting. Retain the original for rollback.
+Plan a migration with `bmz migrate OLD --plan --json`, then use `bmz migrate OLD --into NEW` with a new destination. Inspect `NEW/.bmz/migration.json`, recheck dependencies and listen before adopting. Legacy WAVs and their receipt files are archival evidence, not BMZ approvals. Retain the original for rollback.
 
 ## Exit and report conventions
 

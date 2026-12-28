@@ -18,16 +18,15 @@ priv fn either(v: muse.Value, key: str, alt: str) -> muse.Value {
     if muse.has_field(v, key) { muse.field(v, key) } else { muse.field(v, alt) }
 }
 
-priv fn sends(v: muse.Value, site: roll.Site) -> Vec<Send> fails { roll.Error } {
+priv fn sends(owner: str, v: muse.Value, site: roll.Site) -> Vec<Send> fails { roll.Error } {
     let out = Vec.new<Send>()
     if v.kind == "null" { return out }
     if v.kind != "record" && v.kind != "list" { fail issue(site, "E0327", "Expected a send record or list of sends.") }
-    let destinations = Set.new<str>()
+    let destinations = Map.new<str, u64>()
     for i in 0..v.items.len() {
         let x = v.items[i]
         let bus = if v.kind == "record" { v.keys[i].clone() } else if x.kind == "send" { x.text.clone() } else { either(x, "bus", "bus_id").text }
         if bus.is_empty() { fail issue(site, "E0320", "Each send needs a destination bus.") }
-        if !destinations.insert(bus.clone()) { fail issue(site, "E0324", "More than one send to `$bus` on this route.") }
         let db = -12.0
         let pre = false
         if x.kind == "record" {
@@ -48,7 +47,20 @@ priv fn sends(v: muse.Value, site: roll.Site) -> Vec<Send> fails { roll.Error } 
             pre = p.n != 0.0
         } else if x.kind == "send" { db = x.n }
         else { db = gain(x, site)? }
-        out.push(Send { bus, db, pre, site })
+        let address = "$owner.send.$bus"
+        if v.kind == "list" {
+            // Opposite taps are independent edges. As with duplicate inserts,
+            // keep the written name for lookup but number the actual stages.
+            if destinations.lookup(bus) is .Some(first) {
+                if first == std.u64.MAX || out[first].pre == pre {
+                    fail issue(site, "E0324", "More than one send to `$bus` at the same tap on this route.")
+                }
+                out[first].address.push("#1")
+                address.push("#2")
+                destinations.insert(bus.clone(), std.u64.MAX)
+            } else { destinations.insert(bus.clone(), out.len()) }
+        }
+        out.push(Send { bus, address, db, pre, site })
     }
     if v.kind == "record" { out.sort_by { a, b => std.text.cmp(a.bus, b.bus) } }
     out
@@ -98,13 +110,13 @@ priv fn append_fx(mut env: muse.Env, move v: muse.Value, at: roll.Site, mut out:
     out.push(move stage)
 }
 
-priv fn effects(mut env: muse.Env, owner: str, stages: [roll.Site]) -> Vec<Stage> needs { dsp.Math } fails { roll.Error } {
+priv fn effects(mut env: muse.Env, owner: str, stages: [roll.Site], reserved: str) -> Vec<Stage> needs { dsp.Math } fails { roll.Error } {
     let result = Vec.new<Stage>()
     for site in stages {
         let value = muse.eval(mut env, site)?
         append_fx(mut env, move value, site, mut result)?
     }
-    address_fx(owner, mut result)
+    address_fx(owner, mut result, reserved)
     result
 }
 
@@ -137,8 +149,9 @@ priv fn pads(mut env: muse.Env, owner: str, d: muse.Value, site: roll.Site) -> V
         address_fx(id, mut fx)
         let db = either(row, "gain_db", "gain")
         let pan = muse.field(row, "pan")
+        let aux = sends(id, muse.field(row, "sends"), site)?
         out.push(Pad {
-            id, source, sample, site: source_site, origin, effects: move fx, sends: sends(muse.field(row, "sends"), site)?,
+            id, source, sample, site: source_site, origin, effects: move fx, sends: move aux,
             midi_note, choke_group: muse.field(row, "choke_group").n.to_u64(),
             db: if db.kind == "null" { 0.0 } else { gain(db, site)? },
             pan: if pan.kind == "null" { 0.0 } else { balance(pan, site)? },
@@ -235,10 +248,10 @@ priv fn route(mut env: muse.Env, mut r: Routing, site: roll.Site, id: str, track
     let db = if p.level.end > p.level.start { gain(muse.eval(mut env, p.level)?, p.level)? } else { 0.0 }
     let (binding_name, definition) = binding(env, p.level)
     let pan = if p.pan.end > p.pan.start { balance(muse.eval(mut env, p.pan)?, p.pan)? } else { 0.0 }
-    let aux = if p.sends.end > p.sends.start { sends(muse.eval(mut env, p.sends)?, p.sends)? } else { Vec.new<Send>() }
+    let aux = if p.sends.end > p.sends.start { sends(id, muse.eval(mut env, p.sends)?, p.sends)? } else { Vec.new<Send>() }
     if track {
         let src = source(mut env, id, p.stages)?
-        let fx = effects(mut env, id, p.stages[src.next..])?
+        let fx = effects(mut env, id, p.stages[src.next..], if src.instrument.text == "synth.kit" { "kit_sum" } else { "" })?
         let children = pads(mut env, id, src.instrument, src.device_site)?
         let origin = muse.patch_site(env, src.instrument).unwrap_or(roll.Site {})
         let args = arguments(env, call_site(src.instrument, src.device_site), src.instrument.keys)
@@ -249,7 +262,7 @@ priv fn route(mut env: muse.Env, mut r: Routing, site: roll.Site, id: str, track
             db, level: p.level, binding: binding_name, definition, pan, sends: move aux, assumed: src.assumed,
         })
     } else {
-        let fx = effects(mut env, id, p.stages)?
+        let fx = effects(mut env, id, p.stages, "in")?
         r.buses.push(Bus {
             id: id.clone(), site, effects: move fx, output: move p.output, output_site: p.output_site,
             db, level: p.level, binding: binding_name, definition, pan, sends: move aux,
@@ -257,18 +270,18 @@ priv fn route(mut env: muse.Env, mut r: Routing, site: roll.Site, id: str, track
     }
 }
 
-pub fn build(mut env: muse.Env) -> Routing needs { dsp.Math } fails { roll.Error } {
+pub fn build(mut env: muse.Env, isolated: bool = false) -> Routing needs { dsp.Math } fails { roll.Error } {
     let r = Routing {}
     let names = Map.new<str, roll.Site>()
-    let autos = Vec.new<roll.Site>()
-    let cuts = Vec.new<roll.Site>()
+    let autos = Vec.new<Schedule>()
+    let cuts = Vec.new<MuteSpec>()
     for file in 0..env.sources.len() {
         if !env.sources[file].active { continue }
         for i in 0..env.sources[file].decls.len() {
             let d = env.sources[file].decls[i]
             let site = decl_site(file, d)
-            if d.kind == "automate" { autos.push(site); continue }
-            if d.kind == "mute" { cuts.push(site); continue }
+            if d.kind == "automate" { autos.push(schedule_line(env, site)?); continue }
+            if d.kind == "mute" { cuts.push(mute_spec(env, site)?); continue }
             if d.kind != "track" && d.kind != "bus" { continue }
             let track = d.kind == "track"
             let id = d.name.clone()
@@ -283,17 +296,19 @@ pub fn build(mut env: muse.Env) -> Routing needs { dsp.Math } fails { roll.Error
         }
     }
     if !names.contains("master") { r.buses.push(Bus { id: "master" }) }
-    let ports = topology(env, mut r)?
+    let ports = topology(env, mut r, autos, cuts)?
     route_links(mut env, r)
-    for site in autos { automate(mut env, ports, site, mut r)? }
-    for site in cuts { mute(mut env, ports, site, mut r.mutes)? }
+    for spec in move autos { automate(mut env, ports, spec, mut r)? }
+    for spec in move cuts { mute(mut env, ports, spec, mut r.mutes)? }
     merge_mutes(mut r.mutes)
     mute_lanes(r.mutes, mut r.automation)
     bind_pads(mut env, mut r)
     part_lanes(env, ports, mut r)?
     mute_ports(mut ports, r.mutes)?
     order_automation(env, mut r.automation)?
-    unrouted(env, mut r)
+    // A member beside a spine has an incomplete consumer graph even
+    // when its siblings supply no additional route declarations.
+    if !isolated { unrouted(env, mut r) }
     r.ports = move ports.ports
     r
 }
@@ -318,7 +333,7 @@ pub fn auto_route(env: muse.Env, mut r: Routing) fails { roll.Error } {
         r.tracks.push(Track { id: names[i].clone(), part: names[i].clone(), role: role_of(part), site, source_site: site,
             instrument, device_site: site, automatic: true, output: "master", output_site: site, db: -3.0 })
     }
-    let ports = topology(env, mut r)?
+    let ports = topology(env, mut r, [], [])?
     mute_ports(mut ports, r.mutes)?
     r.ports = move ports.ports
 }

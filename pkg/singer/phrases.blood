@@ -52,6 +52,7 @@ priv fn segment(t: perform.Tone, n: roll.Note, d: muse.Value, pitch: Option<f64>
     }
     for a in n.vocal_options {
         match a.name {
+            "take" => s.take = .Some(a.value.to_u64()),
             "scoop_cents" => s.scoop_cents = a.value,
             "fall_cents" => s.fall_cents = a.value,
             "vibrato_rate_hz" => s.vibrato_rate_hz = a.value,
@@ -61,7 +62,7 @@ priv fn segment(t: perform.Tone, n: roll.Note, d: muse.Value, pitch: Option<f64>
         }
     }
     if n.has_take { s.take = .Some(n.take) }
-    else if muse.has_field(d, "take") { s.take = .Some(muse.field(d, "take").n.to_u64()) }
+    else if s.take.is_none() && muse.has_field(d, "take") { s.take = .Some(muse.field(d, "take").n.to_u64()) }
     if n.bend != 0.0 { s.scoop_cents = n.bend * 100.0 }
     for c in n.express {
         if c.name == "scoop_cents" { s.scoop_cents = if c.list.len() >= 2 { c.list[1] } else { c.value } }
@@ -75,19 +76,27 @@ priv fn segment(t: perform.Tone, n: roll.Note, d: muse.Value, pitch: Option<f64>
     s
 }
 
-// Graces and continuations sustain the first nucleus. The coda and any
-// following syllables on the same word belong to the final release.
+priv fn effective_prompt(n: roll.Note) -> view str from { n } {
+    if !n.prompt.is_empty() { return n.prompt }
+    for a in n.vocal_options { if a.name == "prompt" { return a.text } }
+    ""
+}
+
+// Generated hits carry the same phones as their written sources. Word
+// joining for the external worker applies only to the written syllable.
 priv fn articulate(plan: perform.Plan, index: Map<u64, u64>, mut rows: Vec<Segment>, builtin: bool) {
     let words = gate.phones(plan)
+    if words.is_empty() { return }
+    for i in 0..plan.tones.len() {
+        if words.remove(plan.tones[i].id) is .Some(phones) { rows[i].phones = move phones }
+    }
+    if builtin { return }
     for syllable in plan.syllables {
         for j in 0..syllable.tones.len() {
             let .Some(k) = index.lookup(syllable.tones[j]) else { continue }
-            if !builtin {
-                let first = j == 0 || (plan.tones[k].group == plan.tones[index.lookup(syllable.tones[0]) ?? k].group && plan.tones[k].at == syllable.text_at)
-                rows[k].slur = !first
-                rows[k].lyric = if first { syllable.text.clone() } else { "" }
-            }
-            if words.remove(syllable.tones[j]) is .Some(phones) { rows[k].phones = move phones }
+            let first = j == 0 || (plan.tones[k].group == plan.tones[index.lookup(syllable.tones[0]) ?? k].group && plan.tones[k].at == syllable.text_at)
+            rows[k].slur = !first
+            rows[k].lyric = if first { syllable.text.clone() } else { "" }
         }
     }
 }
@@ -132,10 +141,13 @@ priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value
         let gap = base.phrase_gap_s
         let seed: Option<u64> = if n.has_seed { .Some(n.seed) } else { base.seed }
         let control = if n.control != "" { optional(n.control) } else { base.control_mode.clone() }
-        let text = if n.prompt != "" { optional(muse.field(device, "prompt_text").text) } else { base.prompt_text.clone() }
+        let prompt = effective_prompt(n)
+        let text = if !prompt.is_empty() { optional(muse.field(device, "prompt_text").text) } else { base.prompt_text.clone() }
         let depends = false
         for a in n.vocal_options {
             match a.name {
+                "seed" if !n.has_seed => seed = .Some(a.value.to_u64()),
+                "control" if n.control.is_empty() => control = optional(a.text),
                 "cfg" => cfg = .Some(a.value),
                 "steps" => steps = .Some(a.value.to_u64()),
                 "phrase_gap_s" => gap = .Some(a.value),
@@ -146,14 +158,14 @@ priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value
         }
         // Use effective request settings, not clause order or note-level
         // gestures, to decide which notes can share a worker phrase.
-        let key = "${id.len()}:$id:${n.prompt.len()}:${n.prompt}:${std.json.encode(text)}:${std.json.encode(control)}"
+        let key = "${id.len()}:$id:${prompt.len()}:$prompt:${std.json.encode(text)}:${std.json.encode(control)}"
         key.push(":${std.json.encode(cfg)}:${std.json.encode(steps)}:${std.json.encode(gap)}:${std.json.encode(seed)}")
         if depends { key.push(":${std.json.encode(n.vocal_depends)}") }
         let j = positions.lookup(key) ?? out.len()
         if j == out.len() {
             let p: Profile = base.to_owned()
-            if n.prompt != "" {
-                p.prompt_wav = .Some(expand(root, n.prompt))
+            if !prompt.is_empty() {
+                p.prompt_wav = .Some(expand(root, prompt))
                 p.prompt_meta = .None
             }
             p.prompt_text = move text

@@ -1,33 +1,37 @@
 namespace patch
 
-priv fn bind_ports(m: Module, x: Span, name: str, spec: Schema) -> Vec<Span> fails { roll.Error } {
-    let bound = Vec.filled<Span>(spec.args.len(), Span {})
-    let pos = 0u64
-    for arg in arguments(m, x) {
+// Reserve named slots (including aliases) across the whole call before
+// assigning positional operands. Empty names are internal oscillator ports.
+priv fn bind_ports(m: Module, x: Span, name: str, ports: [Port], args: [Span], variadic: bool = false) -> Vec<Span> fails { roll.Error } {
+    let bound = Vec.filled<Span>(ports.len(), Span {})
+    for arg in args {
+        if !named(m, arg) { continue }
+        let key = word(m, arg.a)
         let id = 0u64
-        let value = arg
-        if named(m, arg) {
-            let key = word(m, arg.a)
-            while id < spec.args.len() && spec.args[id].name != key && spec.args[id].alias != key { id += 1 }
-            if id == spec.args.len() { fail issue(m, arg, "E0232", "unknown `$name` argument `$key`") }
-            value.a += 2
-        } else {
-            while pos < spec.args.len() && spec.args[pos].name == "" { pos += 1 }
-            if pos >= spec.args.len() {
-                if !spec.variadic { fail issue(m, arg, "E0234", "too many arguments to `$name`") }
-                bound.push(arg)
-                continue
-            }
-            id = pos
+        while id < ports.len() && ports[id].name != key && ports[id].alias != key { id += 1 }
+        let label = span(arg.a, arg.a + 1)
+        if id == ports.len() { fail issue(m, label, "E0232", "unknown argument `$key` for `$name`") }
+        if bound[id].b != 0 { fail issue(m, label, "E0233", "duplicate `$name` argument `${ports[id].name}`") }
+        bound[id] = span(arg.a + 2, arg.b)
+    }
+    let pos = 0u64
+    for arg in args {
+        if named(m, arg) { continue }
+        while pos < ports.len() && (ports[pos].name == "" || bound[pos].b != 0) { pos += 1 }
+        if pos < ports.len() {
+            bound[pos] = arg
             pos += 1
+        } else if variadic {
+            bound.push(arg)
+        } else {
+            let limit = 0u64
+            for port in ports { if port.name != "" { limit += 1 } }
+            fail issue(m, arg, "E0234", "`$name` takes at most $limit arguments, found ${args.len()}")
         }
-        if bound[id].b != 0 { fail issue(m, arg, "E0233", "duplicate `$name` argument `${spec.args[id].name}`") }
-        bound[id] = value
     }
-    for j in 0..spec.args.len() {
-        if spec.args[j].required && bound[j].b == 0 { fail issue(m, x, "E0235", "`$name` needs `${spec.args[j].name}`") }
+    for j in 0..ports.len() {
+        if ports[j].required && bound[j].b == 0 { fail issue(m, x, "E0235", "missing required argument `${ports[j].name}` for `$name`") }
     }
-    if spec.op == .Shape && bound[2].b != 0 && bound[3].b != 0 { fail issue(m, x, "E0233", "choose either adaa or quality") }
     move bound
 }
 
@@ -116,7 +120,8 @@ priv fn operator(mut c: Lower, m: Module, mut env: muse.Env, x: Span, place: Pla
     if !c.helpers.is_empty() && (spec.op is .Expr | .Lfo | .KeysHeld || binding(c, name).is_some()) {
         fail issue(m, x, "E0230", "a signal helper may only call pure math or another local helper")
     }
-    let bound = bind_ports(m, x, name, spec)?
+    let bound = bind_ports(m, x, name, spec.args, arguments(m, x), spec.variadic)?
+    if spec.op == .Shape && bound[2].b != 0 && bound[3].b != 0 { fail issue(m, x, "E0233", "choose either adaa or quality") }
     let i = Instruction { op: spec.op }
     let node = Node { op: name.clone(), name: "" }
     let fixed = Vec.new<u64>()

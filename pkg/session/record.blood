@@ -52,7 +52,7 @@ priv fn take_capture(s: Desk) -> Option<TakeCapture> {
 
 priv fn take_mix(p: Project, opts: sound.Options, cuts: [sound.Cut], capture: Option<TakeCapture>) -> str {
     let hash = std.hash.Blake3.new()
-    hash.update("desk/1:${p.revision}:${p.engine}:${p.rig.digest}:${opts.rate}:${opts.block}:${opts.interpreted}:")
+    hash.update("desk/2:${p.revision}:${p.engine}:${p.rig.digest}:${opts.rate}:${opts.block}:${opts.interpreted}:${p.music.stepped_tuning}:")
     hash.update(std.json.encode(opts.changes))
     hash.update(std.json.encode(opts.only))
     hash.update(std.json.encode(opts.muted))

@@ -47,13 +47,20 @@ priv fn choose(c: Catalog, path: str, site: roll.Site, mut warnings: Vec<roll.Er
         } else if send {
             continue
         } else if p.kind == "fader" {
-            if (fader && p.owner == prefix) || prefix == "${p.owner}.out" { rank = 5 }
+            // Track and pad .out are real device paths. On a bus .out
+            // is only a fallback alias, below an explicitly named insert.
+            if fader && p.owner == prefix { rank = 5 }
+            else if p.path == prefix { rank = 4 }
+            else if prefix == "${p.owner}.out" { rank = 2 }
+        } else if p.kind == "input" {
+            if p.path == prefix { rank = 4 }
         } else if p.kind == "instrument" {
             if prefix == p.owner { rank = 1 }
-            else if prefix == p.path || prefix == "${p.owner}.inst" || prefix == "${p.owner}.${p.id}" { rank = 4 }
+            else if prefix == p.path || prefix == "${p.owner}.${p.id}" { rank = 4 }
+            else if prefix == "${p.owner}.inst" { rank = 2 }
         } else {
             if p.path == prefix { rank = 4 }
-            else if p.nested && prefix == "${p.owner}.${p.id}" { rank = 2 }
+            else if p.nested && prefix == "${p.owner}.${p.id}" { rank = 1 }
             else if !p.nested && p.path.starts_with("${prefix}_") { rank = 3 }
             if p.id == "gain" && p.owner == prefix && !p.nested { gain_insert = true }
         }
@@ -61,6 +68,9 @@ priv fn choose(c: Catalog, path: str, site: roll.Site, mut warnings: Vec<roll.Er
         else if rank == best && rank > 0 { count += 1 }
     }
     if count == 0 { return .None }
+    if count > 1 && c.ports[found].kind == "send" {
+        fail issue(site, "E0305", "Ambiguous automation target `$path`: both pre- and post-fader sends use this return. Use distinct return buses for automation.")
+    }
     if count > 1 { fail issue(site, "E0305", "Ambiguous automation target `$path`: $count devices match. Give each a unique `.id(...)`.") }
     if key == "gain" && gain_insert { warnings.push(issue(site, "W0321", "`$path` controls the fader. Use `$prefix.gain.gain_db` for the insert.")) }
     let p = c.ports[found]

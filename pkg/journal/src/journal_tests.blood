@@ -380,6 +380,78 @@ test "an interrupted creation knows its own member but refuses unrelated additio
     }
 }
 
+test "a shadow cannot take over an absence guard, even in the transaction's own create set" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        let guards = Guards { lookups: [Lookup { path: "sub/./common.mz", resolved: "" }] }
+        let edits = [create("sub/common.mz", "new")]
+        let clash = try publish_guarded(root, "takeover", 0, edits, guards, Operation {})
+        assert clash is .Err(e) && e.reason.contains("shadow")
+        let absence = Guards { inputs: [Input { path: "sub/common.mz", digest: "" }] }
+        assert (try publish_guarded(root, "takeover", 0, edits, absence, Operation {})).is_err()
+        assert !std.sys.Fs.exists("$root/$REDO")? && !std.sys.Fs.exists("$root/sub/common.mz")?
+        assert recover(root)? == 0
+        let ok = publish_guarded(root, "another", 0, [create("sub/other.mz", "unrelated")], guards, Operation {})?
+        assert ok.revision == 1 && std.sys.Fs.read_text("$root/sub/other.mz")? == "unrelated"
+    }
+}
+
+test "scope changes after redo, midway through install or at the revision barrier stop roll-forward and replay" {
+    provide { std.sys.Host, Os } {
+        for phase in 0..5 {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let root = temp.path()
+            std.sys.Fs.make_dir_all("$root/sub")?
+            std.sys.Fs.write("$root/spine.mz", b"old")?
+            std.sys.Fs.write("$root/lead.mz", b"track")?
+            let guards = Guards { members: .Some(["spine.mz", "lead.mz"]),
+                inputs: [input("spine.mz", b"old")], lookups: [Lookup { path: "sub/common.mz", resolved: "" }] }
+            let edits = [replace("spine.mz", "old", "new"), create("decision", "yes")]
+            let user = Operation { id: "apply", payload: "approved", result: "done" }
+            let shadow = "$root/sub/common.mz"
+            let extra = "$root/extra.mz"
+            let lead = "$root/lead.mz"
+            {
+                let fd = Os.lock(root)
+                check(fd, root, "lock")?
+                defer Os.close(fd)
+                let command = command_receipt(user, "reviewed", 0)?
+                let record = encode("reviewed", 0, edits, guards, command)?
+                let receipts = identify("reviewed", 0, record, move command)
+                prepare(fd, 0, edits, guards, record)?
+                if phase >= 1 { install(fd, edits[0], slot_for(0, 0))? }
+                if phase >= 2 { install(fd, edits[1], slot_for(0, 1))? }
+                if phase == 3 { std.sys.Fs.write(extra, b"new feeder")? }
+                else if phase == 4 { std.sys.Fs.remove(lead)? }
+                else { std.sys.Fs.write(shadow, b"shadow")? }
+                if phase == 0 {
+                    assert (try finish(fd, 0, edits, guards, receipts, false)).is_err()
+                } else if phase >= 2 {
+                    assert (try seal(fd, 0, edits, guards, receipts)).is_err()
+                }
+            }
+            let stale = try replay(root, user.id, user.payload)
+            assert stale is .Err(e) && e.reason.contains("conflict")
+            assert std.sys.Fs.exists("$root/$REDO")? && !std.sys.Fs.exists("$root/$REVISION")?
+            assert !std.sys.Fs.exists("$root/${command_path(user.id)}")? && !std.sys.Fs.exists("$root/${op_path("reviewed")}")?
+            if phase == 0 { assert std.sys.Fs.read_text("$root/spine.mz")? == "old" }
+            if phase < 2 { assert !std.sys.Fs.exists("$root/decision")? }
+            if phase == 3 { std.sys.Fs.remove(extra)? }
+            else if phase == 4 { std.sys.Fs.write(lead, b"track")? }
+            else { std.sys.Fs.remove(shadow)? }
+            let .Some(saved) = replay(root, user.id, user.payload)? else { assert false; return }
+            assert saved.revision == 1 && saved.replayed && saved.result == "done"
+            assert recover(root)? == 1 && !std.sys.Fs.exists("$root/$REDO")?
+            assert std.sys.Fs.read_text("$root/spine.mz")? == "new" && std.sys.Fs.read_text("$root/decision")? == "yes"
+            assert std.sys.Fs.read_text("$root/${slot_for(0, 0)}")? == "old"
+        }
+    }
+}
+
 // Leave each durable prefix of a replacement + feedback append under a
 // nonzero base, including the exchanged-but-not-retired revision inode.
 priv fn stop_after(root: str, phase: u64, op: Operation) needs { Os, std.sys.Fs } fails { Error, std.sys.IoError } {

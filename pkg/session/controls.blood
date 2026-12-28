@@ -68,12 +68,21 @@ pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlRevi
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let req = control_request(s, point, linked)?
     let p = fresh(s)?
+    // Show the complete scope even in an isolated mixer. Don't attach its
+    // candidate to a Desk whose playback still represents only one file.
+    let hint = if narrow_controls(p) { control_directory_hint(p) } else { "" }
+    if !hint.is_empty() {
+        let whole = read_project(s.project, .None, true)?
+        if whole.root != p.root || whole.generation != p.generation { fail conflict("Project changed · review the control again") }
+        p = move whole
+    }
     let result = project_stage(p, req)?
     let c = result.draft
     let withdraw = c.controls.is_empty()
     let pending: Vec<str> = []
     let title = "${c.node}.${c.param}[${c.index}]  ·  ${c.from_db} to ${c.to_db}"
     let detail = if withdraw { "At the saved value · withdraw the pending move in this scope" } else { review_impact(c) }
+    if !hint.is_empty() { detail.push("\n$hint") }
     if !c.binding.is_empty() { detail.push("\nBinding · ${c.binding}") }
     for m in c.controls {
         if !m.routes.is_empty() { detail.push("\n${m.owner} routes · ${std.text.join(m.routes, ", ")}") }
@@ -81,7 +90,7 @@ pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlRevi
     if !c.diff.is_empty() { detail.push("\n\nSOURCE DIFF\n${c.diff}") }
     for row in change_rows(p, false)? {
         let old = row.draft
-        if old.node != c.node || old.param != c.param || old.linked != linked { continue }
+        if !same_gesture(p, old, c)? { continue }
         let label = if withdraw { "Withdraw" } else if old.review == c.review && old.summary == c.summary { "Already pending" } else { "Supersede" }
         detail.push("\n$label · ${row.id}\n${review_impact(old)}")
         pending.push(row.id.clone())
@@ -90,7 +99,7 @@ pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlRevi
     detail.push("\nScope review · ${c.review}")
     req.target = c.target_file.clone()
     req.review_id = c.review.clone()
-    ControlReview { point, request: move req, project: s.project.clone(), revision: move p.revision, generation: p.generation,
+    ControlReview { point, request: move req, project: s.project.clone(), revision: s.revision.clone(), generation: p.generation,
         pending, title, detail, buses: c.buses.clone(), withdraw }
 }
 

@@ -1,0 +1,90 @@
+namespace session
+
+test "an unused neighboring spine cannot change a helper's pitch between review and publication" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        for previous in ["", "fn unfinished(\n"] {
+            let dir = std.r#test.TempDir.with_prefix("bmz-provider")?
+            defer dir.close_quiet()
+            let root = dir.join("piece")?
+            let shared = dir.join("shared")?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.make_dir_all(shared)?
+            let song = "$root/song.mz"
+            let provider = "$shared/spine.mz"
+            let original = "piece review\nuse \"../shared/helper.mz\" as h\nform a:1\npart melody = note(h.pitch)\ntrack lead = melody -> synth.studio() -> master @ -3dB\n"
+            let changed = original.replace("-3dB", "-2dB")
+            std.sys.write_text(song, original)?
+            std.sys.write_text("$shared/helper.mz", "let pitch = C4\n")?
+            std.sys.write_text(provider, previous)?
+            let p = read_project(song, .None)?
+            assert p.music.tracks[0].tones[0].pitch == 60.0
+            journal.check_base(root, p.generation, guards(p))?
+            let next = revise(p, p.music.entry, changed)?
+            std.sys.write_text(provider, "let C4 = E4\n")?
+            let reopened = read_project(song, .None)?
+            assert reopened.music.tracks[0].tones[0].pitch == 64.0
+            assert (try journal.check_sources(root, guards(p))).is_err()
+            let stale = try publish_change(p, next)
+            assert stale is .Err(e) && e.code == 4 && e.message.contains(provider)
+            assert std.sys.Fs.read_text(song)? == original && !std.sys.Fs.exists("$root/.bmz/journal/redo")?
+            std.sys.write_text(provider, previous)?
+            {
+                let fd = std.sys.Fs.open(provider, .ReadWriteNoFollow)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.set_file_mode(fd, 0o444)?
+            }
+            let before = std.sys.Fs.stat(provider)?
+            assert publish_change(p, next)? == 1
+            let after = std.sys.Fs.stat(provider)?
+            assert before.file_id() == after.file_id() && before.changed.ns == after.changed.ns
+            assert std.sys.Fs.read_text(song)? == changed && std.sys.Fs.read_text(provider)? == previous
+        }
+    }
+}
+
+test "control promotion preserves the selected path and guards every directory member" {
+    provide { std.sys.Host, journal.Os, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-selection")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let spine = "$root/spine.mz"
+        let lead = "$root/lead.mz"
+        let alias = "$root/current"
+        let complete = "piece ensemble\nform a:1\nbus air = [fx.gain(-3dB)] -> master\n"
+        let updated = complete.replace("-3dB", "-2dB")
+        let part = "part melody = note(C4)\ntrack lead = melody -> synth.studio() -> air\n"
+        std.sys.write_text(spine, complete)?
+        std.sys.write_text(lead, part)?
+        std.sys.write_text("$root/other", "piece other\nform b:1\n")?
+        for selected in ["lead.mz", "spine.mz"] {
+            std.sys.Fs.symlink(selected, alias)?
+            let p = read_project(alias, .None, true)?
+            assert p.file == "spine.mz" && p.music.routing.tracks.len() == 1
+            let next = revise(p, p.music.entry, updated)?
+            std.sys.Fs.remove(alias)?
+            std.sys.Fs.symlink("other", alias)?
+            let stale = try publish_change(p, next)
+            assert stale is .Err(e) && e.code == 4 && e.message.contains("current")
+            assert std.sys.Fs.read_text(spine)? == complete && std.sys.Fs.read_text(lead)? == part
+            assert !std.sys.Fs.exists("$root/.bmz/journal/redo")? && journal.recover(root)? == 0
+            std.sys.Fs.remove(alias)?
+        }
+        // Moving the form into a file which explicitly imports the shared
+        // bus must not turn a project-wide change into a single-file edit.
+        let original = complete.replace("form a:1\n", "")
+        let changed = updated.replace("form a:1\n", "")
+        std.sys.write_text(spine, original)?
+        std.sys.write_text(lead, "use \"./spine\"\nform a:1\n$part")?
+        let narrow = read_project(lead, .None)?
+        assert (try require_control_scope(narrow)).is_err()
+        let p = read_project(lead, .None, true)?
+        journal.check_base(root, p.generation, guards(p))?
+        let next = revise(p, p.music.entry, changed)?
+        std.sys.write_text("$root/copy.mz", "part harmony = note(E4)\ntrack copy = harmony -> synth.studio() -> air\n")?
+        let wider = try publish_change(p, next)
+        assert wider is .Err(e) && e.code == 4 && e.message.contains("member added")
+        assert std.sys.Fs.read_text(spine)? == original
+        std.sys.Fs.remove("$root/copy.mz")?
+        assert publish_change(p, next)? == 1 && std.sys.Fs.read_text(spine)? == changed
+    }
+}

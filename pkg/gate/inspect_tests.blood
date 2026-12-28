@@ -116,7 +116,7 @@ check all(range(3), fn(x) => x < 2)"#)?
     }
 }
 
-test "score bounds, tolerance and explicit tracks use the performed notes" {
+test "track score bounds and tolerance judge the generic part before the player's adjustments" {
     provide { dsp.Math, std.sys.Host, waves.Codec } {
         let env = environment("let band = C4..D4\ncheck voice: range(band), range(< D4), range(>= C4), monophonic(tolerance = 0.25beats)\ncheck solo: range(> D4)")?
         let p = perform_notes([roll.Note { pitch: 60 }, roll.Note { at: 3 * roll.PPQ / 4, pitch: 62 }])?
@@ -127,7 +127,45 @@ test "score bounds, tolerance and explicit tracks use the performed notes" {
         assert report.readings[1].status == "Failed" && report.readings[1].notes[0].pitch_midi == 62.0
         assert report.readings[2].status == "Passed" && report.readings[3].status == "Passed"
         assert report.readings[3].value == 0.125 && report.readings[3].threshold == .Some(0.125)
-        assert report.readings[4].status == "Passed" && report.readings[4].value == 67.0
+        assert report.readings[4].target == "solo" && report.readings[4].status == "Failed" && report.readings[4].value == 60.0
+    }
+}
+
+test "an unbound track shadows a same-named part and reports unresolved static rules per declaration" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let env = environment("check voice: overrun, zone_coverage\ncheck voice: lufs(< -14LUFS), range(> D4)\ncheck voice: true_peak(< -1dBTP)")?
+        let unbound = track("voice", muse.Value { kind: "device", text: "synth.studio" })
+        unbound.part = ""
+        let route = wire.Routing { tracks: [move unbound] }
+        let report = inspect(mut env, "", route, [perform_notes([roll.Note { pitch: 67 }])?], [])?
+        assert report.failed && !report.unverified && report.readings.len() == 2 && report.rules.len() == 5
+        for row in report.readings {
+            assert row.gate_id == "target.unresolved" && row.target == "voice" && row.status == "Failed"
+            assert row.reason == "NoBoundPart" && row.threshold.is_none()
+        }
+        assert report.readings[0].value == 2.0 && report.readings[0].line == 1
+        assert report.readings[1].value == 1.0 && report.readings[1].line == 2
+    }
+}
+
+test "a short generated release inherits its consonants but an unsung note cannot extend the phrase" {
+    provide { dsp.Math } {
+        let r = Rule { name: "prosody", target: "voice", site: roll.Site {}, bound: Bound { low: 0.6 } }
+        for word in ["AH1", "strengths"] {
+            let pattern = roll.Pattern { span: 2 * roll.PPQ, notes: [
+                roll.Note { lyric: word.clone() }, roll.Note { at: roll.PPQ, pitch: 67 }
+            ], modifiers: [roll.Modifier { name: "releases", args: [roll.Arg { name: "dur", unit: "s", value: 0.08 }] }] }
+            let plan = perform.plan("voice", "Melody", "", conductor.Clock {}, pattern)?
+            let report = Report {}
+            prosody(mut report, [], r, conductor.Clock {}, plan)
+            assert report.readings[0].status == "Passed" && (report.readings[0].value - 0.58).abs() < 1.0e-9
+            if word == "strengths" {
+                assert report.readings[2].status == "Warned" && (report.readings[2].value - 0.08).abs() < 1.0e-9
+                assert report.readings[3].status == "Failed" && report.readings[3].value == 1.0
+            } else {
+                assert report.readings[2].status == "Passed" && report.readings[3].status == "Passed"
+            }
+        }
     }
 }
 

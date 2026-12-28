@@ -7,6 +7,8 @@ priv struct Block {
     site: roll.Site
     target: str = ""
     mode: str = "Poly"
+    explicit_mode: bool = false
+    read_self: bool = false
     voice: str = ""
     rank: u64 = 0
     pickup: u64 = 0
@@ -90,12 +92,11 @@ priv fn header_options(mut env: muse.Env, mut b: Block) needs { dsp.Math } fails
     for input in b.inputs {
         if input.kind == "pickup" { b.pickup = duration(mut env, input.site)? }
         else if input.kind == "spill" { b.spill = duration(mut env, input.site)? }
-        else if input.kind == "voice" {
-            let v = muse.eval(mut env, input.site)?
-            if v.kind != "str" { fail issue(input.site, "E0137", "Vocal voice must be text") }
-            b.voice = v.text.clone()
-        }
     }
+}
+
+priv fn vocal_mode(mode: str) -> bool {
+    mode is "Melody" | "Rap" | "Spoken" | "Choir"
 }
 
 priv fn voice(mut p: Words, mut b: Block) fails { roll.Error } {
@@ -103,25 +104,20 @@ priv fn voice(mut p: Words, mut b: Block) fails { roll.Error } {
     b.mode = take_word(mut p)?
     match b.mode {
         "Mono" | "Poly" | "MonoLegato" | "PolyLegato" | "Drums" => return
-        "Vocal" => b.mode = "Melody"
+        "Vocal" => { b.mode = "Melody"; b.voice = "default" }
         _ => fail issue(t, "E0108", "unknown voice mode '${b.mode}'")
     }
     if !eat(mut p, "(") { return }
-    let seen = Set.new<str>()
+    // Syntax has validated literal arguments and their uniqueness. A
+    // positional argument occupies the voice slot, even after named mode.
     while !eat(mut p, ")") {
-        let at = where_at(p)
-        let label = take_word(mut p)?
-        if !seen.insert(label.clone()) { fail issue(at, "E0137", "duplicate Vocal option '$label'") }
-        need(mut p, "=")?
-        if label == "mode" {
-            let mode = take_word(mut p)?
-            match mode {
-                "Melody" | "Rap" | "Spoken" | "Choir" => b.mode = mode
-                _ => fail issue(at, "E0137", "expected Melody, Rap, Spoken or Choir")
-            }
-        } else if label == "voice" {
-            b.inputs.push(notate.Input { kind: "voice", site: until(mut p, ")")? })
-        } else { fail issue(at, "E0137", "unknown Vocal option '$label'") }
+        let mode = eat(mut p, "mode")
+        if mode || eat(mut p, "voice") { need(mut p, "=")? }
+        let depth = 0u64
+        while eat(mut p, "(") { depth += 1 }
+        if mode { b.mode = take_word(mut p)? }
+        else { b.voice = syntax.unquote(word(p)); p.i += 1 }
+        for _ in 0..depth { need(mut p, ")")? }
         if !eat(mut p, ",") { need(mut p, ")")?; break }
     }
 }
@@ -161,7 +157,16 @@ priv fn header(source: str, name: str, site: roll.Site) -> Block fails { roll.Er
     let inputs = notate.clauses(source, site)?
     let tokens: Vec<roll.Site> = []
     let depth = 0u64
-    for t in syntax.lex(source[site.start..site.end]) {
+    let parsed = syntax.lex(source[site.start..site.end])
+    // A complete lyric literal is a modal token, not a standalone Muse
+    // expression. Keep expressions beginning with a string on the link path.
+    for e in mut inputs {
+        if e.kind != "lyrics" { continue }
+        let start = e.site.start - site.start
+        let end = e.site.end - site.start
+        if parsed.any({ t => t.start == start && t.end == end && t.kind == "StringLit" }) { e.kind = "lyric_text" }
+    }
+    for t in parsed {
         if trivia(t.kind) { continue }
         let start = site.start + t.start
         let end = site.start + t.end
@@ -190,6 +195,7 @@ priv fn header(source: str, name: str, site: roll.Site) -> Block fails { roll.Er
     let has_options = eat(mut p, "[")
     if has_options { options(mut p, mut b)? }
     if !b.replacement && eat(mut p, ":") {
+        b.explicit_mode = true
         voice(mut p, mut b)?
         if !has_options && eat(mut p, "[") { options(mut p, mut b)? }
     }

@@ -21,6 +21,7 @@ priv struct Reading {
     clips: Vec<u64> = []
     resolved: bool = false
     lyrics: Map<u64, str> = Map.new<u64, str>()
+    vocal: Option<VocalScore> = .None
     warnings: Vec<roll.Error> = []
     dependencies: Vec<muse.Dependency> = []
 }
@@ -30,6 +31,7 @@ priv struct Index {
     members: Vec<Vec<u64>> = []
     reads: Map<str, Reading> = Map.new<str, Reading>()
     bindings: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    aliases: Set<str> = Set.new<str>()
     clock: Vec<u64> = []
     parts: Vec<str> = []
     layout: str = ""
@@ -38,7 +40,7 @@ priv struct Index {
 
 priv struct Closure {
     ids: Vec<u64>
-    candidates: Set<str>
+    lookups: bool
 }
 
 priv fn unit(source: roll.Source, file: u64, d: roll.Decl) -> Unit {
@@ -76,7 +78,10 @@ priv fn scan(files: [roll.Source]) -> Index {
         let source = files[f]
         let row: Vec<u64> = []
         shape.update("${source.path.len()}:${source.path}:${source.role}:${source.active}:${source.clock}:${source.spine}:")
-        for imp in source.imports { shape.update("${imp.file}:${imp.alias}:") }
+        for imp in source.imports {
+            shape.update("${imp.file}:${imp.alias}:")
+            if !imp.alias.is_empty() { let _ = index.aliases.insert(imp.alias.clone()) }
+        }
         for d in source.decls {
             let k = index.units.len()
             row.push(k)
@@ -103,34 +108,58 @@ priv fn scan(files: [roll.Source]) -> Index {
     index
 }
 
-// Cache stamps are conservative: a matching label, shadow or name in either
-// branch may cost a hit. Use linked references, not this set, to block a part.
+// Tokens identify declarations which might need linking. Only an actual
+// linked read will pull another part's stamp into this part's cache key.
 priv fn closure(index: Index, name: str, parts: Set<str>) -> Closure {
-    let candidates = Set.new<str>()
+    let lookups = false
     let seen = Set.new<u64>()
     let todo = index.clock.clone()
-    if index.bindings.get_view(name) is .Some(group) { for n in group[..] { todo.push(n) } }
+    if index.bindings.get_view(name) is .Some(group) {
+        for n in group[..] { if index.units[n].kind is "part" | "override" { todo.push(n) } }
+    }
     let i = 0u64
     while i < todo.len() {
         let n = todo[i]
         i += 1
         if !seen.insert(n) { continue }
         for key in index.units[n].refs {
+            if !lookups && (parts.contains(key) || index.aliases.contains(key) || muse.pattern_argument(key, 0, "")) { lookups = true }
             if index.bindings.get_view(key) is .Some(group) {
-                if parts.contains(key) && !candidates.contains(key) { let _ = candidates.insert(key.clone()) }
-                for other in group[..] { if !seen.contains(other) { todo.push(other) } }
+                for other in group[..] {
+                    if !(index.units[other].kind is "part" | "override") && !seen.contains(other) { todo.push(other) }
+                }
             }
         }
     }
     let result = seen.items_view().to_vec()
     result.sort()
-    Closure { ids: move result, candidates: move candidates }
+    Closure { ids: move result, lookups }
 }
 
-priv fn signature(index: Index, ids: [u64]) -> str {
+priv fn producer_stamp(mut digest: std.hash.Blake3, index: Index, names: Set<str>) {
+    for name in names.items_view() {
+        if index.reads.get_view(name) is .Some(producer) {
+            digest.update("${name.len()}:$name:${producer.first_group}:")
+            digest.update(producer.stamp)
+        }
+    }
+}
+
+priv fn signature(index: Index, ids: [u64], reads: Option<muse.PartReads>) -> str {
     let digest = std.hash.Blake3.new()
     digest.update(index.layout)
     for i in ids { digest.update("$i:"); digest.update(index.units[i].digest) }
+    if reads is .Some(links) {
+        producer_stamp(mut digest, index, links.names)
+        producer_stamp(mut digest, index, links.possible)
+        // A computed name (e.g. format(...)) may not appear as a token in
+        // any source. Keep such a consumer sensitive to all possible producers.
+        if links.dynamic {
+            for u in index.units {
+                if u.kind is "part" | "override" | "let" | "fn" | "patch" { digest.update(u.digest) }
+            }
+        }
+    }
     std.enc.hex_32(digest.finish())
 }
 

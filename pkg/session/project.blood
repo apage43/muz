@@ -144,12 +144,23 @@ priv fn resolve_probe(mut p: Project, expr: str) -> Reply needs { dsp.Math, std.
     }
 }
 
+// Choose once per compilation, not in the per-note or audio callback path.
+priv fn stepped_tuning() -> bool needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var("BMZ_PATCH_TUNING") ?? "smooth" {
+        "smooth" => false,
+        "stepped" => true,
+        _ => fail Error { code: 2, message: "BMZ_PATCH_TUNING expects smooth or stepped" }
+    }
+}
+
 priv fn structural(move snap: book.Snapshot, generation: u64, prior: Option<view score.Score>) -> Project
         needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
     let inputs: Vec<roll.Audio> = []
+    let stepped = stepped_tuning()?
     let (music, checks, revision, rig) = loop {
         try {
-            let m = score.compile(snap.files.clone(), snap.entry, snap.isolated, inputs.clone(), prior)?
+            let m = score.compile(snap.files.clone(), snap.entry, snap.isolated, inputs.clone(), prior, stepped,
+                if snap.members.is_some() && !snap.isolated { snap.root } else { "" })?
             let revision = identity(snap.root, m.env.sources, m.env.audio)
             let rig = sound.prepare(mut m, revision)?
             // Reuse the structural patch lowering. Coverage needs only the
@@ -180,7 +191,7 @@ priv fn structural(move snap: book.Snapshot, generation: u64, prior: Option<view
     let file = relative(snap.root, entry.path)
     let source = entry.text.clone()
     Project { root: snap.root.clone(), file, generation, source, revision, music, rig, checks, engine: sound.BUILD.clone(),
-        members: snap.members.take(), siblings: std.mem.take(mut snap.siblings) }
+        members: snap.members.take(), siblings: std.mem.take(mut snap.siblings), lookups: std.mem.take(mut snap.lookups) }
 }
 
 // Only consumers of a playable graph get default instruments. Keep the
@@ -227,7 +238,7 @@ priv fn consistent(root: str, generation: u64) needs { journal.Os } fails { Erro
 
 // A source diagnostic does not invalidate the store we opened. Keep its
 // generation for read-only projections; path and journal failures still fail.
-priv fn open_project(path: str, prior: Option<view score.Score>) -> (str, u64, Result<Project, Error>)
+priv fn open_project(path: str, prior: Option<view score.Score>, controls: bool = false, selection: str = "") -> (str, u64, Result<Project, Error>)
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
     if path.ends_with(".muz") { fail Error { code: 3, message: "E0001: rename $path to .mz" } }
     let root = project_root(path)?
@@ -237,14 +248,20 @@ priv fn open_project(path: str, prior: Option<view score.Score>) -> (str, u64, R
         return (move root, generation, .Err(invalid(e)))
     } }
     if snap.root != root { fail conflict("The selected project moved while opening") }
+    if controls {
+        try { promote_controls(mut snap, selection)? } catch { e => {
+            if e.code == 3 { return (move root, generation, .Err(move e)) }
+            fail move e
+        } }
+    }
     consistent(root, generation)?
     let compiled = try structural(move snap, generation, prior)
     (move root, generation, move compiled)
 }
 
-priv fn read_project(path: str, prior: Option<view score.Score>) -> Project
+priv fn read_project(path: str, prior: Option<view score.Score>, controls: bool = false, selection: str = "") -> Project
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
-    let (_, _, compiled) = open_project(path, prior)?
+    let (_, _, compiled) = open_project(path, prior, controls, selection)?
     match move compiled { .Ok(p) => p, .Err(e) => fail move e }
 }
 
@@ -283,7 +300,7 @@ priv fn revise(p: Project, i: u64, source: str) -> Project needs { dsp.Math, std
         root: p.root.clone(), entry: p.music.entry, isolated: p.music.isolated, files,
         imported_by: p.music.imported_by.clone(), assumed_buses: p.music.assumed_buses.clone(),
         assumed_tracks: p.music.assumed_tracks.clone(), assumed_parts: p.music.assumed_parts.clone(),
-        members: p.members.clone(), siblings: p.siblings.clone()
+        members: p.members.clone(), siblings: p.siblings.clone(), lookups: p.lookups.clone()
     }
     from_snapshot(move snap, p.generation, .Some(p.music))?
 }

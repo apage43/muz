@@ -154,7 +154,7 @@ priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys
 // projection with the same generation that protected source discovery.
 priv fn list_changes(path: str, history: bool) -> Reply
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
-    let (root, generation, compiled) = open_project(path, .None)?
+    let (root, generation, compiled) = open_project(path, .None, true)?
     let reply = match move compiled {
         .Ok(p) => history_reply(root, generation, history, .Some(p.revision), "")?
         .Err(e) => {

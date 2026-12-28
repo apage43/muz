@@ -7,6 +7,22 @@ priv fn pat_function_form(name: str) -> bool {
     }
 }
 
+// Only free pattern methods and parameters declared as Pattern read a
+// part by name. In particular a tag, a pitch and a seq/stack list are data.
+pub fn pattern_argument(name: str, position: u64, label: str) -> bool {
+    if !label.is_empty() { return name == "part_lyrics" && (label is "part" | "pattern") }
+    if name == "disjoint" { return position < 2 }
+    position == 0 && (pat_function_form(name) || (name is "notes" | "span" | "part_lyrics" | "no_notes_in"))
+}
+
+priv fn named_pattern(mut env: Env, name: str, site: roll.Site) -> Option<Value> {
+    let .Some(part) = env.parts.lookup(name) else { return .None }
+    if part.site.end > part.site.start {
+        env.dependencies.push(Dependency { use_site: site, declaration: part.site })
+    }
+    .Some(move part)
+}
+
 pub fn pattern_known(name: str) -> bool {
     match name {
         "note" | "chord" | "rest" | "seq" | "stack" | "drums" | "cc_event" | "cc_pattern" | "bend_event" | "ks_event" | "lane" | "span" | "notes" | "from_notes" | "disjoint" | "no_notes_in" | "part_lyrics" => true,
@@ -131,24 +147,68 @@ priv fn pat_method(mut env: Env, id: u64, name: str, a: PatternArgs) -> Value ne
     pattern(mut env, move p)
 }
 
+priv fn pat_receiver_index(args: [Arg]) -> u64 {
+    for i in 0..args.len() { if args[i].name.is_empty() { return i } }
+    args.len()
+}
+
+// slice also accepts lists. Select the overload without consuming the
+// receiver or recording a dependency until the call is actually bound.
+priv fn pattern_receiver(env: Env, args: [Arg]) -> bool {
+    let i = pat_receiver_index(args)
+    if i == args.len() { return false }
+    let v = args[i].value
+    v.kind == "pattern" || (v.kind == "str" && env.parts.contains(v.text))
+}
+
+priv fn pat_function(mut env: Env, name: str, receiver: Value, args: [Arg], index: u64, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
+    if index == 0 { return pattern_call(mut env, name, receiver, args[1..], site)? }
+    // Named arguments may precede the first positional (the receiver).
+    let rest = Vec.with_capacity<Arg>(args.len() - 1)
+    for i in 0..args.len() { if i != index { rest.push(args[i].clone()) } }
+    pattern_call(mut env, name, receiver, rest, site)?
+}
+
 pub fn pattern_call(mut env: Env, name: str, receiver: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    if receiver.kind == "null" && pat_function_form(name) && !args.is_empty() && args[0].value.kind == "pattern" {
-        return pattern_call(mut env, name, args[0].value, args[1..], site)?
+    if receiver.kind == "null" && pat_function_form(name) {
+        let i = pat_receiver_index(args)
+        if i < args.len() {
+            let v = args[i].value
+            if v.kind == "pattern" { return pat_function(mut env, name, v, args, i, site)? }
+            if v.kind == "str" && named_pattern(mut env, v.text, args[i].site) is .Some(part) {
+                return pat_function(mut env, name, part, args, i, site)?
+            }
+        }
+        // gate(ratio) is also a modifier; slice(list, ...) is dispatched
+        // by the collection evaluator before reaching this function.
+        if !pat_modifier_name(name) { fail problem(site, "E0327", "`$name` expected a pattern as its first argument") }
     }
     let method = receiver.kind == "pattern"
     let signature = pattern_signature(name, method, site)?
-    if name == "notes" && !method && args.len() == 1 && args[0].name.is_empty() && args[0].value.kind == "str" {
-        let part = args[0].value.text
-        if !env.parts.contains(part) {
-            for src in env.sources {
-                if src.active && src.assumed_parts.contains(part) {
-                    fail problem(args[0].site, "E0327", "`notes` needs a pattern. The sibling part `$part` is not loaded; open the project directory instead of a single file.")
+    let converted = Vec.new<Arg>()
+    if !method && pattern_argument(name, 0, "") {
+        let position = 0u64
+        for i in 0..args.len() {
+            let arg = args[i]
+            let reads_part = pattern_argument(name, position, arg.name)
+            if arg.name.is_empty() { position += 1 }
+            if !reads_part || arg.value.kind != "str" { continue }
+            let part = arg.value.text
+            if named_pattern(mut env, part, arg.site) is .Some(value) {
+                if converted.is_empty() { converted = args.to_vec() }
+                converted[i].value = move value
+            } else if name == "notes" {
+                for src in env.sources {
+                    if src.active && src.assumed_parts.contains(part) {
+                        fail problem(arg.site, "E0327", "`notes` needs a pattern. The sibling part `$part` is not loaded; open the project directory instead of a single file.")
+                    }
                 }
             }
         }
     }
-    let slots = check_args(name, signature, args, site)?
-    let a = PatternArgs { args, slots: move slots, site }
+    let inputs = if converted.is_empty() { args } else { converted[..] }
+    let slots = check_args(name, signature, inputs, site)?
+    let a = PatternArgs { args: inputs, slots: move slots, site }
     if method { return pat_method(mut env, receiver.id, name, a)? }
     if pat_modifier_name(name) { return pat_make_modifier(mut env, name, a, signature)? }
     let p = match name {

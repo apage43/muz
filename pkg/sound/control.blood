@@ -76,6 +76,33 @@ priv fn automate(mut bank: Bank, t: Time) {
     for change in mut bank.moves { bank.values[change.slot] = dial(mut change.path, t) }
 }
 
+priv struct InputTrim { level: Curve = Curve {}, pan: Curve = Curve {} }
+
+priv fn input_trim(m: score.Score, opts: Options, path: str) -> InputTrim needs { dsp.Math } {
+    if m.routing.automation.is_empty() && opts.changes.is_empty() { return InputTrim {} }
+    let db = "$path.gain_db"
+    let pan = "$path.pan"
+    InputTrim {
+        level: curve(m, opts, lanes(m.routing, db), db, 0.0),
+        pan: curve(m, opts, lanes(m.routing, pan), pan, 0.0),
+    }
+}
+
+// Process the aligned sum exactly once. A pre-insert send and the first
+// insert must see identical input, including during a latency transition.
+priv fn trim_input(mut f: InputTrim, mut audio: Planes, times: [Time], offset: u64, elapsed: u64, n: u64) needs { dsp.Math } {
+    if constant(f.level) && constant(f.pan) { return }
+    let start = offset.saturating_sub(elapsed)
+    if start >= n { return }
+    for i in start..n {
+        let t = Time { frame: behind(times[i].frame, offset) }
+        let gain = db_gain(dial(mut f.level, t))
+        let balance = stereo(0.0, dial(mut f.pan, t))
+        audio.left[i] = audio.left[i] * gain * balance.l
+        audio.right[i] = audio.right[i] * gain * balance.r
+    }
+}
+
 priv struct Fader {
     level: Curve = Curve {}
     pan: Curve = Curve {}

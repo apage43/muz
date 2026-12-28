@@ -10,6 +10,18 @@ priv struct Search {
     data: Vec<str> = []
 }
 
+// Preserve failed candidates as well as the selected spelling. A later scan
+// of the loaded sources cannot tell which nearer imports did not exist.
+@derive(std.Json)
+pub struct Lookup { path: str, resolved: str }
+
+priv struct Probes {
+    recording: bool = false
+    cwd: str = ""
+    ids: Map<str, u64> = Map.new<str, u64>()
+    paths: Vec<Lookup> = []
+}
+
 priv fn setting(key: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var(key) is .Some(value) { return value }
     ""
@@ -50,43 +62,57 @@ priv fn regular(path: str) -> str needs { std.sys.Fs } {
     real
 }
 
-priv fn probe(dir: str, rel: str) -> str needs { std.sys.Fs } {
-    if dir == "" { return "" }
-    let path = std.path.join(dir, rel)
-    let found = regular(path)
-    if found != "" || rel.ends_with(".mz") { return found }
-    regular("$path.mz")
+priv fn remember(mut probes: Probes, move path: str, resolved: str) {
+    probes.ids.insert(path.clone(), probes.paths.len())
+    probes.paths.push(Lookup { path, resolved: resolved.clone() })
 }
 
-priv fn ancestors(dir: str, rel: str, depth: u64) -> str needs { std.sys.Fs } {
+priv fn observed(mut probes: Probes, path: str) -> str needs { std.sys.Fs } {
+    if !probes.recording { return regular(path) }
+    let key = if std.path.is_abs(path) { path.clone() } else { std.path.join(probes.cwd, path) }
+    if probes.ids.lookup(key) is .Some(i) { return probes.paths[i].resolved.clone() }
+    let found = regular(key)
+    remember(mut probes, move key, found)
+    move found
+}
+
+priv fn probe(mut probes: Probes, dir: str, rel: str) -> str needs { std.sys.Fs } {
+    if dir == "" { return "" }
+    let path = std.path.join(dir, rel)
+    let found = observed(mut probes, path)
+    if found != "" || rel.ends_with(".mz") { return found }
+    observed(mut probes, "$path.mz")
+}
+
+priv fn ancestors(mut probes: Probes, dir: str, rel: str, depth: u64) -> str needs { std.sys.Fs } {
     let base = dir.clone()
     for _ in 0..depth {
         if base == "" { break }
-        let found = probe(base, rel)
+        let found = probe(mut probes, base, rel)
         if found != "" { return found }
         base = parent(base)
     }
     ""
 }
 
-priv fn installed(searches: Search, rel: str) -> str needs { std.sys.Fs } {
+priv fn installed(searches: Search, mut probes: Probes, rel: str) -> str needs { std.sys.Fs } {
     let dir = searches.override_dir
     if dir != "" {
-        let found = probe(dir, rel)
-        if found == "" { found = probe(std.path.join(dir, "std"), rel) }
-        if found == "" && rel.starts_with("std/") { found = probe(dir, rel[4..rel.len()].clone()) }
+        let found = probe(mut probes, dir, rel)
+        if found == "" { found = probe(mut probes, std.path.join(dir, "std"), rel) }
+        if found == "" && rel.starts_with("std/") { found = probe(mut probes, dir, rel[4..rel.len()].clone()) }
         if found != "" { return found }
     }
     if searches.bin != "" {
-        let installed = probe(std.path.join(parent(searches.bin), "share/bmz"), rel)
+        let installed = probe(mut probes, std.path.join(parent(searches.bin), "share/bmz"), rel)
         if installed != "" { return installed }
     }
-    ancestors(searches.bin, rel, 6)
+    ancestors(mut probes, searches.bin, rel, 6)
 }
 
-priv fn user_copy(searches: Search, rel: str) -> str needs { std.sys.Fs } {
+priv fn user_copy(searches: Search, mut probes: Probes, rel: str) -> str needs { std.sys.Fs } {
     for dir in searches.data {
-        let found = probe(dir, rel)
+        let found = probe(mut probes, dir, rel)
         if found != "" { return found }
     }
     ""
@@ -99,6 +125,11 @@ priv fn builtin_path(rel: str) -> str {
 }
 
 priv fn resolve_in(ctx: Search, rel: str, importer: str, site: roll.Site) -> str needs { std.sys.Fs } fails { roll.Error } {
+    let probes = Probes {}
+    resolve_import(ctx, mut probes, rel, importer, site)?
+}
+
+priv fn resolve_import(ctx: Search, mut probes: Probes, rel: str, importer: str, site: roll.Site) -> str needs { std.sys.Fs } fails { roll.Error } {
     if rel == "" || rel.contains("\0") { fail roll.Error { code: "E0301", site, message: "Invalid empty or NUL-containing module path" } }
     if rel.ends_with(".muz") { fail roll.Error { code: "E0001", site, message: "Rename $rel to use the .mz extension" } }
     let is_lib = library(rel)
@@ -111,15 +142,15 @@ priv fn resolve_in(ctx: Search, rel: str, importer: str, site: roll.Site) -> str
     }
     let local = ""
     if !importer.starts_with("embedded:") {
-        local = probe(parent(importer), rel)
+        local = probe(mut probes, parent(importer), rel)
     } else if !is_lib && !std.path.is_abs(rel) {
         let key = std.path.normalize(std.path.join(parent(importer[9..importer.len()]), rel))
         if library(key) { local = builtin_path(key) }
     }
-    if local == "" { local = probe(ctx.root, rel) }
+    if local == "" { local = probe(mut probes, ctx.root, rel) }
     if is_lib {
-        let preferred = installed(ctx, rel)
-        if preferred == "" { preferred = user_copy(ctx, rel) }
+        let preferred = installed(ctx, mut probes, rel)
+        if preferred == "" { preferred = user_copy(ctx, mut probes, rel) }
         if preferred == "" { preferred = builtin_path(rel) }
         if preferred != "" {
             if local != "" && local != preferred {
@@ -129,10 +160,10 @@ priv fn resolve_in(ctx: Search, rel: str, importer: str, site: roll.Site) -> str
         }
     }
     if local != "" { return local }
-    let found = ancestors(parent(ctx.root), rel, 7)
-    if found == "" && !is_lib { found = installed(ctx, rel) }
-    if found == "" { found = ancestors(ctx.cwd, rel, 8) }
-    if found == "" && !is_lib { found = user_copy(ctx, rel) }
+    let found = ancestors(mut probes, parent(ctx.root), rel, 7)
+    if found == "" && !is_lib { found = installed(ctx, mut probes, rel) }
+    if found == "" { found = ancestors(mut probes, ctx.cwd, rel, 8) }
+    if found == "" && !is_lib { found = user_copy(ctx, mut probes, rel) }
     if found == "" { fail roll.Error { code: "E0301", site, message: "Cannot resolve module $rel from $importer" } }
     found
 }

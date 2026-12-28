@@ -22,13 +22,14 @@ priv fn record_assertion(mut result: Report, sources: [roll.Source], site: roll.
     add(mut result, sources, move m)
 }
 
-/// A track id wins a collision with a part id. Explicit tracks use the
-/// corresponding player; part-wide sample checks visit every routed layer.
+/// A track id wins a collision with a part id. Score rules judge its generic
+/// part; sampler checks use the devices and players on the selected routes.
 pub fn inspect(mut env: muse.Env, root: str, routing: wire.Routing, parts: [perform.Plan], tracks: [perform.Plan],
                patches: Map<str, u64> = Map.new<str, u64>(), pads: Map<str, perform.Plan> = Map.new<str, perform.Plan>(),
                entry: u64 = 0) -> Report needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
     let report = Report {}
     let assertions: Vec<roll.Site> = []
+    let declarations: Vec<(roll.Site, u64)> = []
     for file in 0..env.sources.len() {
         if !env.sources[file].active { continue }
         for j in 0..env.sources[file].decls.len() {
@@ -37,41 +38,45 @@ pub fn inspect(mut env: muse.Env, root: str, routing: wire.Routing, parts: [perf
             let site = roll.Site { file, start: decl.start, end: decl.end }
             lower(mut env, routing, parts, mut report, site)?
             if assertions.len() < report.assertions.len() { assertions.push(site) }
+            else { declarations.push((site, report.rules.len())) }
         }
     }
     let covered = Set.new<u64>()
     if routing.tracks.is_empty() { automatic_coverage(mut env.warnings, parts, entry) }
     let profiles = surveys(mut env.warnings, root, routing, tracks, report.rules, patches, pads)
     let rules = std.mem.take(mut report.rules)
-    for r in rules {
-        if r.acoustic { continue }
-        let selected = track_index(routing, r.target)
+    let start = 0u64
+    for (site, end) in declarations {
+        let batch = rules[start..end]
+        start = end
+        let target = batch[0].target
+        let selected = track_index(routing, target)
         let explicit = selected < routing.tracks.len()
-        if r.name is "overrun" | "sample_overrun" | "zone_coverage" {
-            if r.name == "zone_coverage" {
-                for i in 0..routing.tracks.len() {
-                    if (explicit && i == selected) || (!explicit && routing.tracks[i].part == r.target) { let _ = covered.insert(i) }
-                }
+        let .Some(part) = parts.find_index({ p => if explicit { p.part == routing.tracks[selected].part } else { p.part == target } }) else {
+            // One failure per declaration, counting only the static rules.
+            // An unbound track is not a bound player with the wrong device.
+            let count = 0u64
+            for r in batch { if !r.acoustic { count += 1 } }
+            if count > 0 {
+                let missing = unavailable(batch[0], "target.unresolved", "NoBoundPart")
+                missing.site = site
+                missing.severity = "Fail"
+                missing.value = count.to_f64()
+                add(mut report, env.sources, move missing)
             }
-            add(mut report, env.sources, sampler_rule(r, routing, selected, profiles))
             continue
         }
-        if explicit {
-            if selected < tracks.len() && !routing.tracks[selected].part.is_empty() && tracks[selected].part == routing.tracks[selected].part {
-                check_plan(mut report, env, r, tracks[selected])
-                continue
-            }
-        } else {
-            let found = false
-            for plan in parts {
-                if plan.part == r.target { check_plan(mut report, env, r, plan); found = true; break }
-            }
-            if found { continue }
+        for r in batch {
+            if r.acoustic { continue }
+            if r.name is "overrun" | "sample_overrun" | "zone_coverage" {
+                if r.name == "zone_coverage" {
+                    for i in 0..routing.tracks.len() {
+                        if (explicit && i == selected) || (!explicit && routing.tracks[i].part == target) { let _ = covered.insert(i) }
+                    }
+                }
+                add(mut report, env.sources, sampler_rule(r, routing, selected, profiles))
+            } else { check_plan(mut report, env, r, parts[part]) }
         }
-        let missing = unavailable(r, "target.unresolved", "NoBoundPart")
-        missing.severity = "Fail"
-        missing.value = 1.0
-        add(mut report, env.sources, move missing)
     }
     report.rules = move rules
     for i in 0..routing.tracks.len() {

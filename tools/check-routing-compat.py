@@ -2,8 +2,10 @@
 
 from math import floor, isclose
 from ctypes import c_float
+import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 
@@ -16,6 +18,12 @@ tempo 120bpm, gap: 60bpm
 form turn:1 gap:1 turn:1
 tail 0s
 '''
+SHORT = '''meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+'''
+LOW = ('--sample-rate=8000', '--block-size=127')
 
 
 def frame(seconds):
@@ -177,6 +185,135 @@ mute source during window(0.25beats, 0.5beats, ramp = 0beats, silent = true)
             assert isclose(pcm[i] / early[i], scale, abs_tol=2e-6), (label, i, pcm[i] / early[i], scale)
 
 
+def summing(cli):
+    # A bias between the named gain insert and the output fader makes
+    # putting the right gain on the wrong device audible.
+    cli.sample('sum.wav', b'\x00\x10' * 5000)
+    cli.score('piece summing\n' + SHORT + '''
+patch bias() : Fx { out stereo(audio.in_l + 0.0625, audio.in_r + 0.0625) }
+let sustained = sampler.zones([{path: "sum.wav", root: C4, one_shot: true}], attack_ms = 0ms, velocity_track = 0)
+track first = note(C4) -> sustained -> band @ -6dB, sends = [{bus: "pair", gain: -3dB}, {bus: "pair", pre: true, gain: -9dB}]
+track second = note(C4) -> sustained -> band
+bus band = [fx.gain().id("out"), bias()] -> master, sends = [
+    {bus: "raw", gain: 0dB, pre: true}, {bus: "twin", gain: -6dB, pre: true},
+    {bus: "late", gain: 0dB}, {bus: "twin", gain: -12dB}
+]
+bus pair = -> master
+bus raw = -> master
+bus late = -> master
+bus twin = -> master
+automate band.in.gain_db: 0dB -> -12dB
+automate band.in.pan = curve([[0.25, 50%], [0.75, -25%]], "step")
+automate band.out.gain_db = curve([[0, 0dB], [0.5, -9dB]], "step")
+automate band.gain_db = curve([[0, -3dB], [0.75, -6dB]], "step")
+automate band.send.late = curve([[0, 0dB], [0.5, -6dB]], "step")
+''')
+    top = cli.run('eval')['topology']
+    paths = {n['node_id']: n['path'] for n in top['devices']}
+    assert [(paths[a['target_node']], a['param']) for a in top['automations']] == [
+        ('band.in', 0), ('band.in', 1), ('band.out', 0), ('band', 0), ('band.send.late', 0)]
+    events = cli.run('eval', '--events', *LOW)
+    assert not events['unsupported']
+    assert events['nodes']['band.in'] == [
+        [0, 0, {'ParamSet': {'param': 0, 'value': 0}}],
+        [0, 0, {'ParamLinearRamp': {'param': 0, 'target': -12, 'duration_frames': 4000}}],
+        [1000, 1000 % 127, {'ParamSet': {'param': 1, 'value': 0.5}}],
+        [3000, 3000 % 127, {'ParamSet': {'param': 1, 'value': -0.25}}],
+        [4000, 4000 % 127, {'ParamSet': {'param': 0, 'value': -12}}]]
+    sought = cli.run('eval', '--events', *LOW, '--frames=1250:1650')
+    assert not sought['unsupported']
+    assert sought['nodes']['band.in'] == [
+        [1250, 0, {'ParamSet': {'param': 0, 'value': -3.75}}],
+        [1250, 0, {'ParamLinearRamp': {'param': 0, 'target': -12, 'duration_frames': 2750}}],
+        [1250, 0, {'ParamSet': {'param': 1, 'value': 0.5}}]]
+    _, taps = cli.export('sums', *LOW, '--fresh', '--format=wav',
+                         '--only=first,second,band,pair,raw,late,twin', stems=True)
+    pcm = {name: data.cast('f') for name, data in taps.items()}
+    db = 0.0
+    for frame_no in range(4000):
+        for channel in (0, 1):
+            i = frame_no * 2 + channel
+            base = pcm['second.wav'][i]
+            assert base > 0
+            direct = base * 10 ** (-6 / 20)
+            balance = (1, 1) if frame_no < 1000 else (0.5, 1) if frame_no < 3000 else (1, 0.75)
+            raw = (direct + base) * 10 ** (db / 20) * balance[channel]
+            inserted = raw * (1 if frame_no < 2000 else 10 ** (-9 / 20)) + 0.0625
+            output = inserted * 10 ** ((-3 if frame_no < 3000 else -6) / 20)
+            for name, expected in (
+                    ('first', direct), ('bus_raw', raw), ('bus_band', output),
+                    ('bus_pair', direct * 10 ** (-3 / 20) + base * 10 ** (-9 / 20)),
+                    ('bus_twin', raw * 10 ** (-6 / 20) + output * 10 ** (-12 / 20)),
+                    ('bus_late', output * (1 if frame_no < 2000 else 10 ** (-6 / 20)))):
+                actual = pcm[name + '.wav'][i]
+                assert isclose(actual, expected, abs_tol=2e-6), (name, i, actual, expected)
+        db = c_float(db + c_float(c_float(-12 - db).value / (4000 - frame_no)).value).value
+
+
+def kit_trim(cli):
+    cli.sample('hit.wav', b'\x00\x20' * 5000)
+    cli.score('piece kits\n' + SHORT + '''
+track plain = note(36) -> kit({kick: {path: "hit.wav", midi_note: 36}}) -> master
+track compact = note(36) -> kit({kick: {path: "hit.wav", midi_note: 36}}, gain_db = -12dB, pan = 50%) -> master
+track split = note(36) -> kit({kick: {path: "hit.wav", midi_note: 36, gain_db: -6dB, fx: [fx.gain()]}}, gain_db = -12dB, pan = 50%) -> master @ -3dB
+automate split.kit_sum.gain_db = curve([[0, 0dB], [0.25, -9dB]], "step")
+automate split.kit_sum.pan = curve([[0.5, -25%]], "step")
+''')
+    report = cli.run('eval', '--events', *LOW)
+    assert not report['unsupported']
+    nodes = report['nodes']
+    assert 'compact.instrument' in nodes and 'split.kick.instrument' in nodes and 'split.instrument' not in nodes
+    assert nodes['split.kit_sum'][-1] == [2000, 2000 % 127, {'ParamSet': {'param': 1, 'value': -0.25}}]
+    _, taps = cli.export('kits', *LOW, '--fresh', '--format=wav', '--only=plain,compact,split,split.kick', stems=True)
+    plain, compact, split, kick = [taps[n + '.wav'].cast('f') for n in ('plain', 'compact', 'split', 'split.kick')]
+    for at in (32, 999, 1000, 1999, 2000, 3500):
+        for channel in (0, 1):
+            i = at * 2 + channel
+            assert plain[i] > 0 and kick[i] > 0
+            assert isclose(compact[i] / plain[i], (0.5, 1)[channel] * 10 ** (-12 / 20), abs_tol=2e-6)
+            assert isclose(kick[i] / plain[i], 10 ** (-6 / 20), abs_tol=2e-6)
+            pan = 0.75 if channel == 1 and at >= 2000 else 1
+            assert isclose(split[i] / kick[i], pan * 10 ** ((-3 if at < 1000 else -12) / 20), abs_tol=2e-6)
+
+
+def unrouted(cli):
+    body = '''part played = note(C4)
+part spare = note(E4)
+track lead = played -> synth.studio() -> master
+'''
+
+    def warnings(report):
+        return [w['message'] for w in report['warnings'] if w['code'] == 'W0312']
+
+    cli.score('piece standalone\n' + SHORT + body)
+    standalone = warnings(cli.run('eval'))
+    assert len(standalone) == 1 and 'spare' in standalone[0], standalone
+    # A member is a partial open even when there are no other route headers
+    # to index. The same two files opened as a directory are authoritative.
+    (cli.root / 'spine.mz').write_text('piece shared\n' + SHORT, encoding='utf-8')
+    cli.score(body)
+    assert not warnings(cli.run('eval'))
+    full = subprocess.run([cli.exe, 'eval', '.', '--json'], cwd=cli.root, env=cli.env, check=True,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    assert warnings(json.loads(full.stdout)) == standalone
+
+    # Aliasing an external score brings its patterns into the performance
+    # without making its spare voices part of this project's routing contract.
+    local = cli.root / 'player'
+    local.mkdir()
+    (cli.root / 'shared.mz').write_text('part spare = note(E4)\n', encoding='utf-8')
+    for alias in (' as parts', ''):
+        (local / 'piece.mz').write_text(
+            f'use "../shared.mz"{alias}\npiece local\n' + SHORT +
+            'part played = note(C4)\ntrack lead = played -> synth.studio() -> master\n', encoding='utf-8')
+        for target in ('piece.mz', '.'):
+            out = subprocess.run([cli.exe, 'eval', target, '--json'], cwd=local, env=cli.env, check=True,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            report = json.loads(out.stdout)
+            assert 'spare' in report['parts']
+            assert warnings(report) == ([] if alias else standalone)
+
+
 def parallel(cli):
     # Uneven routes force multiple joins: signal and detector, pre-fader
     # sends from a processed bus, a rack with its own dry/wet compensation,
@@ -251,6 +388,9 @@ if __name__ == '__main__':
         cli = Cli(Path(directory), Path(sys.argv[1]).resolve(strict=True))
         graph(cli)
         taps(cli)
+        summing(cli)
+        kit_trim(cli)
         parallel(cli)
         implicit_instruments(cli)
+        unrouted(cli)
     print('Routing passed: graph, kits, sidechains, clock, control slots, mute, sends and serial/parallel PCM')

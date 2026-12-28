@@ -59,6 +59,68 @@ test "negative leading pad and overlapping endings mix in song time" {
     assert out.pcm[0] == 0.25 && out.pcm[2] == 1.25 && out.pcm[3] == 0.25 && out.pcm[7] == -0.5
 }
 
+test "a generated melisma release inherits only its source note's text and phones" {
+    provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test } {
+        let src = r#"piece melisma
+meter 4/4
+tempo 120bpm
+form verse:1
+part lead in verse : Vocal(voice = "alto", mode = Melody) {
+  score { | c4:q d4:q r:h | }
+  lyrics "hold ~"
+  with gate(90%), releases(0, 0.5, 50ms)
+}
+track voice = lead -> vocal.synth() -> master
+"#
+        let unit = roll.Source { path: "/song.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+        let m = score.compile([move unit], 0, false, [], .None)?
+        for builtin in [true, false] {
+            let voices = groups(m, "/", m.tracks[0], m.routing.tracks[0].instrument, [], builtin)?
+            let notes = voices[0].notes
+            assert notes.len() == 4
+            assert notes[0].lyric == "hold" && notes[1].lyric == "hold"
+            assert notes[0].phones == ["HH", "OW1"] && notes[1].phones == notes[0].phones
+            assert notes[2].lyric.is_empty() && notes[3].lyric.is_empty()
+            assert notes[2].phones == ["OW1", "L", "D"] && notes[3].phones == notes[2].phones
+        }
+    }
+}
+
+test "vocal requests resolve note, section and device options without treating mode as control" {
+    provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test } {
+        let src = r#"piece options
+form verse:1 refrain:1 outro:1
+let solo = note(C4, 2beats).map_notes(fn(n) => { seed: 0, take: 0, control: "score", prompt: "solo.wav" })
+part lead in verse : Vocal("alto") {
+  score { | #{solo} d4:h | }
+  lyrics "one
+          two"
+  with { seed: 7, take: 2, control: "melody", prompt: "verse.wav" }
+}
+part lead in refrain : Vocal("alto", mode = Rap) { score { | e4:w | } lyrics "three" }
+part lead in outro : Vocal("alto", mode = Choir) { score { | f4:w | } lyrics "four" }
+track voice = lead -> vocal.synth(seed = 9, take = 3, control = "score", prompt = "device.wav") -> master
+"#
+        let unit = roll.Source { path: "/song.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+        let m = score.compile([move unit], 0, false, [], .None)?
+        let voices = groups(m, "/", m.tracks[0], m.routing.tracks[0].instrument, [], false)?
+        assert voices.len() == 3
+        let seeds = [0u64, 7u64, 9u64]
+        let takes = [0u64, 2u64, 3u64]
+        let controls = ["score", "melody", "score"]
+        let prompts = ["/solo.wav", "/verse.wav", "/device.wav"]
+        for i in 0..3u64 {
+            let p = voices[i].profile
+            assert p.voice_id == "alto" && p.seed == .Some(seeds[i])
+            assert p.control_mode == .Some(controls[i].clone()) && p.prompt_wav == .Some(prompts[i].clone())
+            let count = if i == 2 { 2u64 } else { 1u64 }
+            assert voices[i].notes.len() == count
+            for note in voices[i].notes { assert note.take == .Some(takes[i]) }
+        }
+        assert voices[2].notes[0].lyric == "three" && voices[2].notes[1].lyric == "four"
+    }
+}
+
 test "repeated vocal passages share a take, not a tone id; model, stress and controls survive lowering" {
     provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test } {
         let src = r#"piece singing

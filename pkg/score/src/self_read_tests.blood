@@ -1,0 +1,81 @@
+namespace score
+
+test "self-read: a section copies only the attacks that survived section precedence" {
+    provide { dsp.Math } {
+        let src = r#"piece echo
+form a:1 b:1
+part lead = note(C4)
+part lead in a = note(D4)
+part lead in b = transpose("lead", 12st)
+"#
+        let masked = reading(src, .None)?
+        assert lookup_pitches(masked, "lead")? == [62, 74]
+        let notes = pattern(masked, "lead")?.notes
+        assert notes[0].at == 0 && notes[1].at == 4 * roll.PPQ
+        assert notes[0].group == notes[1].group && notes[0].written == notes[1].written
+        let tones = masked.parts[0].tones
+        assert tones.len() == 2 && tones[0].pitch == 62.0 && tones[1].pitch == 74.0
+        assert tones[0].group != tones[1].group && tones[0].id != tones[1].id
+        let unmasked = reading(src.replace("part lead in a = note(D4)\n", ""), .Some(masked))?
+        assert lookup_pitches(unmasked, "lead")? == [60, 72]
+        let gestures = reading(src.replace("note(C4)", "stack(note(C4), cc_event(1, 40%, 1beats))"), .None)?
+        let controls = pattern(gestures, "lead")?.controls
+        assert controls.len() == 2 && controls[0].at == roll.PPQ && controls[1].at == 5 * roll.PPQ
+    }
+}
+
+test "self-read: indexed notes follow attack time and preserve simultaneous writing order" {
+    provide { dsp.Math } {
+        let src = r#"piece order
+form a:1 b:1 c:1
+part lead in b = note(G4)
+part lead in a = chord([E4, C4])
+part lead in c = note(notes("lead")[0].pitch)
+"#
+        let first = reading(src, .None)?
+        assert lookup_pitches(first, "lead")? == [64, 60, 67, 64]
+        let last = reading(src.replace("[0]", "[2]"), .Some(first))?
+        assert lookup_pitches(last, "lead")? == [64, 60, 67, 67]
+    }
+}
+
+test "self-read: a later override sees the earlier replacement and its incoming gate" {
+    provide { dsp.Math } {
+        let src = r#"piece sustain
+form a:2 b:2
+part lead in a = stack(note(C4, 8beats, gate = 25%), seq(rest(4beats), note(E4, 4beats)))
+override a / lead [bars 2..3, incoming = clip] { score { | d4:w | } }
+override b / lead { score { | #{transpose("lead", 12st)} | } }
+"#
+        let clipped = reading(src, .None)?
+        let ringing = reading(src.replace("= clip", "= ring"), .Some(clipped))?
+        assert lookup_pitches(clipped, "lead")? == [60, 62, 72, 74]
+        assert lookup_pitches(ringing, "lead")? == [60, 62, 72, 74]
+        let short = pattern(clipped, "lead")?.notes
+        let long = pattern(ringing, "lead")?.notes
+        for i in [0u64, 2u64] {
+            assert short[i].at == i * 4 * roll.PPQ && long[i].at == short[i].at
+            assert short[i].dur == 4 * roll.PPQ && short[i].gate == 0.5
+            assert long[i].dur == 8 * roll.PPQ && long[i].gate == 0.25
+        }
+    }
+}
+
+test "self-read: copying a replaced tie chain cannot relink the original placement" {
+    provide { dsp.Math } {
+        let src = r#"piece tied
+form a:2 b:2
+part lead in a { score { | c4~:h c4~:h | c4:w | } }
+override a / lead [bars 2..3] { score { | c4:w | } }
+"#
+        let before = reading(src, .None)?
+        let copy = reading("${src}override b / lead { score { | #{transpose(\"lead\", 12st)} | } }\n", .Some(before))?
+        assert lookup_pitches(copy, "lead")? == [60, 60, 60, 72, 72, 72]
+        let tones = copy.parts[0].tones
+        for i in 0..3 {
+            assert tones[i].id == before.parts[0].tones[i].id && tones[i].group == before.parts[0].tones[i].group
+        }
+        assert tones[1].tie_from == tones[0].id && tones[2].tie_from == 0
+        assert tones[3].tie_from == 0 && tones[4].tie_from == tones[3].id
+    }
+}

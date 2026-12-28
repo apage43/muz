@@ -41,6 +41,7 @@ priv fn sfz_wave_id(s: samples.SfzRegion, name: str, initial: f64) -> u64 fails 
 priv fn sfz_lfos(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzLfo> fails { roll.Error } {
     let names: [str; 6] = ["lfo1", "lfo2", "lfo3", "pitchlfo", "amplfo", "fillfo"]
     let pending = Vec.new<SfzLfo>()
+    let incoming: [Vec<SfzCross>; 3] = [[], [], []]
     for i in 0..6 {
         let name: view str = names[i]
         if !sfz_prefix(s, "${name}_") { continue }
@@ -56,13 +57,13 @@ priv fn sfz_lfos(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzLfo
             l.scale = sfz_num(s, "${name}_scale2", 1.0)?
             l.offset = sfz_num(s, "${name}_offset2", 0.0)?
         }
-        // The opcode is written on the source. Store incoming frequency
-        // connections on the destination to evaluate without a frame of lag.
-        if i < 3 {
-            for j in 0..6 {
-                let key = "${names[j]}_freq_lfo${i + 1}"
-                if !sfz_prefix(s, key) { continue }
-                l.cross.push(SfzCross { source: j, depth: sfz_param(s, curves, key, 0.0)? })
+        // Compile on the source even if the destination has no output.
+        // Match whole target numbers: lfo10 is not a route to lfo1.
+        if sfz_prefix(s, "${name}_freq_lfo") {
+            for target in 0..3 {
+                let key = "${name}_freq_lfo0${target + 1}"
+                if !s.ops.contains(key) && !sfz_prefix(s, "${key}_") { continue }
+                incoming[target].push(SfzCross { source: i, depth: sfz_param(s, curves, key, 0.0)? })
             }
         }
         if sfz_prefix(s, "${name}_eq") {
@@ -72,6 +73,10 @@ priv fn sfz_lfos(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzLfo
             }
         }
         pending.push(move l)
+    }
+    // Store incoming connections on the destination for current-frame evaluation.
+    for l in mut pending {
+        if l.slot < 3 { l.cross = std.mem.take(mut incoming[l.slot]) }
     }
     let sorted = Vec.new<SfzLfo>()
     let ready: [bool; 6] = [false; 6]

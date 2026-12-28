@@ -5,9 +5,18 @@ namespace journal
 @derive(std.Json)
 pub struct Input { path: str, digest: str }
 
+/// Resolver spelling and its canonical winner. Empty resolved means there
+/// was no regular file at this priority, even if a directory existed.
+@derive(std.Json)
+pub struct Lookup { path: str, resolved: str }
+
 /// None selects a single-file closure. Some selects the exact root .mz set.
 @derive(std.Json)
-pub struct Guards { members: Option<Vec<str>> = .None, inputs: Vec<Input> = [] }
+pub struct Guards {
+    members: Option<Vec<str>> = .None
+    inputs: Vec<Input> = []
+    lookups: Vec<Lookup> = []
+}
 
 priv fn hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
 
@@ -85,15 +94,43 @@ priv fn dependency(root: i32, item: Input, mut buffer: [u8]) needs { Os } fails 
     }
 }
 
-// An edited file's own before/after pair takes over its guard during redo.
-// A relative path may only overlap an edit with the exact same precondition.
-priv fn verify_inputs(root: i32, guards: Guards, edits: [Edit], installing: bool) needs { Os } fails { Error } {
+priv fn verify_scope(root: i32, guards: Guards, edits: [Edit], installing: bool) needs { Os } fails { Error } {
+    // Unlike edited byte inputs, a negative resolution guard must remain
+    // negative. An intentional creation may add a member, not steal an import.
+    for item in guards.lookups {
+        if !item.path.starts_with("/") && !valid_path(std.path.normalize(item.path)) {
+            fail problem(item.path, "invalid relative import candidate")
+        }
+        let same = Os.probe(root, item.path, item.resolved)
+        if same == -40 { fail problem(item.path, "file aliases are read-only · open the resolved file to edit") }
+        check(same, item.path, "inspect import candidate without aliases")?
+        if same == 0 { fail problem(item.path, "conflict: import resolution changed") }
+    }
     if guards.members is .Some(names) {
         if installing { membership(root, names, edits)? } else { membership(root, names, [])? }
     }
-    if guards.inputs.is_empty() { return }
+}
+
+// An edited file's own before/after pair takes over its guard during redo.
+// A relative path may only overlap an edit with the exact same precondition.
+priv fn verify_inputs(root: i32, guards: Guards, edits: [Edit], installing: bool) needs { Os } fails { Error } {
+    if guards.inputs.is_empty() && guards.lookups.is_empty() {
+        verify_scope(root, guards, edits, installing)?
+        return
+    }
     let edited = Map<str, u64>.new()
     for i in 0..edits.len() { edited.insert(edits[i].path.clone(), i) }
+    if !edits.is_empty() {
+        for item in guards.lookups {
+            if item.resolved.is_empty() && edited.contains(std.path.normalize(item.path)) {
+                fail problem(item.path, "conflict: edit would shadow a loaded import")
+            }
+        }
+    }
+    if guards.inputs.is_empty() {
+        verify_scope(root, guards, edits, installing)?
+        return
+    }
     let buffer = std.bytes.Bytes.zeroed(65536).into_vec()
     for item in guards.inputs {
         let path = item.path
@@ -103,10 +140,12 @@ priv fn verify_inputs(root: i32, guards: Guards, edits: [Edit], installing: bool
             fail problem(path, "invalid guarded path or digest")
         }
         if edited.lookup(path) is .Some(i) {
+            if item.digest.is_empty() { fail problem(path, "conflict: edit would replace an absence guard") }
             let before = if edits[i].before is .Some(bytes) { hash(bytes) } else { "" }
             if before != item.digest { fail problem(path, "conflict: edit does not match loaded input") }
         } else { dependency(root, item, mut buffer)? }
     }
+    verify_scope(root, guards, edits, installing)?
 }
 
 priv fn compare_revision(current: u64, expected: u64) fails { Error } {

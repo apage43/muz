@@ -1,60 +1,342 @@
 namespace muse
 
+pub struct PartReads {
+    names: Set<str> = Set.new<str>()
+    // Prefer to lower these producers first, but a lazy read alone does
+    // not establish a cycle. Include available producers in either case.
+    possible: Set<str> = Set.new<str>()
+    dynamic: bool = false
+}
+
+@derive(Copy)
+priv struct ReadInput { id: u64, partial: bool = false, possible: bool = false }
+
+priv fn read_input(path: ReadInput, id: u64, possible: bool = false) -> ReadInput {
+    ReadInput { id, partial: path.partial, possible: path.possible || possible }
+}
+
+priv fn read_key(path: ReadInput) -> u64 {
+    4 * path.id + (if path.partial { 2u64 } else { 0u64 }) + (if path.possible { 1u64 } else { 0u64 })
+}
+
+// Source is a direct call, a literal collection traversed by a callback,
+// or the function itself when it escapes to an unknown caller.
+@derive(Copy)
+priv struct ReadCall {
+    function: u64
+    source: ReadInput
+    supplied: u64 = 0
+}
+
+priv struct ReadScan {
+    previous: view str
+    wait: bool = false
+    reads_previous: bool = false
+    todo: Vec<ReadInput> = []
+    arguments: Vec<ReadInput> = []
+    calls: Vec<ReadCall> = []
+}
+
 /// Follow linked references without forcing any values. Only notation splices
 /// and annotation arguments are expression children, never written lanes.
 pub fn part_dependencies(mut env: Env, site: roll.Site, modifier: bool, parts: Set<str>,
-                         mut globals: Set<u64>, mut needed: Set<str>) fails { roll.Error } {
+                         mut globals: Set<u64>, mut needed: PartReads, previous: str) -> bool fails { roll.Error } {
     let first = env.nodes.len()
     let dependencies = env.dependencies.len()
     defer { env.nodes.truncate(first); env.dependencies.truncate(dependencies) }
-    let todo: Vec<u64> = [input(mut env, site.file, site, "", false, modifier)?]
-    let _ = walk_reads(env, parts, mut globals, mut needed, mut todo, false)
+    let scan = ReadScan { previous }
+    let root = input(mut env, site.file, site, "", false, modifier)?
+    scan.todo.push(ReadInput { id: root, partial: !previous.is_empty() })
+    // A function may be used with different arguments or previous sections
+    // in the next input. Share the allocation, not the traversal marks.
+    globals.clear()
+    let _ = walk_reads(env, parts, mut globals, mut needed, mut scan)
+    scan.reads_previous
 }
 
-priv fn visit_binding(env: Env, slot: u64, mut globals: Set<u64>, mut todo: Vec<u64>, wait: bool) -> bool {
-    if !globals.insert(slot) { return true }
+priv fn visit_once(path: ReadInput, mut globals: Set<u64>, mut scan: ReadScan) {
+    if globals.insert(read_key(path)) { scan.todo.push(path) }
+}
+
+priv fn visit_binding(env: Env, slot: u64, path: ReadInput, mut globals: Set<u64>, mut scan: ReadScan) -> bool {
     let root = env.globals[slot].root
-    if wait && env.nodes[root].kind != "fn" { return env.globals[slot].ready }
-    todo.push(root)
+    let function = env.nodes[root].kind == "fn"
+    if scan.wait && !function { return env.globals[slot].ready }
+    // A global let is bound once for the piece, never to a partial part.
+    visit_once(ReadInput { id: root, partial: path.partial && function, possible: path.possible }, mut globals, mut scan)
     true
 }
 
-priv fn walk_reads(env: Env, parts: Set<str>, mut globals: Set<u64>, mut needed: Set<str>, mut todo: Vec<u64>, wait: bool) -> bool {
-    loop {
-        let id = todo.pop() ?? break
-        let node = env.nodes[id]
-        if node.kind == "global" {
-            if !visit_binding(env, node.slot, mut globals, mut todo, wait) { return false }
-        } else if node.kind == "route" {
-            if parts.contains(node.text) {
-                if wait && !env.parts.contains(node.text) { return false }
-                if !wait && !needed.contains(node.text) { let _ = needed.insert(node.text.clone()) }
-            }
-        } else if node.kind == "index" {
-            let base = env.nodes[node.children[0]]
-            let key = env.nodes[node.children[1]]
-            if base.kind == "module" && key.kind == "str" {
-                if env.scopes[base.slot].own.lookup(key.text) is .Some(slot) {
-                    if !visit_binding(env, slot, mut globals, mut todo, wait) { return false }
-                } else if parts.contains(key.text) && !needed.contains(key.text) &&
-                          env.routes.lookup(key.text) is .Some(route) && route.file == base.slot {
-                    if wait && !env.parts.contains(key.text) { return false }
-                    if !wait { let _ = needed.insert(key.text.clone()) }
-                }
-            }
-        }
-        for child in node.children { todo.push(child) }
+priv fn read_part(env: Env, parts: Set<str>, name: str, path: ReadInput, mut needed: PartReads, mut scan: ReadScan) -> bool {
+    if !parts.contains(name) { return true }
+    if scan.wait { return env.parts.contains(name) }
+    if path.partial && name == scan.previous { scan.reads_previous = true }
+    else if path.possible {
+        if !needed.possible.contains(name) { let _ = needed.possible.insert(name.clone()) }
+    }
+    else if !needed.names.contains(name) { let _ = needed.names.insert(name.clone()) }
+    true
+}
+
+priv fn direct_function(env: Env, id: u64) -> Option<u64> {
+    let node = env.nodes[id]
+    let root = if node.kind == "global" { env.globals[node.slot].root } else { id }
+    if env.nodes[root].kind == "fn" { return .Some(root) }
+    .None
+}
+
+priv fn supplied_input(call: Expr, index: u64, name: str) -> Option<u64> {
+    let position = 0u64
+    for i in 0..call.labels.len() {
+        let label = call.labels[i]
+        if label == name || (label.is_empty() && position == index) { return .Some(call.children[i + 1]) }
+        if label.is_empty() { position += 1 }
+    }
+    .None
+}
+
+// Function construction does not evaluate its defaults. Track every call's
+// inputs, but only traverse the body and each demanded default once per mode.
+priv fn visit_call(env: Env, call: ReadCall, mut globals: Set<u64>, mut scan: ReadScan) {
+    let f = env.nodes[call.function]
+    let path = call.source
+    let source = env.nodes[path.id]
+    if !f.labels.is_empty() { scan.calls.push(call) }
+    for i in call.supplied..f.labels.len() {
+        let param = env.nodes[f.children[i]]
+        if param.children.is_empty() { continue }
+        if source.kind == "call" && supplied_input(source, i, param.text).is_some() { continue }
+        visit_once(read_input(path, param.children[0]), mut globals, mut scan)
+    }
+    visit_once(read_input(path, f.children[f.labels.len()]), mut globals, mut scan)
+}
+
+// A literal traversal exposes the individual callback inputs, including
+// when the same function is invoked directly elsewhere in the expression.
+priv fn traversal_reads(env: Env, path: ReadInput, mut globals: Set<u64>, mut scan: ReadScan) -> bool {
+    let call = env.nodes[path.id]
+    let head = env.nodes[call.children[0]]
+    if !higher_order_known(head.text) || (head.text is "fold" | "reduce") { return false }
+    let list = 0u64
+    let callback = 0u64
+    if head.kind == "builtin" && call.labels.len() == 2 {
+        let reversed = env.nodes[call.children[2]].kind == "list"
+        list = call.children[if reversed { 2u64 } else { 1u64 }]
+        callback = call.children[if reversed { 1u64 } else { 2u64 }]
+    } else if head.kind == "field" && call.labels.len() == 1 {
+        list = head.children[0]
+        callback = call.children[1]
+    } else { return false }
+    if env.nodes[list].kind != "list" { return false }
+    let .Some(function) = direct_function(env, callback) else { return false }
+    scan.todo.push(read_input(path, list))
+    if !env.nodes[list].children.is_empty() {
+        let supplied = if head.text == "map" && env.nodes[function].labels.len() >= 2 { 2u64 } else { 1u64 }
+        let source = read_input(path, list, head.text is "any" | "all" | "find")
+        visit_call(env, ReadCall { function, source, supplied }, mut globals, mut scan)
     }
     true
+}
+
+priv fn call_reads(env: Env, path: ReadInput, mut globals: Set<u64>, mut scan: ReadScan) {
+    let call = env.nodes[path.id]
+    let head = env.nodes[call.children[0]]
+    if head.kind == "builtin" && pattern_argument(head.text, 0, "") {
+        let position = 0u64
+        for i in 0..call.labels.len() {
+            let label = call.labels[i]
+            if pattern_argument(head.text, position, label) {
+                scan.arguments.push(read_input(path, call.children[i + 1]))
+            }
+            if label.is_empty() { position += 1 }
+        }
+    }
+    if direct_function(env, call.children[0]) is .Some(function) {
+        visit_call(env, ReadCall { function, source: path }, mut globals, mut scan)
+    } else if traversal_reads(env, path, mut globals, mut scan) {
+        return
+    } else {
+        scan.todo.push(read_input(path, call.children[0]))
+    }
+    for i in 1..call.children.len() {
+        scan.todo.push(read_input(path, call.children[i]))
+    }
+}
+
+// Follow only values flowing into a Pattern slot. In particular a user
+// function with the same name as a builtin has no implicit Pattern slots.
+priv fn parameter_inputs(env: Env, path: ReadInput, mut scan: ReadScan) -> bool {
+    let param = env.nodes[path.id]
+    let found = false
+    let complete = true
+    for j in 0..scan.calls.len() {
+        let call = scan.calls[j]
+        if call.source.partial != path.partial { continue }
+        let f = env.nodes[call.function]
+        let .Some(index) = f.children.find_index({ id => id == path.id }) else { continue }
+        let source = env.nodes[call.source.id]
+        if source.kind == "fn" { complete = false; continue }
+        let input = read_input(path, call.source.id, call.source.possible)
+        if index < call.supplied {
+            // map's second argument is always a numeric index.
+            if index == 0 {
+                for item in source.children { scan.arguments.push(read_input(input, item)) }
+            }
+            found = true
+            continue
+        }
+        if source.kind == "call" && supplied_input(source, index, param.text) is .Some(value) {
+            scan.arguments.push(read_input(input, value))
+            found = true
+        } else if !param.children.is_empty() {
+            scan.arguments.push(read_input(input, param.children[0]))
+            found = true
+        }
+    }
+    found && complete
+}
+
+priv fn argument_reads(env: Env, parts: Set<str>, mut needed: PartReads, mut scan: ReadScan) -> bool {
+    let seen = Set.new<u64>()
+    loop {
+        let path = scan.arguments.pop() ?? break
+        let node = env.nodes[path.id]
+        if node.kind == "str" {
+            if !read_part(env, parts, node.text, path, mut needed, mut scan) { return false }
+            continue
+        }
+        if node.kind == "global" && env.globals[node.slot].ready {
+            let v = env.globals[node.slot].value
+            if v.kind == "str" && !read_part(env, parts, v.text, path, mut needed, mut scan) { return false }
+            continue
+        }
+        if node.kind == "local" {
+            scan.arguments.push(read_input(path, node.slot))
+            continue
+        }
+        if node.kind is "global" | "param" {
+            if !seen.insert(read_key(path)) { continue }
+            if node.kind == "global" {
+                scan.arguments.push(read_input(path, env.globals[node.slot].root))
+                continue
+            }
+            if parameter_inputs(env, path, mut scan) { continue }
+        }
+        if node.kind == "let" {
+            scan.arguments.push(read_input(path, node.children[0]))
+            continue
+        }
+        if node.kind is "route" | "num" | "pitch" | "constant" | "notation" | "record" | "list" | "fn" { continue }
+        if node.kind == "call" {
+            let head = env.nodes[node.children[0]]
+            if head.kind == "builtin" && pattern_known(head.text) && head.text != "part_lyrics" { continue }
+        }
+        // Do not execute arbitrary user code to guess a computed name. It
+        // can see the lowered parts, and its cache key must cover them all.
+        needed.dynamic = true
+        if path.partial { scan.reads_previous = true }
+    }
+    true
+}
+
+priv fn read_condition(env: Env, id: u64) -> Option<bool> {
+    let node = env.nodes[id]
+    if node.kind == "constant" && (node.text is "true" | "false") { return .Some(node.text == "true") }
+    if node.kind == "global" && env.globals[node.slot].ready && env.globals[node.slot].value.kind == "bool" {
+        return .Some(env.globals[node.slot].value.n != 0.0)
+    }
+    .None
+}
+
+priv fn lazy_reads(env: Env, path: ReadInput, mut scan: ReadScan) {
+    let node = env.nodes[path.id]
+    let condition = node.children[0]
+    scan.todo.push(read_input(path, condition))
+    if read_condition(env, condition) is .Some(taken) {
+        if node.kind == "if" {
+            let index = if taken { 1u64 } else { 2u64 }
+            if index < node.children.len() { scan.todo.push(read_input(path, node.children[index])) }
+        } else if taken == (node.text == "&&") { scan.todo.push(read_input(path, node.children[1])) }
+    } else {
+        for i in 1..node.children.len() { scan.todo.push(read_input(path, node.children[i], true)) }
+    }
+}
+
+// A module can escape to a helper, or be indexed by a computed name.
+// Its possible parts affect ordering; its exported bindings also affect the key.
+priv fn indirect_module(env: Env, file: u64, path: ReadInput, parts: Set<str>, mut needed: PartReads, mut scan: ReadScan) -> bool {
+    needed.dynamic = true
+    let possible = read_input(path, path.id, true)
+    let names = parts.items_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        if env.routes.lookup(name) is .Some(route) && route.file == file &&
+           !read_part(env, parts, name, possible, mut needed, mut scan) { return false }
+    }
+    true
+}
+
+priv fn module_lookup(env: Env, file: u64, key: Expr, path: ReadInput, parts: Set<str>,
+                      mut globals: Set<u64>, mut needed: PartReads, mut scan: ReadScan) -> bool {
+    if key.kind != "str" { return indirect_module(env, file, path, parts, mut needed, mut scan) }
+    if env.scopes[file].own.lookup(key.text) is .Some(slot) {
+        return visit_binding(env, slot, path, mut globals, mut scan)
+    }
+    if !(key.text is "tracks" | "buses") && env.routes.lookup(key.text) is .Some(route) && route.file == file {
+        return read_part(env, parts, key.text, path, mut needed, mut scan)
+    }
+    true
+}
+
+priv fn walk_reads(env: Env, parts: Set<str>, mut globals: Set<u64>, mut needed: PartReads, mut scan: ReadScan) -> bool {
+    loop {
+        let path = scan.todo.pop() ?? break
+        let node = env.nodes[path.id]
+        if node.kind == "global" {
+            if !visit_binding(env, node.slot, path, mut globals, mut scan) { return false }
+            continue
+        } else if node.kind == "route" {
+            if !read_part(env, parts, node.text, path, mut needed, mut scan) { return false }
+            continue
+        } else if node.kind == "routes" { continue }
+        else if node.kind == "module" {
+            if !indirect_module(env, node.slot, path, parts, mut needed, mut scan) { return false }
+        } else if node.kind == "fn" {
+            visit_call(env, ReadCall { function: path.id, source: read_input(path, path.id, true) }, mut globals, mut scan)
+            continue
+        } else if node.kind == "if" || (node.kind == "binary" && (node.text is "&&" | "||")) {
+            lazy_reads(env, path, mut scan)
+            continue
+        } else if node.kind == "call" {
+            let head = env.nodes[node.children[0]]
+            if head.kind == "builtin" && head.text == "get" && node.children.len() >= 3 && env.nodes[node.children[1]].kind == "module" {
+                let file = env.nodes[node.children[1]].slot
+                if !module_lookup(env, file, env.nodes[node.children[2]], path, parts, mut globals, mut needed, mut scan) { return false }
+                for i in 2..node.children.len() { scan.todo.push(read_input(path, node.children[i])) }
+            } else { call_reads(env, path, mut globals, mut scan) }
+            continue
+        } else if node.kind == "field" && (node.text is "span" | "notes") {
+            scan.arguments.push(read_input(path, node.children[0]))
+        } else if node.kind == "index" {
+            let base = env.nodes[node.children[0]]
+            if base.kind == "module" {
+                if !module_lookup(env, base.slot, env.nodes[node.children[1]], path, parts, mut globals, mut needed, mut scan) { return false }
+                scan.todo.push(read_input(path, node.children[1]))
+                continue
+            }
+        }
+        for child in node.children { scan.todo.push(read_input(path, child)) }
+    }
+    scan.arguments.is_empty() || argument_reads(env, parts, mut needed, mut scan)
 }
 
 /// Pattern groups originate when a binding is evaluated, not when the
 /// layers of a stack first read it. Resolve ready declarations in source
 /// order, waiting for forward references and parts before their clients.
 pub fn bind_available(mut env: Env, parts: Set<str>) -> bool needs { dsp.Math } fails { roll.Error } {
-    let todo = Vec.new<u64>()
+    let scan = ReadScan { previous: "", wait: true }
     let globals = Set.new<u64>()
-    let needed = Set.new<str>()
+    let needed = PartReads {}
     loop {
         let changed = false
         let pending = false
@@ -62,10 +344,12 @@ pub fn bind_available(mut env: Env, parts: Set<str>) -> bool needs { dsp.Math } 
             if env.globals[i].ready { continue }
             let root = env.globals[i].root
             if env.nodes[root].kind is "fn" | "patch" { continue }
-            todo.clear()
+            scan.todo.clear()
+            scan.arguments.clear()
+            scan.calls.clear()
             globals.clear()
-            todo.push(root)
-            if !walk_reads(env, parts, mut globals, mut needed, mut todo, true) {
+            scan.todo.push(ReadInput { id: root })
+            if !walk_reads(env, parts, mut globals, mut needed, mut scan) {
                 pending = true
                 continue
             }

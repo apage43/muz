@@ -1,0 +1,45 @@
+namespace journal
+
+test "a changed provider blocks both first installation and interrupted receipt replay" {
+    provide { std.sys.Host, Os } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.join("piece")?
+        let shared = temp.join("shared")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(shared)?
+        let provider = "$shared/spine.mz"
+        let helper = "$shared/helper.mz"
+        std.sys.Fs.write("$root/song.mz", b"base")?
+        std.sys.Fs.write(provider, b"")?
+        std.sys.Fs.write(helper, b"let pitch = C4\n")?
+        let guards = Guards {
+            inputs: [input("song.mz", "base"), input(helper, "let pitch = C4\n"), input(provider, "")],
+            lookups: [Lookup { path: "$root/../shared/helper.mz", resolved: helper.clone() }]
+        }
+        let edits = [replace("song.mz", "base", "approved"), create("decision", "yes")]
+        let user = Operation { id: "review", payload: "change gain", result: "saved" }
+        {
+            let fd = Os.lock(root)
+            check(fd, root, "lock")?
+            defer Os.close(fd)
+            let command = command_receipt(user, "apply", 0)?
+            let record = encode("apply", 0, edits, guards, command)?
+            let receipts = identify("apply", 0, record, move command)
+            prepare(fd, 0, edits, guards, record)?
+            std.sys.Fs.write(provider, b"let C4 = E4\n")?
+            let stale = try finish(fd, 0, edits, guards, receipts, false)
+            assert stale is .Err(e) && e.path == provider && e.reason.contains("dependency changed")
+        }
+        let stale = try replay(root, user.id, user.payload)
+        assert stale is .Err(e) && e.path == provider && e.reason.contains("dependency changed")
+        assert std.sys.Fs.read_text("$root/song.mz")? == "base" && !std.sys.Fs.exists("$root/decision")?
+        assert std.sys.Fs.exists("$root/$REDO")? && !std.sys.Fs.exists("$root/$REVISION")?
+        assert !std.sys.Fs.exists("$root/${command_path(user.id)}")? && !std.sys.Fs.exists("$root/${op_path("apply")}")?
+        std.sys.Fs.write(provider, b"")?
+        let .Some(saved) = replay(root, user.id, user.payload)? else { assert false; return }
+        assert saved.replayed && saved.revision == 1 && saved.result == "saved"
+        assert std.sys.Fs.read_text("$root/song.mz")? == "approved" && std.sys.Fs.read_text("$root/decision")? == "yes"
+        assert recover(root)? == 1 && !std.sys.Fs.exists("$root/$REDO")?
+    }
+}

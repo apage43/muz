@@ -29,7 +29,7 @@ priv fn cache_call(mut hash: std.hash.Blake3, v: muse.Value) {
 
 priv fn cache_clock(mut hash: std.hash.Blake3, p: Project, opts: sound.Options) {
     let clock = p.music.env.clock
-    hash.update("bmz/signal/3:${opts.rate}:${opts.block}:${opts.interpreted}:${opts.pre}:")
+    hash.update("bmz/signal/4:${opts.rate}:${opts.block}:${opts.interpreted}:${opts.pre}:${p.music.stepped_tuning}:")
     cache_field(mut hash, p.engine)
     hash.update("${clock.end}:${clock.tail.to_bits()}:${clock.tail_explicit}:${clock.pickup}:")
     if opts.tail is .Some(tail) { hash.update("tail:${tail.to_bits()}:") }
@@ -55,8 +55,20 @@ priv fn event_signature(mut shape: CacheShape, mut performed: std.crypto.Sha256,
     }
 }
 
+priv fn cache_control(mut shape: CacheShape, mut performed: std.crypto.Sha256, c: perform.Control,
+                      id: str, at: u64, rate: u64) {
+    // Automation lanes are keyed with the routing graph, not scheduled as
+    // player events. A takeover may erase a step or a whole ramp at this rate.
+    if c.kind == "lane" { return }
+    let .Some((target, frames)) = perform.sampled(c, rate) else { return }
+    // A patch interpolates tuning from the segment's own initial value.
+    let from = if c.lane == "tuning" && frames != 0 { c.previous.to_f32().to_bits() } else { 0u32 }
+    let value = "control:${c.kind}:$at:${c.number}:${target.to_bits()}:$frames:$from:${c.tone}:${c.voice}:${c.lane}"
+    event_signature(mut shape, mut performed, at, id, value)
+}
+
 priv fn cache_plan(mut shape: CacheShape, mut performed: std.crypto.Sha256, plan: perform.Plan, id: str, rate: u64) {
-    event_signature(mut shape, mut performed, 0, id, std.json.encode(plan.player))
+    event_signature(mut shape, mut performed, 0, id, "player:${plan.mode}:${std.json.encode(plan.player)}")
     // Physical preparation and syllable grouping can consult neighbouring
     // gestures. Commit that preparation at zero, rather than claiming causal
     // replay for a performance with a changed bow allocation or phrase.
@@ -74,10 +86,31 @@ priv fn cache_plan(mut shape: CacheShape, mut performed: std.crypto.Sha256, plan
         let value = "tone:${t.index}:${t.id}:${t.group}:${t.at}:${t.dur}:${t.onset.to_bits()}:${t.release.to_bits()}:${t.pitch.to_bits()}:${t.velocity.to_bits()}:${t.voice}:${t.legato}:${t.tie_from}:${t.glide_s.to_bits()}:${t.sustained}:${t.derived_from}:${t.strummed}:${t.vibrato_rate.to_bits()}:${t.vibrato_depth.to_bits()}:${t.vibrato_delay.to_bits()}:${t.articulation.len()}:${t.articulation}:${t.extra.len()}:${t.extra}:${t.lyric}"
         event_signature(mut shape, mut performed, if global { 0u64 } else { at }, id, value)
     }
-    for c in plan.controls {
-        let at = (c.at.max(0.0) * rate.to_f64()).round().to_u64()
-        let value = "control:${c.kind}:${c.at.to_bits()}:${c.number}:${c.value.to_bits()}:${c.duration.to_bits()}:${c.tone}:${c.voice}:${c.shape}:${c.lane}"
-        event_signature(mut shape, mut performed, if global { 0u64 } else { at }, id, value)
+    // Seconds are sorted already, but different times may land in one
+    // frame. Preserve program order there without hashing absolute sequence
+    // numbers: an erased control must not renumber the rest of the stream.
+    let order = Vec.new<u64>()
+    let first = 0u64
+    while first < plan.controls.len() {
+        let at = (plan.controls[first].at.max(0.0) * rate.to_f64()).round().to_u64()
+        let end = first + 1
+        while end < plan.controls.len() && (plan.controls[end].at.max(0.0) * rate.to_f64()).round().to_u64() == at {
+            end += 1
+        }
+        if end == first + 1 {
+            cache_control(mut shape, mut performed, plan.controls[first], id, at, rate)
+        } else {
+            order.clear()
+            for i in first..end {
+                // String preparation reads switches directly in plan order.
+                if !plan.strings.is_empty() && plan.controls[i].kind == "ks" {
+                    cache_control(mut shape, mut performed, plan.controls[i], id, at, rate)
+                } else { order.push(i) }
+            }
+            order.sort_by { a, b => plan.controls[a].sequence.cmp(plan.controls[b].sequence) }
+            for i in order { cache_control(mut shape, mut performed, plan.controls[i], id, at, rate) }
+        }
+        first = end
     }
 }
 
@@ -93,18 +126,21 @@ priv fn cache_inputs(mut hash: std.hash.Blake3, d: sound.Device) {
     cache_call(mut hash, d.call)
 }
 
-priv fn cache_shape(p: Project, opts: sound.Options, move active: Vec<bool>) -> CacheShape {
+priv fn cache_shape(p: Project, opts: sound.Options, move active: Vec<bool>) -> CacheShape needs { dsp.Math } {
     let shape = CacheShape { active }
     let graph = std.hash.Blake3.new()
     cache_clock(mut graph, p, opts)
     let performed = std.crypto.Sha256.new()
-    performed.update("bmz/performance/1")
+    performed.update("bmz/performance/2:${opts.rate}:${p.music.stepped_tuning}:")
     for i in p.rig.order {
         if !shape.active[i] { continue }
         let r = p.rig.routes[i]
         cache_field(mut graph, r.id)
         let pre = opts.pre && opts.outputs.len() == 1 && r.id == opts.outputs[0]
         graph.update("${r.note}:${r.choke}:")
+        // A sibling's inserts can turn an isolated raw pad into a zoned
+        // sampler, or its key can choke this pad without being audible.
+        if r.note != std.u64.MAX { graph.update("pad:${r.compact_pad}:${r.choke_keys[0]}:${r.choke_keys[1]}:") }
         if !pre { graph.update("${r.db.to_bits()}:${r.pan.to_bits()}:") }
         if r.source != std.u64.MAX { cache_plan(mut shape, mut performed, score.playing(p.music, r.track, r.id), r.id, opts.rate) }
         for k in r.devices {
@@ -129,6 +165,11 @@ priv fn cache_shape(p: Project, opts: sound.Options, move active: Vec<bool>) -> 
     for m in p.music.routing.mutes {
         cache_field(mut graph, m.target)
         graph.update("${m.start}:${m.end}:${m.ramp}:${m.floor_db.to_bits()}:${m.silent}:")
+    }
+    // A solo can omit a player but the score's final gesture still delays
+    // the quiet hold. Earlier samples do not depend on that stopping rule.
+    if shape.active.any({ active => !active }) && sound.cache_quiet_start(p.music, p.rig, opts) is .Some(at) {
+        event_signature(mut shape, mut performed, at, "", "quiet:$at")
     }
     shape.realization = std.enc.hex_32(performed.finish())
     if shape.events.len() > EVENT_LIMIT {

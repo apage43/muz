@@ -58,7 +58,7 @@ test "a heard louder candidate is attested before leveling, not by lab playback 
         let .Some(check) = result.receipt.take() else { assert false; return }
         assert matches_review(check.clone(), proof)
         check.rig = "different"
-        assert (try apply_checked(p, s.change, proof, .Some(move check))).is_err()
+        assert (try apply_checked(p, s.change, proof, false, .Some(move check))).is_err()
         assert std.sys.Fs.read_text(path)? == source && pending(p.root, s.change)?
         let _ = save_note(p, Request { job: .Note, body: "later feedback" })?
         assert (try check_comparison_inputs(p, input)).is_err()

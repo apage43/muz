@@ -142,30 +142,37 @@ priv fn sfz_prefix(s: samples.SfzRegion, prefix: str) -> bool {
 
 // Normalize numbered aliases before preparing any routes. Reject contradictory
 // spellings rather than making the result depend on map traversal order.
-priv fn sfz_alias(name: str) -> str {
-    if name.starts_with("gain_cc") { return "volume${name[4..name.len()]}" }
-    if name.starts_with("tune_") { return "pitch${name[4..name.len()]}" }
+priv fn sfz_alias(name: str) -> Option<str> {
+    if name.starts_with("gain_cc") { return .Some("volume${name[4..name.len()]}") }
+    if name.starts_with("tune_") { return .Some("pitch${name[4..name.len()]}") }
     let lfo = name.starts_with("lfo")
-    if !lfo && !name.starts_with("eg") { return name.clone() }
-    let start = if lfo { 3u64 } else { 2u64 }
-    let end = name.find_from("_", start) ?? name.len()
-    let n = std.num.parse_u64(name[start..end]) ?? 0
-    if n == 0 || end == name.len() { return name.clone() }
+    let eg = name.starts_with("eg")
+    if !lfo && !eg && !name.starts_with("pitchlfo_freq_lfo") && !name.starts_with("amplfo_freq_lfo") && !name.starts_with("fillfo_freq_lfo") {
+        return .None
+    }
+    let end = name.find_from("_", 0) ?? return .None
     let field = name[end + 1..name.len()]
-    if !lfo { return "eg${n}_$field" }
+    let source = if lfo || eg {
+        let start = if lfo { 3u64 } else { 2u64 }
+        let n = std.num.parse_u64(name[start..end]) ?? 0
+        if n == 0 { return .None }
+        if eg { return .Some("eg${n}_$field") }
+        "lfo$n"
+    } else { name[0..end].clone() }
+    // Named legacy LFOs can target numbered LFOs too. Keep the controller
+    // suffix on the same canonical field as its base depth.
     if field.starts_with("freq_lfo") {
         let last = field.find_from("_", 8) ?? field.len()
         let target = std.num.parse_u64(field[8..last]) ?? 0
-        if target > 0 { return "lfo${n}_freq_lfo$target${field[last..field.len()]}" }
+        if target > 0 && target <= 3 { return .Some("${source}_freq_lfo0$target${field[last..field.len()]}") }
     }
-    "lfo${n}_$field"
+    .Some("${source}_$field")
 }
 
 priv fn sfz_normalize(mut s: samples.SfzRegion) fails { roll.Error } {
     let pairs = Map.new<str, str>()
     for name in s.ops.keys_view() {
-        if !name.starts_with("eg") && !name.starts_with("lfo") && !name.starts_with("gain_cc") && !name.starts_with("tune_") { continue }
-        let canonical = sfz_alias(name)
+        let canonical = sfz_alias(name) ?? continue
         if canonical == name { continue }
         let value = s.ops.get(name) ?? ""
         if (s.ops.get(canonical) ?? value.clone()) != value || (pairs.get(canonical) ?? value.clone()) != value {

@@ -38,6 +38,36 @@ priv fn review_test_draw(s: Studio, mut v: ui.View<Msg>) {
     }
 }
 
+test "reviewing a global control from one passage requires the wider shortcut" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-scope")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        let source = "piece scope\nform a:1 a:1\npart line in a = note(C4)\ntrack lead = line -> synth.studio() -> master @ -6dB\n"
+        std.sys.write_text(path, source)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        s.page = .Review
+        session.level(mut s.live, 0, -3.0)?
+        let scope = session.control_review(s.live, .Level(0), false)?
+        session.control_stage(mut s.live, scope, [])?
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        let shift = ui.Mods { shift: true }
+        draw_fake(mut scene, s)
+        scene.input_with(mut s, .Key { key: .Char('a'), mods: shift }, studio_draw, enqueue)
+        assert s.pending.is_none()
+        // Exercise the UI binding, not publication or physical listening.
+        s.live.heard = .Both
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene)
+        scene.input_with(mut s, .Key { key: .Char('a') }, studio_draw, enqueue)
+        assert s.pending.is_none()
+        scene.input_with(mut s, .Key { key: .Char('a'), mods: shift }, studio_draw, enqueue)
+        assert s.pending is .Some(.Act(.Apply(true))) && std.sys.Fs.read_text(path)? == source
+    }
+}
+
 test "narrow listening panel keeps confirmation reachable; typing comparison letters never starts playback" {
     let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } { review_test_desk() }
     let s = Studio { live: move live, page: .Review, discussion: Discussion { tab: .Listen } }

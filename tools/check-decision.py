@@ -1,6 +1,7 @@
 """Exercise the public CLI in a new process per decision, without a sound device."""
 
 import json
+import os
 from math import isclose
 from pathlib import Path
 import runpy
@@ -16,9 +17,14 @@ LOOP = 'refrain#2'
 lufs = runpy.run_path(str(Path(__file__).with_name('check-review.py')))['lufs']
 
 
-def run(root, *args, error=0):
+def run(root, *args, error=0, tuning=None):
     command = [BMZ, *args, '--json']
-    p = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=15)
+    env = dict(os.environ)
+    if tuning is None:
+        env.pop('BMZ_PATCH_TUNING', None)
+    else:
+        env['BMZ_PATCH_TUNING'] = tuning
+    p = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=15, env=env)
     if p.returncode != error:
         raise AssertionError((command, p.returncode, p.stdout, p.stderr))
     reply = json.loads(p.stdout)
@@ -90,6 +96,89 @@ automate keys.instrument.gain_db = curve([[0beats, -9dB], [3beats, -6dB]], "smoo
     assert silent['end_frame'] == 0 and not silent['nodes']
 
 
+def bends(root):
+    score = root / 'pitch.study.mz'
+    score.write_text('''meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+patch voice() : Instrument {
+ out stereo(osc.sine(note.freq * exp2(note.tuning / 12)) * note.gate * 0.25)
+}
+part lead = note(A4, 1beats, gate = 1).express({ tuning: [[0, 0], [1, 2]] })
+track solo = lead -> voice() -> master
+''')
+    assert run(root, 'eval', score.name)['piece'] == 'pitch.study'
+    assert run(root, 'eval', '.')['piece'] == root.stem
+    assert 'BMZ_PATCH_TUNING' in run(root, 'eval', score.name, tuning='approx', error=2)['error']['message']
+    events = ('eval', score.name, '--events', '--block-size', '127')
+    smooth = run(root, *events)
+    assert smooth == run(root, *events, tuning='smooth')
+    legacy = run(root, *events, tuning='stepped')
+    for report in (smooth, legacy):
+        rows, = report['nodes'].values()
+        assert report['end_frame'] == 24_001
+        off, = [row for row in rows if 'NoteOff' in row[2]]
+        assert off[:2] == [24_000, 24_000 % 127]
+        assert off[2]['NoteOff']['tone_id'] == rows[0][2]['NoteOn']['tone_id']
+        ramps = [(at, ev) for at, _, ev in rows if 'VoiceExpressionRamp' in ev]
+        steps = [at for at, _, ev in rows if 'VoiceExpression' in ev]
+        if report is smooth:
+            assert len(ramps) == 1 and ramps[0][0] == 0 and steps == [0] and rows[-1] == off, rows
+        else:
+            # The Rust scheduler sends the final expression after the off on
+            # their shared frame; neither event may fall off the half-open span.
+            assert not ramps and len(steps) == 35 and steps[0] == 0 and steps[-1] == 24_000, rows
+            assert rows[-2] == off and rows[-1][2]['VoiceExpression']['value'] == 2, rows[-2:]
+    for i, mode in enumerate((None, 'stepped', 'smooth', 'stepped')):
+        proof = run(root, 'render', score.name, '--section', 'a#1', '-o', f'{i}.wav', tuning=mode)
+        assert proof['identity']['patch_tuning'] == (mode or 'smooth')
+        assert proof['start'] == 0 and proof['frames'] == 24000
+        if i >= 2:
+            assert (root / f'{i}.wav').read_bytes() == (root / f'{i-2}.wav').read_bytes()
+    assert (root / '0.wav').read_bytes() != (root / '1.wav').read_bytes()
+    print('Tuning passed: file and directory titles, default ramps, opt-in steps, note-off and cached replays')
+
+
+def partial_review(root):
+    # Changing a fader on the second player is inaudible in the first pass.
+    src = root / 'spine.mz'
+    src.write_text('''piece scope
+meter 1/4
+tempo 120bpm
+form early:1 late:1
+tail 0s
+part line in late = note(A4, 1beats)
+track lead = line -> synth.studio() -> master @ -12dB
+''')
+    original = src.read_bytes()
+    change = run(root, 'stage', '.', '--node', 'lead', '--param', 'gain_db', '--from=-12',
+                 '--to=-9', '--local', '--summary', 'Balance')['change']
+    render = ('render', '.', '--section', 'early#1')
+    a = run(root, *render, '-o', 'saved.wav')
+    b = run(root, *render, '--change', change, '--receipt', '-o', 'trial.wav')
+    assert a['pcm_blake3'] == b['pcm_blake3']
+    apply = ('apply', change, '--as-reviewed', 'trial.wav.receipt.json')
+    refusal = run(root, *apply, error=4)
+    assert '--acknowledge-whole-piece' in refusal['error']['message'] and src.read_bytes() == original
+    sidecar = root / 'trial.wav.receipt.json'
+    sidecar.write_text(json.dumps(b | {'cache_claims': 'verified'}))
+    run(root, *apply, '--acknowledge-whole-piece', error=4)
+    assert src.read_bytes() == original
+    # A full recording needs no waiver. It must still match the selected
+    # policy even on this synth-only score with identical PCM under both.
+    full = run(root, 'render', '.', '--change', change, '--receipt', '-o', 'full.wav')
+    apply = ('apply', change, '--as-reviewed', 'full.wav.receipt.json', '--op-id', 'review-scope')
+    assert 'tuning' in run(root, *apply, tuning='stepped', error=4)['error']['message'].lower()
+    assert src.read_bytes() == original
+    published = run(root, *apply)
+    assert not published['whole_piece_acknowledged'] and published['reviewed'] == full
+    assert published == run(root, *apply)
+    run(root, *apply, tuning='stepped', error=4)
+    assert src.read_bytes() == original.replace(b'-12dB', b'-9dB')
+    print('Scope passed: silent passage, full review, unverified cache claims and policy-bound retries')
+
+
 def stage(root, scope):
     return run(root, 'stage', '.', '--node', 'reed', '--param', 'gain_db', '--from=-12',
                '--to=-9', scope, '--summary', 'Bring out the reply')
@@ -149,6 +238,10 @@ def decision(root):
     assert source.read_bytes() == original and patch.read_bytes() == effect
 
     apply = ('apply', change, '--as-reviewed', 'trial.wav.receipt.json')
+    refused = run(root, *apply, error=4)
+    assert '--acknowledge-whole-piece' in refused['error']['message'] and LOOP in refused['error']['message']
+    assert source.read_bytes() == original
+    apply += ('--acknowledge-whole-piece',)
     run(root, 'apply', change, '--as-reviewed', 'saved.wav.receipt.json', error=4)
     trial.write_bytes(reviewed[:-1])
     run(root, *apply, error=4)
@@ -160,13 +253,14 @@ def decision(root):
     third = original + b'\ntrack oboe = reed_line -> synth.studio() -> air @ winds\n'
     source.write_bytes(third)
     assert run(root, 'eval', '.')['tracks'][0]['linked'] == ['reed', 'flute', 'oboe']
-    run(root, 'apply', linked['change'], '--as-reviewed', 'linked.wav.receipt.json', error=4)
+    run(root, 'apply', linked['change'], '--as-reviewed', 'linked.wav.receipt.json', '--acknowledge-whole-piece', error=4)
     run(root, 'eval', '.', '--change', linked['change'], error=4)
     assert source.read_bytes() == third and not list((root / '.bmz').glob('applied-*'))
     source.write_bytes(original)
 
     published = run(root, *apply)
-    assert published['reviewed'] == b
+    assert published['reviewed'] == b and b['cache_claims'] == 'unverified'
+    assert published['whole_piece_acknowledged']
     assert source.read_bytes() == original.replace(b'@ winds', b'@ -9dB', 1)
     assert patch.read_bytes() == effect
     inode = source.stat().st_ino
@@ -179,6 +273,10 @@ def decision(root):
     assert (root / 'reopened.wav').read_bytes() == reviewed
     print('Decision passed: exact second occurrence, A/B, stale inputs, apply, retry and byte-identical reopen')
 
+
+for case in (bends, partial_review):
+    with tempfile.TemporaryDirectory(prefix='bmz-proof-') as directory:
+        case(Path(directory))
 
 with tempfile.TemporaryDirectory(prefix='bmz-events-') as directory:
     event_evidence(Path(directory))

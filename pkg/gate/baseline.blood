@@ -1,9 +1,10 @@
 namespace gate
 
-/// Use the normal report on disk, not a second serialization of the rules.
+/// Persist the report's metrics, not out-of-scope declarations: the Rust
+/// baseline reader has no Skipped detail and requires a value on every row.
 /// Provenance describes the saved run; editing sources must not erase deltas.
 pub fn baseline(report: Report, piece: str, source_sha256: str, engine_sha256: str) -> str {
-    "{\"piece\":${std.json.encode(piece)},\"source_sha256\":${std.json.encode(source_sha256)},\"engine_sha256\":${std.json.encode(engine_sha256)},\"metrics\":${json(report)}}"
+    "{\"piece\":${std.json.encode(piece)},\"source_sha256\":${std.json.encode(source_sha256)},\"engine_sha256\":${std.json.encode(engine_sha256)},\"metrics\":${rows_json(report, .Baseline)}}"
 }
 
 // Decode only what identifies a measurement. The comparison does not depend

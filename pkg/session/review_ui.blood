@@ -74,8 +74,10 @@ priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sy
     let scope = ""
     let summary = ""
     let selected = s.selected
+    let wide = false
     for i in 0..ids.len() {
         let c = load_change(p.root, ids[i])?
+        if !wide && whole_piece_change(p, next, c)? { wide = true }
         if i == 0 {
             if c.rewrite is .Some(r) { selected = track(p.music, r.draft.track)? }
             else if s.tracks.find_index({ lane => lane.name == c.owner || lane.name == c.node }) is .Some(index) { selected = index }
@@ -89,6 +91,7 @@ priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sy
     s.change = id.clone()
     s.diff = difference(p, next)
     s.staged = true
+    s.wide_review = wide
     s.scope = move scope
     s.summary = move summary
     forget_comparison(mut s)

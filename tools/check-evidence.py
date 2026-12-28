@@ -18,6 +18,16 @@ import tempfile
 record = runpy.run_path(str(Path(__file__).with_name('check-record.py')))
 Cli, LOW, same = (record[k] for k in ('Cli', 'LOW', 'same'))
 
+RAMP = '''piece receipt
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+part line in a : Poly = stack(note(C4, 0.09375beats, gate = 1.0).express({volume: [[0,0],[0.75,0.75]]}), note(D4, 1beats).at(0.046875beats))
+track air = line -> synth.woodwind() -> master
+'''
+LONG_RAMP = RAMP.replace('[0.75,0.75]', '[1.00,1.00]')
+
 
 def cache_file(cli, proof, store='checkpoints'):
     return cli.root / 'XDG_CACHE_HOME' / 'bmz' / store / (proof['key'] + '.bmzpcm')
@@ -33,6 +43,178 @@ def corrupt(path, at):
 
 def decision(report, path):
     return next(r for r in report['cache']['stems'] if r['path'] == path)
+
+
+def ramp_edit(cli, tag, before, after, *, stems=False, sliced=False):
+    # Prime both the checkpoint and the private native stem with *only*
+    # the other score. Never let a correct prior generation mask a bad hit.
+    flags = ('--no-daemon', '--sample-rate=48000', '--format=wav' if stems else '--receipt')
+    span = ('--frames=127:2003',) if sliced else ()
+
+    def capture(label, *args, cold=False):
+        report, data = cli.export(f'ramp-{tag}-{label}', *flags, *args, hz=48000, stems=stems, cold=cold)
+        if stems:
+            assert set(data) == {'air.wav'}
+            data = data['air.wav']
+        return report, data
+
+    env = cli.env
+    try:
+        cli.env = dict(env, XDG_CACHE_HOME=tempfile.mkdtemp(dir=cli.root))
+        cli.score(before)
+        seed, full = capture('seed')
+        assert seed['frames'] == 24000 and seed['cache']['status'] == 'miss' and seed['cache']['stored']
+        stem = decision(seed, 'air')
+        assert stem['kind'] == 'native_stem' and stem['status'] == 'miss' and stem['stored'], stem
+        repeat, old = capture('repeat', *span)
+        assert repeat['cache']['status'] == 'hit' and not repeat['cache']['prefix_reused'], repeat
+        same(old, full[127 * 8:2003 * 8] if sliced else full, tag + ' unchanged')
+
+        cli.score(after)
+        warm, data = capture('warm', *span)
+        assert warm['identity']['source_sha256'] != seed['identity']['source_sha256']
+        assert warm['realization_sha256'] != seed['realization_sha256'], warm
+        assert warm['cache']['status'] == 'miss' and 'performance_changed' in warm['cache']['reasons'], warm
+        replacement = decision(warm, 'air')
+        assert replacement['status'] == 'miss' and replacement['key'] != stem['key'], replacement
+        assert data != old, tag
+        cold, independent = capture('cold', *span, cold=True)
+        fresh, replay = capture('fresh', *span, '--fresh')
+        assert cold['cache']['status'] == 'miss' and fresh['cache']['status'] == 'fresh'
+        assert cold['realization_sha256'] == fresh['realization_sha256'] == warm['realization_sha256']
+        same(data, independent, tag + ' cold')
+        same(data, replay, tag + ' fresh')
+    finally:
+        cli.env = env
+
+
+def isolated_pad(cli):
+    cli.sample('level.wav', b'\x00\x60' * 8000)
+    hit = 'note(36, 0.001beats, gate = 0.015).express({volume: [[0,0.5],[0.5,0.75],[1,1]]})'
+    source = '''piece isolated
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+part line in a : Poly = %s
+track beat = line -> kit({kick: {path: "level.wav", midi_note: 36, one_shot: true}, snare: {path: "level.wav", midi_note: 38}}) -> master
+''' % hit
+    timed = (source.replace('midi_note: 36', 'midi_note: 36, choke_group: 2')
+             .replace('midi_note: 38', 'midi_note: 78')
+             .replace(hit, 'stack(note(36, 1beats), note(78, 0.1beats).shift(0.25beats))'))
+
+    def capture(tag, *args):
+        proof, files = cli.export('pad-' + tag, *LOW, '--no-daemon', '--only=beat.kick', '--format=wav', *args, stems=True)
+        return proof, files['beat.kick.wav']
+
+    for tag, before, after in [
+        ('expand', source, source.replace('midi_note: 38', 'midi_note: 38, fx: [fx.gain()]')),
+        ('choke', timed, timed.replace('midi_note: 78', 'midi_note: 78, choke_group: 2')),
+    ]:
+        cli.score(before)
+        seed, old = capture(tag + '-seed')
+        repeat, same_audio = capture(tag + '-repeat')
+        assert repeat['cache']['status'] == 'hit'
+        same(old, same_audio, tag + ' unchanged')
+        cli.score(after)
+        warm, actual = capture(tag + '-warm')
+        assert warm['cache']['status'] == 'miss' and warm['cache']['key'] != seed['cache']['key']
+        assert decision(seed, 'beat.kick')['key'] != decision(warm, 'beat.kick')['key']
+        _, fresh = capture(tag + '-fresh', '--fresh')
+        same(actual, fresh, tag + ' updated pad')
+        assert old != fresh, tag
+
+
+def scheduled_controls(cli):
+    # Both curves reach 0.5 at takeover in continuous time. Only the first
+    # endpoint falls between frames at 48 kHz (1687.5 rounded to 1688).
+    for direction, before, after in [('ab', RAMP, LONG_RAMP), ('ba', LONG_RAMP, RAMP)]:
+        for mode, stems in [('mix', False), ('stems', True)]:
+            ramp_edit(cli, f'{direction}-{mode}', before, after, stems=stems)
+            ramp_edit(cli, f'{direction}-{mode}-slice', before, after, stems=stems, sliced=True)
+    ramp_edit(cli, 'distinct', RAMP, RAMP.replace('[0.75,0.75]', '[1.00,0.80]'))
+    ramp_edit(cli, 'duration', RAMP.replace('[0.75,0.75]', '[0.125,0.5]'),
+              RAMP.replace('[0.75,0.75]', '[0.25,0.5]'))
+
+    def render(name, *args, hz=48000):
+        return cli.export('curve-' + name, '--no-daemon', f'--sample-rate={hz}', '--receipt', *args, hz=hz)
+
+    cli.score(RAMP)
+    seed, _ = render('seed')
+    edge, _ = render('edge', '--block-size=125')  # 1125 is exactly nine blocks.
+    lower, low = render('lower', hz=32000)
+    assert edge['cache']['status'] == lower['cache']['status'] == 'miss'
+    assert len({r['cache']['key'] for r in (seed, edge, lower)}) == 3
+    assert len({decision(r, 'air')['key'] for r in (seed, edge, lower)}) == 3
+    cli.score(LONG_RAMP)
+    changed, actual = render('changed', '--block-size=125')
+    assert changed['cache']['status'] == 'miss' and decision(changed, 'air')['status'] == 'miss'
+    _, expected = render('edge-live', '--block-size=125', '--fresh')
+    same(actual, expected, 'takeover at the block edge')
+    # At 32 kHz the two endpoints and takeover are all integral. A change
+    # in the *written* endpoint alone is not a change in performance.
+    equal, data = render('equal', hz=32000)
+    assert equal['cache']['status'] == 'hit' and equal['realization_sha256'] == lower['realization_sha256']
+    _, live = render('lower-live', '--fresh', hz=32000)
+    same(data, low, 'same effective ramp')
+    same(data, live, 'same effective ramp live')
+
+    # The final segment starts at 1124.775 frames, rounded onto takeover.
+    # The receiver never sees it, even if the continuous target changes.
+    erased = RAMP.replace('[0.75,0.75]', '[0.4999,0.5],[1,0.8]')
+    cli.score(erased)
+    earlier, original = render('erased')
+    cli.score(erased.replace('[1,0.8]', '[1,1]'))
+    later, data = render('erased-edit')
+    assert later['cache']['status'] == 'hit' and later['realization_sha256'] == earlier['realization_sha256']
+    _, live = render('erased-live', '--fresh')
+    same(data, original, 'erased segment')
+    same(data, live, 'erased segment live')
+
+    # The changed segment starts at frame 563, not at the physical voice's
+    # attack or the ramp endpoint. Only a prefix clear of lookahead can hit.
+    cli.score(RAMP.replace('[0,0]', '[0,0],[0.25,0.25]'))
+    _, full = render('prefix', '--block-size=127')
+    cli.score(LONG_RAMP.replace('[0,0]', '[0,0],[0.25,0.25]'))
+    safe, head = render('head', '--block-size=127', '--frames=1:400')
+    assert safe['cache']['status'] == 'hit' and safe['cache']['prefix_reused'], safe
+    same(head, full[8:400 * 8], 'unchanged ramp prefix')
+    hit, body = render('body', '--block-size=127', '--frames=400:2003')
+    assert hit['cache']['status'] == 'miss' and body != full[400 * 8:2003 * 8], hit
+    _, live = render('body-live', '--block-size=127', '--frames=400:2003', '--fresh')
+    same(body, live, 'changed ramp inside the slice')
+
+
+def solo_end(cli):
+    cli.sample('pulse.wav', b'\x00\x20' * 40)
+    score = '''piece quiet
+meter 1/4
+tempo 120bpm
+form a:1
+track pulse = note(C4, 0.25beats) -> sampler.zones([{path: "pulse.wav", root: C4}], attack_ms = 0ms) -> master
+track omitted = note(D4, 0.5beats, gate = 1.0) -> synth.studio() -> master
+'''
+    flags = (*LOW, '--only=pulse', '--no-daemon', '--receipt')
+    cli.score(score)
+    short, pcm = cli.export('solo-short', *flags)
+    assert short['frames'] == 8000 and any(pcm)
+    cli.score(score.replace('D4', 'F4'))
+    pitch, unchanged = cli.export('solo-pitch', *flags)
+    assert pitch['cache']['status'] == 'hit'
+    same(unchanged, pcm, 'excluded pitch')
+    # A release exactly at form end delays the half-second quiet hold by
+    # one frame. The excluded route affects length, not the audible stem.
+    cli.score(score.replace('0.5beats', '1beats'))
+    longer, data = cli.export('solo-last-off', *flags)
+    assert longer['cache']['status'] == 'miss' and longer['frames'] == 8001, longer
+    assert decision(longer, 'pulse')['status'] == 'hit'
+    _, fresh = cli.export('solo-live', *flags, '--fresh')
+    same(data, fresh, 'excluded last note-off')
+    same(data[:-8], pcm, 'solo samples before quiet hold ends')
+    cli.score(score)
+    restored, data = cli.export('solo-restored', *flags)
+    assert restored['cache']['status'] == 'miss'
+    same(data, pcm, 'shorter excluded note')
 
 
 def opaque(cli, build):
@@ -96,6 +278,7 @@ bus master = [fx.limiter(ceiling_db = -6dB, lookahead_ms = 5ms)]
     cli.score(score + '// this is not a new performance\n')
     comment, data = cli.export('comments', *LOW)
     assert comment['identity']['source_sha256'] != whole['identity']['source_sha256']
+    assert comment['cache']['status'] == 'hit' and not comment['cache']['prefix_reused']
     assert comment['realization_sha256'] == whole['realization_sha256']
     same(data, pcm, 'comment')
     span = '--frames=1001:17123'
@@ -296,6 +479,35 @@ tail 0s
         cli.env = env
 
 
+def apply_review(cli, change, sidecar, status):
+    p = subprocess.run([cli.exe, 'apply', change, '--path', 'song.mz', '--as-reviewed', sidecar,
+                        '--json'], env=cli.env, cwd=cli.root, timeout=15, capture_output=True)
+    assert p.returncode == status, (p.returncode, p.stdout, p.stderr)
+
+
+def reviewed_ramp(cli):
+    def stage(source, name):
+        cli.score(source.replace('-> master', '-> master @ -12dB'))
+        change = cli.run('stage', '--node=air', '--param=gain_db', '--from=-12', '--to=-9',
+                         '--local', '--summary=Balance')['change']
+        take, pcm = cli.export(name, '--change', change, '--receipt', hz=48000)
+        assert take['reviewable'] and take['change'] == change
+        return take, pcm
+
+    old, first = stage(RAMP, 'review-a')
+    current, second = stage(LONG_RAMP, 'review-b')
+    assert current['cache']['status'] == 'miss' and current['realization_sha256'] != old['realization_sha256']
+    assert first != second
+    source = cli.root / 'song.mz'
+    before = source.read_bytes()
+    apply_review(cli, current['change'], 'review-a.wav.receipt.json', 4)
+    assert source.read_bytes() == before
+    apply_review(cli, current['change'], 'review-b.wav.receipt.json', 0)
+    assert source.read_bytes() != before
+    _, published = cli.export('published-b', '--fresh', '--receipt', hz=48000)
+    same(second, published, 'published clipped-ramp review')
+
+
 def reviews(cli):
     cli.score('''piece proof
 meter 1/4
@@ -310,9 +522,7 @@ track lead = note(C4) -> synth.studio() -> master @ -12dB
     assert proof['reviewable'] and not proof['review_reasons'] and not proof['profiled']
     sidecar = cli.root / 'reviewed.wav.receipt.json'
     def apply(status):
-        p = subprocess.run([cli.exe, 'apply', change, '--path', 'song.mz', '--as-reviewed', sidecar,
-                            '--json'], env=cli.env, cwd=cli.root, timeout=15, capture_output=True)
-        assert p.returncode == status, (p.returncode, p.stdout, p.stderr)
+        apply_review(cli, change, sidecar, status)
     for field, bad in [('schema', 'bmz.render/999'), ('realization_sha256', None), ('profiled', True),
                        ('review_reasons', ['profile']), ('sections', []),
                        ('input_coverage', 'unverified'), ('pcm_sha256', '0' * 64)]:
@@ -337,9 +547,13 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-evidence-') as directory:
         cli = Cli(Path(directory), binary)
         prefix(cli)
+        scheduled_controls(cli)
+        isolated_pad(cli)
+        solo_end(cli)
         native(cli)
         stem_pressure(cli)
         reviews(cli)
+        reviewed_ramp(cli)
         opaque(cli, binary.parent)
         assert not list(cli.root.rglob('*.pending')) and not list(cli.root.rglob('*.partial'))
-        print('Evidence passed: prefix coverage, native and opaque stems, damage, pressure and review proofs')
+        print('Evidence passed: sampled ramps, prefix coverage, solo tails, native and opaque stems, damage, pressure and review proofs')

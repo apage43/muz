@@ -14,7 +14,9 @@ pub struct Snapshot {
     providers: Vec<Provider> = []
     // Only directory opens and isolated route inference depend on membership.
     members: Option<Vec<str>> = .None
+    // Files whose bytes decided scope without becoming compiled sources.
     siblings: Vec<Sibling> = []
+    lookups: Vec<Lookup> = []
 }
 
 pub struct Provider { name: str, path: str }
@@ -27,6 +29,8 @@ priv struct Graph {
     files: Vec<roll.Source> = []
     ids: Map<str, u64> = Map.new<str, u64>()
     stack: Vec<str> = []
+    probes: Probes = Probes {}
+    siblings: Vec<Sibling> = []
     spine_path: str = ""
     spine: u64 = NONE
 }
@@ -64,21 +68,33 @@ priv fn cycle(graph: Graph, path: str, site: roll.Site, root: str) -> roll.Error
     roll.Error { code: "E0369", site, message: "Import cycle: ${std.text.join(chain, " -> ")}" }
 }
 
+priv fn sibling(path: str, text: str) -> Sibling {
+    Sibling { path: path.clone(), digest: std.enc.hex_32(std.hash.blake3(text)) }
+}
+
 // A helper next to another piece does not import that piece merely by being
 // there. Pull in its spine only for the shared definitions this module reads.
 priv fn neighbor(mut graph: Graph, ctx: Search, source: roll.Source) -> u64 needs { std.sys.Fs } fails { roll.Error } {
     if source.role != "import" || standalone(source) { return NONE }
-    let path = regular(std.path.join(parent(source.path), "spine.mz"))
+    let path = observed(mut graph.probes, std.path.join(parent(source.path), "spine.mz"))
     if path == "" || path == graph.spine_path || graph.stack.contains(path) { return NONE }
     for edge in source.imports { if graph.files[edge.file].path == path { return NONE } }
     if graph.ids.lookup(path) is .Some(index) {
         if needs_neighbor(graph.files, source, graph.files[index]) { return index }
         return NONE
     }
-    let provider = try { parse_module(path, "external_spine")? } catch { roll.Error { .. } => return NONE }
-    if !needs_neighbor(graph.files, source, provider) { return NONE }
-    provider.active = false
-    provider.clock = false
+    // Decide and guard from the same read. An incomplete declaration list
+    // exports nothing now, but a later save can introduce a shadowing name.
+    let text = read_module(path)?
+    let decls = syntax.declarations(text, 0) ?? []
+    let provider = roll.Source { path, role: "external_spine", text, decls, active: false, clock: false }
+    if !needs_neighbor(graph.files, source, provider) {
+        let proof = sibling(provider.path, provider.text)
+        if !graph.siblings.any({ s => s.path == proof.path && s.digest == proof.digest }) {
+            graph.siblings.push(move proof)
+        }
+        return NONE
+    }
     visit(mut graph, ctx, move provider)?
 }
 
@@ -98,7 +114,7 @@ priv fn visit(mut graph: Graph, ctx: Search, move source: roll.Source) -> u64 ne
         if d.kind != "use" { continue }
         let rel = use_path(source.text, d)?
         let site = location(0, d)
-        let target = resolve_in(ctx, rel, origin, site)?
+        let target = resolve_import(ctx, mut graph.probes, rel, origin, site)?
         if graph.stack.contains(target) { fail cycle(graph, target, site, ctx.root) }
         let index = graph.ids.get(target) ?? NONE
         if index == NONE {
@@ -173,7 +189,7 @@ priv fn scan_siblings(mut snap: Snapshot, loaded: Map<str, u64>) needs { std.sys
     for path in paths {
         if loaded.contains(path) { continue }
         let text = try { read_module(path)? } catch { roll.Error { .. } => continue }
-        snap.siblings.push(Sibling { path: path.clone(), digest: std.enc.hex_32(std.hash.blake3(text)) })
+        snap.siblings.push(sibling(path, text))
         try {
             let decls = syntax.declarations(text, 0)?
             index_sibling(mut snap, path, decls, true)
@@ -197,11 +213,12 @@ priv fn basenames(paths: [str]) -> Vec<str> {
 }
 
 priv fn collect(ctx: Search, path: str, directory: bool) -> Snapshot needs { std.sys.Fs } fails { roll.Error } {
-    let graph = Graph {}
+    let graph = Graph { probes: Probes { cwd: ctx.cwd.clone(), recording: true } }
     let entry = NONE
     let members: Option<Vec<str>> = .None
     let isolated = false
-    let spine = regular(std.path.join(ctx.root, "spine.mz"))
+    let spine_path = std.path.join(ctx.root, "spine.mz")
+    let spine = regular(spine_path)
     if directory {
         let paths = files_in(ctx.root)?
         members = .Some(basenames(paths))
@@ -215,7 +232,9 @@ priv fn collect(ctx: Search, path: str, directory: bool) -> Snapshot needs { std
         }
     } else {
         let source = parse_module(path, if path == spine { "spine" } else { "entry" })?
-        if spine != "" && (path == spine || !standalone(source)) {
+        let attached = !standalone(source)
+        if attached { remember(mut graph.probes, move spine_path, spine) }
+        if spine != "" && (path == spine || attached) {
             graph.spine_path = spine.clone()
             if path != spine {
                 isolated = true
@@ -227,8 +246,15 @@ priv fn collect(ctx: Search, path: str, directory: bool) -> Snapshot needs { std
         if entry == NONE { entry = visit(mut graph, ctx, move source)? }
         else { graph.files[entry].role = "entry" }
         if path == spine { graph.spine = entry }
+        // A form may import the canonical target under another name. If
+        // spine.mz itself is an alias, retain the same no-alias write guard.
+        if !attached && path != spine && graph.ids.contains(spine) {
+            let local = std.path.join(ctx.root, "spine.mz")
+            if local != spine && !graph.probes.ids.contains(local) { remember(mut graph.probes, move local, spine) }
+        }
     }
-    let snap = Snapshot { root: ctx.root.clone(), files: std.mem.take(mut graph.files), entry, isolated, members }
+    let snap = Snapshot { root: ctx.root.clone(), files: std.mem.take(mut graph.files), entry, isolated, members,
+        siblings: std.mem.take(mut graph.siblings), lookups: std.mem.take(mut graph.probes.paths) }
     if isolated { scan_siblings(mut snap, graph.ids) }
     classify(mut snap, graph.spine, directory)?
     snap
@@ -243,5 +269,11 @@ pub fn load(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     let base = parent(path)
     let root = if info.kind == .Dir { target.clone() }
         else { std.sys.Fs.resolve(if base == "" { "." } else { base }) ?? parent(target) }
-    collect(search(root), target, info.kind == .Dir)?
+    let snap = collect(search(root), target, info.kind == .Dir)?
+    if info.kind == .File {
+        let leaf = std.path.file_name(path) ?? fail path_error(path, "expected a score file name")
+        let selected = std.path.join(root, leaf)
+        if selected != target { snap.lookups.push(Lookup { path: move selected, resolved: target.clone() }) }
+    }
+    move snap
 }

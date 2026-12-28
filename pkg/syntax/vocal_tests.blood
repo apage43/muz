@@ -1,0 +1,25 @@
+namespace syntax
+
+test "only a direct lyric literal may cross a physical line; malformed strings keep their first-line span" {
+    let good = "part v : Vocal(\"alto\") { lyrics /* lead */ \"one |\r\n  two\"\n score { | c4:w | d4:w | } }\nlet tail = 1\n"
+    assert tokens_of_kind(good, "StringLit") == ["\"alto\"", "\"one |\r\n  two\""]
+    let decls = declarations(good, 3)?
+    assert decls.len() == 2 && decls[1].name == "tail"
+    for src in ["let s = \"one\ntwo\"\n", "part v : Vocal(\"one\ntwo\") = note(C4)\n",
+                "part v = note(C4) lyrics (\"one\ntwo\")\n", "part v { lyrics \"one\r\n}\nlet tail = 1\n"] {
+        let result = try declarations(src, 3)
+        assert result is .Err(e) && e.code == "E0130" && e.site.file == 3 && src[e.site.start..e.site.end] == "\"one"
+    }
+    assert refusal_code("part v { lyrics verse\n + chorus\n score { | c4:w | } }") == "E0141"
+    assert refusal_code("part v { lyrics \"one\ntwo\" lyrics \"three\" }") == "E0136"
+}
+
+test "Vocal diagnostics distinguish unknown names, duplicate slots and invalid argument values" {
+    for (args, span) in [("voice = \"a\", \"b\"", "\"b\""), ("\"a\", voice = \"b\"", "voice = \"b\""),
+                ("mode = Rap, mode = Choir", "mode = Choir"), ("tone = \"a\"", "tone"),
+                ("mode = \"Rap\"", "\"Rap\""), ("voice = \"a\" + \"b\"", "\"a\" + \"b\"")] {
+        let src = "part singer : Vocal($args) = note(C4)\n"
+        let result = try declarations(src, 4)
+        assert result is .Err(e) && e.code == "E0137" && e.site.file == 4 && src[e.site.start..e.site.end] == span
+    }
+}

@@ -95,6 +95,7 @@ priv fn expression_name(name: str) -> str {
 // deliver different notes from one performance to different kinds of pads.
 pub struct PatchRouting {
     direct: bool = false
+    stepped_tuning: bool = false
     keys: std.BitSet128 = std.BitSet128.empty()
 }
 
@@ -296,7 +297,7 @@ priv fn expression(mut out: Plan, pattern: roll.Pattern, patches: PatchRouting, 
             if lane.is_empty() { continue }
             charge(mut budget, 1 + arg.list.len(), t.written)?
             let bias = if strings && lane == "tuning" { n.bend } else { 0.0 }
-            let ramps = if patch { lane == "tuning" } else { ramp_lane(out.instrument, lane) }
+            let ramps = if patch { !patches.stepped_tuning && lane == "tuning" } else { ramp_lane(out.instrument, lane) }
             lane_controls(mut out.controls, t, lane, arg, limits[i], bias, ramps, mut budget)?
         }
         if limits[i] != std.f64.MAX {

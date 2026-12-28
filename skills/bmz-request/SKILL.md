@@ -24,10 +24,10 @@ bmz request . --json
 
 Match `answers[].request_ulid` to the request. A comment without `chosen_candidate_id` is not a decision. Only the listener or an operator explicitly relaying their words should use `bmz request . --answer ID --pick NUMBER --comment TEXT` (public one-based file number for blind, candidate ID otherwise). A comment alone is valid. Never manufacture a vote or infer listening from command success.
 
-**Only after approval**, map the public number through the private `.bmz/listen-ID.json` order (`order[number - 1].name`). If A won, retain the saved mix unless otherwise directed. If B won and the composer authorizes publication, first check other affected passages and the full mix. Use the reviewed candidate, not a matched listening copy:
+**Only after approval**, map the public number through the private `.bmz/listen-ID.json` order (`order[number - 1].name`). If A won, retain the saved mix unless otherwise directed. If B won, check the other affected passages and the full mix. A vote for one loop is not approval for a level change everywhere. Use a reviewed full render or obtain **explicit approval for the wider impact** before using the following section-based command. Never use a matched listening copy for publication:
 
 ```sh
-bmz apply "$CHANGE" --path . --as-reviewed audition/trial.wav.receipt.json --json
+bmz apply "$CHANGE" --path . --as-reviewed audition/trial.wav.receipt.json --acknowledge-whole-piece --json
 bmz changes list . --all --json
 bmz check . --audio --json
 ```

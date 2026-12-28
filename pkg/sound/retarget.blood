@@ -73,6 +73,20 @@ priv fn retarget_one(m: score.Score, p: Plan, mut e: Engine, path: str, target: 
         else { retarget_curve(mut e.channels[j].level.level, t, frames, target) }
         return true
     }
+    let node = path[..dot]
+    if (key is "gain_db" | "pan") && (node.ends_with(".in") || node.ends_with(".kit_sum")) {
+        for port in m.routing.ports {
+            if port.kind != "input" || port.address != node { continue }
+            let strip = route(p, port.owner) ?? return false
+            let j = e.channels.find_index({ c => c.route == strip }) ?? return true
+            if e.channels[j].cut != std.u64.MAX { return false }
+            let frame = std.num.max(e.prime_end - e.latency, behind(e.at, e.buses[strip].offset))
+            let t = Time { frame }
+            if key == "pan" { retarget_curve(mut e.channels[j].trim.pan, t, frames, target) }
+            else { retarget_curve(mut e.channels[j].trim.level, t, frames, target) }
+            return true
+        }
+    }
     for i in 0..p.devices.len() {
         let d = p.devices[i]
         // Match the full remaining key: a host parameter name can itself

@@ -157,49 +157,57 @@ priv fn condition(v: Value, site: roll.Site) -> bool fails { roll.Error } {
     v.n != 0.0
 }
 
-priv fn eval_op(mut env: Env, id: u64, move lhs: Value, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+priv fn eval_left(mut env: Env, id: u64, mut run: Run) fails { roll.Error } {
     let site = env.nodes[id].site
     let op = env.nodes[id].text.clone()
-    let first = env.nodes[id].children[0]
+    let lhs = take_result(mut run)
     if env.nodes[id].kind == "unary" {
-        if op == "!" { return boolean(!condition(lhs, site)?) }
-        if op == "+" { return move lhs }
-        if lhs.kind == "bool" { return num(-lhs.n) }
+        if op == "!" { run.value = boolean(!condition(lhs, site)?); return }
+        if op == "+" { run.value = move lhs; return }
+        if lhs.kind == "bool" { run.value = num(-lhs.n); return }
         if !numeric(lhs) { fail problem(site, "E0333", "expected a number after `-`") }
         lhs.n = -lhs.n
         lhs.site = site
-        return move lhs
+        run.value = move lhs
+        return
     }
-    let second = env.nodes[id].children[1]
+    let first = env.nodes[id].children[0]
     if op == "&&" || op == "||" {
         let b = condition(lhs, env.nodes[first].site)?
         if b == (op == "||") {
             if !b && env.assertion_root != std.u64.MAX { failed_condition(mut env, first) }
-            return boolean(b)
+            run.value = boolean(b)
+            return
         }
-        let rhs = evaluate(mut env, second, mut local)?
+    }
+    run.todo.push(.Binary { id, lhs: move lhs })
+    run.todo.push(.Eval(env.nodes[id].children[1]))
+}
+
+priv fn eval_right(mut env: Env, id: u64, lhs: Value, mut run: Run) needs { dsp.Math } fails { roll.Error } {
+    let site = env.nodes[id].site
+    let op = env.nodes[id].text.clone()
+    let rhs = take_result(mut run)
+    if op == "&&" || op == "||" {
+        let second = env.nodes[id].children[1]
         let pass = condition(rhs, env.nodes[second].site)?
         if !pass && env.assertion_root != std.u64.MAX { failed_condition(mut env, second) }
-        return boolean(pass)
+        run.value = boolean(pass)
+        return
     }
-    let rhs = evaluate(mut env, second, mut local)?
     let result = binary(mut env, op, lhs, rhs, site)?
     if env.assertion_root != std.u64.MAX && result.n == 0.0 && result.kind == "bool" {
         failed_comparison(mut env, site, move op, lhs, rhs)
     }
-    move result
+    run.value = move result
 }
 
-priv fn eval_collection(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
-    let rec = env.nodes[id].kind == "record"
-    let size = env.nodes[id].children.len()
-    check_cost(mut env, size, env.nodes[id].site)?
-    let out = Value { kind: env.nodes[id].kind.clone(), items: Vec.with_capacity<Value>(size) }
-    for i in 0..size {
-        let child = env.nodes[id].children[i]
+priv fn collect_item(env: Env, id: u64, i: u64, move out: Value, mut run: Run) fails { roll.Error } {
+    let rec = out.kind == "record"
+    if i > 0 {
+        let child = env.nodes[id].children[i - 1]
         if env.nodes[child].kind == "spread" {
-            let inner = env.nodes[child].children[0]
-            let v = evaluate(mut env, inner, mut local)?
+            let v = take_result(mut run)
             if v.kind != out.kind { fail problem(env.nodes[child].site, "E0333", "expected a ${out.kind} to spread; found ${v.kind}") }
             let j = 0u64
             for item in move v.items {
@@ -207,73 +215,107 @@ priv fn eval_collection(mut env: Env, id: u64, mut local: Local) -> Value needs 
                 j += 1
             }
         } else {
-            let item = evaluate(mut env, child, mut local)?
-            if rec { put(mut out, env.nodes[id].labels[i], move item) } else { out.items.push(move item) }
+            let item = take_result(mut run)
+            if rec { put(mut out, env.nodes[id].labels[i - 1], move item) } else { out.items.push(move item) }
         }
     }
-    move out
+    if i == env.nodes[id].children.len() { run.value = move out; return }
+    let child = env.nodes[id].children[i]
+    if env.nodes[child].kind == "spread" { child = env.nodes[child].children[0] }
+    run.todo.push(.Collect { id, i: i + 1, out: move out })
+    run.todo.push(.Eval(child))
 }
 
-// A frame owns block bindings and defaults, but borrows its arguments and
-// the closure's immutable captures for the duration of the call.
-priv struct Binding { name: str, slot: u64, argument: bool = false }
+// Indices, not views, survive growth of the value stack. An argument
+// forwarded through another function still addresses its original owner.
+priv enum Place { Local, Argument, Capture }
+priv struct Address {
+    slot: u64
+    place: Place = .Local
+    member: u64 = std.u64.MAX
+    index: u64 = std.u64.MAX
+}
+priv struct Binding { name: str, address: Address }
 priv struct Local {
-    capture_keys: [str]
     captures: [Value]
-    args: [CallArg]
+    args: [Value]
     bindings: Vec<Binding> = []
     values: Vec<Value> = []
 }
 
 priv fn eval_root(mut env: Env, root: u64) -> Value needs { dsp.Math } fails { roll.Error } {
-    let keys: Vec<str> = []
-    let captures: Vec<Value> = []
-    let args: Vec<CallArg> = []
-    let local = Local { capture_keys: keys, captures, args }
-    evaluate(mut env, root, mut local)?
+    let empty: Vec<Value> = []
+    let local = Local { captures: empty, args: empty }
+    let run = Run { base: env.depth, todo: [.Eval(root)] }
+    execute(mut env, mut run, mut local)?
+}
+
+priv fn store(mut local: Local, move v: Value) -> Address {
+    let address = Address { slot: local.values.len() }
+    local.values.push(move v)
+    address
 }
 
 priv fn bind_value(mut local: Local, name: str, move v: Value) {
-    local.bindings.push(Binding { name: name.clone(), slot: local.values.len() })
-    local.values.push(move v)
+    let address = store(mut local, move v)
+    local.bindings.push(Binding { name: name.clone(), address })
+}
+
+priv fn address_of(local: Local, name: str) -> Address {
+    // Every reference was linked. Parameters shadow captures, and inner
+    // bindings shadow outer ones.
+    let i = local.bindings.len() - 1
+    while local.bindings[i].name != name { i -= 1 }
+    local.bindings[i].address
+}
+
+priv fn loan_at(local: Local, a: Address) -> Loan from { local } {
+    let v: view Value = local_base(local, a)
+    if a.member != std.u64.MAX { v = v.items[a.member] }
+    if a.index != std.u64.MAX { return item_loan(v, a.index) }
+    Loan { value: v }
+}
+
+priv fn local_base(local: Local, a: Address) -> view Value from { local } {
+    if a.place is .Argument { return local.args[a.slot] }
+    if a.place is .Capture { return local.captures[a.slot] }
+    local.values[a.slot]
 }
 
 priv fn local_loan(local: Local, name: str) -> Loan from { local } {
-    // Every reference was linked. Bindings shadow captures, and inner
-    // bindings shadow outer ones.
-    let i = local.bindings.len()
-    while i > 0 {
-        i -= 1
-        let binding: view Binding = local.bindings[i]
-        if binding.name == name {
-            if binding.argument { return local.args[binding.slot].loan }
-            return Loan { value: local.values[binding.slot] }
-        }
-    }
-    i = local.capture_keys.len() - 1
-    while local.capture_keys[i] != name { i -= 1 }
-    Loan { value: local.captures[i] }
+    loan_at(local, address_of(local, name))
 }
 
-priv fn eval_block(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
-    let boundary = local.bindings.len()
-    let values = local.values.len()
-    defer { local.bindings.truncate(boundary); local.values.truncate(values) }
-    let result = Value {}
-    let count = env.nodes[id].children.len()
-    for i in 0..count {
-        let child = env.nodes[id].children[i]
-        if env.nodes[child].kind == "return" {
-            if env.nodes[child].children.len() == 0 { return Value {} }
-            let value = env.nodes[child].children[0]
-            return evaluate(mut env, value, mut local)?
-        }
-        let v = evaluate(mut env, child, mut local)?
-        if env.nodes[child].kind == "let" {
-            bind_value(mut local, env.nodes[child].text, move v)
-        } else { result = move v }
+priv struct Block {
+    id: u64
+    boundary: u64
+    values: u64
+    i: u64 = 0
+    result: Value = Value {}
+}
+
+priv fn block_step(env: Env, move b: Block, mut local: Local, mut run: Run) {
+    if b.i != 0 {
+        let child = env.nodes[b.id].children[b.i - 1]
+        let v = take_result(mut run)
+        if env.nodes[child].kind == "let" { bind_value(mut local, env.nodes[child].text, move v) }
+        else { b.result = move v }
+        if env.nodes[child].kind == "return" { b.i = env.nodes[b.id].children.len() }
     }
-    move result
+    if b.i < env.nodes[b.id].children.len() {
+        let child = env.nodes[b.id].children[b.i]
+        b.i += 1
+        if env.nodes[child].kind != "return" || !env.nodes[child].children.is_empty() {
+            if env.nodes[child].kind == "return" { child = env.nodes[child].children[0] }
+            run.todo.push(.Block(move b))
+            run.todo.push(.Eval(child))
+            return
+        }
+        b.result = Value {}
+    }
+    local.bindings.truncate(b.boundary)
+    local.values.truncate(b.values)
+    run.value = move b.result
 }
 
 // A long chain of left-associative operators, indexes, or method calls is
@@ -286,12 +328,6 @@ priv fn operand(env: Env, id: u64) -> u64 {
     if env.nodes[head].kind == "builtin" { return id }
     if env.nodes[head].kind == "field" { return env.nodes[head].children[0] }
     head
-}
-
-priv fn access_key(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
-    if env.nodes[id].kind == "field" { return string(env.nodes[id].text) }
-    let index = env.nodes[id].children[1]
-    evaluate(mut env, index, mut local)?
 }
 
 priv fn project_path(start: Value, path: [u64]) -> view Value from { start } {
@@ -325,7 +361,7 @@ priv fn project_access(mut env: Env, local: Local, root: u64, global: bool, path
         check_cost(mut env, cost, site)?
         return list(projected(env, local, root, global, path).items.slice(bounds.start, bounds.end))
     }
-    if v.kind is "module" | "routes" | "pattern" {
+    if (v.kind is "module" | "routes" | "pattern") || (dot && v.kind == "str" && (key.text is "span" | "notes")) {
         let handle = v.to_owned()
         return access(mut env, handle, key, dot, site)?
     }
@@ -342,10 +378,23 @@ priv fn exported_member(env: Env, v: Value, key: Value) -> Option<u64> {
     .None
 }
 
-priv fn chain_value(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+priv struct Chain {
+    id: u64
+    pending: Vec<u64>
+    global: bool
+    lending: bool
+    root: u64
+    path: Vec<u64> = []
+    origin: roll.Site
+}
+
+priv fn start_chain(mut env: Env, id: u64, mut run: Run) needs { dsp.Math } fails { roll.Error } {
     let base = operand(env, id)
-    if base == id { return eval_call(mut env, id, Value {}, mut local)? }
-    let pending = Vec.new<u64>()
+    if base == id {
+        start_call(mut env, id, Value {}, mut run)?
+        return
+    }
+    let pending: Vec<u64> = [id]
     loop {
         let inner = operand(env, base)
         if inner == base { break }
@@ -356,9 +405,8 @@ priv fn chain_value(mut env: Env, id: u64, mut local: Local) -> Value needs { ds
     let global = env.nodes[base].kind == "global"
     let lending = global || env.nodes[base].kind == "local"
     let root = if global { env.nodes[base].slot } else { base }
-    let path = Vec.new<u64>()
     let origin = env.nodes[base].site
-    let value = Value {}
+    run.todo.push(.Chain(Chain { id, pending: move pending, global, lending, root, origin }))
     if lending {
         if env.depth >= 256 { fail problem(origin, "E0357", "expression expansion is too deep") }
         visit(mut env, origin)?
@@ -367,80 +415,184 @@ priv fn chain_value(mut env: Env, id: u64, mut local: Local) -> Value needs { ds
             defer env.depth -= 1
             force(mut env, root, origin)?
         }
-    } else { value = evaluate(mut env, base, mut local)? }
-    let remaining = pending.len()
-    loop {
-        let current = id
-        if remaining > 0 {
-            remaining -= 1
-            current = pending[remaining]
-            visit(mut env, env.nodes[current].site)?
-        }
-        let site = env.nodes[current].site
-        let kind = env.nodes[current].kind.clone()
-        if kind == "field" || kind == "index" {
-            let key = access_key(mut env, current, mut local)?
-            let export = if lending { exported_member(env, projected(env, local, root, global, path), key) }
-                         else { exported_member(env, value, key) }
-            if export is .Some(slot) {
-                if !env.globals[slot].ready { force(mut env, slot, site)? }
-                lending = true
-                global = true
-                root = slot
-                path.clear()
-                origin = site
-            } else if lending {
-                let v: view Value = projected(env, local, root, global, path)
-                let slot = member_slot(v, key)
-                if slot < v.items.len() {
-                    if current == id {
-                        let cost = copy_cost(v.items[slot], env.limit - env.steps)
-                        check_cost(mut env, cost, site)?
-                        value = projected(env, local, root, global, path).items[slot].clone()
-                        if value.site.end == 0 { value.site = site }
-                        return move value
-                    }
-                    path.push(slot)
-                    origin = site
-                } else {
-                    value = project_access(mut env, local, root, global, path, key, kind == "field", site)?
-                    lending = false
-                }
-            } else {
-                let slot = member_slot(value, key)
-                if slot < value.items.len() {
-                    let item = std.mem.replace(mut value.items[slot], Value {})
-                    value = move item
-                } else { value = access(mut env, value, key, kind == "field", site)? }
-            }
-        } else {
-            if lending { value = own_projection(mut env, local, root, global, path, origin)?; lending = false }
-            if kind == "call" { value = eval_call(mut env, current, move value, mut local)? }
-            else { value = eval_op(mut env, current, move value, mut local)? }
-        }
-        if !lending && value.site.end == 0 { value.site = site }
-        if current == id { break }
+    } else { run.todo.push(.Eval(base)) }
+}
+
+priv fn chain_step(mut env: Env, move c: Chain, local: Local, mut run: Run) needs { dsp.Math } fails { roll.Error } {
+    if !c.lending && run.value.site.end == 0 { run.value.site = c.origin }
+    let id = c.pending.pop() ?? {
+        if c.lending { run.value = own_projection(mut env, local, c.root, c.global, c.path, c.origin)? }
+        return
     }
-    if lending { return own_projection(mut env, local, root, global, path, origin)? }
-    move value
-}
-
-priv fn evaluate(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
     let site = env.nodes[id].site
-    if env.depth >= 256 { fail problem(site, "E0357", "expression expansion is too deep") }
-    visit(mut env, site)?
-    env.depth += 1
-    defer env.depth -= 1
-    let value = eval_node(mut env, id, mut local)?
-    if value.site.end == 0 { value.site = site }
-    move value
+    if id != c.id { visit(mut env, site)? }
+    let kind = env.nodes[id].kind.clone()
+    if kind == "index" {
+        let value = take_result(mut run)
+        run.todo.push(.Key { id, chain: move c, value: move value })
+        run.todo.push(.Eval(env.nodes[id].children[1]))
+        return
+    }
+    if kind == "field" {
+        let key = string(env.nodes[id].text)
+        project_step(mut env, id, move c, local, key, mut run)?
+        return
+    }
+    if c.lending {
+        run.value = own_projection(mut env, local, c.root, c.global, c.path, c.origin)?
+        c.lending = false
+    }
+    c.origin = site
+    run.todo.push(.Chain(move c))
+    if kind == "call" {
+        let receiver = take_result(mut run)
+        start_call(mut env, id, move receiver, mut run)?
+    } else { eval_left(mut env, id, mut run)? }
 }
 
-priv fn eval_node(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+priv fn project_step(mut env: Env, id: u64, move c: Chain, local: Local, key: Value, mut run: Run) needs { dsp.Math } fails { roll.Error } {
+    let site = env.nodes[id].site
+    let dot = env.nodes[id].kind == "field"
+    let export = if c.lending { exported_member(env, projected(env, local, c.root, c.global, c.path), key) }
+                 else { exported_member(env, run.value, key) }
+    if export is .Some(slot) {
+        if !env.globals[slot].ready { force(mut env, slot, site)? }
+        c.lending = true
+        c.global = true
+        c.root = slot
+        c.path.clear()
+    } else if c.lending {
+        let v: view Value = projected(env, local, c.root, c.global, c.path)
+        let slot = member_slot(v, key)
+        if slot < v.items.len() {
+            c.path.push(slot)
+        } else {
+            run.value = project_access(mut env, local, c.root, c.global, c.path, key, dot, site)?
+            c.lending = false
+        }
+    } else {
+        let slot = member_slot(run.value, key)
+        if slot < run.value.items.len() {
+            let item = std.mem.replace(mut run.value.items[slot], Value {})
+            run.value = move item
+        } else { run.value = access(mut env, run.value, key, dot, site)? }
+    }
+    c.origin = site
+    run.todo.push(.Chain(move c))
+}
+
+// Explicit continuations keep score recursion off the native stack, including
+// a call in a non-tail operand, a default, or a higher-order callback.
+// The aggregate state of an open iteration lives separately so it doesn't
+// increase the size of every expression continuation.
+priv enum Step {
+    Eval(u64)
+    End(u64)
+    Let(u64)
+    Branch(u64)
+    Block(Block)
+    Collect { id: u64, i: u64, out: Value }
+    Splice { id: u64, next: u64, splices: Vec<notate.Splice> }
+    Chain(Chain)
+    Key { id: u64, chain: Chain, value: Value }
+    Binary { id: u64, lhs: Value }
+    Arguments(Calling)
+    Parameters(Parameters)
+    Return
+    Traverse
+}
+
+priv struct Run {
+    base: u64
+    depth: u64 = 0
+    todo: Vec<Step> = []
+    frames: Vec<Activation> = []
+    iterations: Vec<Traversal> = []
+    value: Value = Value {}
+    checked: bool = false
+}
+
+// Don't repeatedly walk a large value on the way out of a chain of tail
+// calls. Only retain its depth check through steps that forward it intact.
+priv fn forwards_result(env: Env, step: Step) -> bool {
+    match step {
+        .End(_) => true,
+        .Return => true,
+        .Chain(c) => !c.lending && c.pending.is_empty(),
+        .Block(b) => b.i != 0 && b.i == env.nodes[b.id].children.len() &&
+            env.nodes[env.nodes[b.id].children[b.i - 1]].kind != "let",
+        _ => false,
+    }
+}
+
+priv fn take_result(mut run: Run) -> Value { std.mem.replace(mut run.value, Value {}) }
+
+priv fn execute(mut env: Env, mut run: Run, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {
+    defer env.depth = run.base
+    try {
+        loop {
+            let step = run.todo.pop() ?? break
+            if run.checked { run.checked = forwards_result(env, step) }
+            match move step {
+                .Eval(id) => {
+                    let site = env.nodes[id].site
+                    // A frame has its own nesting budget. Deep lazy globals
+                    // still share the native entry depth of their callers.
+                    if env.depth >= 256 || run.depth >= 80000 { fail problem(site, "E0357", "expression expansion is too deep") }
+                    visit(mut env, site)?
+                    env.depth += 1
+                    run.depth += 1
+                    run.todo.push(.End(id))
+                    eval_node(mut env, id, mut local, mut run)?
+                },
+                .End(id) => {
+                    if run.value.site.end == 0 { run.value.site = env.nodes[id].site }
+                    env.depth -= 1
+                    run.depth -= 1
+                },
+                .Let(id) => annotation(env.nodes[id].text, env.nodes[id].ty, run.value, env.nodes[id].site)?,
+                .Branch(id) => {
+                    let predicate = env.nodes[id].children[0]
+                    let index = if condition(run.value, env.nodes[predicate].site)? { 1u64 } else { 2u64 }
+                    run.value = Value {}
+                    if index < env.nodes[id].children.len() { run.todo.push(.Eval(env.nodes[id].children[index])) }
+                },
+                .Block(b) => block_step(env, move b, mut local, mut run),
+                .Collect { id, i, out } => collect_item(env, id, i, move out, mut run)?,
+                .Splice { id, next, splices } => notation_step(mut env, id, next, move splices, mut run)?,
+                .Chain(c) => chain_step(mut env, move c, local, mut run)?,
+                .Key { id, chain, value } => {
+                    let key = std.mem.replace(mut run.value, move value)
+                    project_step(mut env, id, move chain, local, key, mut run)?
+                },
+                .Binary { id, lhs } => eval_right(mut env, id, lhs, mut run)?,
+                .Arguments(c) => call_step(mut env, move c, mut local, mut run)?,
+                .Parameters(p) => parameter_step(mut env, move p, mut local, mut run)?,
+                .Return => return_step(mut env, mut local, mut run)?,
+                .Traverse => {
+                    let t = run.iterations.pop() ?? continue
+                    traversal_step(mut env, move t, mut local, mut run)?
+                },
+            }
+        }
+    } catch {
+        e => {
+            loop {
+                let frame = run.frames.pop() ?? break
+                leave_call(mut env, frame)
+                trace_call(env, frame, mut e)
+            }
+            fail move e
+        },
+    }
+    take_result(mut run)
+}
+
+priv fn eval_node(mut env: Env, id: u64, mut local: Local, mut run: Run) needs { dsp.Math } fails { roll.Error } {
     let site = env.nodes[id].site
     let slot = env.nodes[id].slot
     let kind = env.nodes[id].kind.clone()
-    match kind {
+    let value = match kind {
         "num" => Value { kind: "num", n: env.nodes[id].n, dim: env.nodes[id].ty.clone(), text: env.nodes[id].text.clone(), site },
         "pitch" => Value { kind: "pitch", n: env.nodes[id].n, site },
         "str" => string(env.nodes[id].text),
@@ -450,17 +602,13 @@ priv fn eval_node(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.
         },
         "global" => read_global(mut env, slot, site)?,
         "local" => own_loan(mut env, local_loan(local, env.nodes[id].text), site)?,
-        "route" => {
-            if env.parts.lookup(env.nodes[id].text) is .Some(v) { return move v }
-            string(env.nodes[id].text)
-        },
+        "route" => env.parts.lookup(env.nodes[id].text) ?? string(env.nodes[id].text),
         "routes" => Value { kind: "routes", id: slot, text: env.nodes[id].text.clone(), site },
         "module" => Value { kind: "module", id: slot, text: env.nodes[id].text.clone(), site },
         "let" => {
-            let body = env.nodes[id].children[0]
-            let v = evaluate(mut env, body, mut local)?
-            annotation(env.nodes[id].text, env.nodes[id].ty, v, site)?
-            move v
+            run.todo.push(.Let(id))
+            run.todo.push(.Eval(env.nodes[id].children[0]))
+            return
         },
         "fn" | "patch" => {
             let closure = Value { kind: "fn", id, text: env.nodes[id].text.clone(), site }
@@ -471,18 +619,32 @@ priv fn eval_node(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.
             }
             move closure
         },
-        "list" | "record" => eval_collection(mut env, id, mut local)?,
-        "block" => eval_block(mut env, id, mut local)?,
-        "binary" | "unary" | "call" | "field" | "index" => chain_value(mut env, id, mut local)?,
-        "if" => {
-            let test_id = env.nodes[id].children[0]
-            let check = evaluate(mut env, test_id, mut local)?
-            let index = if condition(check, env.nodes[test_id].site)? { 1u64 } else { 2u64 }
-            if index >= env.nodes[id].children.len() { return Value {} }
-            let branch = env.nodes[id].children[index]
-            evaluate(mut env, branch, mut local)?
+        "list" | "record" => {
+            let size = env.nodes[id].children.len()
+            check_cost(mut env, size, site)?
+            let out = Value { kind: kind.clone(), items: Vec.with_capacity<Value>(size) }
+            collect_item(env, id, 0, move out, mut run)?
+            return
         },
-        "notation" => eval_notation(mut env, id, mut local)?,
+        "block" => {
+            run.todo.push(.Block(Block { id, boundary: local.bindings.len(), values: local.values.len() }))
+            return
+        },
+        "binary" | "unary" | "call" | "field" | "index" => {
+            start_chain(mut env, id, mut run)?
+            return
+        },
+        "if" => {
+            run.todo.push(.Branch(id))
+            run.todo.push(.Eval(env.nodes[id].children[0]))
+            return
+        },
+        "notation" => {
+            let splices = Vec.with_capacity<notate.Splice>(env.nodes[id].children.len())
+            notation_step(mut env, id, 0, move splices, mut run)?
+            return
+        },
         _ => fail problem(site, "E0114", "unexpected $kind in expression"),
     }
+    run.value = move value
 }

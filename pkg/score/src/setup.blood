@@ -3,7 +3,7 @@ namespace score
 /// The playback worker needs the clock, routing and performed tracks, not
 /// source files, evaluator, patterns or the incremental compiler index.
 pub fn playback_setup(s: Score) -> Score {
-    Score { piece: s.piece.clone(), entry: s.entry, isolated: s.isolated,
+    Score { piece: s.piece.clone(), entry: s.entry, isolated: s.isolated, stepped_tuning: s.stepped_tuning,
         env: muse.Env { clock: s.env.clock.clone() }, routing: s.routing.clone(),
         parts: [], tracks: s.tracks.clone(), pads: s.pads.clone(), index: Index {} }
 }

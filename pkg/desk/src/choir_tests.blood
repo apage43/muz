@@ -5,6 +5,9 @@ test "voice panel seeks a repeated syllable by occurrence and rejects stale or f
         let dir = std.r#test.TempDir.with_prefix("bmz-choir")?
         defer dir.close_quiet()
         let path = dir.join("line.mz")?
+        // Exercise the real syllable layout without hashing a workstation's
+        // external singer and model files on each open.
+        std.sys.write_text(dir.join("vocals.json")?, r#"{"default_backend":"builtin"}"#)?
         std.sys.write_text(path, r#"piece line
 meter 4/4
 tempo 120bpm

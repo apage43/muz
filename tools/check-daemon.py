@@ -204,6 +204,13 @@ def qualification(tmp):
     try:
         initial = until(lambda: (s if (s := status(root))['running'] else None))
         assert initial['pid'] == server.pid and initial['root'] == str(root.resolve())
+        # The supervisor predates both clients. Each supervised worker
+        # must honor the requesting process, not the daemon environment.
+        for mode in ('stepped', 'smooth'):
+            job = subprocess.run([BMZ, 'render', '.', '--frames', '0:6400', '--daemon', '--json',
+                                  '-o', f'{mode}.wav'], cwd=root, timeout=12, check=True, capture_output=True,
+                                 env=dict(os.environ, BMZ_PATCH_TUNING=mode))
+            assert json.loads(job.stdout)['identity']['patch_tuning'] == mode
         invoke(root, 'daemon', 'serve', error='already running')
         for var in ('BMZ_PROFILE', 'MZ_PROFILE'):
             p = subprocess.run([BMZ, 'render', '.', '--daemon', '--json'], cwd=root, capture_output=True,

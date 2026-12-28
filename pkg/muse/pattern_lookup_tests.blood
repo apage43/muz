@@ -1,0 +1,41 @@
+namespace muse
+
+test "pattern lookup: argument slots and dotted fields read patterns without converting ordinary text" {
+    provide { dsp.Math } {
+        let env = core_env("let who = \"lead\"\nfn pitches(s) = s.notes[0].pitch\n")?
+        let voice = probe(mut env, 0, r#"from_notes([{pitch: C4, dur: 1beats, lyric: "la"}])"#)?
+        bind(mut env, 0, "lead", move voice)
+        let reply = probe(mut env, 0, "note(G4).at(2beats)")?
+        bind(mut env, 0, "reply", move reply)
+        assert probe(mut env, 0, "notes(who)[0].pitch")?.n == 60.0
+        assert probe(mut env, 0, "pitches(who)")?.n == 60.0
+        assert probe(mut env, 0, "span(who) == \"lead\".span && who.span == 1beats")?.n == 1.0
+        assert probe(mut env, 0, "part_lyrics(part = who)")?.text == "la"
+        assert probe(mut env, 0, "part_lyrics(pattern = \"lead\")")?.text == "la"
+        assert probe(mut env, 0, "disjoint(who, \"reply\") && !disjoint(lead, who)")?.n == 1.0
+        assert probe(mut env, 0, "no_notes_in(who, start = 1beats, end = 2beats)")?.n == 1.0
+        assert probe(mut env, 0, "notes(transpose(semitones = 12st, who))[0].pitch")?.n == 72.0
+        assert probe(mut env, 0, "notes(transpose(lead, 7st))[0].pitch")?.n == 67.0
+        assert probe(mut env, 0, "span(slice(who, 0beats, 0.5beats)) == 0.5beats")?.n == 1.0
+        assert probe(mut env, 0, "slice([5, 6, 7], 1, 2)[0]")?.n == 6.0
+        assert probe(mut env, 0, "len(who) == 4 && who.to_upper() == \"LEAD\"")?.n == 1.0
+        assert probe(mut env, 0, "note(D4).tag(who).notes[0].tags[0]")?.text == "lead"
+        assert expression_error(mut env, "who.transpose(12st)").code == "E0322"
+        assert expression_error(mut env, "seq([who])").code == "E0327"
+        assert expression_error(mut env, "notes(\"missing\")").code == "E0327"
+        assert probe(mut env, 0, "notes(lead)[0].pitch")?.n == 60.0
+    }
+}
+
+test "pattern lookup: a named slice bound keeps its positional receiver and absent siblings stay unloaded" {
+    provide { dsp.Math } {
+        let source = expression_source("", 0)?
+        source.assumed_parts.push("sibling")
+        let env = initialize([move source], conductor.Clock {})?
+        let p = probe(mut env, 0, "note(G4, 2beats)")?
+        bind(mut env, 0, "lead", move p)
+        assert probe(mut env, 0, "span(slice(end = 1beats, \"lead\", 0beats)) == 1beats")?.n == 1.0
+        let error = expression_error(mut env, "notes(\"sibling\")")
+        assert error.code == "E0327" && error.message.contains("not loaded")
+    }
+}

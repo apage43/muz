@@ -102,9 +102,10 @@ def native_state(archive, plugin):
     params = [(number('H'), text(), number('f')) for _ in range(number('I'))]
     assert [i for i, _, _ in params] == sorted({i for i, _, _ in params})
     assert all(isfinite(v) for _, _, v in params)
-    assert {'voice_mode', 'patch', 'asset_path', 'param_specs'} <= json.loads(text()).keys()
+    metadata = json.loads(text())
+    assert {'voice_mode', 'patch', 'asset_path', 'param_specs'} <= metadata.keys()
     assert not stream.read()
-    return kind, {name: value for _, name, value in params}
+    return kind, {name: value for _, name, value in params}, metadata
 
 
 def points(lane):
@@ -161,9 +162,9 @@ def bundle(cli, dest, accents):
         assert float(strip.find('Pan').get('value')) == .5 and float(strip.find('Volume').get('value')) == 0
         plugins = {p.get('name'): p for p in root.iter('ClapPlugin')}
         states = {name: native_state(z, plugin) for name, plugin in plugins.items()}
-        kind, knobs = states['lead.out']
+        kind, knobs, _ = states['lead.out']
         assert (kind, knobs['gain_db'], knobs['pan']) == ('bus.stereo', -3, -.25)
-        kind, knobs = states['lead.instrument']
+        kind, knobs, _ = states['lead.instrument']
         assert (kind, knobs['cutoff_hz']) == ('synth.studio', 1800)
         synth = plugins['lead.instrument']
         assert synth.find('State').get('path') == plugins['echo.instrument'].find('State').get('path')
@@ -230,6 +231,19 @@ def midi_tracks(dest):
         tracks[name] = events
     assert not stream.read()
     return tracks
+
+
+def conductor_title(cli):
+    root = cli.root / 'ensemble'
+    root.mkdir()
+    spine = root / 'spine.mz'
+    score = 'form a:1\npart line = note(C4)\ntrack lead = line -> synth.studio() -> master\n'
+    for explicit in (False, True):
+        spine.write_text(('piece named\n' if explicit else '') + score)
+        for target, fallback in ((spine, 'spine'), (root, 'ensemble')):
+            dest = cli.root / f'title-{fallback}-{explicit}.mid'
+            run(cli, 'dawproject', target, '-o', dest)
+            assert list(midi_tracks(dest)) == ['named' if explicit else fallback, 'lead']
 
 
 def sequence(dest, accents):
@@ -350,28 +364,121 @@ def meters(cli):
     assert [t for t, op, k, _ in events if (op, k) == (255, 81)] == [i * SMF for i in range(8)], events
 
 
+def device_defaults(cli):
+    dest = cli.root / 'devices.dawproject'
+    cli.score(SPINE.replace('a:1', 'a:1 b:1') + '''part singer in a : Vocal(voice = "alto", mode = Melody) = note(C4)
+part singer in b : Vocal(voice = "tenor", mode = Rap) = note(D4)
+track vox = singer -> vocal.synth() -> master
+''')
+    export(cli, dest)
+    with ZipFile(dest) as z:
+        plugin = ET.fromstring(z.read('project.xml')).find(".//ClapPlugin[@name='vox.instrument']")
+        kind, _, metadata = native_state(z, plugin)
+        assert kind == 'vocal.synth' and metadata['voice_mode'] == {'Vocal': {'voice': 'tenor', 'mode': 'Rap'}}, metadata
+
+    # The summing faders must target their own parameters, not the bus
+    # output or the kit's individual pads.
+    cli.score(SPINE + '''track beat = note(36) -> kit({kick: {source: synth.drums(), midi_note: 36}}) -> band
+bus band = [fx.gain(-6dB)] -> master
+automate beat.kit_sum.pan: -50% -> 50%
+automate band.in.gain_db: 0dB -> -12dB
+automate band.out.gain_db: -1dB -> -3dB
+''')
+    issues, _ = export(cli, dest)
+    with ZipFile(dest) as z:
+        root = ET.fromstring(z.read('project.xml'))
+        for device, param, start, stop in [('beat.kit_sum', 'pan', .25, .75),
+                                           ('band.in', 'gain_db', 96 / 120, 84 / 120),
+                                           ('band', 'gain_db', 95 / 120, 93 / 120)]:
+            target = root.find(f".//ClapPlugin[@name='{device}']//RealParameter[@name='{param}']")
+            lane, = [p for p in root.iter('Points') if p.find('Target').get('parameter') == target.get('id')]
+            assert lane.get('unit') == target.get('unit') == 'normalized'
+            assert points(lane) == [(0, start, 'linear'), (4, stop, 'hold')], (device, points(lane))
+    for path in ('beat.kit_sum.pan', 'band.in.gain_db', 'band.out.gain_db'):
+        assert ('automation.host_smoothed', path, 'Approximated') in issues, issues
+        assert ('automation.unmapped_param', path, 'Dropped') not in issues, issues
+
+
+def envelope(payload, **fields):
+    return json.dumps({'format': 'mz-plugin-state', 'state_base64': b64encode(payload).decode(), **fields}).encode()
+
+
 def external(cli):
     # A structural export may read a preset but must not need the plug-in installed.
-    (cli.root / 'plugins.json').write_text(json.dumps({'guest': {'path': 'A&B.clap', 'class': 'org.example.voice', 'state': 'voice.raw'}}))
-    cli.score(SPINE + 'track soloist = note(C4) -> clap("guest", p7 = 0.25) -> master\n')
+    voice = 'org.example.voice'
+    (cli.root / 'plugins.json').write_text(json.dumps({'guest': {'path': 'A&B.clap', 'class': voice, 'state': 'voice.raw'}}))
     dest, state = cli.root / 'guest.dawproject', cli.root / 'voice.raw'
+    permissive = cli.root / 'lossy.dawproject'
     raw = b'\x01\x00opaque\xff'
-    preset = b'clap\x00\x00\x00\x11org.example.voice' + raw
-    for data in (raw, preset):
+    header = b'clap\x00\x00\x00\x11org.example.voice'
+    preset = header + raw
+    wrong = b'clap\0\0\0\x05other' + raw
+    broken = b'clap\0\0\0\x05bad'
+    control = b'\0ctrl\xee'
+    framed = b'MZV3' + struct.pack('<I', len(raw)) + raw + control
+
+    def score(args):
+        cli.score(SPINE + f'track soloist = note(C4) -> clap({args}, p7 = 0.25) -> master\n')
+
+    def accepted(data, expected=preset):
         state.write_bytes(data)
-        export(cli, dest)
+        export(cli, dest, '--strict')
         with ZipFile(dest) as z:
             root = ET.fromstring(z.read('project.xml'))
             plugin = root.find(".//ClapPlugin[@name='soloist.instrument']")
             assert plugin.get('deviceID') == 'org.example.voice'
             assert float(plugin.find(".//RealParameter[@parameterID='7']").get('value')) == .25
-            assert z.read(plugin.find('State').get('path')) == preset
-    before = dest.read_bytes()
-    for data, code in [(b'clap\0\0\0\x05other' + raw, 'id_mismatch'), (b'clap\0\0\0\x05bad', 'malformed')]:
+            path = plugin.find('State').get('path')
+            assert path == f'plugins/{sha256(expected).hexdigest()}.clap-preset' and z.read(path) == expected
+
+    def rejected(data, code):
         state.write_bytes(data)
-        issues, _ = export(cli, dest, '--strict', refused=True)
-        assert ('device.external_state_' + code, 'soloist.instrument', 'Dropped') in issues, issues
+        before = dest.read_bytes()
+        report = export(cli, dest, '--strict', refused=True)
+        assert ('device.external_state_' + code, 'soloist.instrument', 'Dropped') in report[0], report
         assert dest.read_bytes() == before
+        assert export(cli, permissive) == report
+        with ZipFile(permissive) as z:
+            plugin = ET.fromstring(z.read('project.xml')).find(".//ClapPlugin[@name='soloist.instrument']")
+            assert plugin.get('deviceID') == voice and plugin.find('State') is None
+        assert state.read_bytes() == data
+
+    for args in ('"guest"', '"org.example.voice", state = "voice.raw"'):
+        score(args)
+        for data in (raw, preset, envelope(raw), envelope(preset), envelope(preset, plugin_id=voice)):
+            accepted(data)
+        for data, code in [(wrong, 'id_mismatch'), (broken, 'malformed'),
+                           (envelope(wrong), 'id_mismatch'), (envelope(broken), 'malformed'),
+                           (envelope(preset, plugin_id='other'), 'id_mismatch'),
+                           (framed, 'container'), (envelope(framed), 'container')]:
+            rejected(data, code)
+
+    missing = cli.root / 'never-written.dawproject'
+    state.write_bytes(envelope(wrong))
+    export(cli, missing, '--strict', '--stems', refused=True)
+    assert not missing.exists()
+    rejected(envelope(wrong, plugin_id=voice), 'id_mismatch')
+    rejected(envelope(raw, **{'class': 'other'}), 'id_mismatch')
+    rejected(envelope(raw, plugin_id=voice, **{'class': 'other'}), 'id_mismatch')
+    rejected(b'{"state_base64":"***"}', 'malformed')
+    rejected(envelope(raw, controller=b64encode(control).decode()), 'container')
+    rejected(header + wrong, 'malformed')
+    rejected(header + framed, 'container')
+    rejected(envelope(envelope(wrong)), 'malformed')
+    accepted(header + envelope(raw))
+    accepted(envelope(raw, controller=''))
+    for opaque in (b'{not json', b'{"state":"abc"}', b'{"state_base64":"YQ==","preset":"own"}'):
+        accepted(opaque, header + opaque)
+
+    # A written state takes precedence over the configured default. A path
+    # with no known class can learn the ID from a validated inner preset.
+    score('"guest", state = "override.raw"')
+    (cli.root / 'override.raw').write_bytes(envelope(preset))
+    accepted(wrong)
+    score('"./uninstalled.clap", state = "voice.raw"')
+    accepted(envelope(preset))
+    score('"guest"')
+    before = dest.read_bytes()
     state.write_bytes(raw)
     run(cli, 'dawproject', 'song.mz', '--stems', '-o', dest, status=None)
     assert dest.read_bytes() == before
@@ -380,16 +487,16 @@ def external(cli):
     # actual class without a host and emit a standard VST3 chunk directory.
     uid = '112233445566778899AABBCCDDEEFF01'
     entry = {'path': 'Soft Keys.vst3', 'class_id': uid, 'state': 'voice.raw'}
-    (cli.root / 'plugins.json').write_text(json.dumps({'keys': entry}))
-    cli.score(SPINE + 'track soloist = note(C4) -> plugin("keys") -> master\n')
-    control = b'\0ctrl\xee'
-    framed = b'MZV3' + struct.pack('<I', len(raw)) + raw + control
     wrapped = json.dumps({'format': 'mz-plugin-state', 'class': uid, 'component': b64encode(raw).decode(),
                           'controller': b64encode(control).decode()}).encode()
     index = 48 + len(raw) + len(control)
     preset = (struct.pack('<4sI32sQ', b'VST3', 1, uid.encode(), index) + raw + control +
               struct.pack('<4sI4sQQ4sQQ', b'List', 2, b'Comp', 48, len(raw), b'Cont', 48 + len(raw), len(control)))
-    for data in (framed, wrapped, preset):
+    rejected(preset, 'container')
+    rejected(envelope(preset), 'container')
+    (cli.root / 'plugins.json').write_text(json.dumps({'keys': entry}))
+    cli.score(SPINE + 'track soloist = note(C4) -> plugin("keys") -> master\n')
+    for data in (framed, wrapped, preset, envelope(preset)):
         state.write_bytes(data)
         export(cli, dest, '--strict')
         with ZipFile(dest) as z:
@@ -400,6 +507,8 @@ def external(cli):
     before = dest.read_bytes()
     for data, loss in [(preset.replace(uid.encode(), b'A' * 32), 'id_mismatch'),
                        (wrapped.replace(uid.encode(), b'A' * 32), 'id_mismatch'),
+                       (envelope(preset.replace(uid.encode(), b'A' * 32), plugin_id=uid), 'id_mismatch'),
+                       (envelope(header + raw), 'malformed'),
                        (framed[:8], 'malformed'), (preset[:-1], 'malformed')]:
         state.write_bytes(data)
         issues, _ = export(cli, dest, '--strict', '--stems', refused=True)
@@ -575,7 +684,9 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-interchange-') as directory:
         cli = record['Cli'](Path(directory), Path(sys.argv[1]).resolve(strict=True))
         exports(cli)
+        conductor_title(cli)
         meters(cli)
+        device_defaults(cli)
         external(cli)
         imports(cli)
         publication(cli)
