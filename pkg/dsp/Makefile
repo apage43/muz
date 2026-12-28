@@ -29,7 +29,7 @@ plugin: $(OUT)/bmz.clap
 ring: $(OUT)/ring
 	$(OUT)/ring
 test: | $(OUT)
-	cd $(ROOT) && $(BC) test dsp
+	cd $(ROOT) && $(BC) test pkg/dsp
 abi-check: $(OUT)/abi-runtime $(OUT)/abi-leaf
 	native=$$($(OUT)/abi-runtime | sha256sum); leaf=$$($(OUT)/abi-leaf | sha256sum); \
 	 test "$$native" = "$$leaf"; echo "ABI traps and stereo PCM match: $$leaf"
