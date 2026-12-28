@@ -36,7 +36,7 @@ priv fn migration_hash(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(dat
 priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
         needs { journal.Os, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
     let m = Migration { report: MigrationReport { source: root.clone(), destination: req.into.clone(), plan: req.plan,
-        files: migration_inventory(source)? } }
+        files: migration_inventory(source, root)? } }
     let sources = 0u64
     for f in mut m.report.files {
         let index = m.members.len()
@@ -51,12 +51,21 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
     if sources == 0 { fail conflict("$root: no .mz project sources") }
     for i in 0..m.report.files.len() {
         let kind = m.report.files[i].kind.clone()
-        if kind == "WAV receipt" { migration_receipt(mut m, source, i)?; continue }
+        if kind == "WAV receipt" || (kind == "cache" && migration_wav_receipt(m.report.files[i].path)) {
+            migration_receipt(mut m, source, i)?
+            continue
+        }
         if !(kind is "source" | "record" | "configuration") { continue }
         let f = m.report.files[i].clone()
         let data = migration_read(source, f.path)?
         if migration_hash(data) != f.sha256 { fail conflict("${f.path}: changed while planning migration") }
-        let s = try { std.text.from_utf8(data)? } catch { _ => fail conflict("${f.path}: invalid UTF-8") }
+        let s = try { std.text.from_utf8(data)? } catch {
+            _ => {
+                if kind == "source" { fail conflict("${f.path}: invalid UTF-8") }
+                m.report.files[i].detail = "raw evidence only: invalid UTF-8; not indexed"
+                continue
+            }
+        }
         if kind == "source" { migration_source(mut m, f.path, s) }
         else if kind == "configuration" {
             let name = std.path.file_name(f.path) ?? ""
@@ -72,7 +81,8 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
         }
     }
     for f in mut m.report.files {
-        if f.write.is_empty() || !f.sha256.is_empty() { continue }
+        if f.write.is_empty() { m.report.excluded_entries += 1; continue }
+        if !f.sha256.is_empty() { continue }
         let data = migration_read(source, f.path)?
         f.sha256 = migration_hash(data)
         if f.kind == "plugin state" { f.detail = migration_state_detail(f.path, move data) }
@@ -126,8 +136,8 @@ priv fn migration_rollback(stage: MigrationStage, parent: i32, name: str) needs 
     migration_check(journal.Os.rmdir(parent, name), name, "remove empty staging tree")?
 }
 
-priv fn migration_validate(m: Migration, stage: MigrationStage, source: i32) needs { journal.Os, std.sys.Fs } fails { Error } {
-    let files = migration_inventory(source)?
+priv fn migration_validate(m: Migration, stage: MigrationStage, source: i32) needs { journal.Os, std.sys.Fs, std.sys.Env } fails { Error } {
+    let files = migration_inventory(source, m.report.source)?
     if files.len() != m.report.files.len() { fail conflict("source membership changed during migration") }
     for i in 0..files.len() {
         let f = m.report.files[i]
@@ -212,13 +222,15 @@ priv fn migration_reply(report: MigrationReport) -> Reply {
     let out = "$title\nOriginal: ${report.source}\n"
     for f in report.files { out.push("${f.status} ${f.kind}: ${f.path} ${f.detail}\n") }
     for link in report.links {
-        out.push("${link.status} ${link.kind}: ${link.source} → ${link.reference} ${link.resolved}")
+        out.push("${link.status} ${link.kind}: ${link.source}")
+        if !link.candidate.is_empty() { out.push(" [${link.candidate}]") }
+        out.push(" → ${link.reference} ${link.resolved}")
         if link.destination != "" && link.destination != link.resolved { out.push(" → ${link.destination}") }
         out.push(" ${link.detail}\n")
     }
     for c in report.changes { out.push("${c.status} ${c.id}: ${c.base_check}, ${c.review} ${c.superseded_by}\n") }
     for path in report.writes { out.push("write $path\n") }
-    out.push("${report.decision}\nRollback: ${report.rollback}")
+    out.push("Excluded entries: ${report.excluded_entries}\n${report.decision}\nRollback: ${report.rollback}")
     Reply { text: move out, json: std.json.encode(report) }
 }
 

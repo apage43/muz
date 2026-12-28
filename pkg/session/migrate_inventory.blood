@@ -8,15 +8,15 @@ priv struct MigrationFile {
 @derive(std.Json)
 priv struct MigrationLink {
     source: str, kind: str, reference: str, status: str, resolved: str = "", detail: str = ""
-    destination: str = ""
+    destination: str = "", candidate: str = ""
 }
 
 @derive(std.Json)
 priv struct MigrationReport {
     source: str, destination: str, plan: bool, verified: bool = false
     files: Vec<MigrationFile> = [], links: Vec<MigrationLink> = [], changes: Vec<LegacyChange> = []
-    writes: Vec<str> = []
-    decision: str = "Verification covers selected file bytes only. Preserve or explicitly waive excluded evidence before adoption. Compare matched renders and listen blind. Legacy receipts and reviews do not approve BMZ edits or changed sound."
+    writes: Vec<str> = [], excluded_entries: u64 = 0
+    decision: str = "Verification covers selected file bytes only. Preserve or explicitly waive excluded evidence before adoption. Compare matched renders and listen blind. Archived settings, edits, approvals, receipts and votes do not authorize BMZ operations or changed sound."
     rollback: str = "Open the untouched original with mz; never merge the two stores."
 }
 
@@ -27,7 +27,7 @@ priv struct Migration {
     generated: Map<str, str> = Map.new<str, str>()
     status: Map<str, str> = Map.new<str, str>()
     successors: Map<str, str> = Map.new<str, str>()
-    ids: Set<str> = Set.new<str>()
+    records: Map<str, str> = Map.new<str, str>()
     reviewed: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     revision: u64 = 0
 }
@@ -69,7 +69,10 @@ priv fn migration_receipt(mut m: Migration, source: i32, i: u64) needs { journal
     let path = m.report.files[i].path.clone()
     let audio = path[..path.len() - MIGRATION_RECEIPT_SUFFIX.len()].clone()
     let link = MigrationLink { source: path.clone(), kind: "receipt audio", reference: audio.clone(), status: "missing" }
-    if m.members.lookup(audio) is .Some(j) && (m.report.files[j].kind is "media" | "review audio") {
+    if m.report.files[i].kind == "cache" {
+        if m.members.contains(audio) { link.status = "review" }
+        link.detail = "excluded cache receipt; preserve the recording and receipt together or waive manually"
+    } else if m.members.lookup(audio) is .Some(j) && (m.report.files[j].kind is "media" | "review audio") {
         let data = migration_read(source, path)?
         let expected = migration_receipt_hash(data) ?? ""
         link.resolved = m.report.files[j].write.clone()
@@ -120,38 +123,73 @@ priv fn migration_state_detail(path: str, move data: Vec<u8>) -> str {
 }
 
 priv fn migration_config(name: str) -> bool {
-    name is "plugins.json" | "vocals.json" | "voices.json" | "singers.json"
+    name is "plugins.json" | "vocals.json" | "voices.json" | "singers.json" | "desk.toml"
 }
 
 priv fn migration_cache(name: str) -> bool {
-    name is "cache" | ".cache" | ".mz-cache" | ".muzcache" | ".bmz-cache" | "checkpoints" | "previews" | "freezes"
+    name is "cache" | ".cache" | ".mz-cache" | ".muzcache" | ".bmz-cache" | ".muz-freeze" | "checkpoints" | "previews" | "freezes"
+}
+
+// mz can put its phrase cache anywhere, including an otherwise ordinary
+// project subdirectory. Resolve the configured roots, never read cache data.
+priv fn migration_cache_roots(root: str) -> Set<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let roots = Set.new<str>()
+    let vocals = (std.sys.Env.var("MZ_VOCAL_CACHE_DIR") ?? "").trim()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if vocals.starts_with("~/") && std.path.is_abs(home) { vocals = std.path.join(home, vocals[2..].clone()) }
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    for raw in [vocals, if std.path.is_abs(xdg) { "$xdg/mz" } else { "" }] {
+        if raw.is_empty() { continue }
+        let path = std.sys.Fs.resolve(raw) ?? ""
+        if path == root { fail conflict("$root: project root is configured as a legacy cache") }
+        if !path.is_empty() && std.path.is_under_in(.Posix, path, root) { let _ = roots.insert(relative(root, path)) }
+    }
+    roots
+}
+
+priv fn migration_copy_path(path: str) -> str {
+    if !path.starts_with(".muzdesk/") { return path.clone() }
+    let rel = path[9..path.len()]
+    // Only converted records and reserved WAV sidecars may have .json names
+    // in the inbox. An archived plugin state must not become a request.
+    if path.ends_with(".json") && !migration_wav_receipt(path) &&
+            (rel.starts_with("notes/") || rel.starts_with("requests/") || rel.starts_with("answers/")) {
+        return ".bmz/legacy/evidence/$rel"
+    }
+    ".bmz/legacy/$rel"
 }
 
 priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     if cache {
-        if migration_media(name) || migration_wav_receipt(name) {
+        if migration_media(name) || migration_wav_receipt(name) || migration_state(name) || migration_config(name) ||
+                name.ends_with(".mz") || name.ends_with(".toml") || name.ends_with(".dawproject") {
             return MigrationFile { path: path.clone(), kind: "cache", status: "review",
-                detail: "excluded media or receipt; preserve unique takes and evidence before rebuilding" }
+                detail: "excluded cache content; preserve unique work and evidence before rebuilding" }
         }
         let detail = "excluded; rebuild in BMZ"
         return MigrationFile { path: path.clone(), kind: "cache", status: "regenerate", detail }
     }
     let desk = path.starts_with(".muzdesk/")
-    let write = if desk { ".bmz/legacy/${path[9..path.len()]}" } else { path.clone() }
+    let write = migration_copy_path(path)
     let f = MigrationFile { path: path.clone(), write, status: "preserved", kind: "" }
     if migration_config(name) {
         f.kind = "configuration"; f.status = "review"
         f.write = ".bmz/legacy/config/$path"
-        f.detail = "archived only; paths relative to original config"
-    } else if desk && name.ends_with(".toml") { f.kind = "record" }
-    else if !desk && name.ends_with(".mz") { f.kind = "source" }
+        f.detail = "archived only; not activated, paths relative to original config"
+    } else if desk && name.ends_with(".toml") {
+        f.kind = "record"; f.status = "review"
+        f.detail = "archived legacy record only; no edit, operation or approval is activated"
+    } else if !desk && name.ends_with(".mz") { f.kind = "source" }
     else if migration_media(name) { f.kind = if desk { "review audio" } else { "media" } }
     else if migration_state(name) || path.starts_with("states/") || path.starts_with("presets/") {
         f.kind = "plugin state"; f.status = "review"
-    } else if desk && (path.starts_with(".muzdesk/review/") || path.starts_with(".muzdesk/receipts/") || path.starts_with(".muzdesk/approvals/")) {
-        f.kind = "review evidence"; f.status = "review"
+    } else if desk && (path.starts_with(".muzdesk/review/") || path.starts_with(".muzdesk/receipts/") ||
+            path.starts_with(".muzdesk/approvals/") || path.starts_with(".muzdesk/decisions/")) {
+        f.kind = "review evidence"; f.status = "review"; f.detail = "archived only; not a BMZ approval"
+    } else if name.ends_with(".dawproject") {
+        f.kind = "DAW project"; f.status = "review"; f.detail = "original handoff only; reopen and audit independently"
     } else {
-        f.kind = "unclassified"; f.status = "review"; f.write = ""; f.detail = "not selected for copy"
+        f.kind = "unclassified"; f.status = "review"; f.write = ""; f.detail = "not copied; preserve or waive manually"
     }
     // A matching WAV can opt a sidecar into the copy. Keep any existing
     // archival selection (e.g. .muzdesk/review) even for an orphan.
@@ -159,7 +197,7 @@ priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     f
 }
 
-priv fn migration_walk(root: i32, dir: str, depth: u64, cache: bool, mut files: Vec<MigrationFile>)
+priv fn migration_walk(root: i32, dir: str, depth: u64, cache: bool, cache_roots: Set<str>, mut files: Vec<MigrationFile>)
         needs { journal.Os, std.sys.Fs } fails { Error } {
     if depth > 128 { fail conflict("$dir: project nested too deeply") }
     let fd = journal.Os.directory(root, if dir.is_empty() { "." } else { dir })
@@ -173,24 +211,26 @@ priv fn migration_walk(root: i32, dir: str, depth: u64, cache: bool, mut files: 
         }
         if e.kind == .Dir {
             let lower = std.text.ascii_lower_str(e.name)
-            let cached = cache || migration_cache(lower) || path == ".muzdesk/tmp"
+            let cached = cache || migration_cache(lower) || cache_roots.contains(path) || path == ".muzdesk/tmp"
             if path == ".bmz" { fail conflict("$path: already a BMZ store; select the untouched legacy project") }
             if (lower is "vault" | "vaults" | "downloads" | "node_modules" | "private" | "secrets") ||
                     lower.ends_with(".vst3") || lower.ends_with(".clap") ||
                     (lower.starts_with(".") && path != ".muzdesk" && !cached) {
-                files.push(MigrationFile { path, kind: "excluded directory", status: "review", detail: "not traversed or copied" })
+                let detail = if lower == ".muzdesk" { "nested store not copied; migrate that project separately" }
+                    else { "not traversed or copied; preserve or waive separately" }
+                files.push(MigrationFile { path, kind: "excluded directory", status: "review", detail })
                 continue
             }
-            migration_walk(root, path, depth + 1, cached, mut files)?
+            migration_walk(root, path, depth + 1, cached, cache_roots, mut files)?
         } else if e.kind == .File {
             files.push(migration_file(path, e.name, cache))
         } else { fail conflict("$path: migration refuses links and non-regular files") }
     }
 }
 
-priv fn migration_inventory(root: i32) -> Vec<MigrationFile> needs { journal.Os, std.sys.Fs } fails { Error } {
+priv fn migration_inventory(root: i32, base: str) -> Vec<MigrationFile> needs { journal.Os, std.sys.Fs, std.sys.Env } fails { Error } {
     let files: Vec<MigrationFile> = []
-    migration_walk(root, "", 0, false, mut files)?
+    migration_walk(root, "", 0, false, migration_cache_roots(base)?, mut files)?
     files.sort_by(|a, b| a.path.cmp(b.path))
     files
 }
@@ -199,8 +239,15 @@ priv fn migration_missing(mut m: Migration, source: str, kind: str, reference: s
     m.report.links.push(MigrationLink { source: source.clone(), kind: kind.clone(), reference: reference.clone(), status: "review", detail: detail.clone() })
 }
 
-priv fn migration_asset(mut m: Migration, source: str, kind: str, raw: str, base: str, expected: str) {
-    let key = if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(base, raw)) }
+priv fn migration_path(base: str, raw: str) -> str {
+    if std.path.is_abs(raw) { std.path.normalize(raw) } else { std.path.normalize(std.path.join(base, raw)) }
+}
+
+priv fn migration_reference(mut m: Migration, source: str, kind: str, raw: str, move key: str, expected: str) -> MigrationLink {
+    let recording = kind is "decision audio" | "change recording"
+    if recording && std.path.is_abs(key) && std.path.is_under_in(.Posix, key, m.report.source) {
+        key = relative(m.report.source, key)
+    }
     let link = MigrationLink { source: source.clone(), kind: kind.clone(), reference: raw.clone(), status: "missing", resolved: key.clone() }
     if raw.is_empty() || raw.contains("\0") { link.detail = "invalid path" }
     else if std.path.is_abs(key) || key == ".." || key.starts_with("../") || key.starts_with("~/") {
@@ -209,19 +256,41 @@ priv fn migration_asset(mut m: Migration, source: str, kind: str, raw: str, base
         if m.report.files[i].kind == "unclassified" && (kind is "plugin state" | "state" | "state_path" | "default_state_path") &&
                 (key.ends_with(".bin") || key.ends_with(".json") || key.ends_with(".dat") || key.ends_with(".raw")) {
             m.report.files[i].kind = "plugin state"
-            m.report.files[i].write = if key.starts_with(".muzdesk/") { ".bmz/legacy/${key[9..key.len()]}" } else { key.clone() }
+            m.report.files[i].write = migration_copy_path(key)
         }
         let f = m.report.files[i]
         if f.write.is_empty() { link.status = "review"; link.detail = "excluded; preserve or remap manually" }
-        else {
-            link.resolved = f.write.clone(); link.status = "preserved"
-            if !expected.is_empty() && f.sha256 != expected { link.status = "review"; link.detail = "SHA-256 mismatch" }
-            else if kind == "decision audio" || kind == "change recording" {
-                link.detail = if expected.is_empty() { "no legacy hash; unverified listening evidence" } else { "SHA-256 matched; effect unverified" }
-            }
+        else if recording && !(f.kind is "media" | "review audio") {
+            link.status = "review"; link.detail = "not recognized as a recording; not attached"
+        } else {
+            link.resolved = f.write.clone()
+            if !expected.is_empty() && expected != f.sha256 {
+                link.status = "review"; link.detail = "recording SHA-256 mismatch; not attached"
+            } else { link.status = "preserved" }
         }
     }
+    link
+}
+
+priv fn migration_asset(mut m: Migration, source: str, kind: str, raw: str, base: str) {
+    let link = migration_reference(mut m, source, kind, raw, migration_path(base, raw), "")
     m.report.links.push(move link)
+}
+
+// An imported request must not point back into the original tree, pick up
+// unrelated files at the new location or treat a matching hash as approval.
+priv fn migration_recording(mut m: Migration, source: str, kind: str, raw: str, expected: str, candidate: str) -> Option<str> {
+    let link = migration_reference(mut m, source, kind, raw, migration_path("", raw), expected)
+    link.candidate = candidate.clone()
+    let attachment: Option<str> = .None
+    if link.status == "preserved" {
+        link.status = "review"
+        attachment = .Some(link.resolved.clone())
+        link.detail = if expected.is_empty() { "no legacy hash; unverified listening evidence" }
+            else { "SHA-256 matched; unverified listening evidence" }
+    }
+    m.report.links.push(move link)
+    attachment
 }
 
 priv fn migration_media_links(mut report: MigrationReport) needs { std.sys.Fs, std.sys.Env } {
@@ -252,7 +321,7 @@ priv fn migration_source(mut m: Migration, name: str, data: str) needs { std.sys
         if !(d.kind is "use" | "asset") { continue }
         let raw = try { book.use_path(data, d)? } catch { e => { migration_missing(mut m, name, d.kind, name, e.message); continue } }
         if d.kind == "asset" {
-            migration_asset(mut m, name, "asset", raw, "", "")
+            migration_asset(mut m, name, "asset", raw, "")
             continue
         }
         let link = MigrationLink { source: name.clone(), kind: "import", reference: raw.clone(), status: "missing" }
@@ -279,11 +348,11 @@ priv fn migration_source(mut m: Migration, name: str, data: str) needs { std.sys
         if t.kind == "StringLit" {
             let raw = syntax.unquote(token)
             if (before is "state" | "state_path" | "default_state_path") && prev == "=" {
-                migration_asset(mut m, name, "plugin state", raw, "", "")
+                migration_asset(mut m, name, "plugin state", raw, "")
             } else if (before is "plugin" | "clap" | "vst3") && prev == "(" {
                 migration_missing(mut m, name, "plugin", raw, "resolve against local settings; not loaded")
             } else if migration_media(raw) && prev != "asset" {
-                migration_asset(mut m, name, "media", raw, "", "")
+                migration_asset(mut m, name, "media", raw, "")
             }
         }
         before = move prev; prev = move token
@@ -318,31 +387,84 @@ priv fn migration_relocate(mut report: MigrationReport, fd: i32)
     }
 }
 
-priv fn migration_voice(mut m: Migration, source: str, base: str, dir: str, row: std.json.Value) {
-    let raw = ""
-    if row.as_str_view() is .Some(value) { raw = value.trim() }
-    else {
-        for key in ["prompt_wav", "prompt"] {
-            if row.get_view(key) is .Some(v) && v.as_str_view() is .Some(value) { raw = value.trim() }
-            if !raw.is_empty() { break }
-        }
-        for key in ["prompt_meta", "depends"] {
-            if row.get_view(key) is .Some(v) { migration_settings(mut m, source, base, key, v) }
+priv fn migration_voice_field(row: std.json.Value, keys: [str]) -> str {
+    for key in keys {
+        if row.get_view(key) is .Some(v) && v.as_str_view() is .Some(value) {
+            let raw = value.trim()
+            if !raw.is_empty() { return raw }
         }
     }
-    if raw.is_empty() { return }
-    let root = base.clone()
-    if !dir.is_empty() && !std.path.is_abs(raw) {
-        let preferred = if std.path.is_abs(dir) { dir.clone() } else { std.path.join(base, dir) }
-        if m.members.contains(std.path.normalize(std.path.join(preferred, raw))) ||
-                !m.members.contains(std.path.normalize(std.path.join(base, raw))) { root = move preferred }
-    }
-    migration_asset(mut m, source, "prompt_wav", raw, root, "")
+    ""
 }
 
-priv fn migration_voices(mut m: Migration, source: str, base: str, doc: std.json.Value) {
+priv fn migration_voice_expand(base: str, raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if std.path.is_abs(home) {
+            if raw == "~" { return home }
+            return migration_path(home, raw[2..].clone())
+        }
+    }
+    migration_path(base, raw)
+}
+
+// Use the pinned inventory inside the project. External config paths are
+// absolute and never members; check existence only, not their contents.
+priv fn migration_voice_file(m: Migration, path: str) -> bool needs { std.sys.Fs } {
+    if m.members.lookup(path) is .Some(i) { return m.report.files[i].kind != "excluded directory" }
+    if !std.path.is_abs(path) && !path.starts_with("../") { return false }
+    let full = if std.path.is_abs(path) { path.clone() } else { std.path.join(m.report.source, path) }
+    if (try std.sys.Fs.stat(full)) is .Ok(info) { return info.kind == .File }
+    false
+}
+
+priv fn migration_prompt_path(m: Migration, base: str, dir: str, raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let fallback = migration_voice_expand(base, raw)
+    if dir.is_empty() || std.path.is_abs(raw) || raw == "~" || raw.starts_with("~/") { return fallback }
+    let preferred = migration_path(dir, raw)
+    if migration_voice_file(m, preferred) || !migration_voice_file(m, fallback) { return preferred }
+    fallback
+}
+
+priv fn migration_voice(mut m: Migration, source: str, base: str, dir: str, row: std.json.Value)
+        needs { std.sys.Fs, std.sys.Env } {
+    let raw = if row.as_str_view() is .Some(value) { value.trim() } else { migration_voice_field(row, ["prompt_wav", "prompt"]) }
+    let meta = migration_voice_field(row, ["prompt_meta", "meta"])
+    if row.get_view("depends") is .Some(v) { migration_settings(mut m, source, base, "depends", v) }
+
+    let path = ""
+    if !raw.is_empty() {
+        let wav = migration_prompt_path(m, base, dir, raw)
+        if meta.is_empty() {
+            // An implicit sidecar belongs only to the selected recording.
+            let ext = std.path.extension(wav) ?? ""
+            let stem = if ext.is_empty() { wav.len() } else { wav.len() - ext.len() - 1 }
+            let sibling = "${wav[0..stem]}.meta.json"
+            if migration_voice_file(m, sibling) { path = move sibling; meta = path.clone() }
+        }
+        let link = migration_reference(mut m, source, "prompt_wav", raw, move wav, "")
+        m.report.links.push(move link)
+    }
+    if meta.is_empty() { return }
+    if path.is_empty() { path = migration_prompt_path(m, base, dir, meta) }
+    if m.members.lookup(path) is .Some(i) {
+        if m.report.files[i].kind == "unclassified" {
+            m.report.files[i].kind = "prompt metadata"
+            m.report.files[i].write = migration_copy_path(path)
+            m.report.files[i].detail = "archived profile evidence; contents not validated"
+        } else if m.report.files[i].kind == "cache" {
+            m.report.files[i].status = "review"
+            m.report.files[i].detail = "excluded cache content; preserve prompt metadata or remap manually"
+        }
+    }
+    let link = migration_reference(mut m, source, "prompt_meta", meta, move path, "")
+    m.report.links.push(move link)
+}
+
+priv fn migration_voices(mut m: Migration, source: str, base: str, doc: std.json.Value) needs { std.sys.Fs, std.sys.Env } {
     let dir = ""
     if doc.get_view("default_prompt_dir") is .Some(d) && d.as_str_view() is .Some(s) { dir = s.trim() }
+    if !dir.is_empty() { dir = migration_voice_expand(base, dir) }
     if doc is .Object { keys, values } {
         for i in 0..keys.len() {
             if keys[i] == "voices" {
@@ -370,14 +492,27 @@ priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, v
         .List { items } => { for i in 0..items.len() { migration_settings(mut m, source, base, key, items[i]) } }
         .Str { value: raw } => {
             if key is "path" | "state" | "state_path" | "default_state_path" | "prompt_wav" | "fingerprint_paths" | "model_path" | "prompt_meta" | "depends" {
-                migration_asset(mut m, source, key, raw, base, "")
+                migration_asset(mut m, source, key, raw, base)
             }
         }
         _ => {}
     }
 }
 
-priv fn migration_config_data(mut m: Migration, source: str, base: str, data: str, vocals: bool) {
+priv fn migration_config_data(mut m: Migration, source: str, base: str, data: str, vocals: bool) needs { std.sys.Fs, std.sys.Env } {
+    if (std.path.file_name(source) ?? "") == "desk.toml" {
+        let config = try { mz_parse(data, true)? } catch {
+            _ => { migration_missing(mut m, source, "configuration", source, "invalid Desk settings; review manually"); return }
+        }
+        for key in ["default_library", "libraries"] {
+            if config[0].fields.get_view(key) is .Some(dirs) {
+                for i in 0..dirs.len() {
+                    migration_missing(mut m, source, "library", dirs[i], "library root only; not imported or activated")
+                }
+            }
+        }
+        return
+    }
     let value = try { std.json.decode<std.json.Value>(data)? } catch {
         _ => { migration_missing(mut m, source, "configuration", source, "invalid JSON; review manually"); return }
     }
@@ -386,7 +521,7 @@ priv fn migration_config_data(mut m: Migration, source: str, base: str, data: st
 }
 
 priv fn migration_user_config(mut m: Migration, path: str, env: str, vocals: bool)
-        needs { std.sys.Fs, journal.Os } {
+        needs { std.sys.Fs, std.sys.Env, journal.Os } {
     let origin = if env.is_empty() { "user configuration" } else { env.clone() }
     let dir = std.path.parent(path) ?? "."
     let fd = migration_directory(dir)
@@ -430,6 +565,7 @@ priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs
     }
     if !vocals.is_empty() { migration_user_config(mut m, vocals, "MZ_VOCAL_CONFIG", true) }
     if !base.is_empty() {
+        migration_user_config(mut m, "$base/mz/desk.toml", "", false)
         for name in ["vocals.json", "voices.json"] {
             let path = "$base/mz/$name"
             if path != vocals { migration_user_config(mut m, path, "", true) }

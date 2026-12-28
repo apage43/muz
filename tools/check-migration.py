@@ -18,6 +18,8 @@ EXAMPLE = Path(__file__).resolve().parents[1] / 'examples' / 'decision'
 NOTE, REQUEST, ANSWER, OLD, CHANGE, DONE, OP, LOST = (f'01ARZ3NDEKTSV4RRFFQ69G5FA{i}' for i in range(8))
 MATCHED_WAVS = ('takes/voice.wav', '.muzdesk/review/A.wav', '.muzdesk/requests/A.wav',
                 '.muzdesk/notes/A.WAVE', '.muzdesk/answers/A.WAV')
+FREEZE = '.muz-freeze/' + 'a' * 64
+PHRASE = 'old phrases/' + 'b' * 64 + '.wav'
 
 
 def inventory(root):
@@ -125,9 +127,99 @@ def check_evidence(report, old, new=None):
             assert not (new / name).exists()
 
 
+def check_archive(report, old, new=None):
+    files = {row['path']: row for row in report['files']}
+    paths = {str(p.relative_to(old)) for p in old.rglob('*') if p.is_file()}
+    # A private subtree is one explicit exclusion. Caches, including Rust
+    # freezes and a custom phrase-cache directory, are inventoried per file.
+    assert set(files) == paths - {'vault/private.wav'} | {'vault'}
+    assert files['vault']['kind'] == 'excluded directory'
+    assert report['excluded_entries'] == sum(not f['write'] for f in files.values())
+    assert all(f['detail'] for f in files.values() if not f['write'])
+    for name in (FREEZE + '.toml', FREEZE + '-' + 'c' * 64 + '.wav', PHRASE, PHRASE + '.receipt.json',
+                 'previews/unfinished.mz'):
+        row = files[name]
+        assert row['kind'] == 'cache' and row['status'] == 'review'
+        assert not row['write'] and not row['sha256']
+    links = report['links']
+    assert any(l['kind'] == 'receipt audio' and l['reference'] == PHRASE and l['status'] == 'review'
+               and not l['resolved'] and 'excluded' in l['detail'] for l in links)
+    for name in ('desk.toml', 'plugins.json', 'vocals.json'):
+        row = files[name]
+        assert row['status'] == 'review' and row['write'] == '.bmz/legacy/config/' + name
+        assert 'not activated' in row['detail']
+    assert {l['reference'] for l in links if l['kind'] == 'library'} == {'~/old scores', '/other/library'}
+    profiles = [l for l in links if l['source'] == 'profiles/voices.json']
+    assert sorted((l['reference'], l['resolved'], l['status']) for l in profiles if l['kind'] == 'prompt_meta') == [
+        ('../.cache/timing.json', 'profiles/.cache/timing.json', 'review'),
+        ('alias.meta', 'profiles/guides/alias.meta', 'preserved'),
+        ('fallback.json', 'profiles/fallback.json', 'preserved'),
+        ('profiles/guides/second.meta.json', 'profiles/guides/second.meta.json', 'preserved'),
+        ('timing.json', 'profiles/guides/timing.json', 'preserved'),
+    ]
+    pin, = [l for l in profiles if l['kind'] == 'depends']
+    assert pin['resolved'] == 'profiles/timing.json'
+    for name in ('guides/timing.json', 'guides/alias.meta', 'fallback.json', 'guides/second.meta.json'):
+        row = files['profiles/' + name]
+        assert row['kind'] == 'prompt metadata' and row['status'] == 'review' and row['write'] == row['path']
+    for name in ('timing.json', 'guides/ignored.json', 'guides/lead.meta.json', '.cache/timing.json'):
+        assert not files['profiles/' + name]['write']
+    assert files['profiles/.cache/timing.json']['status'] == 'review'
+    assert any(l['kind'] == 'prompt_meta' and l['reference'] == 'note.meta'
+               and l['resolved'] == 'takes/note.meta' and l['status'] == 'missing' for l in links)
+    for name in (f'operations/{OP}.toml', 'state.toml', f'changes/{CHANGE}.toml', 'approvals/mix.json'):
+        row = files['.muzdesk/' + name]
+        assert row['status'] == 'review' and row['write'] == '.bmz/legacy/' + name
+    assert files['old.dawproject']['write'] == 'old.dawproject'
+    assert files['.muzdesk/requests/outboard.state.json']['write'] == '.bmz/legacy/evidence/requests/outboard.state.json'
+    assert 'raw evidence only' in files[f'.muzdesk/changes/{LOST}.toml']['detail']
+    assert 'raw evidence only' in files[f'.muzdesk/requests/other/{REQUEST}.toml']['detail']
+    for kind, ref, archive in (('request', REQUEST, f'requests/{REQUEST}.json'),
+                               ('vote', REQUEST + ':A', f'requests/{REQUEST}.json'),
+                               ('review', CHANGE, f'changes/{CHANGE}.toml'),
+                               ('successor', CHANGE, f'changes/{CHANGE}.toml')):
+        link, = [l for l in links if l['kind'] == kind and l['reference'] == ref]
+        assert link['status'] == 'review' and link['resolved'] == '.bmz/legacy/' + archive
+    assert any(l['kind'] == 'shared bus approval' and l['reference'] == 'air' and l['status'] == 'review' for l in links)
+    audio, = [l for l in links if l['kind'] == 'change recording']
+    assert audio['status'] == 'review' and audio['resolved'] == 'takes/voice.wav' and 'SHA-256 matched' in audio['detail']
+    assert any(l['kind'] == 'decision audio' and l['candidate'] == 'A' and 'unverified' in l['detail'] for l in links)
+    for row in files.values():
+        if row['write']:
+            data = (old / row['path']).read_bytes()
+            assert row['write'] in report['writes'] and row['sha256'] == hashlib.sha256(data).hexdigest()
+            if new:
+                assert (new / row['write']).read_bytes() == data
+    if new:
+        assert sorted(report['writes']) == sorted(str(p.relative_to(new)) for p in new.rglob('*') if p.is_file())
+
+
+def check_legacy_fences(temp, cli):
+    # Old untargeted records used Rust's component-ordered recursive tree;
+    # a vanished explicit target must not match the surviving spine instead.
+    root = temp / 'project'
+    changes = root / '.muzdesk/changes'
+    changes.mkdir(parents=True)
+    (root / 'spine').mkdir()
+    (root / 'spine.mz').write_text('// top\n')
+    (root / 'spine/cut.mz').write_text('// cut\n')
+    digest = hashlib.sha256()
+    for name in ('spine/cut.mz', 'spine.mz'):
+        for field in (name.encode(), (root / name).read_bytes()):
+            digest.update(len(field).to_bytes(8, 'big'))
+            digest.update(field)
+    for uid, base, target in ((OLD, digest.hexdigest(), ''), (LOST, tree_digest(root), 'target_file = "removed.mz"\n')):
+        (changes / (uid + '.toml')).write_text(f'ulid = "{uid}"\nsummary = "Historical edit"\nbase_revision = 0\n'
+                                              f'base_tree_digest = "{base}"\n{target}mutations = []\n')
+    before = inventory(root)
+    report = cli('migrate', root, '--plan')
+    assert {c['id']: c['base_check'] for c in report['changes']} == {OLD: 'matched', LOST: 'unverified'}
+    assert inventory(root) == before
+
+
 def make_store(root, marker):
     for name in ('notes', 'requests', 'answers', 'operations', 'changes/superseded', 'changes/applied',
-                 'changes/discarded', 'review', 'tmp'):
+                 'changes/discarded', 'review', 'tmp', 'approvals', 'requests/other'):
         (root / '.muzdesk' / name).mkdir(parents=True)
     for src in EXAMPLE.glob('*.mz'):
         shutil.copyfile(src, root / src.name)
@@ -143,6 +235,16 @@ def make_store(root, marker):
             out.setparams((1, 2, 48000, 0, 'NONE', ''))
             out.writeframes(b'\x03\x00\x02\x00' * 128)
     receipt_fixtures(root)
+    (root / '.muz-freeze').mkdir()
+    (root / (FREEZE + '.toml')).write_text('key = "' + 'a' * 64 + '"\npcm_sha256 = "' + 'c' * 64 + '"\n')
+    shutil.copyfile(root / 'takes/voice.wav', root / (FREEZE + '-' + 'c' * 64 + '.wav'))
+    (root / PHRASE).parent.mkdir()
+    for suffix in ('', '.receipt.json'):
+        shutil.copyfile(root / ('takes/voice.wav' + suffix), root / (PHRASE + suffix))
+    (root / 'previews').mkdir()
+    (root / 'previews/unfinished.mz').write_text('// unique source, not disposable\n')
+    (root / 'old.dawproject').write_bytes(b'PK\x03\x04archived handoff')
+    (root / 'desk.toml').write_text('default_library = "~/old scores"\nlibraries = ["/other/library"]\n')
     (root / 'patch.bin').write_bytes(b'\x00\xffstate\x80\x00')
     states(root)
     (root / 'plugins.json').write_text(json.dumps({
@@ -156,7 +258,29 @@ def make_store(root, marker):
         'voices': {'alto': {'prompt_wav': 'takes/voice.wav'}, 'soprano': 'new.wav',
                    'bass': {'prompt': 'voice.wav', 'prompt_meta': 'note.meta', 'depends': ['tag.index'],
                             'text': 'PRIVATE-COMMAND-ARG'}}}))
+    profiles = root / 'profiles'
+    (profiles / 'guides').mkdir(parents=True)
+    (profiles / '.cache').mkdir()
+    for name in ('lead', 'second'):
+        shutil.copyfile(root / 'takes/voice.wav', profiles / f'guides/{name}.wav')
+    for name in ('guides/timing.json', 'guides/alias.meta', 'fallback.json', 'guides/second.meta.json',
+                 'timing.json', 'guides/ignored.json', 'guides/lead.meta.json', '.cache/timing.json'):
+        (profiles / name).write_text(json.dumps({'text': 'USER-SECRET', 'source': name}))
+    (profiles / 'voices.json').write_text(json.dumps({
+        'default_prompt_dir': 'guides', 'solo': 'second.wav',
+        'voices': {
+            'lead': {'prompt': 'lead.wav', 'prompt_meta': ' timing.json ', 'meta': 'ignored.json',
+                     'depends': ['timing.json']},
+            'alias': {'prompt': 'lead.wav', 'meta': 'alias.meta'},
+            'fallback': {'prompt_wav': 'lead.wav', 'prompt_meta': ' ', 'meta': 'fallback.json'},
+            'cached': {'prompt': 'lead.wav', 'meta': '../.cache/timing.json'},
+        }}))
     desk = root / '.muzdesk'
+    (desk / 'approvals/mix.json').write_text('{"approved": true, "comment": "USER-SECRET"}')
+    (desk / 'requests/outboard.state.json').write_text('{"format":"opaque"}')
+    (desk / f'requests/other/{REQUEST}.toml').write_text(
+        f'ulid = "{REQUEST}"\nbase_revision = 7\nprompt = "Not the canonical request"\n')
+    (desk / f'changes/{LOST}.toml').write_text(f'ulid = "{LOST}"\nsummary = "No base"\n')
     (desk / 'state.toml').write_text(f'''revision = 9
 applied = ["{DONE}"]
 discarded = []
@@ -173,6 +297,7 @@ affected = ["reed.gain_db (control)", "reed plays reed_line"]
 base_revision = 9
 base_tree_digest = "{tree_digest(root)}"
 summary = "Lift the reed"
+acknowledged_shared_buses = ["air"]
 target_file = "."
 [[mutations]]
 [mutations.Param]
@@ -182,6 +307,17 @@ param = 0
 param_id = "gain_db"
 from_value = -12.0
 to_value = -9.0
+''')
+    with (desk / f'changes/{CHANGE}.toml').open('a') as change:
+        change.write(f'''[[mutations]]
+[mutations.Score]
+part_id = "reed_line"
+mode = "AssetAudioTake"
+asset_rel_path = "takes/voice.wav"
+asset_sha256 = "{hashlib.sha256((root / 'takes/voice.wav').read_bytes()).hexdigest()}"
+[mutations.Score.span]
+start = 12
+end = 64
 ''')
     (desk / f'notes/{NOTE}.toml').write_text(f'''ulid = "{NOTE}"
 base_revision = 8
@@ -220,6 +356,7 @@ def qualify(temp, binary, reference):
     make_store(old, marker)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('MZ_', 'BMZ_', 'XDG_'))}
     env.update(HOME=str(temp), XDG_CONFIG_HOME=str(temp / 'config'), XDG_CACHE_HOME=str(temp / 'cache'))
+    env['MZ_VOCAL_CACHE_DIR'] = '  ~/old/old phrases  '
     settings = temp / 'config/mz/plugins.json'
     settings.parent.mkdir(parents=True)
     settings.write_text('{"external":{"path":"../absent.clap","extra_args":["USER-SECRET"]}}')
@@ -227,9 +364,14 @@ def qualify(temp, binary, reference):
     override.write_text('{"default_backend":"builtin"}')
     env['MZ_VOCAL_CONFIG'] = '  ~/override.json  '
     voices = settings.with_name('voices.json')
-    voices.write_text('{"voices":{"extra":{"prompt_wav":"fallback.wav","prompt_text":"USER-SECRET"}}}')
+    voices.write_text(json.dumps({'default_prompt_dir': 'guides', 'voices': {'extra': {
+        'prompt_wav': 'fallback.wav', 'meta': 'external.json', 'prompt_text': 'USER-SECRET'}}}))
     vocals = settings.with_name('vocals.json')
-    vocals.write_text('{"voices":{"second":"other.wav"}}')
+    vocals.write_text(json.dumps({'default_prompt_dir': 'guides', 'voices': {'second': {
+        'prompt': 'other.wav', 'prompt_meta': 'side.json'}}}))
+    (settings.parent / 'guides').mkdir()
+    for name in ('guides/external.json', 'guides/other.wav', 'side.json'):
+        (settings.parent / name).write_bytes(b'USER-SECRET')
     (settings.parent / 'fallback.wav').write_bytes(b'USER-SECRET')
     external = inventory(settings.parent)
 
@@ -242,8 +384,10 @@ def qualify(temp, binary, reference):
 
     before = inventory(old)
     plan = cli('migrate', 'old', '--plan')
+    check_legacy_fences(temp, cli)
     assert inventory(old) == before and not new.exists() and plan['plan'] and not plan['verified']
     check_evidence(plan, old)
+    check_archive(plan, old)
     assert any(l['reference'] == '../../shared.mz' and l['status'] == 'external' for l in plan['links'])
     assert any(l['reference'] == 'missing.mz' and l['status'] == 'missing' for l in plan['links'])
     assert any(l['reference'] == LOST and l['status'] == 'missing' for l in plan['links'])
@@ -251,10 +395,12 @@ def qualify(temp, binary, reference):
     configs = [row['reference'] for row in plan['links'] if row['kind'] == 'configuration']
     for config in (override, voices, vocals):
         assert configs.count(str(config)) == 1
-    for config, prompt in ((voices, 'fallback.wav'), (vocals, 'other.wav')):
-        row, = [l for l in plan['links'] if l['kind'] == 'prompt_wav' and l['source'] == str(config)]
-        assert row['status'] == 'external' and row['resolved'] == str(settings.parent / prompt)
-        assert not any(path.endswith(prompt) for path in plan['writes'])
+    for config, prompt, meta in ((voices, 'fallback.wav', 'guides/external.json'),
+                                 (vocals, 'guides/other.wav', 'side.json')):
+        for kind, path in (('prompt_wav', prompt), ('prompt_meta', meta)):
+            row, = [l for l in plan['links'] if l['kind'] == kind and l['source'] == str(config)]
+            assert row['status'] == 'external' and row['resolved'] == str(settings.parent / path)
+            assert not any(write.endswith(path) for write in plan['writes'])
     # Vocal overrides are additive and deduplicated. A plugin override, by
     # contrast, remains exclusive even when it has no configured aliases.
     env.update(MZ_VOCAL_CONFIG=str(voices), MZ_PLUGIN_CONFIG=str(override))
@@ -335,16 +481,12 @@ def qualify(temp, binary, reference):
     assert copy['verified'] and copy['writes'] == plan['writes'] and inventory(old) == before
     assert json.loads((new / '.bmz/migration.json').read_text()) == copy
     check_evidence(copy, old, new)
+    check_archive(copy, old, new)
     assert not list(new.rglob('fallback.wav')) and not list(new.rglob('override.json'))
     assert inventory(settings.parent) == external
-    assert not any((new / name).exists() for name in ('.muzdesk', '.cache', 'vault', 'plugins.json', 'vocals.json'))
-    for f in copy['files']:
-        if f['write']:
-            content = (new / f['write']).read_bytes()
-            assert content == (old / f['path']).read_bytes() and hashlib.sha256(content).hexdigest() == f['sha256']
+    assert not any((new / name).exists() for name in ('.muzdesk', '.cache', '.muz-freeze', 'vault', 'old phrases',
+                                                      'desk.toml', 'plugins.json', 'vocals.json'))
     assert (new / 'patch.bin').read_bytes() == (old / 'patch.bin').read_bytes()
-    for state in details:
-        assert (new / state).read_bytes() == (old / state).read_bytes()
     assert (new / f'.bmz/legacy/operations/{OP}.toml').is_file()
     assert (new / '.bmz/legacy/state.toml').read_bytes() == (old / '.muzdesk/state.toml').read_bytes()
     notes = cli('note', new, '--no-daemon')
@@ -359,8 +501,8 @@ def qualify(temp, binary, reference):
     assert [c['id'] for c in candidates] == ['1', '2']
     assert all(not c['recommended'] for c in candidates)
     assert all(c['audio_path'] is None for c in candidates), 'blind request exposed a source path'
-    attachment = next(link for link in copy['links'] if link['reference'] == '.muzdesk/review/A.wav')
-    assert attachment['status'] == 'preserved'
+    attachment, = [link for link in copy['links'] if link['kind'] == 'decision audio' and link['candidate'] == 'A']
+    assert attachment['status'] == 'review' and attachment['reference'] == '.muzdesk/review/A.wav'
     assert (new / attachment['resolved']).read_bytes() == (old / '.muzdesk/review/A.wav').read_bytes()
     # Only the reserved WAV evidence suffix is skipped. Malformed records
     # must still stop the reader rather than silently lose an inbox item.
@@ -386,9 +528,20 @@ def qualify(temp, binary, reference):
         source.mkdir()
         (source / 'piece.mz').write_text('piece original\nmeter 4/4\ntempo 120bpm\nform verse:1\ntail 0s\n'
                                          'part keys : Poly { score { | c4:w | } }\n'
-                                         'track keys = keys -> synth.studio() -> master\n')
-        subprocess.run([reference, 'render', 'piece.mz', '--no-daemon', '--fresh', '--receipt', '-o', 'take.wav'],
-                       cwd=source, env=env, capture_output=True, check=True, timeout=15)
+                                         'track keys = keys -> synth.studio() -> master @ -6dB\n')
+
+        def mz(*args):
+            return subprocess.run([reference, *args], cwd=source, env=env, capture_output=True,
+                                  text=True, check=True, timeout=15).stdout
+
+        mz('render', 'piece.mz', '--no-daemon', '--fresh', '--receipt', '-o', 'take.wav')
+        mz('render', 'piece.mz', '--no-daemon', '--fresh', '--receipt', '--bit-depth', '16', '-o', 'other.wav')
+        mz('stage', 'piece.mz', '--node', 'keys', '--param', 'gain_db', '--from=-6', '--to=-7', '--summary', 'Tuck keys')
+        note = json.loads(mz('note', '--add', 'Review the attack\nand release.', '--json'))
+        request = json.loads(mz('request', '--prompt', 'Which format?', '--candidate', 'one:Float:./take.wav',
+                                '--candidate', f'two:Integer:{source / "other.wav"}', '--json'))
+        answer = json.loads(mz('request', '--answer', request['ulid'], '--pick', 'two',
+                               '--comment', 'Migration test fixture', '--json'))
         proof = json.loads((source / 'take.wav.receipt.json').read_bytes())
         assert proof['file_sha256'] == hashlib.sha256((source / 'take.wav').read_bytes()).hexdigest()
         original = inventory(source)
@@ -397,15 +550,35 @@ def qualify(temp, binary, reference):
         check_receipt(proposal, source, 'take.wav', 'SHA-256 matched')
         migrated = cli('migrate', source, '--into', destination)
         assert migrated['verified'] and migrated['writes'] == proposal['writes']
-        check_receipt(migrated, source, 'take.wav', 'SHA-256 matched', destination)
+        for wav in ('take.wav', 'other.wav'):
+            check_receipt(migrated, source, wav, 'SHA-256 matched', destination)
+        for row in migrated['files']:
+            if row['path'].startswith('.muzdesk/'):
+                data = (source / row['path']).read_bytes()
+                assert row['sha256'] == hashlib.sha256(data).hexdigest() and (destination / row['write']).read_bytes() == data
+        imported = cli('request', destination, '--no-daemon')
+        decision, = imported['requests']
+        vote, = imported['answers']
+        assert decision['ulid'] == request['ulid'] and decision['unverified']
+        assert [c['audio_path'] for c in decision['candidates']] == ['take.wav', 'other.wav']
+        assert vote['ulid'] == answer['ulid'] and vote['request_ulid'] == decision['ulid']
+        assert vote['chosen_candidate_id'] == 'two' and vote['comment'] == answer['comment']
+        imported_note, = cli('note', destination, '--no-daemon')
+        assert imported_note['ulid'] == note['ulid'] and imported_note['body'] == note['body']
+        edits = cli('changes', 'list', destination, '--all', '--no-daemon')
+        edit, = edits['legacy']
+        assert not edits['changes'] and edit['base_check'] == 'matched' and edit['controls'] == ['keys.gain_db']
+        assert 'unverified' in edit['review'] and any(v.startswith('keys.gain_db (') for v in edit['reviewed_impact'])
+        cli('eval', destination, '--change', edit['id'], reject=True)
+        assert json.loads(mz('request', '--json')) == {'requests': [request], 'answers': [answer]}
         assert inventory(source) == original and not list(temp.glob('.bmz-migrate-*'))
-        print('Rust render: original WAV and adjacent receipt preserved without granting review')
+        print('Rust project: paired recordings, decision, note and inactive edit reopened; original unchanged')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('--reference', type=Path, help='render a native WAV and receipt with the original Rust mz')
+    parser.add_argument('--reference', type=Path, help='create and reopen a temporary project with the original Rust mz')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='bmz-migrate-') as directory:
         qualify(Path(directory), args.binary.resolve(strict=True), args.reference.resolve(strict=True) if args.reference else None)

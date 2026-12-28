@@ -51,6 +51,22 @@ test "migration withdraws private staging when another editor changes a later so
     }
 }
 
+test "legacy candidates only attach the selected bytes in the copy" {
+    let m = Migration { report: MigrationReport { source: "/old", destination: "/new", plan: false,
+        files: [MigrationFile { path: ".muzdesk/takes/one.wav", kind: "review audio", status: "preserved",
+            sha256: migration_hash("take"), write: ".bmz/legacy/takes/one.wav" },
+            MigrationFile { path: "cache/two.wav", kind: "cache", status: "review" }] } }
+    m.members.insert(".muzdesk/takes/one.wav", 0)
+    m.members.insert("cache/two.wav", 1)
+    let stale = migration_hash("replaced take")
+    let tables = mz_tables("base_revision=0\nprompt='compare'\n[[candidates]]\nid='A'\nlabel='local'\naudio_path='./.muzdesk/takes/one.wav'\n[[candidates]]\nid='B'\nlabel='wrong'\naudio_path='/old/.muzdesk/takes/one.wav'\naudio_sha256='$stale'\n[[candidates]]\nid='C'\nlabel='outside'\naudio_path='../one.wav'\n[[candidates]]\nid='D'\nlabel='cache'\naudio_path='cache/two.wav'\n")?
+    let q = std.json.decode<ImportedRequest>(mz_feedback(mut m, "request", "requests", "q", tables)?)?
+    assert q.candidates[0].audio_path == .Some(".bmz/legacy/takes/one.wav")
+    for i in 1..4 { assert q.candidates[i].audio_path.is_none() }
+    assert m.report.links[1].candidate == "B" && m.report.links[1].detail.contains("SHA-256 mismatch")
+    assert m.report.links[2].status == "external" && m.report.links[3].detail.contains("excluded")
+}
+
 test "a changed receipt withdraws its staged WAV without overwriting the original" {
     provide { std.sys.Host, journal.Os } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-migrate-pair")?
@@ -72,6 +88,10 @@ test "a changed receipt withdraws its staged WAV without overwriting the origina
         assert reason.contains("take.wav.receipt.json: changed since migration plan") && !reason.contains("rollback stopped")
         assert !std.sys.Fs.exists(dest)? && std.sys.Fs.list(std.path.parent(root)?)?.len() == 1
         assert std.sys.Fs.read_text(receipt)? == "a new receipt" && std.sys.Fs.read_text("$root/take.wav")? == "take bytes"
+        let retry = migration_plan(fd, root, Request { job: .Migrate, path: root.clone(), into: dest.clone() })?
+        migration_publish(mut retry, fd, -2)?
+        assert retry.report.verified && retry.report.links[0].detail.contains("receipt unverified")
+        assert text("$dest/take.wav.receipt.json")? == "a new receipt" && text("$dest/take.wav")? == "take bytes"
     }
 }
 
@@ -100,7 +120,7 @@ test "copy reopens staged evidence without granting a legacy operation authority
         migration_publish(mut m, source, desk)?
         let q = std.json.decode<ImportedRequest>(text("$dest/.bmz/legacy/requests/q.json")?)?
         assert q.candidates.len() == 2 && q.candidates[0].recommended && q.blind && q.candidates[1].id == "B"
-        assert m.report.links[0].status == "preserved" && m.report.links[0].resolved == ".bmz/legacy/audio/A.wav"
+        assert m.report.links[0].status == "review" && m.report.links[0].resolved == ".bmz/legacy/audio/A.wav"
         let loaded = feedback(dest, false, true)?
         let migrated = loaded.inbox.requests[0]
         assert migrated.blind && !migrated.candidates[0].recommended
