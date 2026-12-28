@@ -5,3 +5,5 @@ Generated from the compiler's argument tables, note records, performance rules a
 ## Score construction
 
 `p.map_notes(fn(n) => { velocity: n.velocity * 0.8 })` edits written notes. `n.at` and `n.dur` are in score beats. Supply `express` as a record of numbers or lists of `[phase, value]` pairs. Keep private metadata out of exported reports.
+
+For example, `note(C4, 1beats, velocity = 0.25).express({brightness: 0.5, tuning: [[0, 0], [0.37, 1], [1, 0]]})` separates the articulation from attack strength. Phases are fractions of the performed note, not absolute beats.

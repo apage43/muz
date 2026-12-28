@@ -99,6 +99,9 @@ def patch_ports(name, schema):
 def signals():
     inputs = between(read('pkg/patch/src/expressions.blood'), 'priv fn context_op(', 'priv fn context_input(')
     yield 'Inputs: ' + ', '.join(f'`{s}`' for s in strings(inputs)) + '.\n'
+    yield ('Without overrides, `note.brightness` follows `note.velocity`, `note.pressure` is 0 and '
+           '`note.expression` is 1. `note.tuning` (`note.expr(3)`) is an independent semitone lane; '
+           'apply it explicitly to `note.freq`. See `bmz docs lang` for pitch ramps and pulse centering.\\n')
     ops = between(read('pkg/patch/src/ops.blood'), 'let s = match name {', '_ => return .None')
     # A top-level arm can be a block choosing the opcode, a literal schema,
     # or a unary helper. Ignore the inner matches that choose numeric codes.
@@ -128,6 +131,8 @@ def fields():
     yield from calls(constructors)
     yield from calls(methods, 'pattern.')
     yield '\n## Performance modifiers\n\nA function in `with` reads a performed note, optionally its index and the note table. Return a record of changes; guard first and last notes before reading fixed offsets up to eight neighbours away.\n'
+    yield ('Compare `n.pitch` to `C4` or a known whole MIDI key such as `60`. Change `release`, not '
+           '`gate`, to adjust a performed duration. Preserve the onset when scaling it.\\n')
     lower = read('pkg/perform/lower.blood')
     writes = set(re.findall(r'field != "(\w+)"', lower))
     units = between(lower, 'priv fn field_unit(', 'priv fn offset(')
