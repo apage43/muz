@@ -237,7 +237,8 @@ priv fn pad_atoms(source: roll.Pattern, atoms: [perform.Atom], by_id: Map<u64, u
     rows
 }
 
-priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<str, Vec<perform.Atom>>) -> (Vec<perform.Plan>, Vec<perform.Plan>, Map<str, perform.Plan>) needs { dsp.Math } fails { roll.Error } {
+priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<str, Vec<perform.Atom>>,
+                     mut sample_parts: Map<str, u64>) -> (Vec<perform.Plan>, Vec<perform.Plan>, Map<str, perform.Plan>) needs { dsp.Math } fails { roll.Error } {
     let generic: Vec<perform.Plan> = []
     let specialized: Vec<perform.Plan> = []
     let pads = Map.new<str, perform.Plan>()
@@ -267,7 +268,8 @@ priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<st
             let p = env.patterns[value.id]
             let .Some(atoms) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing kit source `${t.part}`") }
             let rows = pad_atoms(pattern, atoms[0..], by_id, p)?
-            let plan = perform.realize(pad.id, "Poly", pad.source.text, env.clock, p, device_player(pad.source), rows)?
+            let plan = perform.realize(pad.id, "Poly", pad.source.text, env.clock, p, device_player(pad.source), rows,
+                perform.PatchRouting { direct: pad.origin.end != 0 })?
             collect_performance(mut env.warnings, mut reported, plan)
             pads.insert(pad.id.clone(), move plan)
             writing.insert(pad.id.clone(), move rows)
@@ -287,7 +289,19 @@ priv fn performances(mut env: muse.Env, graph: wire.Routing, mut writing: Map<st
         if env.parts.get_view(t.part) is .Some(source) {
             let mode = if source.dim.is_empty() { "Poly" } else { source.dim.clone() }
             let .Some(rows) = writing.get_view(t.part) else { fail issue(t.source_site, "E0362", "missing written part `${t.part}`") }
-            let plan = perform.realize(t.part, mode, t.instrument.text, env.clock, env.patterns[source.id], player(t), rows[0..])?
+            let patches = perform.PatchRouting { direct: t.origin.end != 0 }
+            if !t.expanded && !t.pads.is_empty() {
+                for pad in t.pads { if pad.origin.end != 0 { let _ = patches.keys.set(pad.midi_note) } }
+                // Layering a raw sample on a patch key must not send the
+                // patch's ramps to a receiver that only accepts steps.
+                if t.pads.any({ pad => pad.sample && patches.keys.get(pad.midi_note) }) {
+                    let .Some(part) = generic.find_index({ p => p.part == t.part }) else { fail issue(t.source_site, "E0362", "missing part `${t.part}`") }
+                    for pad in t.pads {
+                        if pad.sample && patches.keys.get(pad.midi_note) { sample_parts.insert(pad.id.clone(), part) }
+                    }
+                }
+            }
+            let plan = perform.realize(t.part, mode, t.instrument.text, env.clock, env.patterns[source.id], player(t), rows[0..], patches)?
             collect_performance(mut env.warnings, mut reported, plan)
             specialized.push(move plan)
         } else if t.assumed || t.part.is_empty() {
@@ -357,7 +371,8 @@ pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move me
     muse.validate(mut env)?
     let routing = wire.build(mut env)?
     collect(mut env.warnings, routing.warnings)
-    let (parts, tracks, pads) = performances(mut env, routing, mut writing)?
+    let sample_parts = Map.new<str, u64>()
+    let (parts, tracks, pads) = performances(mut env, routing, mut writing, mut sample_parts)?
     let piece = ""
     for source in env.sources {
         if !source.clock { continue }
@@ -365,7 +380,7 @@ pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move me
         if !piece.is_empty() { break }
     }
     if piece.is_empty() { piece = std.path.file_name(env.sources[entry].path) ?? "Untitled" }
-    let result = Score { piece, entry, isolated, env, routing, parts, writing, tracks, pads, reused, index }
+    let result = Score { piece, entry, isolated, env, routing, parts, writing, tracks, pads, sample_parts, reused, index }
     insert(mut result)
     result
 }

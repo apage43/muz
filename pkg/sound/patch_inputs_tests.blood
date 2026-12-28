@@ -1,0 +1,42 @@
+namespace sound
+
+test "patch brightness follows velocity only until explicitly played" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        for velocity in [0.25f64, 0.75] {
+            for fixed in [false, true] {
+                let lanes = if fixed { ".express({brightness: 0.5, pressure: 0.25, expression: 0.125})" } else { "" }
+                let m = input_score("tempo 120bpm\nform a:1\npatch probe() : Instrument { out stereo(note.brightness, note.expression - note.pressure) }\ntrack lead = note(C4, 1beats, $velocity)$lanes -> probe() -> master @ 0dB\n")?
+                let rig = prepare(mut m, "inputs")?
+                let opts = Options { rate: 8000, end: 256 }
+                load(mut m, mut rig, ".", "inputs", opts)?
+                let pcm = listen_to(m, rig, move opts)?
+                assert pcm[510] == (if fixed { 0.5f32 } else { velocity.to_f32() })
+                assert pcm[511] == (if fixed { -0.125f32 } else { 1.0f32 })
+            }
+        }
+    }
+}
+
+test "fixed quarter duty pulses keep their original bias unless centered by the author" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+patch probe() : Instrument {
+  node raw = osc.square(250Hz, 25%)
+  out stereo(raw, raw - (2 * 0.25 - 1))
+}
+track lead = note(C4, 1beats) -> probe() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "pulse")?
+        let opts = Options { rate: 8000, block: 31, end: 352 }
+        load(mut m, mut rig, ".", "pulse", opts)?
+        let pcm = listen_to(m, rig, move opts)?
+        let raw = 0.0f64
+        let centered = 0.0f64
+        for i in 32..352u64 {
+            raw += pcm[2 * i].to_f64()
+            centered += pcm[2 * i + 1].to_f64()
+        }
+        assert (raw / 320.0 + 0.5).abs() < 0.00001 && (centered / 320.0).abs() < 0.00001
+    }
+}

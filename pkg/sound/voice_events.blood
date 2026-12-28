@@ -78,9 +78,13 @@ priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, valu
             v.pitch.value = s.voices[i].pitch.value
             glide(mut v.pitch, pitch, a.frames)
         }
-        if previous == t.id { v.expr = s.voices[i].expr }
+        if previous == t.id { v.expr = s.voices[i].expr; v.tuning = s.voices[i].tuning }
     }
-    if s.mono { v.expr = s.held[s.held.len() - 1].expr }
+    if s.mono {
+        let held = s.held.len() - 1
+        v.expr = s.held[held].expr
+        v.tuning = s.held[held].tuning
+    }
     v.gains = voice_gains(v.expr)
     activate(mut s, i)
     s.voices[i] = v
@@ -143,7 +147,10 @@ priv fn expression_event(mut s: Player, c: perform.Control, e: Event) {
         if s.kind == .Basic {
             if lane == 0 && e.duration == 0 { voices.basic_volume(mut s.basic[i], e.value) }
         } else if s.kind == .Program {
-            if e.duration != 0 { continue }
+            if lane == 3 {
+                if c.tone != 0 && c.tone != s.voices[i].id { continue }
+                s.voices[i].tuning = if s.mono { s.held[s.held.len() - 1].tuning } else { patch_tuning(c, e, s.rate) }
+            } else if e.duration != 0 { continue }
             s.voices[i].expr[lane] = e.value
             if lane == 0 || lane == 1 || lane == 4 { s.voices[i].gains = voice_gains(s.voices[i].expr) }
         } else {

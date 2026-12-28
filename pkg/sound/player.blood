@@ -21,6 +21,22 @@ priv fn next_value(mut g: Glide) -> f64 {
     value
 }
 
+// The original frame origin keeps a chased or background note on exactly
+// the same line as a continuously sounding one, without ticking silent keys.
+@derive(Copy)
+priv struct PatchTuning {
+    at: u64 = 0
+    duration: u64 = 0
+    from: f32 = 0.0
+    target: f32 = 0.0
+}
+
+priv fn patch_tuning(c: perform.Control, e: Event, rate: u64) -> PatchTuning {
+    if e.duration == 0 { return PatchTuning {} }
+    let at = if e.chased { sample_at(c.at, rate) } else { e.frame }
+    PatchTuning { at, duration: e.duration + (e.frame - at), from: c.previous.to_f32(), target: e.value.to_f32() }
+}
+
 @derive(Copy)
 priv struct Voice {
     id: u64 = 0
@@ -32,6 +48,7 @@ priv struct Voice {
     cached_target: f32 = std.f32.NAN
     expr: [f64; 8] = [std.f64.NAN; 8]
     lanes: [Glide; 8] = [Glide {}; 8]
+    tuning: PatchTuning = PatchTuning {}
     gains: [f32; 2] = [1.0f32; 2]
     gate: bool = false
     pedal: bool = false
@@ -198,6 +215,11 @@ priv fn program_voice(mut v: Voice, mut kernel: patch.State, program: patch.Prog
                       slot: u64, rate: u64, t: Time, bend: f32, mut sum: [f32; 8]) needs { patch.Jit } {
     // Tuning is a patch expression, not a second pitch wheel. Applying it
     // here too bends any patch that explicitly reads note.expr(3) twice.
+    if v.tuning.duration != 0 {
+        let elapsed = t.frame - v.tuning.at
+        v.expr[3] = ramp_position(v.tuning.from, v.tuning.target, elapsed, v.tuning.duration).to_f64()
+        if elapsed >= v.tuning.duration { v.tuning.duration = 0 }
+    }
     let key = v.pitch.value.to_f32()
     let pitch = key + bend
     let target = v.pitch.to.to_f32() + bend

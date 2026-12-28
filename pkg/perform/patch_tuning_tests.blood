@@ -1,0 +1,20 @@
+namespace perform
+
+test "a stolen patch bend stops between rounded frames and cannot jump on the next attack" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [note(0, 62), note(98, 64)] }
+        p.notes[0].gate = 1.0
+        p.notes[0].dur = 410
+        p.notes[0].express = [roll.Arg { name: "pitch", list: [0.0, -0.5, 0.5, 0.5, 0.5, 2.0, 1.0, 3.0] }]
+        p.notes[1].express = [roll.Arg { name: "tuning", value: 0.125 }]
+        let atoms = prepare("line", p, [], roll.PPQ * 2)?
+        let a = realize("line", "Poly", "probe", conductor.Clock {}, p, Player { max_voices: 1 }, atoms, PatchRouting { direct: true })?
+        assert a.controls.len() == 3 && a.controls[0].value == -0.5
+        let .Some((target, frames)) = sampled(a.controls[1], 48000) else { assert false; return }
+        // The first segment would have lasted five frames; the next attack
+        // takes its slot after two, not at the unrounded ratio 98 / 205.
+        assert frames == 2 && close(target, -0.1)
+        assert a.controls[2].tone == a.tones[1].id && a.controls[2].value == 0.125 && a.controls[2].duration == 0.0
+        assert sampled(a.controls[1], 8000).is_none()
+    }
+}

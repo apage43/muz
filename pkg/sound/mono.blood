@@ -9,6 +9,7 @@ priv struct HeldNote {
     tone: u64
     slot: u64
     expr: [f64; 8] = [std.f64.NAN; 8]
+    tuning: PatchTuning = PatchTuning {}
 }
 
 @derive(Copy)
@@ -39,7 +40,7 @@ priv fn route_attack(mut s: Player, plan: perform.Plan, e: Event) -> Attack {
         i -= 1
         let old = s.held[i]
         if old.tone != t.id && !(tied && old.slot == t.voice) { continue }
-        if old.tone == t.id { current.expr = old.expr }
+        if old.tone == t.id { current.expr = old.expr; current.tuning = old.tuning }
         let _ = try s.held.remove(i)
         break
     }
@@ -74,6 +75,10 @@ priv fn mono_expression(mut s: Player, c: perform.Control, e: Event) -> bool {
     while i > 0 {
         i -= 1
         if s.held[i].slot != c.voice { continue }
+        if s.kind == .Program && e.lane == 3 {
+            if c.tone != 0 && c.tone != s.held[i].tone { continue }
+            s.held[i].tuning = patch_tuning(c, e, s.rate)
+        }
         s.held[i].expr[e.lane] = e.value
         return i + 1 == s.held.len()
     }

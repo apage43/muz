@@ -91,6 +91,13 @@ priv fn expression_name(name: str) -> str {
     }
 }
 
+// A patch's text is its declared name, not a device type. Compact kits can
+// deliver different notes from one performance to different kinds of pads.
+pub struct PatchRouting {
+    direct: bool = false
+    keys: std.BitSet128 = std.BitSet128.empty()
+}
+
 priv fn ramp_lane(instrument: str, lane: str) -> bool {
     match instrument {
         "synth.string_instrument" | "synth.woodwind" | "plugin" | "clap" | "vst3" => true,
@@ -248,7 +255,7 @@ priv fn channel_controls(mut out: Plan, pattern: roll.Pattern, clock: conductor.
     }
 }
 
-priv fn expression(mut out: Plan, pattern: roll.Pattern, mut budget: u64) fails { roll.Error } {
+priv fn expression(mut out: Plan, pattern: roll.Pattern, patches: PatchRouting, mut budget: u64) fails { roll.Error } {
     if !out.controls.is_empty() {
         let rows = Map.new<u64, u64>()
         for t in out.tones { rows.insert(t.id, t.voice) }
@@ -271,6 +278,7 @@ priv fn expression(mut out: Plan, pattern: roll.Pattern, mut budget: u64) fails 
         let t = out.tones[i]
         if !t.extra.is_empty() { continue }
         let n = pattern.notes[t.index]
+        let patch = patches.direct || (out.instrument == "synth.kit" && patches.keys.get(t.pitch.round().clamp(0.0, 127.0).to_u64()))
         let first = out.controls.len()
         if strings && n.bend != 0.0 && t.onset < limits[i] && !n.express.any({ arg => arg.name is "tuning" | "pitch" }) {
             out.controls.push(point(t, "tuning", t.onset, n.bend.to_f32().to_f64(), 0.0)?)
@@ -288,7 +296,8 @@ priv fn expression(mut out: Plan, pattern: roll.Pattern, mut budget: u64) fails 
             if lane.is_empty() { continue }
             charge(mut budget, 1 + arg.list.len(), t.written)?
             let bias = if strings && lane == "tuning" { n.bend } else { 0.0 }
-            lane_controls(mut out.controls, t, lane, arg, limits[i], bias, ramp_lane(out.instrument, lane), mut budget)?
+            let ramps = if patch { lane == "tuning" } else { ramp_lane(out.instrument, lane) }
+            lane_controls(mut out.controls, t, lane, arg, limits[i], bias, ramps, mut budget)?
         }
         if limits[i] != std.f64.MAX {
             for j in first..out.controls.len() { out.controls[j].takeover = limits[i] }

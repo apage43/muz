@@ -238,7 +238,8 @@ pub fn configured(part: str, mode: str, instrument: str, clock: conductor.Clock,
     realize(part, mode, instrument, clock, pattern, player, atoms)?
 }
 
-pub fn realize(part: str, mode: str, instrument: str, clock: conductor.Clock, pattern: roll.Pattern, player: Player, atoms: [Atom]) -> Plan needs { dsp.Math } fails { roll.Error } {
+pub fn realize(part: str, mode: str, instrument: str, clock: conductor.Clock, pattern: roll.Pattern, player: Player,
+               atoms: [Atom], patches: PatchRouting = PatchRouting {}) -> Plan needs { dsp.Math } fails { roll.Error } {
     let site = if pattern.notes.is_empty() { roll.Site {} } else { pattern.notes[0].written }
     if !recognized(mode) { fail issue(site, "E0108", "unknown voice mode `$mode`") }
     if player.players == 0 || player.players > 16 || player.max_voices == 0 || player.max_voices > 16 || !player.release_tail.is_finite() || (player.release_tail < 0.0 && player.release_tail != -1.0) {
@@ -271,7 +272,7 @@ pub fn realize(part: str, mode: str, instrument: str, clock: conductor.Clock, pa
     allocate(mut out)
     if strings { string_plan(mut out, player, clock, mut budget)? }
     if instrument == "synth.woodwind" { wind_plan(mut out, pattern, player)? }
-    expression(mut out, pattern, mut budget)?
+    expression(mut out, pattern, patches, mut budget)?
     syllables(mut out, pattern)
     for i in 0..out.controls.len() { out.controls[i].sequence = i }
     out.controls.sort_by { a, b =>

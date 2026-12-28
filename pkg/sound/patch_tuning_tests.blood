@@ -1,0 +1,108 @@
+namespace sound
+
+test "a short patch bend keeps ordered jumps at a rounded knot and lands before release" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+patch probe() : Instrument { out stereo(note.tuning, note.expr(3)) }
+track lead = note(C4, 0.025beats, gate = 1.0).express({
+  tuning: [[0, -0.5], [0.37, 0.75], [0.37, 0.125], [0.371, -0.25], [0.91, 0.625]]
+}) -> probe() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "short")?
+        let opts = Options { rate: 8000, block: 37, end: 100 }
+        load(mut m, mut rig, ".", "short", opts)?
+        let s = Player { kind: .Program, rate: opts.rate }
+        schedule(mut s, m.tracks[0], m.routing, rig.routes[0], 0)
+        assert s.events.len() == 7
+        assert s.events[1].lane == 3 && s.events[1].value == -0.5 && s.events[1].duration == 0
+        assert s.events[2].duration == 37 && s.events[2].value == 0.75
+        assert s.events[3].frame == 37 && s.events[3].duration == 0 && s.events[3].value == 0.125
+        assert s.events[4].frame == 37 && s.events[4].duration == 0 && s.events[4].value == -0.25
+        assert s.events[5].frame == 37 && s.events[5].duration == 54 && s.events[5].value == 0.625
+        let pcm = listen_to(m, rig, opts.clone())?
+        opts.block = 11
+        assert listen_to(m, rig, move opts)? == pcm
+        for f in 0..100u64 {
+            let expected = if f < 37 { -0.5f32 + 1.25f32 * f.to_f32() / 37.0 }
+                else if f < 91 { -0.25f32 + 0.875f32 * (f - 37).to_f32() / 54.0 } else { 0.625f32 }
+            assert (pcm[2 * f] - expected).abs() < 0.000001 && pcm[2 * f + 1] == pcm[2 * f]
+        }
+    }
+}
+
+test "a long patch bend chases its original slope without bending the frequency input twice" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+patch probe() : Instrument { out stereo(note.tuning, note.freq / audio.sample_rate) }
+track lead = note(A4, 4beats, gate = 1.0).express(pitch = [[0, 0.125], [0.731, 0.75], [0.9425, -0.5]]) -> probe() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "long")?
+        let opts = Options { rate: 8000, block: 127, end: 16000 }
+        load(mut m, mut rig, ".", "long", opts)?
+        let pcm = listen_to(m, rig, opts.clone())?
+        for f in 0..16000u64 {
+            let expected = if f < 11696 { 0.125f32 + 0.625f32 * f.to_f32() / 11696.0 }
+                else if f < 15080 { 0.75f32 - 1.25f32 * (f - 11696).to_f32() / 3384.0 } else { -0.5f32 }
+            assert (pcm[2 * f] - expected).abs() < 0.000001
+            assert (pcm[2 * f + 1] - 0.055).abs() < 0.000001
+        }
+        opts.preview = true
+        opts.first = 9635
+        opts.block = 193
+        let s = Player { kind: .Program, rate: opts.rate }
+        schedule(mut s, m.tracks[0], m.routing, rig.routes[0], opts.first)
+        assert s.events[1].chased && s.events[1].duration == 0 && s.events[1].value.to_f32() == pcm[2 * opts.first]
+        assert s.events[2].chased && s.events[2].duration == 11696 - opts.first && s.events[2].value == 0.75
+        assert s.events[3].frame == 11696 && s.events[3].duration == 3384 && s.events[3].value == -0.5
+        let chased = listen_to(m, rig, opts.clone())?
+        assert chased.len() == 2 * (opts.end - opts.first)
+        for i in 0..chased.len() { assert chased[i] == pcm[2 * opts.first + i] }
+    }
+}
+
+test "a foreground mono patch key neither inherits nor pauses the background bend" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+patch probe() : Instrument { out stereo(note.tuning) }
+part line in a : Poly = stack(
+  note(C4, 0.1beats, gate = 1.0).express(tuning = [[0, 0], [0.5, 0.75], [1, -0.25]]),
+  note(D4, 0.05beats, gate = 1.0).at(0.025beats).express(tuning = 0.125))
+track lead = line -> probe(voice_mode = MonoLegato) -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "held")?
+        let opts = Options { rate: 8000, block: 59, end: 400 }
+        load(mut m, mut rig, ".", "held", opts)?
+        let pcm = listen_to(m, rig, move opts)?
+        assert (pcm[2 * 99] - 0.37125).abs() < 0.000001
+        for f in 100..300u64 { assert pcm[2 * f] == 0.125 }
+        assert pcm[2 * 300] == 0.25 && (pcm[2 * 301] - 0.245).abs() < 0.000001
+    }
+}
+
+test "patch routing selects only tuning, including a compact key layered with a raw sample" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+patch probe() : Instrument { out stereo(note.tuning) }
+part line in a : Poly = note(C4, 4beats, gate = 1.0).express({
+  tuning: [[0, 0], [0.371, 0.75], [1, 0]], pressure: [[0, 0], [1, 1]]
+})
+track compact = line -> kit({hit: {source: probe(), midi_note: 60}, raw: {source: "hit.wav", midi_note: 60}}) -> master
+track split = line -> kit({hit: {source: probe(), midi_note: 60, fx: [fx.gain()]}}) -> master
+track basic = line -> synth.studio() -> master
+"#)?
+        let raw = score.playing(m, 0, "compact.raw")
+        let basic = score.playing(m, 2, "basic")
+        assert raw.controls.len() == 130 && basic.controls.len() == 130
+        assert !raw.controls.any({ c => c.duration != 0.0 }) && !basic.controls.any({ c => c.duration != 0.0 })
+        for i in 0..2u64 {
+            let plan = score.playing(m, i, if i == 0 { "compact.hit" } else { "split.hit" })
+            assert plan.controls.len() == 68
+            assert plan.controls.any({ c => c.lane == "tuning" && c.value == 0.75 && sample_at(c.duration, 8000) == 5936 })
+            assert !plan.controls.any({ c => c.lane == "pressure" && c.duration != 0.0 })
+        }
+    }
+}

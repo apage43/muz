@@ -15,6 +15,8 @@ pub struct Score {
     tracks: Vec<perform.Plan>
     // Expanded kits have a separate performed plan per pad route.
     pads: Map<str, perform.Plan> = Map.new<str, perform.Plan>()
+    // Raw samples layered on compact patch keys reuse the stepped reading.
+    priv sample_parts: Map<str, u64> = Map.new<str, u64>()
     imported_by: Vec<Vec<u64>> = []
     assumed_tracks: Vec<str> = []
     assumed_parts: Vec<str> = []
@@ -28,10 +30,11 @@ pub struct Score {
     priv index: Index
 }
 
-/// An expanded pad has its own performed part. Ordinary routes and the
-/// compact kit use the plan parallel to the original track.
+/// Expanded pads have their own performed parts. Compact pads share the
+/// track's notes, with a separate expression protocol for layered samples.
 pub fn playing(s: Score, track: u64, route: str) -> view perform.Plan from { s } {
     if !s.pads.is_empty() && s.pads.get_view(route) is .Some(pad) { return pad }
+    if !s.sample_parts.is_empty() && s.sample_parts.lookup(route) is .Some(part) { return s.parts[part] }
     s.tracks[track]
 }
 
