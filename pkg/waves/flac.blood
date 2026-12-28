@@ -161,7 +161,7 @@ priv fn frame_header(data: [u8], mut pos: u64, info: Clip, depth: u64) -> (u64, 
     (size, assignment)
 }
 
-priv fn decode_flac(data: [u8], depth: u64, stereo: bool, mut out: Clip) fails { BadFlac } {
+priv fn decode_flac(data: [u8], depth: u64, mode: Decode, mut out: Clip) fails { BadFlac } {
     if depth < 4 || std.bytes.load_u24_be(data, 5) != 34 { fail BadFlac {} }
     let at = 4u64
     while true {
@@ -181,12 +181,16 @@ priv fn decode_flac(data: [u8], depth: u64, stereo: bool, mut out: Clip) fails {
         let start = pos / 8
         let (size, assignment) = frame_header(data, mut pos, out, depth)?
         if out.frames > 0 && size > out.frames - frames { fail BadFlac {} }
-        if channel.len() < size { channel = Vec.filled(size, 0i64); sum = Vec.filled(size, 0i64) }
+        if channel.len() < size {
+            channel = Vec.filled(size, 0i64)
+            if !(mode is .Verify) { sum = Vec.filled(size, 0i64) }
+        }
         for c in 0..out.channels {
             let side = (assignment == 8 && c == 1) || (assignment == 9 && c == 0) || (assignment == 10 && c == 1)
             let bits = if side { depth + 1 } else { depth }
             subframe(data, mut pos, bits, mut channel[0..size], mut coeff)?
-            if stereo && c == 1 { break }
+            if mode is .Verify { continue }
+            if mode is .Stereo && c == 1 { break }
             for i in 0..size {
                 // For onset analysis reconstruct just L+R, even in mid/side.
                 let s = channel[i]
@@ -201,7 +205,7 @@ priv fn decode_flac(data: [u8], depth: u64, stereo: bool, mut out: Clip) fails {
         if bits_be(data, mut pos, padding)? != 0 { fail BadFlac {} }
         let check = bits_be(data, mut pos, 16)?
         if crc(data[start..pos / 8 - 2], 16, 0x8005) != check { fail BadFlac {} }
-        if stereo {
+        if mode is .Stereo {
             out.pcm.reserve(2 * size)
             for i in 0..size {
                 let left = sum[i]
@@ -216,7 +220,7 @@ priv fn decode_flac(data: [u8], depth: u64, stereo: bool, mut out: Clip) fails {
                 out.pcm.push((left.to_f64() * scale).to_f32())
                 out.pcm.push((right.to_f64() * scale).to_f32())
             }
-        } else {
+        } else if mode is .Mono {
             out.pcm.reserve(size)
             for i in 0..size { out.pcm.push((sum[i].to_f64() * mix).to_f32()) }
         }

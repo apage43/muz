@@ -156,12 +156,8 @@ priv fn coverage(mut m: Finding, zones: [Zone], tones: [perform.Tone]) {
 
 priv fn duration(mut cache: Map<str, f64>, root: str, path: str) -> f64 needs { std.sys.Fs, std.sys.Env, waves.Codec } {
     if cache.lookup(path) is .Some(seconds) { return seconds }
-    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
-    if ext != "wav" && ext != "flac" { return -1.0 }
-    let seconds = try {
-        let audio = samples.read(book.recording(root, path), false)?
-        audio.frames.to_f64() / audio.rate.to_f64()
-    } catch { roll.Error { .. } => -1.0 }
+    let seconds = try { waves.duration(book.recording(root, path))? }
+        catch { roll.Error { .. } => -1.0 }
     cache.insert(path.clone(), seconds)
     seconds
 }

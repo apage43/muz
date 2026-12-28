@@ -1,7 +1,7 @@
 namespace waves
 
 @derive(Copy)
-priv enum Decode { Metadata, Mono, Stereo }
+priv enum Decode { Metadata, Mono, Stereo, Verify }
 
 priv fn bad_audio(path: str, reason: str) -> roll.Error {
     roll.problem(0, 0, "audio", "$path: $reason")
@@ -17,12 +17,24 @@ pub fn inspect(path: str, data: [u8], mono: bool) -> roll.Audio needs { Codec } 
 /// Hash precisely the bytes decoded, not the path, a timestamp, or a fresh
 /// open of a possibly different file. Preserve the native rate for playback.
 pub fn read(path: str) -> Clip needs { std.sys.Fs, Codec } fails { roll.Error } {
+    mapped(path, .Stereo)?
+}
+
+/// Check the same stream as playback, including compressed blocks and float
+/// samples, without retaining PCM or computing a content digest.
+pub fn duration(path: str) -> f64 needs { std.sys.Fs, Codec } fails { roll.Error } {
+    let clip = mapped(path, .Verify)?
+    if clip.frames == 0 { fail bad_audio(path, "empty audio stream") }
+    clip.frames.to_f64() / clip.rate.to_f64()
+}
+
+priv fn mapped(path: str, mode: Decode) -> Clip needs { std.sys.Fs, Codec } fails { roll.Error } {
     try {
         let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         defer file.close()?
         let data = file.view_of()
-        let clip = decode(path, data, .Stereo)?
-        clip.digest = std.enc.hex_32(std.crypto.sha256(data))
+        let clip = decode(path, data, mode)?
+        if mode is .Stereo { clip.digest = std.enc.hex_32(std.crypto.sha256(data)) }
         clip
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => fail roll.Error {
@@ -44,13 +56,14 @@ priv fn decode(path: str, data: [u8], mode: Decode) -> Clip needs { Codec } fail
         result.rate = packed >> 44
         result.channels = ((packed >> 41) & 7) + 1
         result.frames = packed & 0xfffffffff
-        if result.rate == 0 || (result.frames == 0 && !(mode is .Stereo)) {
+        let strict = mode is .Stereo | .Verify
+        if result.rate == 0 || (result.frames == 0 && !strict) {
             fail bad_audio(path, "unknown FLAC rate or length")
         }
-        if mode is .Stereo && result.channels > 2 { fail bad_audio(path, "expected mono or stereo FLAC") }
+        if strict && result.channels > 2 { fail bad_audio(path, "expected mono or stereo FLAC") }
         if !(mode is .Metadata) {
             let bits = ((packed >> 36) & 31) + 1
-            try { decode_flac(data, bits, mode is .Stereo, mut result)? }
+            try { decode_flac(data, bits, mode, mut result)? }
             catch { BadFlac { .. } => fail bad_audio(path, "invalid or incomplete FLAC stream") }
         }
     } else if tag == 0x7776706b {
@@ -90,8 +103,8 @@ priv fn sample(data: [u8], offset: u64, format: u16, bits: u64) -> f32 {
 }
 
 priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
-    let stereo = mode is .Stereo
-    let end = if stereo { std.bytes.load_u32_le(data, 4).to_u64() + 8 } else { data.len() }
+    let strict = mode is .Stereo | .Verify
+    let end = if strict { std.bytes.load_u32_le(data, 4).to_u64() + 8 } else { data.len() }
     if end > data.len() { fail bad_audio(out.path, "truncated RIFF container") }
     let bits = 0u64
     let format = 0u16
@@ -104,16 +117,16 @@ priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
         let len = std.bytes.load_u32_le(data, at + 4).to_u64()
         at += 8
         let available = std.num.min(len, end - at)
-        if stereo && available < len { fail bad_audio(out.path, "truncated WAV chunk") }
+        if strict && available < len { fail bad_audio(out.path, "truncated WAV chunk") }
         if tag == 0x666d7420 {
-            if available < 16 || (stereo && format != 0) { fail bad_audio(out.path, "invalid WAV format chunk") }
+            if available < 16 || (strict && format != 0) { fail bad_audio(out.path, "invalid WAV format chunk") }
             format = std.bytes.load_u16_le(data, at)
             out.channels = std.bytes.load_u16_le(data, at + 2).to_u64()
             out.rate = std.bytes.load_u32_le(data, at + 4).to_u64()
             align = std.bytes.load_u16_le(data, at + 12).to_u64()
             bits = std.bytes.load_u16_le(data, at + 14).to_u64()
             if format == 65534 && available >= 26 {
-                if stereo && (available < 40 || std.bytes.load_u16_le(data, at + 16) < 22 ||
+                if strict && (available < 40 || std.bytes.load_u16_le(data, at + 16) < 22 ||
                     std.bytes.load_u32_le(data, at + 26) != 0 || std.bytes.load_u16_le(data, at + 30) != 16 ||
                     std.bytes.load_u64_be(data, at + 32) != 0x800000aa00389b71) {
                     fail bad_audio(out.path, "invalid extensible WAV subformat")
@@ -121,29 +134,29 @@ priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
                 format = std.bytes.load_u16_le(data, at + 24)
             }
         } else if tag == 0x64617461 {
-            if stereo && first != 0 { fail bad_audio(out.path, "duplicate WAV data chunk") }
+            if strict && first != 0 { fail bad_audio(out.path, "duplicate WAV data chunk") }
             first = at
             size = available
-        } else if stereo && tag == 0x736d706c && available >= 36 {
+        } else if strict && tag == 0x736d706c && available >= 36 {
             sampler(data[at..at + available], mut out)?
-        } else if stereo && tag == 0x696e7374 && available >= 7 && out.root < 0.0 && data[at] <= 127 {
+        } else if strict && tag == 0x696e7374 && available >= 7 && out.root < 0.0 && data[at] <= 127 {
             out.root = data[at].to_f64() + data[at + 1].to_i8().to_f64() / 100.0
         }
         at += len
         if at < end { at += len & 1 }
-        if !stereo && first != 0 && out.rate != 0 { break }
+        if !strict && first != 0 && out.rate != 0 { break }
     }
-    if stereo && at != end { fail bad_audio(out.path, "incomplete RIFF chunk header") }
+    if strict && at != end { fail bad_audio(out.path, "incomplete RIFF chunk header") }
     if first == 0 { fail bad_audio(out.path, "missing WAV data chunk") }
     let width = (bits + 7) / 8
     let channels = out.channels
     if channels == 0 || out.rate == 0 || width == 0 || align < width * channels {
         fail bad_audio(out.path, "invalid WAV format or block alignment")
     }
-    if stereo && channels > 2 { fail bad_audio(out.path, "expected mono or stereo WAV") }
+    if strict && channels > 2 { fail bad_audio(out.path, "expected mono or stereo WAV") }
     // A few writers include the odd mono 24-bit RIFF pad in data's size.
     if bits == 24 && align == 3 && size % 6 == 4 && data[first + size - 1] == 0 { size -= 1 }
-    if stereo && size % align != 0 { fail bad_audio(out.path, "incomplete WAV sample frame") }
+    if strict && size % align != 0 { fail bad_audio(out.path, "incomplete WAV sample frame") }
     out.frames = size / align
     if mode is .Metadata { return }
     if !(format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) && !(format == 3 && bits == 32) {
@@ -152,16 +165,17 @@ priv fn wave(data: [u8], mode: Decode, mut out: Clip) fails { roll.Error } {
     if out.loop_end != 0 && (out.loop_start >= out.loop_end || out.loop_end > out.frames) {
         fail bad_audio(out.path, "WAV loop outside sample data")
     }
+    // Every integer bit pattern is valid once the chunk and frame sizes agree.
+    if mode is .Verify && format == 1 { return }
     let stride = if align % channels == 0 { align / channels } else { width }
-    if stereo {
-        out.pcm.reserve(out.frames * 2)
+    if strict {
+        if mode is .Stereo { out.pcm.reserve(out.frames * 2) }
         for frame in 0..out.frames {
             let offset = first + frame * align
             let left = sample(data, offset, format, bits)
             let right = if channels == 1 { left } else { sample(data, offset + stride, format, bits) }
             if !left.is_finite() || !right.is_finite() { fail bad_audio(out.path, "non-finite WAV sample") }
-            out.pcm.push(left)
-            out.pcm.push(right)
+            if mode is .Stereo { out.pcm.push(left); out.pcm.push(right) }
         }
     } else {
         out.pcm.reserve(out.frames)

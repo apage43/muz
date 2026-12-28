@@ -16,7 +16,7 @@ priv fn pair(left: f32, right: f32, mode: Decode, mut out: Clip) fails { roll.Er
     if !left.is_finite() || !right.is_finite() { fail bad_audio(out.path, "non-finite WavPack sample") }
     if mode is .Mono {
         out.pcm.push((left.to_f64() * 0.5 + right.to_f64() * 0.5).to_f32())
-    } else {
+    } else if mode is .Stereo {
         out.pcm.push(left)
         out.pcm.push(right)
     }
@@ -44,7 +44,7 @@ priv fn unpack(data: [u8], mode: Decode, mut out: Clip) needs { Codec } fails { 
         if n < 0 { fail bad_audio(out.path, "WavPack checksum or decode failure") }
         if n == 0 { break }
         frames += n.to_u64()
-        if mode is .Metadata { continue }
+        if mode is .Metadata || (mode is .Verify && !floating) { continue }
         for i in 0..n.to_u64() {
             let start = i * out.channels
             let l = words[start]

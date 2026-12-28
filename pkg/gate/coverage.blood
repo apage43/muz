@@ -137,7 +137,7 @@ priv fn survey(mut warnings: Vec<roll.Error>, root: str, owner: str, site: roll.
         if check_length {
             overrun(mut result.length, root, zones, plan.tones, mut lengths)
             if !result.length.reason.is_empty() {
-                warnings.push(muse.problem(site, "W0350", "`$owner.instrument` could not read a sustaining WAV or FLAC sample for `${plan.part}`"))
+                warnings.push(muse.problem(site, "W0350", "`$owner.instrument` could not read a sustaining sample for `${plan.part}`"))
             }
         }
     } else {

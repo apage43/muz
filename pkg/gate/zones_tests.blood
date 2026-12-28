@@ -80,13 +80,10 @@ test "sample lengths use WAV and FLAC timing, trim, stretch, one shots and missi
         let dir = std.r#test.TempDir.with_prefix("gate-length")?
         defer dir.close()?
         std.sys.Fs.write(dir.join("quarter.WAV")?, short_wave())?
-        let flac = std.bytes.Bytes.new()
-        flac.push_str("fLaC"); flac.push_u32_be(0x80000022)
-        flac.push_u16_be(2000); flac.push_u16_be(2000)
-        for _ in 0..6 { flac.push_byte(0) }
-        flac.push_u64_be((8000u64 << 44) | (15u64 << 36) | 2000u64)
-        for _ in 0..16 { flac.push_byte(0) }
-        std.sys.Fs.write(dir.join("quarter.flac")?, std.bytes.Bytes.into_vec(move flac))?
+        // One complete libFLAC frame: 2000 mono samples at 8000 Hz.
+        let flac = Vec.new<u8>()
+        let _ = flac.push_hex_decoded("664c61438000002207d007d000000d00000d01f400f0000007d093ee7045fa79cdcf35c317ea168320f0fff874080007cf9d010011071d")?
+        std.sys.Fs.write(dir.join("quarter.flac")?, flac)?
         let p = perform_notes([roll.Note {}])?
         let cache = Map.new<str, f64>()
         for file in ["quarter.WAV", "quarter.flac"] {
@@ -98,6 +95,14 @@ test "sample lengths use WAV and FLAC timing, trim, stretch, one shots and missi
             muse.put(mut row, "offset_s", muse.num(0.01))
             overrun(mut r, dir.path(), [zone(row)], p.tones, mut cache)
             assert r.value == 1.0 && r.notes[0].pitch_midi == 60.0
+            let data = std.sys.Fs.read(dir.join(file)?)?
+            data.truncate(data.len() - 1)
+            std.sys.Fs.write(dir.join("broken.$file")?, data)?
+            let damaged = sample_row("broken.$file")
+            muse.put(mut damaged, "stretch", muse.num(3.0))
+            let unreadable = Finding {}
+            overrun(mut unreadable, dir.path(), [zone(damaged)], p.tones, mut cache)
+            assert unreadable.reason == "SampleUnreadable"
         }
         let missing = sample_row(dir.join("none.wav")?)
         let m = Finding {}
@@ -107,6 +112,43 @@ test "sample lengths use WAV and FLAC timing, trim, stretch, one shots and missi
         muse.put(mut missing, "one_shot", muse.boolean(false))
         overrun(mut m, dir.path(), [zone(missing)], p.tones, mut cache)
         assert m.reason == "SampleUnreadable"
+    }
+}
+
+test "a float WavPack sustain fits at its root, runs out an octave up and needs intact audio" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-wavpack")?
+        defer dir.close_quiet()
+        let path = dir.join("held.wv")?
+        let writer = waves.begin(path, 16000, 32, true)?
+        defer waves.cancel(mut writer)
+        // Stereo, 1.5 seconds at the source rate. Both notes last one second.
+        waves.append(mut writer, Vec.filled(48000, 0.125f32))?
+        let _ = waves.finish(mut writer)?
+        let env = environment("check keys: sample_overrun, zone_coverage")?
+        let dev = muse.probe(mut env, 0, r#"sampler.zones([
+            {path: "held.wv", root: C4, keys: [C4, C5], one_shot: false}
+        ])"#)?
+        let route = wire.Routing { tracks: [track("keys", move dev)] }
+        let root = perform_notes([roll.Note { pitch: 60, dur: 2 * roll.PPQ }])?
+        let high = perform_notes([roll.Note { pitch: 72, dur: 2 * roll.PPQ }])?
+        let fit = inspect(mut env, dir.path(), route, [], [root.clone()])?
+        assert fit.readings[0].gate_id == "sample.overrun" && fit.readings[0].status == "Passed"
+        assert fit.readings[1].status == "Passed"
+        let over = inspect(mut env, dir.path(), route, [], [move high])?
+        assert over.readings[0].status == "Failed" && over.readings[0].value == 1.0
+        assert over.readings[0].notes[0].pitch_midi == 72.0 && over.readings[1].status == "Passed"
+        assert env.warnings.is_empty()
+
+        // Keep the declared duration; damage the final block checksum.
+        let data = std.sys.Fs.read(path)?
+        let last = data.len() - 1
+        data[last] = data[last] ^ 0x80
+        std.sys.Fs.write(path, data)?
+        let bad = inspect(mut env, dir.path(), route, [], [move root])?
+        assert bad.readings[0].status == "Unverified" && bad.readings[0].reason == "SampleUnreadable"
+        assert bad.readings[1].status == "Passed"
+        assert env.warnings.len() == 1 && env.warnings[0].code == "W0350"
     }
 }
 
