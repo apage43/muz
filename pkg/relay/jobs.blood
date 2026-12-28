@@ -100,7 +100,10 @@ priv fn finish(mut t: Task, error: str) needs { Os } {
     if t.output < 0 && result >= 0 { t.error = "" }
     if t.error == DISCONNECTED { t.error = "worker.cancelled: supervisor disconnected" }
     if result < 0 && t.error.is_empty() { t.error = "error[E0545] worker.crashed: ${t.label} terminated by signal ${-result}" }
-    if result == 125 && t.error.is_empty() { t.error = "worker.protocol: unauthenticated child" }
+    if result == 125 && t.error.is_empty() {
+        t.error = if t.output >= 0 { "worker.protocol: worker rejected · restart Desk with bmz from the same build" }
+            else { "worker.protocol: unauthenticated child" }
+    }
     if !t.error.is_empty() || result != 0 || t.samples == 0 { release_buffers(mut t) }
     if !t.error.is_empty() { t.reply = "" }
     t.code = if t.error.is_empty() { result.to_u8() } else { 4 }
@@ -118,9 +121,11 @@ pub fn drop_audio(mut t: Task) needs { Os } { cancel(mut t) }
 
 priv fn launch(mut t: Task, args: [u8], payload: str, state: i32) -> str needs { Os } {
     let handles = [-1i32; 5]
-    if Os.spawn(args, payload, mut handles) < 0 {
+    let status = Os.spawn(args, payload, mut handles)
+    if status < 0 {
         close(mut t.owner)
-        return "worker.spawn: cannot launch the matching bmz executable"
+        if status == -2 { return "worker.spawn: missing or unsafe bmz · restore the matching executable beside bmz-desk and restart Desk" }
+        return "worker.spawn: cannot start a private worker · check system resources and retry"
     }
     t.pid = handles[0]; t.handle = handles[1]; t.output = handles[3]; t.events = handles[4]; t.since = Os.now()
     let pipe = handles[2]

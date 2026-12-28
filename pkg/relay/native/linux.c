@@ -143,24 +143,47 @@ void bmz_relay_kill(int handle) {
     if (handle >= 0) syscall(SYS_pidfd_send_signal, handle, SIGKILL, NULL, 0);
 }
 
-static int executable(char path[PATH_MAX], int desk) {
-    if (!desk) { strcpy(path, "/proc/self/exe"); return 0; }
-    ssize_t n = readlink("/proc/self/exe", path, PATH_MAX);
-    if (n <= 0 || n >= PATH_MAX) return -1;
+#define CONTROL 3
+#define WORKER_IMAGE 4
+
+// Pin the sibling before opening the library. An atomic rebuild can unlink
+// either executable while this window is still using its original protocol.
+// Only Desk keeps this fd, and only until it exits.
+static int sibling = -1;
+
+static int usable(int fd) {
+    struct stat s;
+    return fd >= 0 && !fstat(fd, &s) && S_ISREG(s.st_mode) && !(s.st_mode & 0022) &&
+           (s.st_uid == geteuid() || s.st_uid == 0) && !faccessat(fd, "", X_OK, AT_EMPTY_PATH | AT_EACCESS);
+}
+
+void bmz_relay_pin_worker(void) {
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path);
+    if (sibling >= 0 || n <= 0 || (size_t)n >= sizeof path) return;
     path[n] = 0;
     char *base = strrchr(path, '/');
-    if (!base || strcmp(base, "/bmz-desk")) return -1;
+    if (!base || strcmp(base, "/bmz-desk")) return;
     strcpy(base, "/bmz");
-    struct stat s;
-    return lstat(path, &s) || !S_ISREG(s.st_mode) || (s.st_mode & 0022) ||
-           (s.st_uid != geteuid() && s.st_uid != 0) ? -1 : 0;
+    int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    // Never let the child stdio or control dup2 actions overwrite our source.
+    if (usable(fd)) sibling = fd < WORKER_IMAGE ? fcntl(fd, F_DUPFD_CLOEXEC, WORKER_IMAGE) : fd;
+    if (sibling != fd) close(fd);
+}
+
+static int executable(char path[PATH_MAX], int desk, int worker) {
+    if (!desk) { strcpy(path, "/proc/self/exe"); return 0; }
+    if (!usable(sibling)) return -1;
+    snprintf(path, PATH_MAX, "/proc/self/fd/%d", worker ? WORKER_IMAGE : sibling);
+    return 0;
 }
 
 // Only supervisory launches may be redirected. Worker children must still
 // come from the running binary; never interpret MZ_DAEMON as a BMZ path.
 static int supervisor(char path[PATH_MAX], int desk) {
     const char *configured = getenv("BMZ_DAEMON");
-    if (!configured || !*configured) return executable(path, desk);
+    if (!configured || !*configured) return executable(path, desk, 0);
     struct stat s;
     if (*configured != '/' || strlen(configured) >= PATH_MAX ||
         lstat(configured, &s) || !S_ISREG(s.st_mode) || (s.st_mode & 0022) ||
@@ -203,7 +226,8 @@ int bmz_relay_detach(const char *path, size_t n, int desk) {
         if (server) _exit(0);
         int fd = open("/dev/null", O_RDWR);
         if (fd < 0 || dup2(fd, 0) < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(1);
-        close_range(3, UINT_MAX, 0);
+        // The pinned CLI must remain available through execve, not after it.
+        if (close_range(3, UINT_MAX, CLOSE_RANGE_CLOEXEC)) _exit(1);
         execve(exe, argv, environ);
         _exit(1);
     }
@@ -216,7 +240,6 @@ int bmz_relay_detach(const char *path, size_t n, int desk) {
 // Exec, rather than running Blood after fork. The only admission capability is
 // a private socket from the live controller. No environment switch, worker
 // path or command line supplied by the project or the daemon is interpreted.
-#define CONTROL 3
 #define WORKER_NAME "bmz:supervised"
 #define SEALED (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
 
@@ -249,6 +272,17 @@ static int immutable(int fd) {
     return seals >= 0 && (seals & SEALED) == SEALED;
 }
 
+// Linux decorates the procfs name of an unlinked executable. Normalize only
+// for the sibling comparison below, never to reopen a replacement by path.
+static ssize_t image_name(const char *path, char name[PATH_MAX], const struct stat *file) {
+    ssize_t n = readlink(path, name, PATH_MAX);
+    if (n <= 0 || n >= PATH_MAX) return -1;
+    static const char deleted[] = " (deleted)";
+    const ssize_t len = sizeof deleted - 1;
+    if (!file->st_nlink && n > len && !memcmp(name + n - len, deleted, len)) n -= len;
+    return n;
+}
+
 int bmz_relay_worker(const char *admission, size_t len) {
     // argv[0] can only *require* authentication. It cannot grant it. If the
     // controller died before exec, never redispatch the orphan as a new CLI.
@@ -261,9 +295,12 @@ int bmz_relay_worker(const char *admission, size_t len) {
     if (stat(path, &a) || stat("/proc/self/exe", &b)) _exit(125);
     int desk = a.st_ino != b.st_ino || a.st_dev != b.st_dev;
     if (desk) {
-        ssize_t n = readlink(path, name, sizeof name);
-        ssize_t k = readlink("/proc/self/exe", own, sizeof own);
-        if (k <= 0 || n != k + 5 || n >= PATH_MAX || memcmp(name, own, k) ||
+        struct stat image;
+        if (fstat(WORKER_IMAGE, &image) || image.st_dev != b.st_dev || image.st_ino != b.st_ino) _exit(125);
+        close(WORKER_IMAGE);
+        ssize_t n = image_name(path, name, &a);
+        ssize_t k = image_name("/proc/self/exe", own, &b);
+        if (k < 4 || n != k + 5 || memcmp(own + k - 4, "/bmz", 4) || memcmp(name, own, k) ||
             memcmp(name + k, "-desk", 5) || !immutable(STDIN_FILENO) ||
             fcntl(STDIN_FILENO, F_SETFD, FD_CLOEXEC)) _exit(125);
     }
@@ -384,7 +421,8 @@ int bmz_relay_spawn(const char *args, size_t n, const char *payload, size_t size
                     int *out, size_t cap) {
     int desk = size != 0;
     char exe[PATH_MAX];
-    if (cap < 5 || executable(exe, desk) || (!desk && (!n || args[n-1]))) return -1;
+    if (cap < 5 || (!desk && (!n || args[n-1]))) return -1;
+    if (executable(exe, desk, 1)) return -2;
     char *snapshot[] = {WORKER_NAME, "__snapshot", NULL};
     char **argv = snapshot;
     if (!desk) {
@@ -414,7 +452,8 @@ int bmz_relay_spawn(const char *args, size_t n, const char *payload, size_t size
                           posix_spawn_file_actions_adddup2(&act, stream[1], 1) ||
                           posix_spawn_file_actions_adddup2(&act, progress[1], 2))) ||
                  posix_spawn_file_actions_adddup2(&act, pair[1], CONTROL) ||
-                 posix_spawn_file_actions_addclosefrom_np(&act, CONTROL + 1) ||
+                 (desk && posix_spawn_file_actions_adddup2(&act, sibling, WORKER_IMAGE)) ||
+                 posix_spawn_file_actions_addclosefrom_np(&act, (desk ? WORKER_IMAGE : CONTROL) + 1) ||
                  posix_spawn(&pid, exe, &act, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&act);

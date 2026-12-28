@@ -14,6 +14,7 @@ pub shareable extern service Os {
     fn read(fd: i32, mut data: [u8]) -> i32 = "bmz_relay_read"
     fn poll(fds: [i32], mut ready: [u8], ms: i32) -> i32 = "bmz_relay_poll"
     fn replaced() -> i32 = "bmz_relay_replaced"
+    fn pin_worker() = "bmz_relay_pin_worker"
     fn watch(fd: i32, pid: i32) -> i32 = "bmz_relay_watch"
     fn kill(handle: i32) = "bmz_relay_kill"
     fn recover(fd: i32, desk: i32) -> i32 = "bmz_relay_recover"

@@ -201,6 +201,52 @@ track drone = note(A4, 132beats) -> {instrument} -> master @ -18dB
             desk.wait(timeout=5)
 
 
+def rebuilt_bounce(root, env):
+    # The library can outlive a rebuild. Replace both paths, not just the
+    # CLI, and ensure the first Bounce still uses the pair that opened Desk.
+    folder = root / 'moved bin'
+    folder.mkdir(parents=True)
+    cli, desk = folder / 'bmz', folder / 'bmz-desk'
+    shutil.copy2(BMZ, cli)
+    shutil.copy2(DESK, desk)
+    (folder / 'lib').symlink_to(DESK.parent / 'lib', target_is_directory=True)
+    (folder / 'bmz-output').symlink_to(OUTPUT)
+    score = root / 'spine.mz'
+    score.write_text('piece helper\ntempo 120bpm\nform a:4\ntail 0s\n'
+                     'track lead = note(C4, 16beats) -> synth.studio() -> master\n')
+    cache = root / 'cache'
+    env = dict(env, XDG_CACHE_HOME=str(cache))
+
+    def x(*args):
+        return sp.run(['xdotool', *args], env=env, capture_output=True, text=True, timeout=5).stdout.strip()
+
+    with sp.Popen([desk, '.', '--silent', '--no-daemon'], env=env, cwd=root) as process:
+        window = None
+        try:
+            window = until(lambda: x('search', '--onlyvisible', '--name', '^BMZ Desk$'), 'no relocated Desk')
+            wait_painted(env, window)
+            x('windowfocus', '--sync', window)
+            # Neither new name is a usable worker. A fresh lookup or a
+            # stripped "(deleted)" path would fail before delivering audio.
+            for binary in (cli, desk):
+                temp = binary.with_suffix('.new')
+                temp.write_bytes(b'')
+                temp.replace(binary)
+            x('key', '--delay', '145', 'ctrl+8', 'b', 'space')
+            until(lambda: players(process.pid), 'Bounce did not play after an atomic rebuild')
+            take, = (cache / 'bmz/bounces').glob('*.take')
+            with take.open('rb') as data:
+                receipt = json.loads(data.read(int.from_bytes(data.read(4), 'little')))
+                assert receipt['peak'] > 0 and receipt['frames'] == 8 * 48000
+                assert take.stat().st_size == data.tell() + receipt['frames'] * 8
+        finally:
+            if window and process.poll() is None:
+                close_window(env, window)
+            elif process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)
+
+
 def qualify(root, env):
     def run(*words, check=True):
         return sp.run(words, cwd=root, env=env, capture_output=True, text=True, timeout=15, check=check)
@@ -380,6 +426,7 @@ if __name__ == '__main__':
         for item in EXAMPLE.glob('*.mz'):
             shutil.copyfile(item, tree / item.name)
         qualify(tree, environment)
+        rebuilt_bounce(Path(work) / 'replaced', environment)
         draft_recovery(Path(work) / 'sink', environment, hosted=False)
         draft_recovery(Path(work) / 'host', environment, hosted=True)
     print('Windows passed: leases, CLI feedback, interrupted bounce/compare/Lab, live sink and plugin loss with a dirty roll, explicit recovery')
