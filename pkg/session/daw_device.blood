@@ -137,7 +137,7 @@ priv fn daw_native(p: Project, patches: Map<str, str>, r: sound.Route, d: sound.
         let s = daw_begin(path, "patch.${g.name}", d.instrument, true, d.values.len(), mut next)?
         for i in 0..d.values.len() {
             let slot = daw_patch_slot(g.nodes[i], d.instrument)
-            daw_control(mut s, p.music, i, d.knobs[i].id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.automation, mut report)?
+            daw_control(mut s, p.music, i, d.knobs[i].id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.clip.automation, mut report)?
         }
         return daw_finish(move s, voice, program, .None, mut next, mut files, mut result.xml)?
     }
@@ -152,7 +152,7 @@ priv fn daw_native(p: Project, patches: Map<str, str>, r: sound.Route, d: sound.
         for param in device.CATALOGUE[index].params {
             let slot = daw_builtin_slot(param, d.synced, p.music.env.clock)
             let i = param.index
-            daw_control(mut s, p.music, i, param.id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.automation, mut report)?
+            daw_control(mut s, p.music, i, param.id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.clip.automation, mut report)?
         }
     }
     daw_finish(move s, voice, "null", asset, mut next, mut files, mut result.xml)?
@@ -171,10 +171,10 @@ priv fn daw_fader(m: score.Score, r: sound.Route, path: str, unity: bool, mut ne
         let slot = daw_builtin_slot(param, false, m.env.clock)
         if unity {
             let ids = sound.lanes(m.routing, "$path.${param.id}")
-            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.automation, mut report)?
+            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.clip.automation, mut report)?
         } else {
             let ids = if param.id == "pan" { r.balance.view_of() } else { r.gain.view_of() }
-            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.automation, mut report)?
+            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.clip.automation, mut report)?
         }
     }
     daw_finish(move s, "\"Poly\"", "null", .None, mut next, mut files, mut result.xml)?
@@ -184,7 +184,8 @@ priv fn daw_device(p: Project, patches: Map<str, str>, r: sound.Route, index: u6
                    mut files: Vec<DawFile>, mut result: DawDevices, mut report: Fidelity)
         needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
     let d = p.rig.devices[index]
-    if d.hosted { return daw_external(p, d, mut next, mut files, mut result.xml, mut report)? }
+    if d.hosted { return daw_external(p, d, mut next, mut files, mut result, mut report)? }
+    if d.instrument { result.clip.target = dl_native_target(d) }
     daw_native(p, patches, r, d, mut next, mut files, mut result, mut report)?
 }
 

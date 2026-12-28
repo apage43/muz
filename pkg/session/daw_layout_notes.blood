@@ -14,10 +14,15 @@ priv fn dl_point(mut xml: str, tick: u64, value: f64, ramp: bool) {
 // the tuning slot. Hosted third-party plugins receive channel and note data
 // directly; do not apply the native plug-in's MIDI resolution policy to them.
 @derive(Copy)
-priv struct DlTarget { native: bool, tuning: bool, lanes: u64 }
+priv struct DlTarget {
+    native: bool = true
+    tuning: bool = false
+    lanes: u64 = 0
+    bend_up: f64 = 2.0
+    bend_down: f64 = 2.0
+}
 
-priv fn dl_target(d: sound.Device) -> DlTarget {
-    if d.hosted { return DlTarget { native: false, tuning: false, lanes: 0 } }
+priv fn dl_native_target(d: sound.Device) -> DlTarget {
     let lanes: u64 = if d.graph is .Some(g) { g.expression_reads | 0x13 } else {
         match d.id {
             "sampler.sfz" | "sampler.dir" | "sampler.zones" => 0x1f,
@@ -26,10 +31,10 @@ priv fn dl_target(d: sound.Device) -> DlTarget {
             "synth.string_instrument" | "synth.woodwind" => 0xff,
             "synth.kit" => 0x13,
             "synth.drums" => 0,
-            _ => return DlTarget { native: true, tuning: false, lanes: 0xff },
+            _ => return DlTarget { lanes: 0xff },
         }
     }
-    DlTarget { native: true, tuning: (lanes & 8) != 0, lanes }
+    DlTarget { tuning: (lanes & 8) != 0, lanes }
 }
 
 priv struct DlExpression { name: str, unit: str, owner: str = "", points: str = "" }

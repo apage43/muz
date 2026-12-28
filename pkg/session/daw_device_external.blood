@@ -47,14 +47,21 @@ priv fn daw_external_state(root: str, d: sound.Device, cfg: plugs.Resolved, id: 
     .None
 }
 
-priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<DawFile>, mut xml: str, mut report: Fidelity)
+priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<DawFile>, mut result: DawDevices, mut report: Fidelity)
         needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let reference = muse.field(d.call, "bundle").text
-    let cfg = try { plugs.daw_reference(p.root, reference, d.id)? } catch {
+    let cfg = try {
+        let resolved = plugs.daw_reference(p.root, reference, d.id)?
+        sound.apply_bend_range(d, mut resolved)?
+        resolved
+    } catch {
         plugs.Error { message } => fail Error { message: "${d.path}: $message" }
     }
     let vst = cfg.format == "Vst3"
     if (d.id == "clap" && vst) || (d.id == "vst3" && !vst) { fail Error { message: "${d.path}: $reference is ${cfg.format}, not ${d.id}" } }
+    if d.instrument {
+        result.clip.target = DlTarget { native: false, bend_up: cfg.bend_up, bend_down: cfg.bend_down }
+    }
     let lower = std.text.ascii_lower_str(cfg.path)
     let by_path = cfg.plugin_id.is_empty() && (cfg.path.contains("/") || cfg.path.contains("\\") || lower.ends_with(".clap") || lower.ends_with(".vst3"))
     let path = x_authored(p.music.routing, d.path).to_owned()
@@ -84,11 +91,11 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
     let leaf = std.path.file_name(cfg.path) ?? cfg.path.clone()
     let dot = std.text.rfind(leaf, ".") ?? leaf.len()
     let name = if dot == 0 { x_xml(leaf) } else { x_xml(leaf[..dot]) }
-    xml.push("<$tag id=\"${x_id(mut next)}\" name=\"${x_xml(path)}\" deviceID=\"${x_xml(id)}\" deviceName=\"$name\" deviceRole=\"$role\" loaded=\"true\"><Parameters>")
-    xml.push(params)
-    xml.push("</Parameters><Enabled id=\"${x_id(mut next)}\" name=\"On/Off\" value=\"true\"/>")
-    xml.push(state_xml)
-    xml.push("</$tag>")
+    result.xml.push("<$tag id=\"${x_id(mut next)}\" name=\"${x_xml(path)}\" deviceID=\"${x_xml(id)}\" deviceName=\"$name\" deviceRole=\"$role\" loaded=\"true\"><Parameters>")
+    result.xml.push(params)
+    result.xml.push("</Parameters><Enabled id=\"${x_id(mut next)}\" name=\"On/Off\" value=\"true\"/>")
+    result.xml.push(state_xml)
+    result.xml.push("</$tag>")
     // Native plugin IDs and their ranges are not knowable from named engine
     // slots without opening the plugin, so never invent an automation target.
     for knob in d.knobs {

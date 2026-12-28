@@ -92,14 +92,12 @@ priv fn dl_parts(p: Project, layout: DlLayout, mut clips: Vec<DlClip>, mut next:
     for i in layout.order {
         let strip = layout.strips[i]
         if strip.part.is_empty() { continue }
-        let r = p.rig.routes[i]
         let .Some(plan) = x_generic(p.music, strip.part) else {
-            x_record(mut report, "track.part_missing", r.id, "Dropped")
+            x_record(mut report, "track.part_missing", p.rig.routes[i].id, "Dropped")
             continue
         }
         bound.insert(strip.part.clone())
-        let target = dl_target(p.rig.devices[r.source])
-        dl_performance(mut clips[i], p.music, plan, target, mut end, mut next, mut report)?
+        dl_performance(mut clips[i], p.music, plan, mut end, mut next, mut report)?
     }
     let unbound = Vec.new<str>()
     for part in p.music.parts {
@@ -128,7 +126,7 @@ priv fn x_daw(p: Project, patches: Map<str, str>, mut report: Fidelity) -> DawBu
         let devices = x_devices(p, patches, i, mut next, mut result.files, mut report)?
         if i == p.rig.master { dl_track(mut result.master_track, p, layout, i, devices.xml, mut next) }
         else { dl_track(mut xml, p, layout, i, devices.xml, mut next) }
-        clips[i].automation = move devices.automation
+        clips[i] = move devices.clip
     }
     // Device fragments also contain parameter timelines. Keep their fidelity
     // records in the same order as the handoff: graph, devices, notes, lanes.

@@ -14,7 +14,7 @@ priv struct DawBundle {
 }
 priv struct DawFile { path: str, data: std.bytes.Bytes }
 priv struct DawStem { id: str, path: str, frames: u64 }
-priv struct DawDevices { xml: str = "", automation: str = "" }
+priv struct DawDevices { xml: str = "", clip: DlClip = DlClip {} }
 
 priv fn x_id(mut next: u64) -> str {
     let id = "id$next"

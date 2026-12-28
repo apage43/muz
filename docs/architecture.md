@@ -25,4 +25,6 @@ A project supervisor arbitrates transport and editing independently. Read-only w
 
 `bmz` locates its Desk and host companions in the installation. Device inspection, playback and rendering can execute third-party code. Worker boundaries reduce the effect of crashes, not the authority of untrusted code. Inspect unfamiliar projects with `check --inventory` before allowing external execution. Keep credentials, prompts, plugin state, library paths, identifiable event reports and unredacted recordings private.
 
-DAWProject describes editable performance and routing with per-item fidelity; optional muted stems preserve audio when the receiving system lacks a sound. MIDI does not describe the mixer. Check the receiving DAW after opening and after saving/reopening. Neither an export report nor a successful plugin scan is an attended listening test.
+DAWProject describes editable performance and routing with per-item fidelity. A bus receiving a post-fader send is an effect return, even if another track routes directly to it. Other buses stay submixes. Some hosts ignore sends to the master. Check the destination instrument’s pitch-wheel range against the score: a normal bend uses two semitones in each direction unless the external instrument specifies another range. MIDI does not describe the mixer.
+
+Check the receiving DAW after opening and after saving/reopening. Compare the optional muted stems **instead of** their source tracks, one at a time. Neither an export report nor a successful plugin scan is an attended listening test.

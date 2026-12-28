@@ -150,15 +150,18 @@ def bundle(cli, dest, accents):
         controls = {p.find('Target').get('expression'): p for p in lead.iter('Points')}
         cc = controls['channelController']
         assert cc.find('Target').get('controller') == '1' and points(cc) == [(2, .5, 'hold')]
-        assert points(controls['pitchBend'])[0] == (2, -1, 'hold')
+        wheel = controls['pitchBend']
+        assert wheel.get('unit') == 'normalized' and wheel.find('Target').get('channel') == '0'
+        assert points(wheel) == [(0, .5, 'hold'), (2, .25, 'hold'), (3, .5, 'hold')]
         master = channels['master']
         assert master.get('role') == 'master' and 'destination' not in master.attrib
+        assert channels['room'].get('role') == 'effect' and channels['band'].get('role') == 'submix'
         assert channels['band'].get('destination') == channels['room'].get('destination') == master.get('id')
         strip = channels['lead']
-        assert strip.get('destination') == channels['band'].get('id')
+        assert strip.get('role') == 'regular' and strip.get('destination') == channels['band'].get('id')
         send, = strip.iter('Send')
         assert send.get('destination') == channels['room'].get('id') and send.get('type') == 'post'
-        assert float(send.find('Volume').get('value')) == -12
+        assert send.find('Volume').get('unit') == 'decibel' and float(send.find('Volume').get('value')) == -12
         assert float(strip.find('Pan').get('value')) == .5 and float(strip.find('Volume').get('value')) == 0
         plugins = {p.get('name'): p for p in root.iter('ClapPlugin')}
         states = {name: native_state(z, plugin) for name, plugin in plugins.items()}
@@ -320,6 +323,68 @@ def exports(cli):
     assert ('channel.shared_midi_channel', 'voice15', 'Approximated') in issues
     channels = [op & 15 for track in midi_tracks(dest).values() for _, op, *_ in track if op >> 4 == 9]
     assert channels == [*range(9), *range(10, 16), 0], channels
+
+
+def returns_and_wheel(cli):
+    dest = cli.root / 'wheel.dawproject'
+    phrase = SPINE + '''part line : Poly {
+  score { | c4:q@bend(-1st) r:q g4:q@bend(1st) r:q | }
+  with gate(50%)
+}
+'''
+    routing = '''track lead = line -> synth.studio() -> master, sends = {wet: -9dB}
+track direct = note(E4) -> synth.studio() -> wet
+bus wet = -> master
+'''
+    cli.score(phrase + routing)
+    export(cli, dest, '--strict')
+    with ZipFile(dest) as z:
+        root = ET.fromstring(z.read('project.xml'))
+    channels = {t.get('name'): t.find('Channel') for t in root.findall('Structure/Track')}
+    wet = channels['wet']
+    assert wet.get('role') == 'effect' and channels['direct'].get('destination') == wet.get('id')
+    send, = channels['lead'].iter('Send')
+    assert send.get('destination') == wet.get('id') and send.get('type') == 'post'
+    assert float(send.find('Volume').get('value')) == -9
+
+    # A rejected tap must not turn a normal submix into an effect return.
+    for send, code in [('wet: {gain: -9dB, pre: true}', 'edge.unmapped'), ('master: -9dB', 'edge.send_to_master')]:
+        cli.score(phrase + routing.replace('wet: -9dB', send))
+        before = dest.read_bytes()
+        refusal = export(cli, dest, '--strict', refused=True)
+        assert dest.read_bytes() == before and any(c == code for c, _, _ in refusal[0]), refusal
+        assert export(cli, dest) == refusal
+        with ZipFile(dest) as z:
+            root = ET.fromstring(z.read('project.xml'))
+        assert root.find(".//Track[@name='wet']/Channel").get('role') == 'submix'
+        master = root.find(".//Track[@name='master']/Channel")
+        assert master.get('role') == 'master' and 'destination' not in master.attrib
+        if code == 'edge.unmapped':
+            assert root.find('.//Send') is None
+        else:
+            assert root.find('.//Send').get('destination') == master.get('id')
+
+    def wheel(instrument, down, up, clipped=False):
+        cli.score(phrase + f'track lead = line -> {instrument} -> master\n')
+        issues, _ = export(cli, dest)
+        assert (('gesture.pitch_bend_out_of_range', 'line', 'Approximated') in issues) == clipped, issues
+        if clipped:
+            before = dest.read_bytes()
+            assert export(cli, dest, '--strict', refused=True)[0] == issues and dest.read_bytes() == before
+        with ZipFile(dest) as z:
+            root = ET.fromstring(z.read('project.xml'))
+        lane, = [p for p in root.iter('Points') if p.find('Target').get('expression') == 'pitchBend']
+        assert lane.get('unit') == 'normalized'
+        assert points(lane) == [(0, down, 'hold'), (.5, .5, 'hold'), (2, up, 'hold'), (2.5, .5, 'hold')], points(lane)
+
+    wheel('synth.studio()', .25, .75)
+    phrase = phrase.replace('-1st', '-3st').replace('(1st)', '(2st)')
+    wheel('synth.studio()', 0, 1, clipped=True)
+    (cli.root / 'plugins.json').write_text(json.dumps({
+        'wheel': {'path': 'Missing.clap', 'class': 'org.example.wheel', 'bend_range': {'up': 8, 'down': 4}}}))
+    wheel('clap("wheel")', .125, .625)
+    wheel('clap("wheel", bend_range = 4st)', .125, .75)
+    wheel('clap("wheel", bend_range = {up: 0st, down: 6st})', .25, .5, clipped=True)
 
 
 def meters(cli):
@@ -684,6 +749,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-interchange-') as directory:
         cli = record['Cli'](Path(directory), Path(sys.argv[1]).resolve(strict=True))
         exports(cli)
+        returns_and_wheel(cli)
         conductor_title(cli)
         meters(cli)
         device_defaults(cli)

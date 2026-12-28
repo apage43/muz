@@ -11,6 +11,7 @@ priv struct DlStrip {
     destination: u64 = std.u64.MAX
     volume: f64 = 0.0
     sends: Vec<DlSend> = []
+    receives_send: bool = false
 }
 
 priv struct DlLayout { strips: Vec<DlStrip>, order: Vec<u64> = [] }
@@ -81,6 +82,13 @@ priv fn dl_edges(mut layout: DlLayout, p: Project, by_name: Map<str, u64>, mut r
             } else { dl_unmapped(mut report, tap, dl_bus_input(bus)) }
             continue
         }
+        // A return can also receive a track's main output. Only an emitted
+        // send makes it an effect channel; a plain submix has no send input.
+        if dest == p.rig.master {
+            // The terminal channel cannot also be a return. Some readers
+            // discard this send even though the destination ID is valid.
+            x_record(mut report, "edge.send_to_master", e.stage, "Approximated")
+        } else { layout.strips[dest].receives_send = true }
         layout.strips[source].sends.push(DlSend { edge: i, destination: dest })
     }
     for i in layout.order {
@@ -154,7 +162,11 @@ priv fn dl_volume(mut xml: str, id: str, db: f64) {
 priv fn dl_track(mut xml: str, p: Project, layout: DlLayout, i: u64, devices: str, mut next: u64) {
     let r = p.rig.routes[i]
     let strip = layout.strips[i]
-    let role = match r.kind { "master" => "master", "bus" => "submix", _ => "regular" }
+    let role = match r.kind {
+        "master" => "master",
+        "bus" => if strip.receives_send { "effect" } else { "submix" },
+        _ => "regular",
+    }
     let content = if r.kind is "track" | "pad" { "notes" } else { "audio" }
     xml.push("<Track id=\"${strip.track}\" name=\"${x_xml(r.id)}\" contentType=\"$content\" loaded=\"true\">")
     xml.push("<Channel id=\"${strip.channel}\" role=\"$role\" audioChannels=\"2\" solo=\"false\"")

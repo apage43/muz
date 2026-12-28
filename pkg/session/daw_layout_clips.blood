@@ -1,6 +1,6 @@
 namespace session
 
-priv struct DlClip { notes: str = "", gestures: str = "", automation: str = "" }
+priv struct DlClip { notes: str = "", gestures: str = "", automation: str = "", target: DlTarget = DlTarget {} }
 
 // Pitch wheel first, then CC number. Within a timeline the generic
 // performance's order matters, including steps at exactly the same time.
@@ -38,23 +38,33 @@ priv fn dl_gestures(mut xml: str, c: conductor.Clock, plan: perform.Plan, gestur
                     x_record(mut report, "gesture.pitch_bend_invalid", plan.part, "Dropped")
                     continue
                 }
-                if target.native && value.abs() > 2.0 {
+                // Channel wheel data is unipolar, unlike note transpose
+                // (semitones). Disabled travel on either side stays centered.
+                let travel = if value < 0.0 { target.bend_down } else { target.bend_up }
+                if value.abs() > travel {
                     x_record(mut report, "gesture.pitch_bend_out_of_range", plan.part, "Approximated")
                 }
+                value = if travel == 0.0 { 0.5 } else { 0.5 + 0.5 * (value / travel).clamp(-1.0, 1.0) }
             }
             "ks" => { x_record(mut report, "gesture.keyswitch", plan.part, "Dropped"); continue }
             _ => { x_record(mut report, "gesture.unsupported", plan.part, "Dropped"); continue }
         }
         let at = x_tick(c, g.at)
         end = std.num.max(end, at)
-        if index[slot] == std.u64.MAX { index[slot] = lanes.len(); lanes.push("") }
+        if index[slot] == std.u64.MAX {
+            index[slot] = lanes.len()
+            let lane = ""
+            // Hosts can extend the first point backward to the clip start.
+            if slot == 0 && at != 0 { dl_point(mut lane, 0, 0.5, false) }
+            lanes.push(move lane)
+        }
         dl_point(mut lanes[index[slot]], at, value, false)
     }
     for slot in 0..index.len() {
         if index[slot] == std.u64.MAX { continue }
         let id = x_id(mut next)
         if slot == 0 {
-            xml.push("<Points id=\"$id\" unit=\"semitones\"><Target expression=\"pitchBend\" channel=\"0\"/>")
+            xml.push("<Points id=\"$id\" unit=\"normalized\"><Target expression=\"pitchBend\" channel=\"0\"/>")
         } else {
             xml.push("<Points id=\"$id\" unit=\"normalized\"><Target expression=\"channelController\" channel=\"0\" controller=\"${slot - 1}\"/>")
         }
@@ -63,11 +73,12 @@ priv fn dl_gestures(mut xml: str, c: conductor.Clock, plan: perform.Plan, gestur
     }
 }
 
-priv fn dl_performance(mut clip: DlClip, m: score.Score, plan: perform.Plan, target: DlTarget,
+priv fn dl_performance(mut clip: DlClip, m: score.Score, plan: perform.Plan,
                        mut end: u64, mut next: u64, mut report: Fidelity) needs { dsp.Math } fails { Error } {
     if !plan.syllables.is_empty() { x_record(mut report, "note.lyrics", plan.part, "Dropped") }
     let gestures = x_gestures(plan)
     if plan.tones.is_empty() && gestures.is_empty() { return }
+    let target = clip.target
     let pattern = score_pattern(m, plan.part)?
     let c = m.env.clock
     let notes = x_notes(c, plan)

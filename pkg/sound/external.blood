@@ -64,6 +64,22 @@ priv fn module_digest(path: str) -> (str, u64) needs { std.sys.Fs } fails { std.
     (std.enc.hex_32(hash.finish()), count)
 }
 
+// Structural export can resolve an alias without opening the binary. Apply
+// the same score overrides and validation as the playback worker.
+pub fn apply_bend_range(d: Device, mut spec: plugs.Resolved) fails { plugs.Error } {
+    let range = muse.field(d.call, "bend_range")
+    if range.kind == "num" { spec.bend_up = range.n; spec.bend_down = range.n }
+    if range.kind == "record" {
+        let up = muse.field(range, "up")
+        let down = muse.field(range, "down")
+        spec.bend_up = if up.kind == "num" { up.n } else { 2.0 }
+        spec.bend_down = if down.kind == "num" { down.n } else { spec.bend_up }
+    }
+    for value in [spec.bend_up, spec.bend_down] {
+        if !value.is_finite() || value < 0.0 || value > 127.0 { fail plugs.Error { message: "bend_range must be within 0..127 semitones" } }
+    }
+}
+
 priv fn resolve_plugin(mut d: Device, root: str, retain: bool) needs { std.sys.Fs, std.sys.Env } fails { plugs.Error } {
     let reference = muse.field(d.call, "bundle")
     let spec = plugs.resolve(root, reference.text)?
@@ -80,17 +96,7 @@ priv fn resolve_plugin(mut d: Device, root: str, retain: bool) needs { std.sys.F
         if !(mode is "latched" | "transient") { fail plugs.Error { message: "keyswitch_mode must be latched or transient" } }
         spec.keyswitch_mode = move mode
     }
-    let range = muse.field(d.call, "bend_range")
-    if range.kind == "num" { spec.bend_up = range.n; spec.bend_down = range.n }
-    if range.kind == "record" {
-        let up = muse.field(range, "up")
-        let down = muse.field(range, "down")
-        spec.bend_up = if up.kind == "num" { up.n } else { 2.0 }
-        spec.bend_down = if down.kind == "num" { down.n } else { spec.bend_up }
-    }
-    for value in [spec.bend_up, spec.bend_down] {
-        if !value.is_finite() || value < 0.0 || value > 127.0 { fail plugs.Error { message: "bend_range must be within 0..127 semitones" } }
-    }
+    apply_bend_range(d, mut spec)?
     let offline = muse.field(d.call, "offline")
     if offline.kind == "bool" { d.offline = .Some(offline.n != 0.0) }
     let preset = muse.field(d.call, "state")
