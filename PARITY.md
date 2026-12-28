@@ -1,10 +1,35 @@
 # BMZ · Can it replace Rust mz?
 
-**Keep Rust available.** G6c passed the automated production rehearsal, not an attended cutover. Repeat Play was close to Rust on three scores. Fast seek was slower, and the sample-heavy score could still hold playback for seconds. Smooth tuning remains the default. The last stepped-tuning comparison still has 12 audio windows outside the original limits.
+**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. Fast seek was slower than Rust in G6c, and the sample-heavy score could still hold playback for seconds. Smooth tuning remains the default; 12 stepped-tuning windows remain outside the original limits.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G6d attended cutover
+
+**[Cutover](SURFACE.md#cutover-test) remains open.** Linux x86-64, moved BMZ 0.1.0 headless and full packages, Rust `mz` 0.2 at `89ba8419a160`. Private scores, decisions, plugin states and recordings stayed outside the repository. The automated release rehearsal and the attended checks below are separate evidence.
+
+### Listening, copying and rollback
+
+- A six-file acoustic score ran from the beginning on both engines at 48 kHz, 256-frame blocks, 6,615,278 stereo frames each including a one-second tail. Checked both files and decoded PCM independently. The owner heard a randomized pair of the same 624,303-frame ending, level matched to −21.98 LUFS, and reported **no preference**. This was one passage, not a preference for either engine or a null test. The cross-engine request was marked unverified: the Rust recording was not a BMZ receipt.
+- With the source and pre-match renders offline, fresh processes reopened the neutral answer and both sealed recordings. Restoring the Rust project preserved its source hashes and all 73 gate records. Separate installed rehearsals reopened a Rust decision and its media, edited a copy through Sketch and review, and verified rollback.
+- Moving the copy to another directory depth exposed a revision change caused by the installation path. Unmodified installed `std/` and `packs/` modules now use the same revision as their built-ins. Two roots × three executables (full, headless, detached) agreed on the eight-file closure and revision. The moved BMZ render matched its prior PCM for every frame. Existing decisions retained their old IDs and original media; they were **not** rebound to the new revision. [Revision boundaries](docs/architecture.md#what-is-durable).
+
+### Bitwig Studio 6.0.11
+
+Imported DAWProject into the actual host, saved in native format, closed, reopened and exported again. Captured stereo digitally via JACK2 at 48 kHz with 1,024-frame blocks, not through speakers. The final three archives and CLAP binary matched the hosted inputs byte for byte.
+
+- **Strict controls.** Bitwig had ignored a post-fader return and clamped the pitch wheel. Return buses now export as effects; pitch uses the host's centered wheel and the resolved ranges. Eight- and sixteen-note checks covered center, both directions, a −12 dB return (0.251189 linear) and a bus with both a direct feed and a send. Pitch error was at most 0.18 Hz. Each native reopen matched 210,000 onset-aligned stereo frames including releases. A send to master is reported as lossy and rejected in strict mode.
+- **Migrated session.** Eleven BMZ instrument/effect instances reopened with routes, five notes, filter automation (1,800 → 400 → 1,200 Hz), a 120 BPM 4/4 → 96 BPM 2/4 change and two muted references. Muting all produced silence. Played each editable lead and reference separately; each reference matched its embedded 192,000 frames. Strict refusal preserved the prior destination. Permissive export dropped sidechain and keyswitch information and approximated controller values and automation smoothing.
+- **Not lossless.** The automated native reopen differed over the first 1,039 frames (about 22 ms, peak absolute difference 0.04941); current Rust also differed at onset. Bitwig's subsequent DAWProject export mislabeled instrument roles as audio effects despite working native playback. Two older archives with MZDS v1 states did not sound, even with their original IDs. The current Rust reader accepts v2, not v1. Keep these archives and the environment that created them; no v1 conversion was established.
+
+### Devices and remaining checks
+
+- Two Pianoteq 9.2.4 VST3 and three OrbitCab 2.5.0 CLAP instances on an isolated one-bar rig produced identical nonzero stereo cold, warm and after state rebind. After one canonical save, subsequent states were stable. An offline SoulX-Singer CPU phrase required explicit local configuration after migration; cold store and reuse produced 96,000 frames without fallback.
+- A silent stream reached the USB output through PipeWire. Removing just that stream released two held gates; recovery stayed paused until explicit Play at the retained frame. A software ALSA sequencer source exercised overlapping notes, sustain, panic, disappearance and explicit reconnect. **Still required:** a physical controller, actual interface interruption and audible recovery. The owner deferred that session. Neither a software port nor a silent stream closes it.
+
+Repeat the automated portion with `make dist`, `python3 tools/check-dist.py`, `python3 tools/check-dist.py --headless-only --isolated` and `python3 tools/check-cutover.py --reference /path/to/mz`. Run `make -C pkg/clap qualify` for callback and signal comparisons. These commands do not substitute for a DAW, hardware or human listening.
 
 ## G6c production rehearsal
 
@@ -43,8 +68,6 @@ Both Linux archives ran after relocation. Headless native commands also ran in a
 The scoped Blood cohorts passed 422 and 341 tests; the final projection rerun passed 369 affected tests, not 369 additional cases. All 11 public pieces plus the decision example passed acoustic checks. The DSP ring delivered 24,000 frames with zero deadline misses or missing frames; an injected 17-frame shortage was counted and zero-filled. The native CLAP host exercised two concurrent instances and a 1,029-event burst without callback allocations, frees or locks. The product chain matched through the tail at 44.1 and 48 kHz with aligned and irregular blocks.
 
 Repeat with `make test-dsp test-clap test-examples test-physical test-windows test-dist`, `python3 tools/check-dist.py --headless-only --isolated` and `python3 tools/check-cutover.py --reference /path/to/current/mz`. Also run `tools/check-{output,monitor,engine,external,host,devices,vocals,resources,record,migration,midi-events,interchange,decision,daemon}.py` with `build/bmz` (`build/bmz-output` for output), `--desk` for host/devices and `--reference /path/to/current/mz` for migration/MIDI. Private performance measurements require the same scores, assets and observation intervals; the fixtures do not reproduce those timings.
-
-**Next: G6d** — [attended cutover](SURFACE.md#cutover-test), including physical devices, an actual DAW and listening, commercial rigs where relevant and explicit owner approval. Do not retire Rust on these results.
 
 ## G6b daily Desk
 
