@@ -7,6 +7,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+def midi(compare, interchange):
+    smf, track = interchange['smf'], interchange['track']
+    name = (0, 'ff 03 01 61')
+    conductor = track(name, (0, 'ff 51 03 07 a1 20'))
+    first, second = (0, '90 40 7f'), (0, '90 43 7f')
+    end = (12, '80 40 00')
+    played = track(name, first, second, end)
+    expected = smf(conductor, played)
+    running = smf(conductor, track(name, first, (0, '43 7f'), end))
+    different, coverage = compare(running, expected)
+    assert not different and coverage == {'same_bytes': 0, 'events': 8, 'channel_messages': 3, 'note_on': 2}
+    for reason, changed in (
+            ('meta', smf(track(name, (0, 'ff 51 03 07 a1 21')), played)),
+            ('payload', smf(conductor, track(name, second, first, end))),
+            ('tick', smf(conductor, track(name, first, second, (13, end[1])))),
+            ('status', smf(conductor, track(name, first, second, (12, '90 40 00'))))):
+        assert compare(changed, expected) == ({'midi.' + reason: 1}, {})
+    for malformed in (expected[:-1], expected + b'x', smf(conductor, track(name, (1, 'ff 2f 00')))):
+        assert compare(malformed, malformed) == ({'invalid_report': 1}, {})
+
+
 def report(native):
     ids = [90, 80, 70]
     groups = [5, 8, 9]

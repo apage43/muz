@@ -1,7 +1,12 @@
 """Compare detached eval --json event streams without publishing score data.
 
 python3 tools/check-events.py build/bmz examples --reference /path/to/mz
+python3 tools/check-events.py build/bmz examples --reference /path/to/mz --midi
 python3 tools/check-events.py --self-check
+
+--midi compares complete SMFs by track ordinal, absolute tick and in-track
+message order, including metadata and end markers. Same bytes are counted
+separately: running status can give an identical stream a different encoding.
 
 compare(bmz, reference) accepts decoded reports and returns a Counter of fixed
 reason codes. Counts are differing rows/fields, not edit distances: a missing
@@ -11,7 +16,8 @@ attack can affect the rest of an ordered stream. No report values are returned.
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from itertools import groupby, pairwise, repeat
+from functools import cache
+from itertools import groupby, pairwise, repeat, zip_longest
 import json
 from math import ceil, floor, isfinite, log
 from operator import itemgetter
@@ -19,8 +25,9 @@ import os
 from pathlib import Path
 import runpy
 import shutil
-from struct import Struct
+from struct import Struct, error as StructError
 import subprocess
+import tempfile
 
 
 PROJECTS = runpy.run_path(str(Path(__file__).with_name('check-projects.py')))
@@ -819,6 +826,68 @@ def check(path, bmz, reference):
         return Counter({'invalid_report': 1}), Counter()
 
 
+@cache
+def interchange():
+    return runpy.run_path(str(Path(__file__).with_name('check-interchange.py')))
+
+
+def midi_events(raw):
+    for index, chunk in enumerate(interchange()['midi_chunks'](raw)):
+        for event in chunk:
+            yield (index, *event)
+
+
+def compare_midi(actual, expected):
+    coverage = Counter(same_bytes=int(actual == expected))
+    try:
+        for a, b in zip_longest(midi_events(actual), midi_events(expected)):
+            if a != b:
+                if a is None or b is None:
+                    reason = 'length'
+                elif a[0] != b[0]:
+                    reason = 'track'
+                elif a[1] != b[1]:
+                    reason = 'tick'
+                elif a[2] != b[2]:
+                    reason = 'status'
+                else:
+                    reason = 'meta' if a[2] == 255 else 'payload'
+                return Counter({'midi.' + reason: 1}), Counter()
+            coverage['events'] += 1
+            if a[2] != 255:
+                coverage['channel_messages'] += 1
+                if a[2] >> 4 == 9 and a[-1]:
+                    coverage['note_on'] += 1
+    except (AssertionError, ValueError, IndexError, StructError):
+        return Counter(invalid_report=1), Counter()
+    return Counter(), coverage
+
+
+def check_midi(path, bmz, reference):
+    files = []
+    for side, command in (('reference', reference), ('bmz', bmz)):
+        # Only this export's empty scratch directory is writable.
+        with tempfile.TemporaryDirectory(dir='/tmp') as out:
+            boundary = command.index('--')
+            args = [*command[:boundary], '--bind', out, '/out', *command[boundary:],
+                    './' + str(path), '-o', '/out/check.mid']
+            try:
+                run = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=90)
+            except subprocess.TimeoutExpired:
+                return Counter({side + '.timeout': 1}), Counter()
+            if run.returncode == 3 and side == 'reference':
+                return None, Counter()
+            if run.returncode:
+                reason = 'rejected' if run.returncode == 3 else 'execution_error'
+                return Counter({side + '.' + reason: 1}), Counter()
+            dest = Path(out) / 'check.mid'
+            if dest.is_symlink() or not dest.is_file():
+                return Counter({side + '.missing_midi': 1}), Counter()
+            files.append(dest.read_bytes())
+    return compare_midi(files[1], files[0])
+
+
 class PrivateParser(argparse.ArgumentParser):
     def error(self, message):
         self.exit(2, 'Invalid arguments; see --help. Expected executables, a score directory '
@@ -832,6 +901,7 @@ def main():
     parser.add_argument('--reference', type=Path, help='original mz executable (required for comparisons)')
     parser.add_argument('--packs', type=Path, help='mount an existing sample vault read-only')
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--midi', action='store_true', help='compare complete MIDI exports instead of eval projections')
     parser.add_argument('--only-from', type=Path, metavar='REPORT',
                         help='rerun targets_by_hash failures from a report with the same root')
     parser.add_argument('--self-check', action='store_true', help='run public synthetic report checks only')
@@ -841,6 +911,7 @@ def main():
     if opts.self_check:
         checks = runpy.run_path(str(Path(__file__).with_name('check-events-selfcheck.py')))
         checks['run'](compare, native_expression, PROJECTS, lane_seconds, expression_events)
+        checks['midi'](compare_midi, interchange())
         print('Event comparison self-checks passed.')
         return 0
     if (not shutil.which('bwrap') or opts.jobs < 1 or not opts.root or opts.root.is_symlink()
@@ -859,15 +930,16 @@ def main():
     if opts.only_from:
         targets = PROJECTS['only_failures'](targets, opts.only_from, skipped)
     packs = opts.packs.resolve() if opts.packs else None
-    bmz = PROJECTS['command'](root, opts.bmz.resolve(), False, packs, 'eval')
-    reference = PROJECTS['command'](root, opts.reference.resolve(), True, packs, 'eval')
+    action = 'dawproject' if opts.midi else 'eval'
+    bmz = PROJECTS['command'](root, opts.bmz.resolve(), False, packs, action)
+    reference = PROJECTS['command'](root, opts.reference.resolve(), True, packs, action)
     affected, counts, failures = Counter(), Counter(), {}
     errors, rejected = Counter(), []
     coverage = Counter()
     matched = mismatched = 0
     # Only counters cross the process boundary, even for very large reports.
     with ProcessPoolExecutor(min(opts.jobs, len(targets))) as workers:
-        results = workers.map(check, targets, repeat(bmz), repeat(reference))
+        results = workers.map(check_midi if opts.midi else check, targets, repeat(bmz), repeat(reference))
         for path, (result, observed) in zip(targets, results):
             coverage.update(observed)
             if result is not None and not result:
@@ -887,7 +959,7 @@ def main():
                 counts.update(result)
     print(json.dumps({'targets': len(targets), 'compared': matched + mismatched,
                       'matched': matched, 'mismatched': mismatched, 'skipped': skipped,
-                      'track_coverage': coverage,
+                      ('midi_coverage' if opts.midi else 'track_coverage'): coverage,
                       'reference_rejected_hashes': rejected, 'errors': errors,
                       'failed': len(failures), 'differences': affected, 'counts': counts,
                       'targets_by_hash': failures}, sort_keys=True, indent=2))
