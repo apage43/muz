@@ -1,10 +1,22 @@
 # BMZ · Can it replace Rust mz?
 
-**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. G7a keeps playback responsive during freeze, but Fast seek still trails Rust on all four measured scores. Smooth tuning remains the default; 12 stepped-tuning windows remain outside the original limits.
+**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. G7a keeps playback responsive during freeze, but Fast seek still trails Rust on all four measured scores. Smooth tuning remains the default. All 12 previously divergent stepped-tuning windows now match Rust bit-for-bit in bounded preview.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G7c](#g7c-composer-trials-and-audio-retest), [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G7c Composer trials and audio retest
+
+**Writing and handoff.** Independent authors used BMZ alone to write three original pieces: an expressive 3/4 trio, a six-part 7/8 arrangement and a split 6/8 project. Fresh collaborators traced and revised one gesture without changing its helper, rewrote only a second occurrence, and applied a pan change against a reviewed full render. The first two edits preserved audio before the intended entrance. The pan edit affected the whole player, including its tail into the next section; reopening reproduced the reviewed WAV byte-for-byte.
+
+Both editions passed all 20 declared checks each. All six fresh stereo prints matched the corresponding authors’ audio at 48 kHz. Native Desk opened, switched and played all three scores, including a seek into the second occurrence. A paced silent sink verifies transport, not listening approval or hardware recovery.
+
+**Reading the evidence.** `bmz trace` separates a note’s constructor, pitch source, caller and placement, with a written frame span distinct from performed release. `bmz eval` distinguishes interruptions of held notes from reuse after note-off. For an attack shorter than 400 ms, use RMS and peak rather than claiming an integrated loudness reading. See [checking and reviewing scores](docs/check.md).
+
+**Bounded Rust comparison.** The [12 historical differences](#audio-limits-still-open) on ten targets were replayed with `BMZ_PATCH_TUNING=stepped`, 48 kHz, 256-frame blocks and the original preview origins and limits. One onset, nine busy passages and two releases matched exactly: 288,000 stereo frames. This was not a new corpus census or a replay from frame zero. The earlier full-history results below remain historical.
+
+The differences started before the EQ that made them easier to detect. Separate dry and processed comparisons covered Studio oscillators, stereo SFZ playback, filters and a slowly rotating frequency shifter. `tools/check-audio-compat.py` now requires bit equality for these probes. The focused selection passed 27/27 in stepped mode and 12/12 in smooth mode; smooth and stepped are not expected to produce identical pitch motion.
 
 ## G7b Desk navigation and upgrades
 
