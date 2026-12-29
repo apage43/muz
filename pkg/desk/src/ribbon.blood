@@ -208,7 +208,7 @@ priv fn ink_band(mut g: ui.canvas.Ctx, band: InkBand, left: ui.Color, right: ui.
 }
 
 priv fn ink_layer(mut g: ui.canvas.Ctx, r: Ribbon, points: [session.ContourPoint], first: u64, stop: u64, extra: f32) {
-    let base = rgb(if extra == INK_RIM { LIME } else if extra > 0.0 { BASE } else { r.color })
+    let base = rgb(if extra == INK_RIM { ACCENT } else if extra > 0.0 { BASE } else { r.color })
     // Close the outline at real attacks/releases, not viewport edges.
     let cap = if r.selected && extra < INK_RIM { std.f32.min(1.25, (r.right - r.left) * 0.22) } else { 0.0f32 }
     let left = (r.left + cap).max(0.0)

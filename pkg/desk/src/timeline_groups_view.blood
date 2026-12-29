@@ -1,6 +1,6 @@
 namespace desk
 
-priv const TL_GROUP_BAR: f32 = 36.0
+priv const TL_GROUP_BAR: f32 = 32.0
 
 priv fn tl_group_button(mut v: ui.View<Msg>, id: str, text: str, w: f32, active: bool, action: GroupAction) {
     tl_button(mut v, id, text, w, 25.0, active, .Timeline(.Group(action)))
@@ -19,16 +19,15 @@ priv fn tl_group_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         v.describe(0, "Gather drums and percussion across buses · manual choices take precedence")
         tl_group_button(mut v, "edit", if t.edit_groups { "Done" } else { "Edit groups" }, 94.0, t.edit_groups, .Editor)
         v.describe(0, "Assign the selected track to a named group or leave it loose · Shift+G")
-        if width >= 1140.0 {
+        if width >= 1140.0 && (t.layout.overrides.len() != 0 || t.folded_groups != 0) {
             let manual = t.layout.overrides.len()
             let count = t.folded_groups
             let folded = if count == 1 { "1 folded group" } else { "$count folded groups" }
             let text = if manual != 0 && count != 0 { "$manual pinned  ·  $folded" }
-                else if manual != 0 { "$manual pinned" } else if count != 0 { folded.clone() } else { "View only · routing unchanged" }
-            label(mut v, "status", "  $text", 11.5, DIM, ui.FACE_MEDIUM)
-        }
-        v.space()
-        if tl_grouped(t) { fold_controls(mut v, .Timeline) }
+                else if manual != 0 { "$manual pinned" } else { folded.clone() }
+            tl_field(mut v, "status", "  $text", width - 948.0, 12.0, DIM, ui.FACE_MEDIUM)
+        } else { v.space() }
+        if t.foldable { fold_controls(mut v, .Timeline) }
     }
 }
 
@@ -45,7 +44,7 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let membership = if name.is_empty() { "Loose" } else { name.clone() }
     v.row("editTrack", ui.Box { h: .Fixed(TL_PICK), gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
         v.row("track", ui.Box { w: .Fixed(LABEL - 15.0), h: .Fill, align: .Center }) { mut v =>
-            tl_field(mut v, "selected", lane.name, LABEL - 15.0, 13.0, LIME, ui.FACE_SEMIBOLD)
+            tl_field(mut v, "selected", lane.name, LABEL - 15.0, 13.0, ACCENT, ui.FACE_SEMIBOLD)
         }
         let style = inspect_field_style(mut v)
         v.field("groupName", "New group name", t.group_text, ui.FieldSpec { style }) { move text => .GroupText(move text) }
@@ -73,7 +72,8 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
             if shown == capacity { end = i; break }
             if shown == 0 { caption(mut v, "move", "Move to") }
             v.row_ix(i, ui.Box { w: .Fixed(121.0), h: .Fill, align: .Center }) { mut v =>
-                let short = mix_abbrev(g.name, 15)
+                let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM }
+                let short = if v.measure_text(g.name, font) > 109.0 { fit_label(mut v, g.name, font, 109.0) } else { g.name.clone() }
                 tl_group_button(mut v, "move", short, 121.0, name == g.name, .Existing(i))
                 v.describe(0, "Move ${lane.name} to ${g.name}")
             }
@@ -89,7 +89,7 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
 priv fn tl_group_mix(live: session.Desk, g: TimelineGroup) -> (bool, bool, f32) {
     if g.bus != std.u64.MAX {
         let b = live.strips[g.bus]
-        return (b.mute, b.solo, b.peak)
+        return (b.mute, b.solo, if b.audible { b.peak } else { 0.0f32 })
     }
     let mute = true
     let solo = true
@@ -98,13 +98,13 @@ priv fn tl_group_mix(live: session.Desk, g: TimelineGroup) -> (bool, bool, f32) 
         let track = live.tracks[j]
         mute = mute && track.mute
         solo = solo && track.solo
-        peak = peak.max(track.peak)
+        if live.strips[j].audible { peak = peak.max(track.peak) }
     }
     (mute, solo, peak)
 }
 
 priv fn tl_group_tint(g: TimelineGroup) -> u32 {
-    match g.kind { "Bus" => ACCENT, "Manual" => AMBER, "Kit" => ROSE, "Type" => MINT, _ => 0xc2aff7 }
+    match g.kind { "Bus" => ACCENT, "Manual" => 0xc2aff7, "Kit" => 0x83d1df, "Type" => MINT, _ => DIM }
 }
 
 priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
@@ -112,14 +112,18 @@ priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
     let tint = tl_group_tint(group)
     let foldable = group.members.len() > 1
     let short = space < 148.0
-    let label_w = if short { 0.0f32 } else { v.measure_text(group.kind, ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }) + 12.0 }
+    let inset = if short { 1.0f32 } else { 5.0f32 }
+    let gap = if short { 2.0f32 } else { 4.0f32 }
+    let label_w = if short { 0.0f32 } else { v.measure_text(group.kind, ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }) + 12.0 }
     let title = if !group.folded && !group.children.is_empty() && !short { "${group.name} (${group.members.len()})" } else { group.name.clone() }
-    let title_w = v.measure_text(title, ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }) + 6.0
-    let w = space.min(title_w + label_w + 40.0)
-    let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(EDGE)) } else { .None }, radius: 3.0 })
-    v.row_at("crumb", index, ui.Box { w: .Fixed(w), h: .Fixed(25.0), pad: ui.Insets.xy(5.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
+    let title_w = v.measure_text(title, ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }) + 6.0
+    let chrome = 2.0 * inset + label_w + (if foldable { 12.0 + gap } else { 0.0f32 })
+    let w = space.min(title_w + chrome)
+    let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(EDGE)) } else { .None }, radius: 3.0, clip_children: true })
+    v.row_at("crumb", index, ui.Box { w: .Fixed(w), h: .Fixed(24.0), pad: ui.Insets.xy(inset, 0.0), gap, align: .Center, style }) { mut v =>
         if foldable {
             v.on_click(.Timeline(.Fold(index)))
+            v.on_key(.Enter, ui.Mods {}, .Timeline(.Fold(index)))
             let action = if group.folded { "Expand" } else { "Collapse" }
             v.describe(0, "$action ${group.kind} ${group.name} · ${group.members.len()} tracks")
             v.canvas_static("disclosure", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
@@ -131,9 +135,9 @@ priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
                     line(mut g, 6.0, 9.0, 11.0, 4.0, 1.8, tint)
                 }
             }
-        }
-        if !short { label(mut v, "kind", group.kind, 11.0, tint, ui.FACE_SEMIBOLD) }
-        tl_field(mut v, "title", title, (w - label_w - 30.0).max(16.0), 13.5, INK, ui.FACE_SEMIBOLD)
+        } else { v.describe(ui.READ_ONLY, "${group.kind} · ${group.name}") }
+        if !short { label(mut v, "kind", group.kind, 12.0, tint, ui.FACE_SEMIBOLD) }
+        tl_field(mut v, "title", title, w - chrome, 13.0, INK, ui.FACE_SEMIBOLD)
     }
 }
 
@@ -142,8 +146,8 @@ priv fn tl_path(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
     if g.parent != std.u64.MAX {
         tl_path(mut v, t, g.parent, space)
         if !g.name.is_empty() {
-            v.row_at("between", index, ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center }) { mut v =>
-                label(mut v, "slash", "/", 12.0, DIM, ui.FACE_MEDIUM)
+            v.row_at("between", index, ui.Box { w: .Fixed(8.0), h: .Fill, align: .Center }) { mut v =>
+                label(mut v, "slash", "›", 13.0, DIM, ui.FACE_MEDIUM)
             }
         }
     }
@@ -157,21 +161,38 @@ priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32, layout
     let depth = 1u64
     let p = group.parent
     while p != std.u64.MAX { depth += 1; p = t.groups[p].parent }
-    let space = (width - 278.0) / depth.to_f32() - 22.0
     let count = group.members.len()
+    // Reserve space for the mix buttons and count before dividing the
+    // breadcrumb. Even the deepest path must leave every level clickable.
+    let path = width - (if count > 1 { 245.0f32 } else { 21.0f32 })
+    let space = (path - 100.0 - (depth - 1).to_f32() * 12.0) / depth.to_f32()
     let start = t.lanes[group.members[0]].row
     let first = std.num.max(layout.first, start) - start + 1
     let last = std.num.min(layout.last - start, count)
     let size = if !group.folded && (first != 1 || last != count) {
         if first == last { "$first of $count" } else { "$first–$last of $count" }
     } else if count == 1 { "1 track" } else { "$count tracks" }
-    let (mute, solo, peak) = tl_group_mix(s.live, group)
     v.row_at("folder", index, ui.Box { h: .Fixed(TL_FOLDER), gap: 4.0, align: .Center, pad: ui.Insets { right: 9.0 }, style: surface(mut v, RAISED) }) { mut v =>
         v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
-        tl_path(mut v, t, index, space)
-        caption(mut v, "size", size)
-        v.space()
+        v.stack("path", ui.Box { h: .Fill }) { mut v =>
+            let levels = v.open_row("levels", ui.Box { h: .Fill, gap: 2.0, align: .Center })
+            tl_path(mut v, t, index, space)
+            tl_field(mut v, "size", "  $size", 98.0, 12.0, DIM, ui.FACE_MEDIUM)
+            let hover = index
+            while hover != std.u64.MAX && !v.is_hovered(v.id_at("crumb", hover)) { hover = t.groups[hover].parent }
+            v.end(move levels)
+            // As on the song map, show the full name without moving hit
+            // targets underneath the pointer or covering the mix switches.
+            if hover != std.u64.MAX && space < 148.0 {
+                let item = t.groups[hover]
+                v.row("reveal", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: surface(mut v, RAISED) }) { mut v =>
+                    let hint = if item.members.len() == 1 { "1 track" } else { "${item.members.len()} tracks" }
+                    tl_field(mut v, "name", "${item.kind}  ·  ${item.name}  ·  $hint", path - 12.0, 13.0, INK, ui.FACE_SEMIBOLD)
+                }
+            }
+        }
         if count > 1 {
+            let (mute, solo, peak) = tl_group_mix(s.live, group)
             let scope = if group.bus == std.u64.MAX { "tracks" } else { "bus" }
             v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
             mix_switch(mut v, "Mute $scope", 82.0, 22.0, false, mute, .Timeline(.Group(.Switch { group: index, solo: false })))
@@ -189,7 +210,7 @@ priv fn tl_summary(mut v: ui.View<Msg>, s: Studio, group: TimelineGroup, c: Came
         let i = group.members[k]
         let lane = s.live.tracks[i]
         let window = tl_window(lane.events, c)
-        let tint = if s.live.strips[i].audible { family(i) } else { DIM }
+        let tint = if s.live.strips[i].audible { family(i) } else { tl_shade(family(i), 0.5, true) }
         let y = 4.0 + (k.to_f32() + 0.5) * step
         v.stack_at("member", i, ui.Box { h: .Fill }) { mut v =>
             let start = window.start
@@ -234,13 +255,14 @@ priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: 
                         v.row_ix(i, ui.Box { h: .Fixed(step), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
                             v.on_click(.Timeline(.Group(.Reveal(i))))
                             v.rect("tint", ui.Box { w: .Fixed(9.0), h: .Fixed(3.0), style: surface(mut v, family(i)) })
-                            tl_field(mut v, "member", s.live.tracks[i].name, 130.0, 12.0, if i == c.track { LIME } else { INK }, ui.FACE_MEDIUM)
+                            let color = if i == c.track { ACCENT } else if !s.live.strips[i].audible { DIM } else { INK }
+                            tl_field(mut v, "member", s.live.tracks[i].name, 130.0, 12.0, color, ui.FACE_MEDIUM)
                         }
                     }
                 } else {
                     v.on_click(.Timeline(.Fold(index)))
                     let title = if active { "Selected · ${s.live.tracks[track].name}" } else { "${group.members.len()} hidden tracks" }
-                    tl_field(mut v, "focus", title, 148.0, 12.0, if active { LIME } else { INK }, ui.FACE_MEDIUM)
+                    tl_field(mut v, "focus", title, 148.0, 12.0, if active { ACCENT } else { INK }, ui.FACE_MEDIUM)
                     caption(mut v, "hint", "Click a line to reveal")
                 }
             }

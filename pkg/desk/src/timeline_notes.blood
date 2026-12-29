@@ -244,7 +244,7 @@ priv fn tl_dynamics(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, windo
                     let y = (h - 6.0) * (1.0 - velocity) + 3.0
                     let active = track == c.track && j == c.event
                     line(mut g, x, h - 1.0, x, y, if active { 3.0 } else { 1.8 },
-                        if active { LIME } else { tl_shade(BLUE, velocity, false) })
+                        if active { ACCENT } else { tl_shade(BLUE, velocity, false) })
                     let n = s.live.notes[track][e.note]
                     if !n.cc.is_empty() || n.has_bend || n.bend != 0.0 || !n.express.is_empty() || e.ink_end > e.ink_start {
                         line(mut g, x, y, x, y + 2.5, 3.5, if active { INK } else { MINT })

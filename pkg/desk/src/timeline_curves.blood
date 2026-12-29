@@ -13,7 +13,7 @@ priv fn tl_curve_label(mut v: ui.View<Msg>, name: str, count: u64, active: bool,
             v.on_click(.Timeline(pick))
             v.on_key(.Enter, ui.Mods {}, .Timeline(pick))
             v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, hint)
-            tl_field(mut v, "name", name, space, 11.5, if active { LIME } else { BLUE }, ui.FACE_MEDIUM)
+            tl_field(mut v, "name", name, space, 12.0, if active { ACCENT } else { DIM }, ui.FACE_MEDIUM)
         }
         if multiple {
             tl_button(mut v, "stack", if compact { "All" } else { "Only" }, 37.0, 22.0, compact, .Timeline(toggle))

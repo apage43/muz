@@ -225,3 +225,86 @@ track early = quick -> synth.studio() -> master
         assert !s.live.requested && s.client.edit == 0 && s.client.transport == 0
     }
 }
+
+priv fn go_query(mut scene: ui.Scene<Msg>, mut s: Studio, query: str)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+    sk_modified(mut scene, mut s, .Char('p'), ui.Mods { cmd: true })
+    let .Some(id) = s.nav_focus.take() else { assert false; return }
+    scene.input_with(mut s, .Focus { id }, studio_draw, enqueue)
+    scene.input_with(mut s, .Commit { text: query.clone() }, studio_draw, enqueue)
+    dispatch(mut s)
+    scene.invalidate()
+    draw_fake(mut scene, s)
+    assert geometry_ok(scene)
+}
+
+test "Go to disambiguates two occurrences, unfolds tracks and reveals strips without acquiring either lease" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-navigate")?
+        defer dir.close_quiet()
+        let path = dir.join("spine.mz")?
+        std.sys.Fs.write(path, std.sys.Fs.read("examples/decision/spine.mz")?)?
+        std.sys.Fs.write(dir.join("tape_warmth.mz")?, std.sys.Fs.read("examples/decision/tape_warmth.mz")?)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        go_query(mut scene, mut s, "refrain")
+        key_in(mut scene, mut s, .Down)
+        key_in(mut scene, mut s, .Enter)
+        assert s.navigator.is_none() && s.live.frame == s.live.sections[1].start && !tl_looped(s)
+        go_query(mut scene, mut s, "bar 9")
+        key_in(mut scene, mut s, .Enter)
+        assert s.navigator.is_some() && s.live.frame == s.live.sections[1].start
+        key_in(mut scene, mut s, .Backspace)
+        assert s.navigator.is_some()
+        key_in(mut scene, mut s, .Escape)
+        assert s.navigator.is_none() && s.page == .Arrange && !s.live.requested
+        go_query(mut scene, mut s, "bar 3")
+        key_in(mut scene, mut s, .Enter)
+        assert s.live.frame == 192000 && s.live.section == 0
+        let second = s.live.sections[1].start
+        let .Some(index) = s.live.tracks[0].events.find_index({ e => e.start >= second }) else { assert false; return }
+        select_hit(mut s, 0, index)
+        assert s.live.frame == 192000 && s.live.section == 1
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('['))
+        assert s.live.frame == 192000
+        key_in(mut scene, mut s, .Char(']'))
+        assert s.live.frame == second
+        key_in(mut scene, mut s, .Char('['))
+        assert s.live.frame == 0
+        go_query(mut scene, mut s, "3")
+        key_in(mut scene, mut s, .Enter)
+        timeline_action(mut s, .FoldAll(false))
+        let owner = s.timeline.lanes[1].group
+        assert s.timeline.groups[owner].folded
+        go_query(mut scene, mut s, "TRACK flute")
+        key_in(mut scene, mut s, .Enter)
+        assert s.page == .Arrange && s.live.selected == 1 && !s.timeline.groups[owner].folded
+        go_query(mut scene, mut s, "bus air")
+        key_in(mut scene, mut s, .Enter)
+        assert s.page == .Mix && s.live.strips[s.strip].id == "air"
+        assert s.live.frame == 192000 && !s.live.requested && !s.live.staged
+        assert s.client.edit == 0 && s.client.transport == 0
+    }
+}
+
+test "Go to addresses the pickup as bar zero and keeps the last meter change on its rounded boundary" {
+    provide { std.sys.Host, journal.Os, waves.Codec, dsp.Math, std.tasks.PoolTasks } {
+        let s = Studio { live: session.open("") }
+        s.live.clock = map_clock("pickup 1beats\nmeter 4/4, bridge: 7/8\ntempo ramp(90bpm -> 140bpm)\nform verse:2 bridge:1\n")?
+        for part in s.live.clock.sections {
+            s.live.sections.push(session.Section { name: part.id.clone(), start: tl_frame(s.live.clock, part.start), end: tl_frame(s.live.clock, part.end) })
+        }
+        s.live.playable = true
+        for number in [0u64, 1u64, 3u64] {
+            let _ = go_action(mut s, .Open)
+            let _ = go_action(mut s, .Query("$number"))
+            let .Some(.Timeline(.Seek(frame))) = go_action(mut s, .Accept) else { assert false; return }
+            assert frame == tl_frame(s.live.clock, s.live.clock.bars[number].start)
+            assert conductor.bar(s.live.clock, "", conductor.frame_tick(s.live.clock, frame, 48000)).number == number
+        }
+    }
+}

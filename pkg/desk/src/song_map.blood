@@ -17,6 +17,17 @@ priv fn section_title(clock: conductor.Clock, i: u64) -> str {
     title
 }
 
+// Color follows the written section name across reprises, not its position,
+// the playback cursor, or any current loop. The numbered cue stays explicit.
+priv fn map_tint(name: str) -> (u32, u32) {
+    match std.hash.crc32(name) % 8 {
+        0 => (0x1b343c, 0x83d3df), 1 => (0x2c2a43, 0xc0b3f4),
+        2 => (0x1b3332, 0x8ad9c1), 3 => (0x32293c, 0xe1afd9),
+        4 => (0x202e45, 0x9bbdf1), 5 => (0x303231, 0xcac991),
+        6 => (0x263042, 0xa8bfdf), _ => (0x233535, 0x9ecfbc)
+    }
+}
+
 // Session ranges already use conductor.frame, including tempo curves and the
 // final frame's rounding. Use the same endpoints for drawing and hit areas.
 priv fn map_bounds(c: Camera, w: f32, section: session.Section) -> (f32, f32) {
@@ -35,27 +46,36 @@ priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.
             if width <= 0.0 { continue }
             let section = s.live.sections[i]
             let active = s.live.frame >= section.start && (s.live.frame < section.end || section.end == overview.span)
+            let (shade, tint) = map_tint(clock.sections[i].name)
             let font = ui.Font { size_pt: if width < 62.0 { 11.5 } else { 12.5 }, face: ui.FACE_SEMIBOLD, explicit_face: true }
-            let inset = if width < 18.0 { 0.0f32 } else if width < 62.0 { 2.0f32 } else { 8.0f32 }
+            let inset = if width < 18.0 { 0.0f32 } else if width < 62.0 { 3.0f32 } else { 8.0f32 }
             let title = section_title(clock, i)
             let available = width - 2.0 * inset - 2.0
-            let clipped = width < 18.0 || v.measure_text(title, font) > available
+            let measured = v.measure_text(title, font)
+            let clipped = width < 18.0 || measured > available
             if clipped && v.is_hovered(v.id_at("section", i)) { reveal = .Some(i) }
             let short = if clipped && width >= 18.0 { fit_label(mut v, title, font, available) } else { "" }
             let style = v.style(ui.Style {
-                bg: .Some(rgb(if active { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(if active { ACTIVE } else { RAISED })),
-                border_w: if width >= 4.0 { 1.0 } else { 0.0 }, border: .Some(rgb(if active { ACCENT } else { EDGE })),
-                hover_border: .Some(rgb(if active { INK } else { BLUE })), pressed_bg: .Some(rgb(ACTIVE)),
-                pressed_border: .Some(rgb(ACCENT)), radius: 4.0, clip_children: true
+                bg: .Some(rgb(if active { ACTIVE } else { shade })), hover_bg: .Some(rgb(if active { 0x284d70 } else { EDGE })),
+                border_w: if width >= 4.0 { 1.0 } else { 0.0 }, border: .Some(rgb(if active { ACCENT } else { BASE })),
+                hover_border: .Some(rgb(if active { INK } else { tint })), pressed_bg: .Some(rgb(ACTIVE)),
+                pressed_border: .Some(rgb(ACCENT)), radius: 2.0, clip_children: true
             })
             v.row_at("section", i, ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: ui.Insets.xy(inset, 0.0), style }) { mut v =>
                 if width >= 18.0 {
                     v.text_box("title", if clipped { short } else { title }, .Fill, .Fixed(18.0), v.style(ui.Style {
-                        font, color: .Some(rgb(if active { INK } else { DIM })), hover_color: .Some(rgb(INK)), inherit_hover: true, clip_children: true
+                        font, color: .Some(rgb(if active { INK } else { tint })), hover_color: .Some(rgb(INK)), inherit_hover: true, clip_children: true
                     }))
+                    if measured + 46.0 <= available {
+                        let bar = clock.sections[i].start_bar
+                        v.text_box("bar", "$bar", .Fixed(38.0), .Fixed(18.0), v.style(ui.Style {
+                            font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true, align: .Right },
+                            color: .Some(rgb(if active { BLUE } else { DIM })), clip_children: true
+                        }))
+                    }
                 }
             }
-            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, title)
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, "$title · bar ${clock.sections[i].start_bar}")
             let start = s.live.sections[i].start
             v.on_input() { move e =>
                 if e.kind is .Down { button: .Left, clicks } {
@@ -86,7 +106,7 @@ priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.
         // A narrow pickup keeps its real hit area; only its non-interactive
         // label expands on hover. Brackets still step through tiny sections.
         if reveal is .Some(i) {
-            let title = section_title(clock, i)
+            let title = "${section_title(clock, i)}   ·   Bar ${clock.sections[i].start_bar}"
             let font = ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
             let width = std.f32.min(w, v.measure_text(title, font) + 22.0)
             let (left, right) = map_bounds(overview, w, s.live.sections[i])

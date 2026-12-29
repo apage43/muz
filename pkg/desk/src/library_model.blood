@@ -9,6 +9,11 @@ priv enum BrowseMode { Tree, Picker, Open, Root, New, Split }
 @derive(Copy)
 priv enum BrowseAction {
     Toggle
+    Folders
+    JumpRoot { root: u64, rows: u64 }
+    StepRoot { next: bool, rows: u64 }
+    Recent { index: u64 }
+    Reload
     Quick
     Previous
     New
@@ -23,6 +28,7 @@ priv enum BrowseAction {
     Clear
     Blur
     Navigate { key: ui.KeyIn, rows: u64 }
+    FieldNav { key: ui.KeyIn, rows: u64 }
     Choose { row: u64, rows: u64, fold: bool }
     FoldAll { expand: bool, rows: u64 }
     Scroll { dy: f32, rows: u64 }
@@ -69,11 +75,13 @@ priv fn browse_find(index: catalog.Index, move query: str) -> BrowsePicker {
     BrowsePicker { query: move query, hits: move hits }
 }
 
-priv const BROWSE_ROW: f32 = 32.0
+priv const BROWSE_TOOLS: f32 = 48.0
+priv const BROWSE_FIND: f32 = 46.0
+priv const BROWSE_FOOT: f32 = 38.0
+priv const BROWSE_ROW: f32 = 31.0
 
 priv fn browse_rows(height: f32) -> u64 {
-    // Toolbar, filter and footer reserve 56, 52 and 44 points respectively.
-    std.f32.max(1.0, (height - 152.0) / BROWSE_ROW).to_u64()
+    std.f32.max(1.0, (height - BROWSE_TOOLS - BROWSE_FIND - BROWSE_FOOT) / BROWSE_ROW).to_u64()
 }
 
 priv fn browse_first(first: u64, cursor: u64, count: u64, rows: u64) -> u64 {

@@ -115,3 +115,51 @@ test "wheel browsing retains the mix target, graph route and master while reachi
         }
     }
 }
+
+test "direct Mix navigation reveals the target outside the current bank, group or device list" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
+        let s = Studio { live: session.open("") }
+        for i in 0..13u64 {
+            s.live.strips.push(session.StripView { id: "section_$i", kind: "track", output: "winds", group: "winds" })
+        }
+        s.live.strips.push(session.StripView { id: "winds", kind: "bus", output: "master", group: "Buses" })
+        s.live.strips.push(session.StripView { id: "master", kind: "master" })
+        let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+        let strips = ui.key("console").child("strips")
+        s.console.filter = .Group(0)
+        s.console.scroll.insert(std.u64.MAX, 0.0)
+        s.console.details = true
+        mix_jump(mut s, 13)
+        mix_scene_paint(mut scene, s)
+        assert s.strip == 13 && scene.rect_of(strips.index(13).child("level")).is_some()
+        s.console.tab = .Devices
+        mix_jump(mut s, 2)
+        mix_scene_paint(mut scene, s)
+        assert s.strip == 2 && scene.rect_of(strips.index(2).child("level")).is_some()
+    }
+}
+
+test "opening Chain keeps the focused parameter, steps integer controls and returns to the graph" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = Studio { live: session.open(""), page: .Mix }
+        let dev = mix_test_device(0, 0, 0)
+        dev.controls.push(session.KnobView { id: "gain", min: 0.0, max: 1.0, value: 0.5 })
+        dev.controls.push(session.KnobView { id: "mode", min: 0.0, max: 2.0, value: 1.0, saved: 1.0, stepped: true })
+        s.live.devices.push(move dev)
+        s.live.strips.push(session.StripView { id: "master", kind: "master", devices: [0] })
+        s.console.tab = .Graph
+        s.console.control = 1
+        let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+        mix_scene_paint(mut scene, s)
+        scene.input_with(mut s, .Key { key: .Char('k') }, mix_scene_draw, enqueue)
+        dispatch(mut s)
+        mix_scene_paint(mut scene, s)
+        scene.input_with(mut s, .Key { key: .Char('=') }, mix_scene_draw, enqueue)
+        dispatch(mut s)
+        assert s.live.devices[0].controls[1].value == 2.0 && s.live.devices[0].controls[0].value == 0.5
+        mix_scene_paint(mut scene, s)
+        scene.input_with(mut s, .Key { key: .Backspace }, mix_scene_draw, enqueue)
+        dispatch(mut s)
+        assert s.console.tab == .Graph && s.console.control == 1
+    }
+}

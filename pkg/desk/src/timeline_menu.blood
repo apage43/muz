@@ -45,10 +45,11 @@ priv fn tl_dropdown(mut v: ui.View<Msg>, t: Timeline, which: TrackMenu, id: str,
     let font = ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, tabular_digits: true }
     if v.measure_text(value, font) > room - 2.0 { value = tl_summary_text(t.layout, which, 1) }
     let active = t.menu == which
-    let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(rgb(if active { ACCENT } else { EDGE })),
-        bg: .Some(rgb(if active { ACTIVE } else { RAISED })), hover_bg: .Some(rgb(EDGE)) })
+    let style = v.style(ui.Style { radius: 4.0, bg: .Some(rgb(if active { ACTIVE } else { RAISED })),
+        hover_bg: .Some(rgb(EDGE)), clip_children: true })
     v.row(id, ui.Box { w: .Fixed(w), h: .Fixed(26.0), pad: ui.Insets.xy(8.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
         v.on_click(.Timeline(.Group(.Menu(which))))
+        v.on_key(.Enter, ui.Mods {}, .Timeline(.Group(.Menu(which))))
         let shortcut = if grouping { "Ctrl+G" } else { "Alt+S" }
         v.describe(0, "$title $value · $shortcut")
         caption(mut v, "label", title)
@@ -90,7 +91,7 @@ priv fn tl_menu_item(mut v: ui.View<Msg>, t: Timeline, at: u64) {
     let title = tl_field_name(field)
     let color = if on { ACCENT } else { DIM }
     let style = v.style(ui.Style { bg: .Some(rgb(if on { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(EDGE)),
-        border: .Some(rgb(if cursor { ACCENT } else { EDGE })), radius: 4.0, border_w: 1.0 })
+        border: .Some(rgb(ACCENT)), radius: 4.0, border_w: if cursor { 1.0 } else { 0.0 } })
     v.row_ix(at, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
         v.row("field", ui.Box { h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.on_click(.Timeline(.Group(.Toggle { which, field })))

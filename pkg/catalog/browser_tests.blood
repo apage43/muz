@@ -18,6 +18,19 @@ priv fn fixture() -> Index {
     index
 }
 
+test "browsing highlights the suggested score even inside an archive without activating it" {
+    for i in [2u64, 5u64] {
+        let index = fixture()
+        let path = index.nodes[i].path.clone()
+        index.launch = path.clone()
+        let lib = browse(move index)
+        viewport(mut lib, 1)
+        assert selected(lib) == path && lib.first == lib.cursor
+        assert lib.active.is_empty() && lib.previous.is_empty() && lib.pending.is_empty()
+        assert key(mut lib, "Enter") == path
+    }
+}
+
 test "bulk folds cover hidden branches and preserve the selected root across rescans and late opens" {
     let index = fixture()
     index.nodes.push(Node { path: "/elsewhere/take.mz", label: "take.mz", search: "elsewhere/take.mz",

@@ -104,6 +104,10 @@ priv fn health_shelf(mut v: ui.View<Msg>, s: Studio, width: f32) {
         caption(mut v, "jobs", "ACTIVITY")
         let (summary, tone) = health_summary(j)
         text_block(mut v, "job", summary, 14.0, if tone == DIM { INK } else { tone }, ui.FACE_SEMIBOLD)
+        if !live.status.is_empty() {
+            let fault = live.worker_failed || s.disconnected || live.status.starts_with("error[")
+            text_block(mut v, "status", live.status, 13.0, if fault { ROSE } else { INK }, ui.FACE_MEDIUM)
+        }
         if j.id != 0 { text_block(mut v, "identity", "Job ${j.id}  /  ${short_id(j.revision)}", 12.0, DIM, ui.FACE_MONO) }
         if session.starting(live) {
             let (stage, detail) = session.startup_progress(live)

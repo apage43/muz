@@ -34,6 +34,21 @@ priv fn select_strip(mut s: Studio, index: u64) needs { dsp.Math } {
     }
 }
 
+// A direct jump, unlike a click inside a scrolled bank, must reveal its
+// target. Keep the current view whenever it can represent that strip.
+priv fn mix_jump(mut s: Studio, index: u64) needs { dsp.Math } {
+    select_strip(mut s, index)
+    s.console.scroll.clear()
+    s.console.trail.clear()
+    s.console.edge = 0
+    s.console.details = false
+    s.console.filter = mix_filter(s)
+    if s.live.strips[index].devices.is_empty() {
+        if s.console.tab == .Devices { s.console.tab = .Strips }
+        if s.console.chain_from == .Devices { s.console.chain_from = .Strips }
+    }
+}
+
 priv fn mix_edit(mut s: Studio, move msg: Msg)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, session.Rendering, waves.Codec } {
     try {

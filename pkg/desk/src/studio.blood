@@ -3,11 +3,24 @@ namespace desk
 @derive(Copy, Eq)
 priv enum Page { Arrange, Source, Mix, Review, Patch, Sketch, Keys, Library, Record, Control, Health, Plugin, Choir }
 
+priv const DESK_PAGES: [Page; 9] = [.Arrange, .Source, .Mix, .Review, .Sketch, .Keys, .Library, .Record, .Health]
+
+priv fn page_title(page: Page) -> str {
+    match page {
+        .Arrange => "Arrange", .Source => "Source", .Mix => "Mix", .Review => "Review", .Sketch => "Sketch",
+        .Keys => "Keys", .Library => "Library", .Record => "Record", .Health => "Health", .Patch => "Patch",
+        .Plugin => "Plugin", .Choir => "Vocals", .Control => "Edit"
+    }
+}
+
 @derive(Copy, Eq)
 priv enum ExitChoice { Running, Confirm, Discard }
 
 priv enum Msg {
     Close { discard: bool }
+    Legacy { accept: bool }
+    Go { action: GoAction }
+    Locate { strip: u64, mix: bool }
     Discuss { action: Discuss }
     Health { action: HealthAction }
     Plugin { action: PluginAction }
@@ -21,6 +34,7 @@ priv enum Msg {
     View { page: Page }
     Act { action: session.Action }
     Hit { track: u64, event: u64 }
+    SectionStep { delta: i64 }
     Event { delta: i64 }
     Inspect { action: InspectAction }
     InspectorBack
@@ -56,6 +70,10 @@ priv struct Studio {
     client: relay.Client = relay.client()
     managed: bool = false
     disconnected: bool = false
+    upgrade: Option<LegacyPrompt> = .None
+    navigator: Option<Navigator> = .None
+    nav_focus: Option<ui.Id> = .None
+    nav_return: Option<ui.Id> = .None
     approval: Approval = Approval {}
     health: Health = Health {}
     discussion: Discussion = Discussion {}
@@ -164,12 +182,21 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
 priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     let page = s.page
     let selected = s.live.selected
-    if page == .Plugin && (msg is .View(_) | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {
+    let locate: Option<u64> = .None
+    if page == .Plugin && (msg is .View(_) | .Locate { .. } | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {
         if !plugin_leave(mut s) { return }
     }
     if s.console.drag.is_some() && !(msg is .Console(.Change { .. })) { approval_abort(mut s); s.console.drag = .None }
     match move msg {
         .Close(discard) => { s.exit = if discard { .Discard } else { .Running }; return }
+        .Legacy(accept) => legacy_choice(mut s, accept)
+        .Go(action) => {
+            if go_action(mut s, move action) is .Some(next) { s.followups.push(move next) }
+        }
+        .Locate { strip, mix } => {
+            s.page = if mix { .Mix } else { .Arrange }
+            locate = .Some(strip)
+        }
         .Reconnect => reconnect(mut s)
         .CancelCheck => session.cancel_comparison(mut s.live)
         .RestartDaemon => {
@@ -240,6 +267,18 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
                 if s.page == .Source { session.act(mut s.live, .Trace(s.event)) }
             }
         }
+        .SectionStep(delta) => {
+            // Selecting an event can move the inspector to another section
+            // without seeking. Step from the transport, never that selection.
+            let clock = s.live.clock
+            let tick = std.num.min(conductor.frame_tick(clock, s.live.frame, 48000), clock.end - 1)
+            let current = conductor.bar(clock, "", tick).section
+            let i = offset(current, delta, s.live.sections.len())
+            if i != current {
+                let next = if s.live.playback == .Loop { Msg.Act(.Loop(i)) } else { Msg.Timeline(.Seek(s.live.sections[i].start)) }
+                s.followups.push(move next)
+            }
+        }
         .Event(delta) => {
             let i = s.live.selected
             let count = s.live.tracks[i].events.len()
@@ -299,23 +338,16 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
         if (page is .Patch | .Plugin) && s.page == .Source && s.link.is_none() { s.link = s.patch_link.take() }
         if !(s.page is .Source | .Patch | .Plugin) { s.patch_link = .None }
     }
+    // Complete the move after leaving Patch/Source: they restore their own
+    // selection and scroll position, which must not eclipse a direct jump.
+    if locate is .Some(i) {
+        if s.page == .Mix { mix_jump(mut s, i) }
+        else { tl_unfold_owner(mut s.timeline, i); select_strip(mut s, i) }
+    }
 }
 
 priv fn view_keys(mut v: ui.View<Msg>, mods: ui.Mods) {
-    v.key(.Char('1'), mods, .View(.Arrange))
-    v.key(.Char('2'), mods, .View(.Source))
-    v.key(.Char('3'), mods, .View(.Mix))
-    v.key(.Char('4'), mods, .View(.Review))
-    v.key(.Char('5'), mods, .View(.Sketch))
-    v.key(.Char('6'), mods, .View(.Keys))
-    v.key(.Char('7'), mods, .View(.Library))
-    v.key(.Char('8'), mods, .View(.Record))
-    v.key(.Char('9'), mods, .View(.Health))
-}
-
-priv fn section_step(live: session.Desk, delta: i64) -> Msg {
-    let i = offset(live.section, delta, live.sections.len())
-    if live.playback == .Loop { .Act(.Loop(i)) } else { .Timeline(.Seek(live.sections[i].start)) }
+    for i in 0..DESK_PAGES.len() { v.key(.Char('1' + i.to_u32()), mods, .View(DESK_PAGES[i])) }
 }
 
 priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
@@ -324,6 +356,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let live = s.live
     if s.page == .Arrange && s.timeline.menu != .Closed { tl_menu_keys(mut v, s.timeline); return }
     browse_shortcuts(mut v)
+    v.key(.Char('p'), ctrl, .Go(.Open))
     if !live.playable { v.key(.Char('9'), ctrl, .View(.Health)) }
     if live.playable { v.key(.Char('0'), ctrl, .View(.Choir)) }
     if live.playable {
@@ -374,8 +407,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         if s.page == .Record { bounce_keys(mut v, s); return }
         if s.page != .Source && !live.devices.is_empty() { v.key(.Char('p'), m, .View(.Patch)) }
         if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
-        v.key(.Char('['), m, section_step(live, -1))
-        v.key(.Char(']'), m, section_step(live, 1))
+        v.key(.Char('['), m, .SectionStep(-1))
+        v.key(.Char(']'), m, .SectionStep(1))
     }
     if s.page == .Sketch {
         v.key(.Up, ctrl, .Act(.Select(tl_neighbor(s, -1))))

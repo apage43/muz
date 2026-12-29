@@ -37,7 +37,7 @@ priv fn tl_annotations<M>(mut v: ui.View<M>, s: Studio, c: Camera, track: u64, w
         if !selected && previous != std.u64.MAX && tl_annotation(s.live.notes[track][previous]) == mark { continue }
         previous = e.note
         let width = std.f32.min(w - x, tl_caption_width(mut v, mark))
-        tl_at(mut v, "mark", j, mark, x, y, width, if selected { LIME } else { DIM })
+        tl_at(mut v, "mark", j, mark, x, y, width, if selected { ACCENT } else { DIM })
         next = x + width + 4.0
     }
 }
@@ -79,7 +79,7 @@ priv fn tl_phrase<M>(mut v: ui.View<M>, words: [session.ChoirWord], c: Camera, s
                 next += 1
             }
         }
-        let color = if active { LIME } else { INK }
+        let color = if active { ACCENT } else { INK }
         let top = y + row.to_f32() * 18.0
         if next == i + 1 {
             tl_at(mut v, "word", base + i, words[i].text, x, top, std.f32.min(w - x, width), color)
@@ -125,7 +125,7 @@ priv fn tl_lyrics<M>(mut v: ui.View<M>, s: Studio, c: Camera, track: u64, window
         let x = frame_x(c, w, e.start)
         let .Some(row) = tl_caption_row(ends, rows, x) else { continue }
         let width = std.f32.min(w - x, tl_caption_width(mut v, word))
-        tl_at(mut v, "word", j, word, x, y + 18.0 * row.to_f32(), width, if j == selected { LIME } else { INK })
+        tl_at(mut v, "word", j, word, x, y + 18.0 * row.to_f32(), width, if j == selected { ACCENT } else { INK })
         ends[row] = x + width + 3.0
     }
 }

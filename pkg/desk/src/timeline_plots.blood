@@ -125,7 +125,7 @@ priv fn tl_note_channel(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w
         if start == stop {
             let hit = events[start]
             if tl_note_arg(s, track, hit, axis.name, c) is .Some(arg) {
-                let color = if c.track == track && c.event == start { LIME } else { family(hit.voice + 1) }
+                let color = if c.track == track && c.event == start { ACCENT } else { family(hit.voice + 1) }
                 tl_expression(mut v, c, hit, arg, start, axis.scale, color, w, h)
             }
             start += 1
@@ -138,7 +138,7 @@ priv fn tl_note_channel(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w
                     for j in start..stop {
                         let hit = events[j]
                         let .Some(arg) = tl_note_arg(s, track, hit, axis.name, c) else { continue }
-                        let color = if c.track == track && c.event == j { LIME } else { family(hit.voice + 1) }
+                        let color = if c.track == track && c.event == j { ACCENT } else { family(hit.voice + 1) }
                         tl_paint_expression(mut g, c, hit, arg, axis.scale, color, w, h, 0, arg.list.len() / 2 + 1)
                     }
                 }

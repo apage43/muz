@@ -1,5 +1,42 @@
 namespace desk
 
+// Pre-upgrade servers have no atomic idle-retire request. Keep their
+// verified identity, not a naked path or the current score's connection.
+priv struct LegacyPrompt { path: str, client: relay.Client, direct: bool }
+
+priv fn legacy_choice(mut s: Studio, accept: bool)
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, session.Rendering, waves.Codec } {
+    let .Some(prompt) = s.upgrade.take() else { return }
+    if !accept || !s.managed || s.live.daemon != "auto" {
+        if !prompt.direct {
+            cancel_open(mut s)
+            s.live.status = "Open cancelled · older session left running"
+        }
+        return
+    }
+    let error = relay.restart_legacy(mut prompt.client, prompt.path)
+    if !error.is_empty() {
+        if prompt.direct { s.live.status = move error }
+        else {
+            let ticket = s.library.generation
+            rejected(mut s, ticket, error)
+        }
+        return
+    }
+    if prompt.direct {
+        s.client = move prompt.client
+        s.disconnected = false
+        s.live.status = "Project session upgraded · press Play"
+        start_input(mut s)
+    } else {
+        // The original score can still be playing. Re-run ordinary load and
+        // lease checks against the current cue and draft, not the old plan.
+        relay.close(mut prompt.client)
+        cancel_open(mut s)
+        request_open(mut s, prompt.path)
+    }
+}
+
 // Edit and transport ownership have distinct epochs. Neither is acquired by
 // opening a document or by reading notes, gates, history or an inspector.
 priv fn claim(mut s: Studio, transport: bool) -> bool needs { relay.Os } {
@@ -56,7 +93,14 @@ priv fn connect_project(mut s: Studio) -> bool needs { relay.Os } {
     if s.live.project.is_empty() { return true }
     let error = relay.desk(mut s.client, s.live.project, s.live.daemon)
     s.disconnected = !error.is_empty()
-    if s.disconnected { s.live.status = move error; return false }
+    if s.disconnected {
+        if relay.legacy_restart(s.client) {
+            let client = std.mem.replace(mut s.client, relay.client())
+            s.upgrade = .Some(LegacyPrompt { path: s.live.project.clone(), client: move client, direct: true })
+        }
+        s.live.status = move error
+        return false
+    }
     true
 }
 

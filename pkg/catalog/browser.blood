@@ -182,11 +182,18 @@ priv fn apply_expansions(mut lib: Library) {
 }
 
 pub fn refresh(mut lib: Library, move index: Index) {
+    // A suggestion sets the initial cursor, not the active graph, history
+    // or open request. A user who typed during the first scan wins instead.
+    let suggest = lib.focused && !lib.moved && lib.index.nodes.is_empty() && !index.launch.is_empty() &&
+        lib.active.is_empty() && lib.pending.is_empty()
     let path = selected(lib)
     let first_sighting = lib.active != "" && position(lib.index, lib.active).is_none()
     lib.scan_generation += 1
     lib.index = index
     apply_expansions(mut lib)
+    if suggest {
+        if position(lib.index, lib.index.launch) is .Some(i) { reveal(mut lib, i); return }
+    }
     // A direct open can finish before its parent directory is indexed.
     // Populate its switch identity once; never replace a known graph's
     // identity with a changed disk snapshot until that graph is reloaded.

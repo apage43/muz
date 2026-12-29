@@ -22,6 +22,7 @@ priv struct FlowVisit { strip: u64, edge: u64, device: u64 }
 
 priv struct Console {
     tab: MixTab = .Strips
+    chain_from: MixTab = .Strips
     filter: MixFilter = .All
     cost_order: bool = false
     control: u64 = 0
@@ -40,6 +41,7 @@ priv enum MixAction {
     Sort
     Step { delta: i64 }
     Browse { column: u64, at: f32 }
+    Reveal
     Follow { strip: u64 }
     Back
     GraphPanel { show: bool }
@@ -95,6 +97,12 @@ priv fn mix_cost(d: session.DeviceView, live: bool) -> MixCost {
 
 priv fn mix_history(live: session.Desk) -> bool {
     !live.history_playing.is_empty() || session.record_pinned(live)
+}
+
+priv fn mix_recording(live: session.Desk) -> str {
+    if session.record_pinned(live) { return "Pinned take · edits not heard" }
+    if live.recorder.mode == .Auto { return "Auto take · edits go live" }
+    "Recording · edits not heard"
 }
 
 priv fn mix_measuring(t: session.StripView, history: bool) -> bool {
@@ -204,8 +212,22 @@ priv fn mix_first(at: u64, count: u64, page: u64) -> u64 {
     std.num.min(count.saturating_sub(1), at) / page * page
 }
 
+priv const MIX_GAP: f32 = 6.0
+priv const MIX_PITCH: f32 = 128.0
+priv const MIX_FOCUS: f32 = 336.0
+
 priv fn mix_bank(width: f32) -> u64 {
-    std.num.max(1u64, ((width - 128.0) / 112.0).to_u64())
+    std.num.max(1u64, ((width - 2.0 * MIX_GAP) / MIX_PITCH).to_u64().saturating_sub(1))
+}
+
+// Size against the *whole* bank, not the last partial page. A selection
+// or a wheel movement must never displace the master or a captured rail.
+priv fn mix_pitch(width: f32, count: u64, page: u64, master: bool) -> f32 {
+    let slots = std.num.min(count, page).to_f32() + (if master { 1.0f32 } else { 0.0f32 })
+    let room = width - 2.0 * MIX_GAP
+    if room - MIX_PITCH * slots >= MIX_FOCUS {
+        ((room - MIX_FOCUS) / slots).floor().min(148.0)
+    } else { (room / slots).floor().min(160.0) }
 }
 
 priv fn mix_move(d: MixDrag, x: f32, y: f32, fine: bool) -> f64 {

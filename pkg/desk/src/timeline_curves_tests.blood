@@ -16,11 +16,11 @@ test "stacked controls reveal the focused lane, disappear under a fold and keep 
     t.lanes[0].compact = true
     tl_measure_rows(mut t)
     let one = tl_layout(t, 0, 138.0)
-    assert one.offset == 0.0 && tl_top(t, one, 1) == TL_FOLDER + 56.0 + one.extra
+    assert one.offset == 0.0 && tl_top(t, one, 1) == TL_FOLDER + tl_height(t, one, 0)
     t.groups[0].folded = true
     tl_reorder(mut t)
     let folded = tl_layout(t, 1, 138.0)
-    assert tl_track(t, 1, 0) == 1 && tl_top(t, folded, 1) == TL_FOLDER + 56.0
+    assert tl_track(t, 1, 0) == 1 && tl_top(t, folded, 1) == TL_FOLDER + tl_height(t, folded, 1)
     assert tl_bottom(t, folded, 1) == folded.room + folded.limit
     t.groups[0].folded = false
     tl_reorder(mut t)

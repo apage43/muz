@@ -215,7 +215,8 @@ priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.L
 
 priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.Linux, relay.Os, session.Rendering } {
     let down = ev.kind == 256
-    let blocked = !s.live.playable || !keys_visible(s) || s.exit != .Running || (ev.mods & 13) != 0
+    let blocked = !s.live.playable || !keys_visible(s) || s.exit != .Running || s.navigator.is_some() ||
+        s.upgrade.is_some() || (ev.mods & 13) != 0
     if down && (blocked || !s.keys.armed) { return false }
     if !down && s.keys.pressed.is_empty() { return false }
     let input = keys.Key { code: keys.evdev(ev.a.to_u64()), down, repeat: (ev.mods & 16) != 0, blocked }

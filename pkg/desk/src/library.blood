@@ -15,6 +15,38 @@ priv struct Shelf {
     error: str = ""
     wheel: f32 = 0.0
     preparing: u64 = 0
+    scanning: u64 = 0
+    indexed: u64 = 0
+    folders: Vec<u64> = []
+    recent: Vec<str> = []
+}
+
+// Only a successful install can put a path in history. Keep direct opens and
+// unsaved pieces here too: neither necessarily belongs to the scanned index.
+priv fn browse_remember(mut shelf: Shelf, active: str, previous: str) {
+    if previous.is_empty() || (!shelf.recent.is_empty() && shelf.recent[shelf.recent.len() - 1] == previous) { return }
+    shelf.recent.retain({ path => path != active && path != previous })
+    if shelf.recent.len() == 8 { let _ = try shelf.recent.remove(0) }
+    shelf.recent.push(previous.clone())
+}
+
+priv fn browse_scanning(s: Studio) -> bool {
+    s.shelf.scanning != 0 && s.shelf.scanning == s.library.scan_generation
+}
+
+// A scan de-duplicates configured roots, resolves their paths and may add
+// the primary score's parent. Use the resulting tree, not the launch options.
+priv fn browse_index(mut shelf: Shelf, lib: catalog.Library) {
+    shelf.folders.clear()
+    for i in 0..lib.index.nodes.len() {
+        if lib.index.nodes[i].depth == 0 { shelf.folders.push(i) }
+    }
+    shelf.indexed = lib.scan_generation
+}
+
+priv fn browse_refreshed(mut s: Studio) {
+    browse_index(mut s.shelf, s.library)
+    if s.shelf.mode == .Picker { s.shelf.picker = browse_find(s.library.index, s.shelf.picker.query.clone()) }
 }
 
 priv fn browse_shortcuts(mut v: ui.View<Msg>) {
@@ -28,9 +60,10 @@ priv fn browse_shortcuts(mut v: ui.View<Msg>) {
 priv fn browse_keys(mut v: ui.View<Msg>, s: Studio) {
     let m = ui.Mods {}
     v.key(.Escape, m, .Browse(.Cancel))
+    v.key(.Char('o'), ui.Mods { cmd: true }, .Browse(.Open))
     if !(s.shelf.mode is .Tree | .Picker) { return }
     if s.live.unsaved { v.key(.Char('s'), ui.Mods { cmd: true }, .Browse(.Save)) }
-    let rows = browse_rows(v.height() - DESK_PLAIN)
+    let rows = browse_rows(desk_body(s, v.height()))
     for key in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Enter] {
         v.key(key, m, .Browse(.Navigate { key, rows }))
     }
@@ -38,6 +71,10 @@ priv fn browse_keys(mut v: ui.View<Msg>, s: Studio) {
         v.key(.Left, m, .Browse(.Navigate { key: .Left, rows }))
         v.key(.Right, m, .Browse(.Navigate { key: .Right, rows }))
         if s.library.foldable { fold_keys(mut v, .Library(rows)) }
+        if s.shelf.folders.len() > 1 {
+            v.key(.Up, ui.Mods { opt: true }, .Browse(.StepRoot { next: false, rows }))
+            v.key(.Down, ui.Mods { opt: true }, .Browse(.StepRoot { next: true, rows }))
+        }
     }
     v.key(.Char('f'), ui.Mods { cmd: true }, .Browse(.Search))
     v.key(.Char('/'), m, .Browse(.Search))
@@ -60,6 +97,7 @@ priv fn browse_input_id(mode: BrowseMode) -> ui.Id {
 }
 
 priv fn browse_enter(mut s: Studio, mode: BrowseMode) {
+    if s.shelf.indexed != s.library.scan_generation && !browse_scanning(s) { browse_index(mut s.shelf, s.library) }
     s.shelf.cancel_to_stage = s.page != .Library && mode != .Tree
     if s.shelf.filter.trim() != s.library.query { s.shelf.filter = s.library.query.clone() }
     if s.page != .Library { s.shelf.back = s.page }
@@ -77,10 +115,40 @@ priv fn browse_enter(mut s: Studio, mode: BrowseMode) {
 
 priv fn browse_leave(mut s: Studio) {
     browse_enter(mut s, .Tree)
-    if s.live.playable {
+    if s.live.playable || s.shelf.back == .Health || s.shelf.back == .Source {
         s.library.focused = false
         s.page = s.shelf.back
     }
+}
+
+priv fn browse_root_of(index: catalog.Index, id: u64) -> u64 {
+    let root = id
+    while index.nodes[root].parent != std.u64.MAX { root = index.nodes[root].parent }
+    root
+}
+
+priv fn browse_jump_root(mut s: Studio, root: u64, rows: u64) {
+    browse_enter(mut s, .Tree)
+    if !s.library.query.is_empty() || !s.shelf.filter.is_empty() { browse_text(mut s, .Filter, "") }
+    let .Some(row) = s.library.visible.find_index({ id => id == root }) else { return }
+    catalog.viewport(mut s.library, rows)
+    catalog.select(mut s.library, row)
+    if !s.library.index.nodes[root].expanded { catalog.toggle(mut s.library, row) }
+    // Reveal the contents, rather than stranding the new root on the last line.
+    s.library.first = std.num.min(row, s.library.visible.len().saturating_sub(rows))
+}
+
+priv fn browse_step_root(mut s: Studio, next: bool, rows: u64) {
+    let count = s.shelf.folders.len()
+    let i = if next { 0u64 } else { count - 1 }
+    if !s.library.visible.is_empty() {
+        let root = browse_root_of(s.library.index, s.library.visible[s.library.cursor])
+        if s.shelf.folders.find_index({ id => id == root }) is .Some(at) {
+            i = (at + if next { 1 } else { count - 1 }) % count
+        }
+    }
+    let target = s.shelf.folders[i]
+    browse_jump_root(mut s, target, rows)
 }
 
 priv fn browse_text(mut s: Studio, field: BrowseField, move value: str) {
@@ -93,7 +161,17 @@ priv fn browse_text(mut s: Studio, field: BrowseField, move value: str) {
         }
         .Filter => {
             // The catalog normalizes whitespace. Keep the user's unfinished next word.
-            catalog.filter(mut s.library, value)
+            if value.trim() != s.library.query {
+                catalog.filter(mut s.library, value)
+                // The tree retains ancestors for context. Start Enter on the
+                // best actual hit rather than collapsing its containing root.
+                if !s.library.query.is_empty() && !s.library.visible.is_empty() {
+                    let hits = catalog.pick(s.library.index, s.library.query)
+                    if !hits.is_empty() && s.library.visible.find_index({ id => id == hits[0] }) is .Some(row) {
+                        catalog.select(mut s.library, row)
+                    }
+                }
+            }
             s.shelf.filter = move value
             s.shelf.wheel = 0.0
         }
@@ -121,13 +199,17 @@ priv fn browse_scroll(mut s: Studio, dy: f32, rows: u64) {
         browse_resize(mut s.shelf.picker, rows)
         let first = std.num.max(0, s.shelf.picker.first.to_i64() + step).to_u64()
         s.shelf.picker.first = std.num.min(end, first)
+        s.shelf.picker.cursor = std.num.clamp(s.shelf.picker.cursor, s.shelf.picker.first, s.shelf.picker.first + rows - 1)
     } else {
         if rows != s.library.rows { catalog.viewport(mut s.library, rows) }
         catalog.scroll(mut s.library, step)
+        // Keep Enter on a visible target without activating anything on wheel.
+        s.library.cursor = std.num.clamp(s.library.cursor, s.library.first, s.library.first + rows - 1)
     }
 }
 
 priv fn browse_nav(mut s: Studio, key: ui.KeyIn, rows: u64) -> str {
+    s.shelf.wheel = 0.0
     if s.shelf.mode == .Picker {
         s.library.moved = true
         browse_seek(mut s.shelf.picker, key, rows)
@@ -179,7 +261,14 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
     let path = ""
     match action {
         .Toggle => if s.page == .Library { browse_leave(mut s) } else { browse_enter(mut s, .Tree) }
-        .Quick => browse_enter(mut s, .Picker)
+        .Folders => browse_enter(mut s, .Tree)
+        .JumpRoot { root, rows } => browse_jump_root(mut s, root, rows)
+        .StepRoot { next, rows } => browse_step_root(mut s, next, rows)
+        .Recent(index) => path = s.shelf.recent[index].clone()
+        .Reload => path = s.live.project.clone()
+        .Quick => if s.page == .Library && s.shelf.mode == .Picker {
+            s.shelf.focus = .Some(browse_input_id(.Picker))
+        } else { browse_enter(mut s, .Picker) }
         .Previous => {
             path = catalog.key(mut s.library, "Previous")
             if path == "" { s.live.status = "Open another piece to switch back." }
@@ -228,14 +317,23 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
             browse_text(mut s, field, "")
             s.shelf.focus = .Some(browse_input_id(s.shelf.mode))
         }
-        .Navigate { key, rows } => path = browse_nav(mut s, key, rows)
+        .FieldNav { key, rows } => path = browse_nav(mut s, key, rows)
+        .Navigate { key, rows } => {
+            // Navigation takes Enter back from the last clicked or tabbed
+            // control. A focused text field instead keeps accepting edits.
+            s.shelf.focus = .Some(ui.Id.none())
+            path = browse_nav(mut s, key, rows)
+        }
         .Scroll { dy, rows } => browse_scroll(mut s, dy, rows)
         .FoldAll { expand, rows } => {
             if rows != s.library.rows { catalog.viewport(mut s.library, rows) }
+            s.shelf.focus = .Some(ui.Id.none())
             s.shelf.wheel = 0.0
             catalog.expand_all(mut s.library, expand)
         }
         .Choose { row, rows, fold } => {
+            s.shelf.focus = .Some(ui.Id.none())
+            s.shelf.wheel = 0.0
             if s.shelf.mode == .Picker {
                 if row >= s.shelf.picker.hits.len() { return }
                 s.shelf.picker.cursor = row
@@ -248,5 +346,9 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
             path = browse_nav(mut s, .Enter, rows)
         }
     }
-    if path != "" { request_open(mut s, path) }
+    if path.is_empty() { return }
+    if !(action is .Reload) && s.live.playable && path == s.live.project && !s.library.failures.contains(path) {
+        if !s.library.pending.is_empty() { cancel_open(mut s) }
+        browse_leave(mut s)
+    } else { request_open(mut s, path) }
 }

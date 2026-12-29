@@ -6,11 +6,18 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     for folder in move session.desk_libraries() { folders.push(move folder) }
     let roots = catalog.roots(folders, configured, std.sys.Env.var("HOME") ?? "")
     let primary = if args.path.is_empty() { "" } else { home_path(args.path) }
-    let index = catalog.scan(primary, roots)
-    let launch = if index.launch.is_empty() && !index.library { primary.clone() } else { index.launch.clone() }
+    // Browse metadata first. Selecting a score is the first action that
+    // should compile it, watch its sources, or join a project supervisor.
+    let browse_only = args.library && primary.is_empty() && args.change.is_empty()
+    let background = browse_only && args.render.is_empty() && !roots.is_empty()
+    let index = if background { catalog.Index { library: true } } else { catalog.scan(primary, roots) }
+    let launch = if browse_only { "" } else if index.launch.is_empty() && !index.library { primary.clone() } else { index.launch.clone() }
     let live = session.open(launch)
     let sink = if !args.render.is_empty() || args.silent { "null" } else { live.sink.clone() }
     let _ = session.configure(mut live, sink, args.midi, args.daemon)
+    if browse_only && live.output_name != "Unavailable" && !index.launch.is_empty() {
+        live.status = "Choose a score · Enter to open · Ctrl+K to search all folders"
+    }
     if !args.change.is_empty() && live.playable { session.resume(mut live, args.change) }
     let app = studio(move live, args.patch || (args.scene is "patch" | "patch-inspector"))
     if args.scene == "patch-inspector" { inspector_scene(mut app) }
@@ -23,6 +30,11 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
         let _ = completed(mut app.library, ticket, app.live)
     }
     if args.library || args.scene == "library" || app.library.index.library { browse_enter(mut app, .Tree) }
+    if background {
+        app.library.moved = false
+        scan_library(mut app)
+        if app.live.output_name != "Unavailable" { app.live.status = "Scanning library…" }
+    }
     if args.scene == "switcher" { browse_enter(mut app, .Picker) }
     if args.scene == "health" { app.page = .Health }
     if (args.source || args.scene == "source-view") && !app.live.files.is_empty() { app.page = .Source }
@@ -137,7 +149,10 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
                 viewport = vp
             }
         }
-        let focus = if app.page == .Patch || app.inspector.focus.is_some() { inspector_focus(mut app) } else { browse_focus(mut app) }
+        let focus = if app.exit != .Running || app.upgrade.is_some() { Option<ui.Id>.None }
+            else if app.navigator.is_some() || app.nav_focus.is_some() { app.nav_focus.take() }
+            else if app.page == .Patch || app.inspector.focus.is_some() { inspector_focus(mut app) }
+            else { browse_focus(mut app) }
         if focus is .Some(id) {
             scene.input_with(mut app, .Focus { id }, studio_draw, enqueue)
             scene.invalidate()
@@ -195,6 +210,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             scene.quit = false; scene.invalidate(); continue
         }
         if app.pending.is_some() {
+            if app.pending is .Some(.Go(.Open)) { app.nav_return = .Some(scene.focused()) }
             inspector_remember(mut app, scene.focused())
             dispatch(mut app)
             scene.invalidate()
@@ -226,13 +242,15 @@ priv fn run_studio(args: Args) -> u8
     if app.live.output_name == "Unavailable" { std.sys.Stdio.eprintln(app.live.status); return 2 }
     app.managed = true
     app.live.supervised = true
-    if !connect_project(mut app) { std.sys.Stdio.eprintln(app.live.status); return 1 }
+    if !connect_project(mut app) && app.upgrade.is_none() { std.sys.Stdio.eprintln(app.live.status); return 1 }
     defer relay.close(mut app.client)
     let win = ui.Window.open(args.width, args.height, "BMZ Desk", .Dark, .Standard { min_w_pt: 800.0, min_h_pt: 560.0 })
     if !win.is_open() { std.sys.Stdio.eprintln("Desk: no window available; check your display and GPU"); return 2 }
     defer win.close()
-    start_input(mut app)
-    if args.scene == "playing-meters" && claim_transport(mut app) { session.act(mut app.live, .Play) }
+    if !app.disconnected {
+        start_input(mut app)
+        if args.scene == "playing-meters" && claim_transport(mut app) { session.act(mut app.live, .Play) }
+    }
     let scene = ui.Scene.open<Msg>(512, args.width, args.height)
     let inbox = std.sync.Channel.new<Load>(0)
     let outbox = std.sync.Channel.new<Loaded>(0)

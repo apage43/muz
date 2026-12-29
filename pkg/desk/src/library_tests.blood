@@ -20,6 +20,116 @@ test "Library picker searches folded archives and keeps current result visible a
     assert empty.hits.is_empty()
 }
 
+priv fn library_folders() -> catalog.Index {
+    let index = catalog.Index {}
+    for group in 0..2u64 {
+        let root = index.nodes.len()
+        let name = "set-$group"
+        index.nodes.push(catalog.Node { path: "/$name", label: name.clone(), search: name.clone(), folder: true })
+        for i in 0..24u64 {
+            let path = "/$name/piece-$i.mz"
+            index.nodes.push(catalog.Node { path: path.clone(), search: path, label: "piece-$i.mz", kind: "playable", parent: root, depth: 1 })
+        }
+    }
+    index
+}
+
+test "Library paging and wheel activation use the rows actually visible below a loaded transport" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-library-page")?
+        defer dir.close_quiet()
+        let draft = dir.join("draft.mz")?
+        let s = studio(session.untitled(draft, catalog.new_piece(2, 4, 4, 120, "lead")?)?, false)
+        s.library = catalog.browse(library_folders())
+        let list = ui.key("desk").child("body").child("library").child("browser").child("list").child("rows")
+        for mode in [BrowseMode.Tree, BrowseMode.Picker] {
+            browse_enter(mut s, mode)
+            let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+            draw_fake(mut scene, s)
+            let .Some(area) = scene.rect_of(list) else { assert false; return }
+            let start = if mode == .Tree { 0u64 } else { 1u64 }
+            let count = 0u64
+            while scene.rect_of(list.index(start + count)).is_some() { count += 1 }
+            assert count > 0 && count < 24
+            if mode == .Tree {
+                key_in(mut scene, mut s, .PageDown)
+                assert s.library.cursor == count && scene.rect_of(list.index(count)).is_some()
+                key_in(mut scene, mut s, .Home)
+                key_in(mut scene, mut s, .Char('/'))
+            }
+            let .Some(id) = browse_focus(mut s) else { assert false; return }
+            scene.input_with(mut s, .Focus { id }, studio_draw, enqueue)
+            key_in(mut scene, mut s, .PageDown)
+            assert scene.focused() == id && browse_focus(mut s).is_none()
+            let cursor = if mode == .Tree { s.library.cursor } else { s.shelf.picker.cursor }
+            assert cursor == count && scene.rect_of(list.index(start + cursor)).is_some()
+            scene.input_with(mut s, .Wheel { x: area.x + 92.0, y: area.y + 12.0, dy: 2048.0, precise: true }, studio_draw, enqueue)
+            dispatch(mut s)
+            scene.invalidate()
+            draw_fake(mut scene, s)
+            let last = s.library.index.nodes.len() - 1
+            let selected = if mode == .Tree { s.library.visible[s.library.cursor] } else { s.shelf.picker.hits[s.shelf.picker.cursor] }
+            assert scene.rect_of(list.index(last)).is_some() && scene.rect_of(list.index(selected)).is_some()
+            assert s.live.project == draft && s.library.pending.is_empty()
+            key_in(mut scene, mut s, .Enter)
+            assert s.library.pending == s.library.index.nodes[selected].path
+            key_in(mut scene, mut s, .Escape)
+            assert s.library.pending.is_empty() && s.page == .Library && s.live.project == draft
+        }
+    }
+}
+
+test "Library search targets a score, then switching roots reveals only the requested folder" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = studio(session.open(""), false)
+        s.library = catalog.browse(library_folders())
+        browse_enter(mut s, .Tree)
+        catalog.expand_all(mut s.library, false)
+        browse_text(mut s, .Filter, "set-1/piece-17.mz")
+        assert catalog.selected(s.library) == "/set-1/piece-17.mz" && s.library.pending.is_empty()
+        browse_step_root(mut s, true, 5)
+        assert catalog.selected(s.library) == "/set-0" && s.library.query.is_empty() && s.shelf.filter.is_empty()
+        assert s.library.index.nodes[0].expanded && !s.library.index.nodes[25].expanded
+        browse_step_root(mut s, false, 5)
+        assert catalog.selected(s.library) == "/set-1" && s.library.first == s.library.cursor
+        let _ = browse_nav(mut s, .Right, 5)
+        assert catalog.selected(s.library) == "/set-1/piece-0.mz" && s.library.active.is_empty()
+    }
+}
+
+test "Library recent choices survive a cancelled switch and return to a score outside the index" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-library-recent")?
+        defer dir.close_quiet()
+        let a = dir.join("first.mz")?
+        let b = dir.join("second.mz")?
+        let c = dir.join("third.mz")?
+        let text = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(a, text)?
+        std.sys.write_text(b, text)?
+        std.sys.write_text(c, text)?
+        let s = studio(session.open(""), false)
+        defer relay.close(mut s.client)
+        defer session.stop(mut s.live)
+        assert session.configure(mut s.live, "null", "", "forbidden")
+        load_now(mut s, a)
+        load_now(mut s, b)
+        load_now(mut s, c)
+        browse_enter(mut s, .Tree)
+        browse_action(mut s, .Previous)
+        assert s.library.pending == b
+        browse_action(mut s, .Cancel)
+        browse_action(mut s, .Recent(0))
+        assert s.library.pending == a && s.live.project == c
+        let .Some(.Piece { ticket, path }) = s.load.take() else { assert false; return }
+        adopt(mut s, ticket, session.open(path))
+        assert s.live.project == a && s.library.previous == c
+        browse_enter(mut s, .Tree)
+        browse_action(mut s, .Recent(0))
+        assert s.library.pending == b
+    }
+}
+
 test "Library rejects reserved filenames, malformed tempo and unsupported meter before opening" {
     let blank = BrowseBlank { path: "Etudes/night sky.mz", part: "oboe", top: "6", bottom: "8", bpm: " 108 " }
     let cfg = browse_settings(blank)?

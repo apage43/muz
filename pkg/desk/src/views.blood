@@ -99,8 +99,33 @@ priv fn close_view(mut v: ui.View<Msg>) {
     }
 }
 
+priv fn legacy_view(mut v: ui.View<Msg>, prompt: LegacyPrompt) {
+    v.key(.Escape, ui.Mods {}, .Legacy(false))
+    v.key(.Enter, ui.Mods {}, .Legacy(false))
+    v.key(.Char('R'), ui.Mods { shift: true }, .Legacy(true))
+    v.col("desk", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        modal_title(mut v, "Project session")
+        v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(570.0), h: .Hug, gap: 15.0, pad: ui.Insets.all(24.0), style: surface(mut v, PANEL) }) { mut v =>
+                text_block(mut v, "title", "Restart the older project session?", 20.0, INK, ui.FACE_SEMIBOLD)
+                text_block(mut v, "project", prompt.path, 13.0, BLUE, ui.FACE_MONO)
+                text_block(mut v, "explain", "An older BMZ is still running for this project. Desk will check again and refuse to restart if another window or job is active.", 14.0, INK, ui.FACE_REGULAR)
+                text_block(mut v, "risk", "This version cannot lock out new connections. A window connecting during restart could be disconnected.", 14.0, AMBER, ui.FACE_MEDIUM)
+                v.row("choices", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
+                    button(mut v, "cancel", "Esc   Cancel", true, .Legacy(false))
+                    v.space()
+                    button(mut v, "accept", "Shift+R   Restart this project", false, .Legacy(true))
+                    v.on_key(.Enter, ui.Mods {}, .Legacy(true))
+                }
+            }
+        }
+    }
+}
+
 priv fn studio_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
     if s.exit != .Running { close_view(mut v); return }
+    if s.upgrade is .Some(prompt) { legacy_view(mut v, prompt); return }
+    if s.navigator is .Some(nav) { navigator_view(mut v, s, nav); return }
     let width = v.width()
     let live = s.live
     let transport_visible = live.playable

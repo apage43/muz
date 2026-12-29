@@ -111,3 +111,10 @@ priv fn tl_zoom(c: Camera, total: u64, pivot: u64, inward: bool) -> Camera {
     next.left = std.num.min(total - next.span, std.num.max(pivot, shift) - shift)
     next
 }
+
+// A detent pages by half a view. A trackpad instead moves by the actual
+// horizontal distance, whether sent on its X axis or with Shift held.
+priv fn tl_pan_wheel(dx: f32, dy: f32, precise: bool, w: f32) -> TimelineAction {
+    let delta = if dx.abs() > dy.abs() { dx } else { dy }
+    if precise { .Glide(delta / w) } else { .Pan(delta > 0.0) }
+}

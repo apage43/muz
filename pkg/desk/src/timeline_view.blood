@@ -1,7 +1,8 @@
 namespace desk
 
-priv const TL_TOOLS: f32 = 46.0
-priv const TL_PICK: f32 = 36.0
+priv const TL_TOOLS: f32 = 34.0
+priv const TL_PICK: f32 = 32.0
+priv const TL_TIME_RAIL: f32 = 18.0
 
 priv fn tl_button<M>(mut v: ui.View<M>, id: str, title: str, w: f32, h: f32, active: bool, move msg: M) {
     let style = control_style(mut v, active, true)
@@ -37,50 +38,71 @@ priv fn tl_field(mut v: ui.View<Msg>, id: str, text: str, w: f32, size: f32, col
     }
 }
 
-priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
+// Leave the momentary actions unboxed. The filled controls in this strip
+// are persistent modes, not a row of unrelated primary actions.
+priv fn tl_tool(mut v: ui.View<Msg>, id: str, title: str, w: f32, active: bool, move action: Msg, hint: str) {
+    let style = v.style(ui.Style {
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, align: .Center }
+        pad: ui.Insets.xy(2.0, 1.0)
+        color: .Some(rgb(if active { ACCENT } else { INK })), bg: if active { .Some(rgb(ACTIVE)) } else { .None }
+        hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(EDGE)), radius: 4.0, clip_children: true
+    })
+    v.button_box(id, title, .Fixed(w), .Fixed(25.0), style, move action)
+    v.describe(if active { ui.SELECTED } else { 0 }, hint)
+}
+
+priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, c: Camera, layout: TimelineLayout, width: f32) needs { dsp.Math } {
     let t = s.timeline
     let unit = match t.unit { .Beat => "Beat", .Bar => "Bar", .Section => "Section", .Time => "Second" }
-    let wide = width >= 1100.0
+    let wide = width >= 930.0
     let count = s.live.tracks.len()
     let tracks = if count == 1 { "1 track" } else { "$count tracks" }
-    let time = tl_total(s) / 48000
+    let rows = t.order.len()
     let count_bars = s.live.clock.bars[s.live.clock.bars.len() - 1].number
     let bars = if count_bars == 1 { "1 bar" } else { "$count_bars bars" }
-    let context = "$bars  ·  ${time / 60}:${two(time % 60)}  ·  $tracks"
-    let pad = ui.Insets { right: 10.0 }
-    v.row("timelineTools", ui.Box { h: .Fixed(TL_TOOLS), gap: 3.0, pad, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
-        v.col("heading", ui.Box { w: .Fixed(LABEL - 3.0), h: .Fill, pad: ui.Insets.xy(12.0, 0.0), justify: .Center }) { mut v =>
-            label(mut v, "title", "Arrangement", 15.0, INK, ui.FACE_SEMIBOLD)
-            tl_field(mut v, "context", context, LABEL - 27.0, 11.5, DIM, ui.FACE_MEDIUM)
+    let context = if layout.limit > 0.0 { "Rows ${layout.first + 1}–${layout.last} of $rows" }
+        else if t.folded_groups > 0 { "$tracks  ·  $rows rows" } else { "$tracks  ·  $bars" }
+    let pad = ui.Insets { right: 8.0 }
+    v.row("timelineTools", ui.Box { h: .Fixed(TL_TOOLS), gap: 2.0, pad, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("heading", ui.Box { w: .Fixed(LABEL - 2.0), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+            if t.manual_rows {
+                tl_field(mut v, "context", tracks, LABEL - 110.0, 12.5, INK, ui.FACE_SEMIBOLD)
+                tl_tool(mut v, "reset", "Reset rows", 84.0, false, .Timeline(.AutoRows), "Restore automatic track heights · Shift+R")
+            } else {
+                tl_field(mut v, "context", context, LABEL - 22.0, 12.5, INK, ui.FACE_SEMIBOLD)
+                v.describe(ui.READ_ONLY, "$tracks · $bars · Wheel or Ctrl+Page Up / Down to scroll tracks")
+            }
         }
         if wide { caption(mut v, "step", "Step") }
-        tl_button(mut v, "back", "‹", 25.0, 25.0, false, tl_step_msg(s, false))
+        tl_tool(mut v, "back", "‹", 24.0, false, tl_step_msg(s, false), "Previous boundary · Shift+Left")
         tl_button(mut v, "unit", unit, 58.0, 25.0, false, .Timeline(.Unit))
-        tl_button(mut v, "next", "›", 25.0, 25.0, false, tl_step_msg(s, true))
+        v.describe(0, "Step and snap by beat, bar, section or second · U")
+        tl_tool(mut v, "next", "›", 24.0, false, tl_step_msg(s, true), "Next boundary · Shift+Right")
+        tl_tool(mut v, "snap", if t.snap { "Snap" } else { "Free" }, 46.0, t.snap, .Timeline(.Snap), "Snap to grid · N · Hold Shift for free timing")
         tl_divider(mut v, "loopDivider")
-        if wide { caption(mut v, "bounds", "Loop") }
-        tl_button(mut v, "in", "In", 30.0, 25.0, false, .Timeline(.Edge(true)))
-        tl_button(mut v, "out", "Out", 36.0, 25.0, false, .Timeline(.Edge(false)))
-        tl_button(mut v, "snap", if t.snap { "Snap" } else { "Free" }, 48.0, 25.0, t.snap, .Timeline(.Snap))
-        if width >= 960.0 {
+        tl_tool(mut v, "in", "Loop in", 56.0, false, .Timeline(.Edge(true)), "Set loop start at playhead · I")
+        tl_tool(mut v, "out", "Out", 36.0, false, .Timeline(.Edge(false)), "Set loop end at playhead · K")
+        if width >= 1090.0 {
             let span = tl_loop(s)
             let start = std.text.fmt_f64_fixed(span.start.to_f64() / 48000.0, 2)
             let end = std.text.fmt_f64_fixed(span.end.to_f64() / 48000.0, 2)
-            label(mut v, "range", "  $start – $end s", 12.0, DIM, ui.FACE_MEDIUM)
+            let looped = tl_looped(s) || s.timeline.drag is .Some(_)
+            let scope = if looped { "Loop" } else { "Whole piece" }
+            label(mut v, "range", "  $scope  $start – $end s", 12.0, if looped { MINT } else { DIM }, ui.FACE_MEDIUM)
+            v.describe(ui.READ_ONLY, "Drag the ruler to set a loop")
         }
         v.space()
-        if wide { caption(mut v, "view", "View") }
-        tl_button(mut v, "left", "‹", 25.0, 25.0, false, .Timeline(.Pan(false)))
-        tl_button(mut v, "zoomOut", "−", 25.0, 25.0, false, tl_zoom_msg(s, false))
-        tl_button(mut v, "fit", "Fit", 36.0, 25.0, t.camera.span == 0, .Timeline(.Fit))
-        tl_button(mut v, "zoomIn", "+", 25.0, 25.0, false, tl_zoom_msg(s, true))
-        tl_button(mut v, "right", "›", 25.0, 25.0, false, .Timeline(.Pan(true)))
-        tl_button(mut v, "follow", "Follow", 54.0, 25.0, t.follow, .Timeline(.Follow))
+        if wide { caption(mut v, "view", "Time") }
+        tl_tool(mut v, "left", "‹", 24.0, false, .Timeline(.Pan(false)), "Pan earlier · Page Up")
+        tl_tool(mut v, "zoomOut", "−", 26.0, false, tl_zoom_msg(s, false), "Zoom out · Ctrl+−")
+        tl_tool(mut v, "fit", "Fit", 36.0, c.span == tl_total(s), .Timeline(.Fit), "Fit the whole piece · 0")
+        tl_tool(mut v, "zoomIn", "+", 26.0, false, tl_zoom_msg(s, true), "Zoom in · Ctrl+= · Ctrl+wheel over notes")
+        tl_tool(mut v, "right", "›", 24.0, false, .Timeline(.Pan(true)), "Pan later · Page Down")
+        tl_tool(mut v, "follow", "Follow", 57.0, t.follow, .Timeline(.Follow), "Keep the playhead in view · F")
         if count > 0 || !s.live.auxiliary.is_empty() {
             tl_divider(mut v, "modeDivider")
-            tl_button(mut v, "details", "Curves", 56.0, 25.0, t.details, .Timeline(.Details))
-            v.describe(0, "D · Show or hide automation and note expression · E next · Shift+E next bus")
-            if count > 0 { tl_button(mut v, "listen", "Listen", 50.0, 25.0, t.listen, .Timeline(.Listen)) }
+            tl_tool(mut v, "details", "Curves", 58.0, t.details, .Timeline(.Details), "Automation and note expression · D · E next · Shift+E next bus")
+            if count > 0 { tl_tool(mut v, "listen", "Listen", 54.0, t.listen, .Timeline(.Listen), "Audition selected notes and hide the lower controls · H") }
         }
     }
 }
@@ -96,19 +118,20 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
     let t = s.live.tracks[track]
     let lane = s.timeline.lanes[track]
     let grouped = tl_has_header(s.timeline, track)
-    let tall = h >= 84.0
+    let tall = h >= 76.0
     let bg = if active { ACTIVE } else { PLANE }
     let tint = if quiet { DIM } else { family(track) }
-    let inset = if grouped { 12.0f32 } else { 9.0f32 }
-    let w = if grouped { LABEL - 4.0 } else { LABEL }
-    v.col("title", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 2.0,
-            pad: ui.Insets { left: inset, right: 8.0, top: if tall { 8.0 } else { 3.0 }, bottom: if tall { 8.0 } else { 3.0 } },
+    let inset = if grouped { 10.0f32 } else { 6.0f32 }
+    let w = LABEL - 4.0
+    v.col("title", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: if tall { 2.0 } else { 0.0 },
+            pad: ui.Insets { left: inset, right: 7.0, top: if tall { 6.0 } else { 1.0 }, bottom: if tall { 6.0 } else { 1.0 } },
             justify: .Center, style: surface(mut v, bg) }) { mut v =>
         v.row("name", ui.Box { h: .Fixed(22.0), gap: 4.0, align: .Center }) { mut v =>
             v.row("select", ui.Box { h: .Fill, align: .Center, gap: 7.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
                 v.on_click(.Act(.Select(track)))
+                v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, t.name)
                 v.rect("color", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: surface(mut v, tint) })
-                tl_field(mut v, "track", t.name, w - 76.0 - inset, 13.5, if quiet { DIM } else { INK }, ui.FACE_SEMIBOLD)
+                tl_field(mut v, "track", t.name, w - 72.0 - inset, 13.5, if quiet && !active { DIM } else { INK }, ui.FACE_SEMIBOLD)
             }
             mix_switch(mut v, "M", 23.0, 22.0, false, t.mute, .Act(.Mute(track)))
             mix_switch(mut v, "S", 23.0, 22.0, true, t.solo, .Act(.Solo(track)))
@@ -116,20 +139,25 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
         if tall {
             let gain = s.live.strips[track].db
             v.row("sound", ui.Box { h: .Fixed(18.0), pad: ui.Insets { left: 10.0 }, gap: 4.0, align: .Center }) { mut v =>
+                v.on_click(.Act(.Select(track)))
                 let end = std.text.find_byte_in(t.instrument, 0, t.instrument.len(), '(')
                 let start = if std.bytes.rfind_byte(t.instrument[0..end], '.') is .Some(k) { k + 1 } else { 0u64 }
                 let kind: view str = if lane.vocal { "Vocal" } else { t.instrument[start..end] }
-                tl_field(mut v, "instrument", kind, 86.0, 11.5, DIM, ui.FACE_MEDIUM)
-                label(mut v, "level", db(gain), 11.5, if gain == t.db { DIM } else { LIME }, ui.FACE_MEDIUM)
+                tl_field(mut v, "instrument", kind, 78.0, 12.0, DIM, ui.FACE_MEDIUM)
+                label(mut v, "level", db(gain), 12.0, if gain == t.db { DIM } else { ACCENT }, ui.FACE_MEDIUM)
             }
             v.space()
         }
-        v.row("routing", ui.Box { h: .Fixed(20.0), gap: 5.0, align: .Center }) { mut v =>
+        v.row("routing", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
+            v.on_click(.Act(.Select(track)))
             let route: view str = if t.output.is_empty() { "master" } else { t.output }
-            let target = if quiet && t.mute { "Muted" } else if quiet { "Not audible" } else { "Out · $route" }
-            tl_field(mut v, "route", target, w - 61.0 - inset, 11.5, if quiet { ROSE } else { DIM }, ui.FACE_MEDIUM)
-            v.describe(0, "Output · $route")
-            v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, t.peak) }
+            let target = if quiet && t.mute { "Muted" } else if quiet { "Not audible" } else if t.solo { "Solo · $route" } else { "Out · $route" }
+            let tone = if quiet { ROSE } else if t.solo { AMBER } else { DIM }
+            tl_field(mut v, "route", target, w - 61.0 - inset, 12.0, tone, ui.FACE_MEDIUM)
+            v.describe(0, "${t.name} · Output · $route")
+            v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g =>
+                tl_meter(mut g, 48.0, 6.0, if quiet { 0.0 } else { t.peak })
+            }
         }
     }
 }
@@ -150,10 +178,10 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
             v.rect("above", ui.Box { h: .Fixed(h) })
         } else {
             v.row("main", ui.Box { h: .Fixed(h) }) { mut v =>
-                if tl_has_header(s.timeline, track) {
-                    let tint = tl_group_tint(s.timeline.groups[lane.visible_group])
-                    v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
-                }
+                let tint = if active { ACCENT } else if tl_has_header(s.timeline, track) {
+                    tl_shade(tl_group_tint(s.timeline.groups[lane.visible_group]), 0.0, false)
+                } else { PLANE }
+                v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
                 tl_title(mut v, s, track, h, quiet, active)
                 tl_notes(mut v, s, c, track, w, h, marks, quiet, window, layout)
             }
@@ -163,13 +191,14 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
             v.canvas_static("handle", ui.Size { w: LABEL, h: 6.0 }) { mut g =>
                 line(mut g, 0.0, 2.5, LABEL, 2.5, 5.0, if active { ACTIVE } else { PLANE })
                 line(mut g, 0.0, 5.5, LABEL, 5.5, 1.0, EDGE)
-                line(mut g, 78.0, 2.5, 100.0, 2.5, 1.0, if active { ACCENT } else { EDGE })
+                line(mut g, 77.0, 2.5, 101.0, 2.5, 2.0, if active { ACCENT } else { DIM })
             }
             v.canvas_static("edge", ui.Size { w, h: 6.0 }) { mut g =>
                 line(mut g, 0.0, 5.5, w, 5.5, 1.0, if active { EDGE } else { HAIRLINE })
                 tl_head(mut g, s, c, w, 6.0)
             }
         }
+        v.describe(0, "Drag to resize ${t.name} · Shift+Up / Down · Shift+R resets rows")
         v.on_drag() { e =>
             match e.kind {
                 .Start => .Some(.Timeline(.ResizeStart { height: height - extra, offset: layout.offset }))
@@ -224,17 +253,33 @@ priv fn tl_selection(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Mat
     let bus = live.tracks[i].bus
     let routed = read_valid(live.files, bus)
     let wide = width >= 980.0
-    let prev = if wide { 70.0f32 } else { 46.0f32 }
-    v.row("selection", ui.Box { h: .Fixed(TL_PICK), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
-        v.row("track", ui.Box { w: .Fixed(LABEL - 16.0), h: .Fill, gap: 4.0, align: .Center }) { mut v =>
-            tl_field(mut v, "selected", live.tracks[i].name, 77.0, 13.0, LIME, ui.FACE_SEMIBOLD)
-            tl_button(mut v, "up", "Up", 32.0, 24.0, false, .Act(.Select(tl_neighbor(s, -1))))
-            tl_button(mut v, "down", "Down", 45.0, 24.0, false, .Act(.Select(tl_neighbor(s, 1))))
+    let prev = if wide { 80.0f32 } else { 48.0f32 }
+    v.row("selection", ui.Box { h: .Fixed(TL_PICK), gap: 4.0, align: .Center, pad: ui.Insets { right: 10.0 }, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(LABEL - 4.0), h: .Fill, gap: 2.0, pad: ui.Insets.xy(6.0, 0.0), align: .Center, style: surface(mut v, ACTIVE) }) { mut v =>
+            v.row("locate", ui.Box { h: .Fixed(25.0), align: .Center, gap: 3.0, pad: ui.Insets.xy(4.0, 0.0),
+                    style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)), radius: 4.0 }) }) { mut v =>
+                v.on_click(.Timeline(.Locate))
+                v.describe(ui.SELECTED, "Show selected track and event · ${live.tracks[i].name} · Z")
+                v.canvas_static("target", ui.Size { w: 14.0, h: 14.0 }) { mut g =>
+                    line(mut g, 0.0, 7.0, 4.0, 7.0, 1.5, ACCENT)
+                    line(mut g, 10.0, 7.0, 14.0, 7.0, 1.5, ACCENT)
+                    line(mut g, 7.0, 0.0, 7.0, 4.0, 1.5, ACCENT)
+                    line(mut g, 7.0, 10.0, 7.0, 14.0, 1.5, ACCENT)
+                    line(mut g, 7.0, 5.5, 7.0, 8.5, 3.0, INK)
+                }
+                tl_field(mut v, "selected", live.tracks[i].name, 60.0, 13.0, INK, ui.FACE_SEMIBOLD)
+            }
+            tl_tool(mut v, "up", "Up", 29.0, false, .Act(.Select(tl_neighbor(s, -1))), "Previous track · Up")
+            tl_tool(mut v, "down", "Down", 42.0, false, .Act(.Select(tl_neighbor(s, 1))), "Next track · Down")
         }
-        tl_button(mut v, "prev", if wide { "Previous" } else { "Prev" }, prev, 24.0, false, .Event(-1))
-        tl_button(mut v, "next", "Next", 46.0, 24.0, false, .Event(1))
+        tl_tool(mut v, "prev", if wide { "‹ Previous" } else { "‹ Prev" }, prev, false, .Event(-1), "Previous event · Left")
+        tl_tool(mut v, "next", "Next ›", 46.0, false, .Event(1), "Next event · Right")
         let remaining = width - LABEL - prev - 46.0 - 108.0 - 42.0 - 32.0 - (if routed { 44.0f32 } else { 0.0f32 })
-        tl_field(mut v, "info", "  ${tl_info(s)}", remaining, 12.0, INK, ui.FACE_MEDIUM)
+        let info = tl_info(s)
+        if live.tracks[i].mute { info = "Muted  ·  $info" }
+        else if !live.strips[i].audible { info = "Not audible  ·  $info" }
+        tl_field(mut v, "info", info, remaining, 12.0, INK, ui.FACE_MEDIUM)
+        v.describe(ui.READ_ONLY, info)
         tl_button(mut v, "trace", "Trace to source", 108.0, 24.0, false, .View(.Source))
         if routed { tl_button(mut v, "bus", "Bus", 40.0, 24.0, false, .Read(.Bus(bus))) }
         tl_button(mut v, "mix", "Mix", 42.0, 24.0, false, .View(.Mix))
@@ -249,12 +294,42 @@ priv fn tl_scroll(c: Camera, layout: TimelineLayout, w: f32, x: f32, e: ui.Input
         return .Send(.Timeline(.Zoom { inward: dy < 0.0, pivot: tl_pixel(c, w, x) }))
     }
     if e.mods.shift || dx.abs() > dy.abs() {
-        return .Send(.Timeline(.Pan(if dx.abs() > dy.abs() { dx > 0.0 } else { dy > 0.0 })))
+        return .Send(.Timeline(tl_pan_wheel(dx, dy, precise, w)))
     }
     if layout.limit == 0.0 { return .Pass }
     let step = if layout.extra > 0.0 { layout.extra } else { layout.base }
     let delta = if precise { dy } else if dy < 0.0 { -step } else { step }
     .Send(.Timeline(.Scroll { y: (layout.offset + delta).clamp(0.0, layout.limit), grab: 0.0 }))
+}
+
+priv fn tl_time_scrollbar(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) {
+    let total = tl_total(s)
+    let limit = total - c.span
+    let thumb = (w * c.span.to_f32() / total.to_f32()).clamp(26.0, w - 4.0)
+    let travel = w - thumb
+    let left = travel * c.left.to_f32() / limit.to_f32()
+    let a = std.text.fmt_f64_fixed(c.left.to_f64() / 48000.0, 2)
+    let b = std.text.fmt_f64_fixed((c.left + c.span).to_f64() / 48000.0, 2)
+    v.row("timeScroll", ui.Box { h: .Fixed(TL_TIME_RAIL), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        v.row("range", ui.Box { w: .Fixed(LABEL), h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            tl_field(mut v, "visible", "$a – $b s", LABEL - 20.0, 12.0, DIM, ui.FACE_MEDIUM)
+        }
+        v.row("bar", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, pad: ui.Insets { left },
+                style: v.style(ui.Style { hover_bg: .Some(rgb(RAISED)) }) }) { mut v =>
+            v.rect("thumb", ui.Box { w: .Fixed(thumb), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(rgb(DIM)),
+                radius: 4.0, hover_bg: .Some(rgb(ACCENT)), inherit_hover: true }) })
+        }
+        v.describe(0, "Scroll in time without seeking · Shift+wheel · Page Up / Down")
+        v.on_drag() { e =>
+            if e.kind is .Cancel { return .None }
+            let x = e.x - e.rect.x
+            let grab = if e.kind is .Start {
+                if x >= left && x <= left + thumb { x - left } else { thumb * 0.5 }
+            } else { s.timeline.thumb_grab }
+            let next = ((x - grab) / travel).clamp(0.0, 1.0).to_f64() * limit.to_f64()
+            .Some(.Timeline(.Slide { left: next.round().to_u64(), grab }))
+        }
+    }
 }
 
 priv fn tl_scrollbar(mut v: ui.View<Msg>, t: Timeline, page: TimelineLayout) {
@@ -264,10 +339,10 @@ priv fn tl_scrollbar(mut v: ui.View<Msg>, t: Timeline, page: TimelineLayout) {
     let top = travel * page.offset / page.limit
     v.col("scrollbar", ui.Box { w: .Fixed(TL_RAIL), h: .Fill, pad: ui.Insets { top, left: 3.0, right: 3.0 },
             style: v.style(ui.Style { bg: .Some(rgb(PANEL)), hover_bg: .Some(rgb(RAISED)) }) }) { mut v =>
-        v.rect("thumb", ui.Box { h: .Fixed(thumb), style: v.style(ui.Style { bg: .Some(rgb(0x687c92)),
+        v.rect("thumb", ui.Box { h: .Fixed(thumb), style: v.style(ui.Style { bg: .Some(rgb(DIM)),
             radius: 4.0, hover_bg: .Some(rgb(ACCENT)), inherit_hover: true }) })
     }
-    v.describe(0, "Scroll tracks")
+    v.describe(0, "Scroll tracks without selecting · Wheel · Ctrl+Page Up / Down")
     v.on_drag() { e =>
         if e.kind is .Cancel { return .None }
         let y = e.y - e.rect.y
@@ -303,33 +378,43 @@ priv fn tl_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, layout: Timel
     v.on_input() { move e => tl_scroll(c, layout, w, e.x - LABEL, e) }
 }
 
-priv fn timeline_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+@derive(Copy)
+priv struct TimelinePane { layout: TimelineLayout, bank: AuxPage, zoomed: bool }
+
+priv fn tl_pane(s: Studio, c: Camera, height: f32) -> TimelinePane {
     let secondary = if s.timeline.listen && !s.timeline.edit_groups { 0.0f32 } else { TL_PICK + TL_FADER }
-    let room = height - TL_TOOLS - TL_RULER - TL_GROUP_BAR - secondary
+    let zoomed = c.span < tl_total(s)
+    let room = height - TL_TOOLS - TL_RULER - TL_GROUP_BAR - secondary - (if zoomed { TL_TIME_RAIL } else { 0.0f32 })
     let bank = tl_aux_page(s.timeline, room)
-    if s.timeline.menu == .Closed { tl_surface(mut v, s, width, room, bank); return }
+    TimelinePane { layout: tl_layout(s.timeline, c.track, room - bank.height), bank, zoomed }
+}
+
+priv fn timeline_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+    let c = tl_current(s)
+    let pane = tl_pane(s, c, height)
+    if s.timeline.menu == .Closed { tl_surface(mut v, s, c, width, pane); return }
     v.stack("arrangeLayers", ui.Box { h: .Fill }) { mut v =>
-        v.col("behind", ui.Box { h: .Fill }) { mut v => tl_surface(mut v, s, width, room, bank) }
-        tl_menu(mut v, s.timeline, width, height, TL_TOOLS + TL_RULER + bank.height + TL_GROUP_BAR)
+        v.col("behind", ui.Box { h: .Fill }) { mut v => tl_surface(mut v, s, c, width, pane) }
+        tl_menu(mut v, s.timeline, width, height, TL_TOOLS + TL_GROUP_BAR)
     }
 }
 
-priv fn tl_surface(mut v: ui.View<Msg>, s: Studio, width: f32, room: f32, bank: AuxPage) needs { dsp.Math } {
-    let c = tl_current(s)
-    let layout = tl_layout(s.timeline, c.track, room - bank.height)
+priv fn tl_surface(mut v: ui.View<Msg>, s: Studio, c: Camera, width: f32, pane: TimelinePane) needs { dsp.Math } {
+    let layout = pane.layout
     let w = width - LABEL - (if layout.limit > 0.0 { TL_RAIL } else { 0.0f32 })
     let marks = tl_grid(s.live.clock, c, w)
-    tl_tools(mut v, s, width)
+    tl_tools(mut v, s, c, layout, width)
+    if !s.live.tracks.is_empty() { tl_group_bar(mut v, s, width) }
     tl_ruler(mut v, s, c, w, marks)
-    tl_auxiliary(mut v, s, c, w, layout, bank, marks)
+    tl_auxiliary(mut v, s, c, w, layout, pane.bank, marks)
     if s.live.tracks.is_empty() {
         v.row("form", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             label(mut v, "context", "${s.live.clock.bars.len()} bars   ·   No tracks in this form", 14.0, DIM, ui.FACE_MEDIUM)
         }
         return
     }
-    tl_group_bar(mut v, s, width)
     tl_rows(mut v, s, c, w, layout, marks)
+    if pane.zoomed { tl_time_scrollbar(mut v, s, c, w) }
     if s.timeline.edit_groups { tl_edit_groups(mut v, s, width) }
     else if !s.timeline.listen {
         tl_selection(mut v, s, width)

@@ -106,7 +106,10 @@ bus hall = [] -> master
         draw_fake(mut scene, s)
         let panel = ui.key("desk").child("body").child("arrangeLayers").child("ruleMenu").child("position").child("panel")
         let .Some(bounds) = scene.rect_of(panel) else { assert false; return }
-        assert bounds.y >= 240.0 && bounds.y + bounds.h <= 526.0
+        let behind = ui.key("desk").child("body").child("arrangeLayers").child("behind")
+        let .Some(toolbar) = scene.rect_of(behind.child("groupBar")) else { assert false; return }
+        let .Some(body) = scene.rect_of(behind) else { assert false; return }
+        assert bounds.y >= toolbar.y + toolbar.h && bounds.y + bounds.h <= body.y + body.h
         key_in(mut scene, mut s, .Right)
         key_in(mut scene, mut s, .Space)
         assert geometry_ok(scene) && !s.live.requested

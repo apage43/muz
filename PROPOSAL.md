@@ -16,6 +16,10 @@ export PATH="$PWD/build:$PATH"
 bmz desk --library --root examples
 ```
 
+**Library** scans folders in the background. Without an explicit score, Desk highlights a recent piece but doesn’t load it or connect to its project session. **Enter** opens the highlighted score. **/** filters folders, **Alt+Up/Down** steps between roots, and **Ctrl+K** searches across folders and archives. **Ctrl+O** accepts a path. Returning to the open score won’t reload it; use **Reopen** to read it again from disk.
+
+**Go to** (**Ctrl+P** or click the clock) searches the current score. Try `bar 17`, a section name and occurrence, `track flute`, `bus air` or a patch name. A bare number jumps to that bar; zero means the pickup, if present. Use **Up/Down** to select, **Enter** to go or **Esc** to go back. A section or bar seeks; a track or mixer selection doesn’t. A strip opens in Mix, a track in Arrange. View results show their shortcuts.
+
 **Ctrl+N** opens a blank form. Choose a new `.mz` path, part, length, meter and tempo. In **6 Keys**, play the white keys with **A S D F** and the black keys with **W E**. **Z/X** change octave, **Tab** sustains, **F8** silences held notes. **Ctrl+I** changes layout. Capture works with playback stopped. Drag across the attacks to keep, replay with **Ctrl+R**, and use **Ctrl+Enter** to move the selection to Sketch. **Ctrl+Z** there returns the notes to Keys.
 
 To play against the editable roll, open **5 Sketch → + Keys** or press **Ctrl+Shift+K** in Sketch or Keys. **Ctrl+E** arms or disarms the keyboard. While docked, **Ctrl+Shift+Enter** transfers captured notes; **Ctrl+Enter** still stages the roll. Disarm to use ordinary letter shortcuts.
@@ -26,7 +30,7 @@ In **5 Sketch**, draw, move or resize notes. Choose a whole part, section occurr
 
 **Shift-drag** the Sketch ruler to zoom without changing the rewrite scope. Incoming notes are protected until you choose **Ring** (**Alt+R**) to let them finish or **Trim** (**Alt+B**) to cut them at the boundary. Select the same option again to restore protection. If only the gate crosses the boundary, there’s no written note to trim: choose Ring or include the earlier attack.
 
-**Ctrl+K** searches the library; **Ctrl+backtick** switches back. Use **Ctrl+1** through **Ctrl+9** while the keyboard is armed, **Ctrl+0** for Vocals. Unpublished Sketch buffers and captures stay with their target and revision in the running window, not on disk. A failed open shows source evidence without replacing the playing score. Use **2 Source** for written notes, call sites, imported modules and pending diffs.
+**Ctrl+backtick** switches back to the previous score. Use **Ctrl+1** through **Ctrl+9** while the keyboard is armed, **Ctrl+0** for Vocals. Unpublished Sketch buffers and captures stay with their target and revision in the running window, not on disk. A failed open shows source evidence without replacing the playing score. Use **2 Source** for written notes, call sites, imported modules and pending diffs.
 
 Switching between versions or parts of the same project with compatible bars and sections carries the cue and loop across. Unrelated projects and incompatible forms start paused with a fresh range. Returning to a piece restores its own unsaved work, not the other piece’s selection.
 
@@ -95,6 +99,8 @@ In the patch inspector, **Backspace** retraces a connection. **Esc** returns to 
 
 Use the wheel to browse **Strips**, **Flow list** or **Devices** without changing the selection. In **Mix → Graph**, scroll over a column or use its up/down buttons to browse other strips while the highlighted route to Master stays pinned. Click a strip to follow its path, or **Chain** for its devices. On wide windows, toggle **Side panel** for the device list.
 
+In **Mix**, press **Enter** on a strip for its chain and **Backspace** to return. **Left/Right** steps through controls, **Up/Down** through devices, **−/=** adjusts the focused control. In Strips, **,/.** adjust pan and **0** centers it. **M** toggles mute and **Alt+S** toggles solo. **Shift+L** or **Hear live** leaves a recording for the live mix. The output label shows the source confirmed by the device, not just the mode selected in Record. Click the output or status line for details in **Health**.
+
 In **Arrange** or **Mix**, click **M** to mute (rose) or **S** to solo (amber). Click again to release. Multiple solos play together. A switch in Auto moves playback off a recorded take and onto the live mix. An explicitly selected recording stays unchanged, even when stopped or seeking. Choose **8 Record → Live** to hear your changes, or **Auto** to follow matching takes. Leave a pinned recording before using **Compare** so the comparison loop cannot replace its cue.
 
 Drag the **BMZ title or blank space beside it** to move the window. Desk opens at the beginning with Loop off. **Play** or **Space** plays once through the last note and its release, then stops; press it again there to replay. During a release the cursor stays at the right edge. **Home** or the start button returns to the beginning. **First note** skips a long lead-in.
@@ -107,9 +113,9 @@ While starting, Desk shows elapsed time and the current work: loading plug-ins, 
 
 Desk playback, recordings and review passages support up to **ten minutes including release**. Seeking near the end does not shorten the selected passage. For a longer piece, choose a shorter loop or named section, or use `bmz render` for a full export. An arbitrary frame range can be exported but cannot approve a change.
 
-In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
+In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. Reprises share a tint. The number at the right of a wide section is its first bar. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback. The arrows beside the section name step through the form, shifting the loop if one is active.
 
-Scroll over track names or notes to browse tracks, or drag the scrollbar on the right. This doesn’t select a track or seek. **Up/Down** brings the selected track back into view. Use **Shift+wheel** to pan in time and **Ctrl/Cmd+wheel** to zoom around the pointer.
+Scroll over track names or notes to browse tracks, press **Ctrl+Page Up/Down**, or drag the scrollbar on the right. This doesn’t select a track or seek. **Z** reveals the selected track and event. **Shift+Up/Down** changes row height; **Shift+R** resets it. Use **Shift+wheel** or the horizontal scrollbar to pan in time and **Ctrl/Cmd+wheel** to zoom around the pointer.
 
 Open **Group by** (**Ctrl+G**) and check fields in nesting order. **Bus → Type** puts instrument families inside each bus. Move Type earlier with **‹** for the reverse view. You can also group by instrument, part, source file, first section, pitch register, name prefix and automation. **Bus** alone leaves direct-to-master tracks loose. **Clear rules** removes the automatic hierarchy, not your pins or percussion setting.
 
@@ -176,6 +182,8 @@ Import writes a **new** part file or prints the source if `-o` is absent. Track 
 ### Work together
 
 Open `bmz desk .` in the project, then use the same directory in another terminal. Transport and editing have separate owners. `--daemon` requires a compatible session; `--no-daemon` chooses standalone operation, not a way around a lease. A second client can leave feedback without taking either lease.
+
+After an in-place upgrade, reopen with the new Desk. It replaces a compatible-protocol older supervisor from that installation only when idle. For versions that can’t retire automatically, close all project clients and choose **Restart this project** when prompted. Don’t connect another window during this one-time restart. Busy projects keep running; close their clients and finish jobs before retrying. An explicit daemon mode or `BMZ_DAEMON` override disables automatic replacement.
 
 ```sh
 bmz daemon status . --json

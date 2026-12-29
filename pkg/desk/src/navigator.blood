@@ -1,0 +1,233 @@
+namespace desk
+
+priv enum GoAction {
+    Open, Cancel, Switch, Query { text: str }, Step { key: ui.KeyIn, rows: u64 }, Choose { row: u64 }, Accept
+}
+
+priv struct Destination {
+    kind: str, name: str, detail: str, target: Msg, title: str, search: str
+}
+
+// Only the short-lived palette owns this index. Opening a new score drops
+// every captured strip, device and frame destination together.
+priv struct Navigator {
+    items: Vec<Destination> = []
+    count: u64 = 0
+    picker: BrowsePicker = BrowsePicker {}
+}
+
+priv fn nav_reset(mut s: Studio) {
+    s.navigator = .None
+    s.nav_focus = .None
+    s.nav_return = .None
+}
+
+priv fn destination(mut n: Navigator, kind: str, name: str, detail: str, move target: Msg) {
+    let title = std.text.ascii_lower_str(name)
+    let search = std.text.ascii_lower_str("$kind $name $detail")
+    n.items.push(Destination { kind: kind.clone(), name: name.clone(), detail: detail.clone(), target: move target, title, search })
+}
+
+priv fn nav_index(s: Studio) -> Navigator {
+    let live = s.live
+    let n = Navigator {}
+    for i in 0..DESK_PAGES.len() {
+        let page = DESK_PAGES[i]
+        if !live.playable && !(page is .Library | .Health) &&
+                !(page == .Source && (!live.files.is_empty() || !live.evidence_path.is_empty())) { continue }
+        let binding = if live.playable || page == .Health { "Ctrl+${i + 1}" } else if page == .Library { "Ctrl+B" } else { "" }
+        destination(mut n, "View", page_title(page), binding, .View(page))
+    }
+    if live.playable {
+        destination(mut n, "View", "Vocals", "Ctrl+0", .View(.Choir))
+        for i in 0..live.sections.len() {
+            let part = live.clock.sections[i]
+            let cue = live.sections[i].start
+            destination(mut n, "Section", section_title(live.clock, i), "${part.id}  ·  bar ${part.start_bar}  ·  ${desk_minutes(cue)}", .Timeline(.Seek(cue)))
+        }
+        for i in 0..live.tracks.len() {
+            let t = live.tracks[i]
+            destination(mut n, "Track", t.name, "Arrange  ·  ${t.part}", .Locate { strip: i, mix: false })
+        }
+        for i in 0..live.strips.len() {
+            let strip = live.strips[i]
+            let kind = match strip.kind { "track" => "Strip", "bus" => "Bus", "pad" => "Pad", _ => "Output" }
+            let path = if strip.output.is_empty() { "Mix  ·  Output" } else { "Mix  ·  ${strip.output}" }
+            destination(mut n, kind, strip.id, path, .Locate { strip: i, mix: true })
+        }
+        for i in 0..live.devices.len() {
+            let d = live.devices[i]
+            let kind = if session.is_plugin(live, i) { "Plugin" } else if inspect_opaque(d) { "Device" } else { "Patch" }
+            destination(mut n, kind, if d.graph.name.is_empty() { d.id } else { d.graph.name }, d.path, .Device(i))
+        }
+    }
+    destination(mut n, "Library", "Quick switch", "Ctrl+K", .Browse(.Quick))
+    destination(mut n, "Library", "Open path", "Ctrl+O", .Browse(.Open))
+    destination(mut n, "Library", "New piece", "Ctrl+N", .Browse(.New))
+    n.count = n.items.len()
+    n
+}
+
+priv fn nav_filter(mut n: Navigator, live: session.Desk, move text: str) needs { dsp.Math } {
+    let clock = live.clock
+    n.items.truncate(n.count)
+    n.picker = BrowsePicker { query: move text }
+    let q = std.text.ascii_lower_str(n.picker.query.trim())
+    // Bar zero is the pickup, never an alias for bar one. Do not materialize
+    // every bar of a long score just to offer a direct numeric jump.
+    let number = std.text.strip_prefix(q, "bar ") ?? q.clone()
+    let numeric: Option<u64> = try std.num.parse_u64(number.trim())
+    if numeric is .Some(bar) {
+        if !live.playable || bar < clock.bars[0].number { return }
+        let i = bar - clock.bars[0].number
+        if i >= clock.bars.len() { return }
+        let b = clock.bars[i]
+        let frame = tl_frame(clock, b.start)
+        let title = section_title(clock, b.section)
+        destination(mut n, "Bar", "Bar $bar", "$title  ·  ${desk_minutes(frame)}", .Timeline(.Seek(frame)))
+        n.picker.hits.push(n.count)
+        return
+    }
+    let words = std.text.split_whitespace(q)
+    let others: Vec<u64> = []
+    for i in 0..n.count {
+        let item = n.items[i]
+        if q.is_empty() || item.title == q { n.picker.hits.push(i); continue }
+        if !words.any({ word => !item.search.contains(word) }) { others.push(i) }
+    }
+    for i in others { n.picker.hits.push(i) }
+}
+
+priv fn go_action(mut s: Studio, move action: GoAction) -> Option<Msg> needs { dsp.Math } {
+    if action is .Open {
+        let n = nav_index(s)
+        nav_filter(mut n, s.live, "")
+        s.navigator = .Some(move n)
+        s.nav_focus = .Some(ui.key("desk").child("navigator").child("query").child("input"))
+        return .None
+    }
+    let .Some(n) = s.navigator.take() else { return .None }
+    let choose = std.u64.MAX
+    match move action {
+        .Open => {}
+        .Cancel => { s.nav_focus = s.nav_return.take(); return .None }
+        .Switch => { nav_reset(mut s); return .Some(.Browse(.Quick)) }
+        .Query(text) => nav_filter(mut n, s.live, move text)
+        .Step { key, rows } => browse_seek(mut n.picker, key, rows)
+        .Choose(row) => choose = row
+        .Accept => choose = n.picker.cursor
+    }
+    if choose < n.picker.hits.len() {
+        let next = n.items[n.picker.hits[choose]].target.clone()
+        if next is .Device(_) && s.page != .Patch { s.inspector.caller_focus = s.nav_return }
+        nav_reset(mut s)
+        return .Some(move next)
+    }
+    s.navigator = .Some(move n)
+    .None
+}
+
+priv fn modal_title(mut v: ui.View<Msg>, title: str) {
+    v.row("top", ui.Box { h: .Fixed(DESK_TOP), style: surface(mut v, PANEL) }) { mut v =>
+        v.row("titlebar", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            brand(mut v)
+            chrome_rule(mut v, "divider")
+            inspect_line(mut v, "piece", title, 13.5, INK, ui.FACE_SEMIBOLD)
+        }
+    }
+}
+
+priv fn nav_keys(mut v: ui.View<Msg>, rows: u64, field: bool) {
+    for k in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.PageUp, ui.KeyIn.PageDown] {
+        let msg = Msg.Go(.Step { key: k, rows })
+        if field { v.on_key(k, ui.Mods {}, move msg) } else { v.key(k, ui.Mods {}, move msg) }
+    }
+    if field {
+        v.on_key(.Escape, ui.Mods {}, .Go(.Cancel))
+        v.on_key(.Enter, ui.Mods {}, .Go(.Accept))
+    } else {
+        v.key(.Escape, ui.Mods {}, .Go(.Cancel))
+        v.key(.Enter, ui.Mods {}, .Go(.Accept))
+        v.key(.Char('p'), ui.Mods { cmd: true }, .Go(.Cancel))
+    }
+}
+
+priv fn navigator_view(mut v: ui.View<Msg>, s: Studio, nav: Navigator) {
+    let p = nav.picker
+    let w = std.f32.min(810.0, v.width() - 68.0)
+    let rows = std.num.min(13u64, ((v.height() - DESK_TOP - 192.0) / 38.0).to_u64())
+    let count = p.hits.len()
+    let first = browse_first(p.first, p.cursor, count, rows)
+    let h = rows.to_f32() * 38.0
+    let piece = if s.live.playable { s.live.piece.clone() } else { "Library" }
+    v.col("desk", ui.Box { h: .Fill, align: .Center, style: surface(mut v, BASE) }) { mut v =>
+        nav_keys(mut v, rows, false)
+        v.key(.Char('k'), ui.Mods { cmd: true }, .Go(.Switch))
+        if keys_visible(s) { v.key(.F(8), ui.Mods {}, .Keys(.Panic)) }
+        modal_title(mut v, piece)
+        v.space()
+        v.col("navigator", ui.Box { w: .Fixed(w), h: .Hug, style: surface(mut v, PANEL) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(48.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), gap: 10.0 }) { mut v =>
+                label(mut v, "heading", "Go to", 19.0, INK, ui.FACE_SEMIBOLD)
+                v.describe_heading()
+                if s.live.playable {
+                    let status = if s.live.worker_failed { "Output lost" } else if session.starting(s.live) { "Preparing" }
+                        else if s.live.playing { "Playing" } else { "Stopped" }
+                    label(mut v, "cue", "$status  ·  ${desk_minutes(s.live.frame)}", 12.5, DIM, ui.FACE_MEDIUM)
+                }
+                v.space()
+                if s.keys.armed { label(mut v, "armed", "Keys armed  ·  F8 panic", 12.5, AMBER, ui.FACE_MEDIUM) }
+                button(mut v, "close", "Esc   Back", false, .Go(.Cancel))
+                v.on_key(.Enter, ui.Mods {}, .Go(.Cancel))
+            }
+            v.row("query", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(14.0, 4.0), align: .Center }) { mut v =>
+                let style = v.style(ui.Style { bg: .Some(rgb(BASE)), color: .Some(rgb(INK)), caret_ink: .Some(rgb(ACCENT)),
+                    border_w: 1.0, border: .Some(rgb(ACCENT)), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0),
+                    font: ui.Font { size_pt: 15.0, face: ui.FACE_MEDIUM } })
+                let guide = if s.live.playable { "View, section, track, bus, patch or bar number" } else { "Open path, Quick switch, New piece or Health" }
+                v.field("input", guide, p.query, ui.FieldSpec { style }) { move text => .Go(.Query(move text)) }
+                nav_keys(mut v, rows, true)
+            }
+            v.col("results", ui.Box { h: .Fixed(h), style: surface(mut v, PANEL) }) { mut v =>
+                for row in first..std.num.min(first + rows, count) {
+                    let i = p.hits[row]
+                    let item = nav.items[i]
+                    let selected = row == p.cursor
+                    let bg = if selected { ACTIVE } else { PANEL }
+                    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })) })
+                    v.row_ix(i, ui.Box { h: .Fixed(38.0), gap: 12.0, pad: ui.Insets { right: 14.0 }, align: .Center, style }) { mut v =>
+                        v.on_click(.Go(.Choose(row)))
+                        v.on_key(.Enter, ui.Mods {}, .Go(.Choose(row)))
+                        v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "${item.kind}: ${item.name}, ${item.detail}")
+                        v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fill, style: surface(mut v, if selected { ACCENT } else { bg }) })
+                        inspect_cell(mut v, "kind", item.kind, .Fixed(68.0), 12.0, if selected { ACCENT } else { DIM }, ui.FACE_MEDIUM)
+                        tl_field(mut v, "name", item.name, w - 430.0, 14.0, INK, ui.FACE_SEMIBOLD)
+                        v.row("detail", ui.Box { w: .Fixed(288.0), h: .Fill, align: .Center }) { mut v =>
+                            tl_field(mut v, "hint", item.detail, 286.0, 12.5, if selected { INK } else { DIM }, ui.FACE_MEDIUM)
+                        }
+                    }
+                }
+                if count == 0 {
+                    v.col("none", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+                        label(mut v, "missing", "No destinations found", 16.0, INK, ui.FACE_SEMIBOLD)
+                        let hint = if s.live.playable { "Try a shorter name or a bar from ${s.live.clock.bars[0].number} to ${s.live.clock.bars[s.live.clock.bars.len() - 1].number}." }
+                            else { "Open a score to search its tracks and sections." }
+                        label(mut v, "try", hint, 13.0, DIM, ui.FACE_MEDIUM)
+                    }
+                }
+            }
+            v.on_input() { move e =>
+                if e.kind is .Wheel { dy, .. } && dy != 0.0 { .Send(.Go(.Step { key: if dy > 0.0 { .Down } else { .Up }, rows })) }
+                else { .Pass }
+            }
+            v.row("help", ui.Box { h: .Fixed(42.0), pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 12.0, style: surface(mut v, PLANE) }) { mut v =>
+                if count != 0 { label(mut v, "count", "${p.cursor + 1} / $count", 12.5, BLUE, ui.FACE_MONO) }
+                label(mut v, "help", "Up / Down   Select     ·     Enter   Go     ·     Esc   Cancel", 12.5, INK, ui.FACE_MEDIUM)
+                v.space()
+                button(mut v, "switch", "Ctrl+K   Quick switch", false, .Go(.Switch))
+                v.on_key(.Enter, ui.Mods {}, .Go(.Switch))
+            }
+        }
+        v.space()
+    }
+}

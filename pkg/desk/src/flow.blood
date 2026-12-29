@@ -9,15 +9,16 @@ priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
     let chosen = i == s.strip
     let cost = mix_strip_cost(t, s.live.devices, mix_history(s.live))
     let state = flow_state(t)
-    let color = if chosen { LIME } else { INK }
+    let color = if chosen { ACCENT } else if t.audible && !t.mute { INK } else { DIM }
+    let field = (width - (if width >= 1000.0 { 685.0f32 } else { 542.0f32 })) * 0.5
     let bg = if chosen { ACTIVE } else if mix_master(t) { RAISED } else if i % 2 == 0 { PLANE } else { PANEL }
     v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, bg) }) { mut v =>
         v.row("choose", ui.Box { h: .Fill, align: .Center, gap: 5.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
             v.on_click(.Strip(i))
             v.rect("tint", ui.Box { w: .Fixed(3.0), h: .Fixed(19.0), style: surface(mut v, if chosen { ACCENT } else { family(i) }) })
             label(mut v, "number", two(i + 1), 12.0, DIM, ui.FACE_MONO)
-            mix_label(mut v, "name", t.id, color)
-            mix_label(mut v, "destination", if mix_master(t) { "› Output" } else { "› ${t.output}" }, BLUE)
+            tl_field(mut v, "name", t.id, field, 13.0, color, ui.FACE_SEMIBOLD)
+            tl_field(mut v, "destination", if mix_master(t) { "› Output" } else { "› ${t.output}" }, field, 12.5, BLUE, ui.FACE_MEDIUM)
             if width >= 1000.0 {
                 let taps = if t.sends.is_empty() && t.sidechains.is_empty() { "" } else { "${t.sends.len()} sends    ${t.sidechains.len()} keys" }
                 v.row("branches", ui.Box { w: .Fixed(138.0), align: .Center }) { mut v => mix_label(mut v, "taps", taps, DIM) }
@@ -26,14 +27,15 @@ priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
                 mix_label(mut v, "time", flow_cost(cost), if cost.live { MINT } else { DIM })
             }
             v.row("state", ui.Box { w: .Fixed(110.0), align: .Center }) { mut v =>
-                mix_label(mut v, "summary", state, if t.frozen || !t.captured.is_empty() { BLUE } else { DIM })
+                tl_field(mut v, "summary", state, 110.0, 12.0, mix_tone(t), ui.FACE_MEDIUM)
             }
         }
+        v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "${t.id} · ${mix_hearing(t)} · $state")
         tl_button(mut v, "chain", "Chain", 56.0, 26.0, false, .Console(.Chain(i)))
         if t.captured.is_empty() {
             mix_switch(mut v, "M", 28.0, 26.0, false, t.mute, .Switch { strip: i, solo: false })
             mix_switch(mut v, "S", 28.0, 26.0, true, t.solo, .Switch { strip: i, solo: true })
-        }
+        } else { v.rect("switches", ui.Box { w: .Fixed(61.0), h: .Fixed(1.0) }) }
         let cut = mix_freeze_target(s.live.strips, i)
         if !session.freeze_pending(s.live) && !mix_master(t) && (s.live.strips[cut].frozen || s.live.strips[cut].freeze_reason.is_empty()) {
             tl_button(mut v, "freeze", if s.live.strips[cut].frozen { "Unfreeze" } else { "Freeze" }, 76.0, 26.0, false, .Freeze { strip: cut, redo: false })
@@ -42,12 +44,17 @@ priv fn flow_row(mut v: ui.View<Msg>, s: Studio, i: u64, width: f32) {
 }
 
 priv fn flow_devices(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, page: u64, body: f32) {
-    v.row("ranking", ui.Box { h: .Fixed(MIX_TOOLS), pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, align: .Center }) { mut v =>
-        mix_label(mut v, "order", "Highest processing time first    /    Live where measured, otherwise offline", DIM)
-        if !rows.is_empty() { mix_pager(mut v, pos, rows.len(), page) }
-    }
     let bank = mix_window(s.console, std.u64.MAX, mix_first(pos, rows.len(), page), rows.len(), page, 36.0)
     let first = bank.at.round().to_u64()
+    v.row("ranking", ui.Box { h: .Fixed(MIX_TOOLS), pad: ui.Insets.xy(10.0, 0.0), gap: 5.0, align: .Center }) { mut v =>
+        mix_label(mut v, "order", "By processing time   ·   Live where measured, otherwise offline", DIM)
+        if !rows.is_empty() {
+            if pos < first || pos >= first + page {
+                tl_button(mut v, "reveal", "Show selection", 111.0, 26.0, false, .Console(.Reveal))
+            }
+            mix_pager(mut v, pos, rows.len(), page, false)
+        }
+    }
     v.col("ranked", ui.Box { h: .Fixed(body) }) { mut v =>
         if rows.is_empty() { label(mut v, "empty", "No processors in the signal path", 14.0, DIM, ui.FACE_MEDIUM) }
         for j in first..std.num.min(rows.len(), first + page) {
@@ -55,7 +62,9 @@ priv fn flow_devices(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, p
             let d = s.live.devices[row.index]
             let t = s.live.strips[d.strip]
             let selected = j == pos
-            let color = if selected { LIME } else { INK }
+            let color = if selected { ACCENT } else if t.audible && !t.mute { INK } else { DIM }
+            let frozen = t.frozen || !t.captured.is_empty()
+            let field = (v.width() - 302.0 - (if row.replay { 102.0f32 } else { 0.0f32 }) - (if frozen { 73.0f32 } else { 0.0f32 })) * 0.5
             v.row_ix(row.index, ui.Box { h: .Fixed(36.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0),
                     style: surface(mut v, if selected { ACTIVE } else if j % 2 == 0 { PLANE } else { PANEL }) }) { mut v =>
                 v.row("pick", ui.Box { h: .Fill, align: .Center, gap: 6.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
@@ -65,11 +74,12 @@ priv fn flow_devices(mut v: ui.View<Msg>, s: Studio, rows: [MixRow], pos: u64, p
                     v.row("cost", ui.Box { w: .Fixed(122.0), align: .Center }) { mut v =>
                         mix_label(mut v, "time", flow_cost(row.cost), if row.cost.live { MINT } else { DIM })
                     }
-                    mix_label(mut v, "path", d.path, color)
-                    mix_label(mut v, "name", d.id, if selected { INK } else { DIM })
-                    if row.replay { label(mut v, "replay", "Needs replay", 12.0, ROSE, ui.FACE_SEMIBOLD) }
-                    if t.frozen || !t.captured.is_empty() { label(mut v, "frozen", "Frozen", 12.0, BLUE, ui.FACE_MEDIUM) }
+                    tl_field(mut v, "path", d.path, field, 12.5, color, ui.FACE_MEDIUM)
+                    tl_field(mut v, "name", d.id, field, 13.0, if selected { INK } else { DIM }, ui.FACE_SEMIBOLD)
+                    if row.replay { label(mut v, "replay", "Needs replay", 12.0, AMBER, ui.FACE_SEMIBOLD) }
+                    if frozen { label(mut v, "frozen", if t.captured.is_empty() { "Frozen" } else { "Captured" }, 12.0, BLUE, ui.FACE_MEDIUM) }
                 }
+                v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "${d.path} · ${d.id}")
                 tl_button(mut v, "inspect", "Inspect", 67.0, 26.0, false, .Device(row.index))
             }
         }
@@ -204,8 +214,9 @@ priv fn flow_card(mut v: ui.View<Msg>, s: Studio, i: u64, path: bool, target: u6
     let t = s.live.strips[i]
     let chosen = i == s.strip
     let master = mix_master(t)
-    let edge = if chosen || i == target { ACCENT } else if path { BLUE } else if master { MINT } else { EDGE }
-    let tint = if master { MINT } else if t.kind == "bus" { ACCENT } else { family(i) }
+    let edge = if chosen || i == target { ACCENT } else if path { BLUE } else { EDGE }
+    let tint = if chosen { ACCENT } else if t.mute || t.solo || !t.audible { mix_tone(t) }
+        else if master || t.kind == "bus" { BLUE } else { family(i) }
     let h = grid.pitch - 12.0
     let style = v.style(ui.Style { bg: .Some(rgb(if chosen { ACTIVE } else if path { 0x182a3b } else { PLANE })),
         border: .Some(rgb(edge)), border_w: if chosen { 1.5 } else { 1.0 }, radius: 6.0,
@@ -216,17 +227,18 @@ priv fn flow_card(mut v: ui.View<Msg>, s: Studio, i: u64, path: bool, target: u6
         v.col("node", ui.Box { h: .Fill, justify: .Center }) { mut v =>
             if !chosen { v.on_click(.Console(.Follow(i))) }
             tl_field(mut v, "title", if master { "Master" } else { t.id.clone() }, width, 13.5,
-                if chosen { LIME } else if t.audible { INK } else { DIM }, ui.FACE_SEMIBOLD)
+                if chosen { ACCENT } else if t.audible && !t.mute { INK } else { DIM }, ui.FACE_SEMIBOLD)
             if h >= 62.0 {
                 let to = if master { "Stereo out" } else if t.output.is_empty() { t.kind.clone() } else { "› ${t.output}" }
-                tl_field(mut v, "route", to, width, 11.5, DIM, ui.FACE_MEDIUM)
+                tl_field(mut v, "route", to, width, 12.0, DIM, ui.FACE_MEDIUM)
             }
             v.row("info", ui.Box { h: .Fixed(22.0), gap: 2.0, align: .Center }) { mut v =>
-                let text = if t.mute || t.solo || t.frozen || !t.captured.is_empty() { flow_state(t) } else { db(t.db) }
-                let tone = if t.mute { ROSE } else if t.solo { AMBER } else if path { BLUE } else { DIM }
-                tl_field(mut v, "state", text, width - 50.0, 11.5, tone, ui.FACE_MEDIUM)
-                let link = v.style(ui.Style { color: .Some(rgb(BLUE)), hover_bg: .Some(rgb(EDGE)), radius: 4.0,
-                    font: ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM, align: .Center }, pad: ui.Insets.xy(1.0, 0.0) })
+                let switched = t.mute || t.solo || !t.audible
+                let text = if switched { mix_hearing(t) } else if !t.captured.is_empty() { "Captured" } else if t.frozen { "Frozen" } else { db(t.db) }
+                let tone = if switched { mix_tone(t) } else if path { BLUE } else { DIM }
+                tl_field(mut v, "state", text, width - 50.0, 12.0, tone, ui.FACE_MEDIUM)
+                let link = v.style(ui.Style { color: .Some(rgb(BLUE)), bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(EDGE)), radius: 4.0,
+                    font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, align: .Center }, pad: ui.Insets.xy(1.0, 0.0) })
                 v.button_box("chain", "Chain ›", .Fixed(48.0), .Fixed(21.0), link, .Console(.Chain(i)))
             }
         }
@@ -289,7 +301,7 @@ priv fn flow_graph(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32, page: 
     let wide = width >= 1200.0
     let fixed = wide && (s.console.graph_panel ?? false)
     let space = available - (if fixed { inspector + 10.0 } else { 0.0f32 })
-    let capacity = std.num.max(5u64, ((space + 34.0) / 178.0).to_u64())
+    let capacity = std.num.max(3u64, ((space + 34.0) / 178.0).to_u64())
     let graph = flow_map(strips, s.strip, target, page, capacity)
     let cols = graph.columns.len().to_f32()
     let show = wide && (s.console.graph_panel ?? (available - inspector + 24.0 >= 178.0 * cols))
@@ -313,9 +325,9 @@ priv fn flow_graph(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32, page: 
             let role = match links[at].kind { .Main => "Main", .Send => "Send", .Key => "Sidechain" }
             let dir = if links[at].input { "from" } else { "to" }
             let hint = if width >= 1060.0 { "   ·   Enter to follow" } else { "" }
-            mix_label(mut v, "hint", "$role $dir ${strips[target].id}$hint", BLUE)
+            tl_field(mut v, "hint", "$role $dir ${strips[target].id}$hint", width - (if wide { 766.0f32 } else { 676.0f32 }), 12.5, BLUE, ui.FACE_MEDIUM)
             tl_button(mut v, "go", "Follow", 59.0, 26.0, false, .Console(.Follow(target)))
-            mix_pager(mut v, at, links.len(), page)
+            mix_pager(mut v, at, links.len(), page, false)
         }
     }
     let panel = if show { inspector } else { 0.0f32 }

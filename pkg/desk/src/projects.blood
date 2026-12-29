@@ -118,6 +118,7 @@ priv fn remember(mut s: Studio, leaving: bool) needs { output.Linux, relay.Os, s
 }
 
 priv fn bind_score(mut s: Studio) needs { dsp.Math } {
+    nav_reset(mut s)
     s.approval = Approval {}
     s.discussion = Discussion {}
     bind_console(mut s)
@@ -143,6 +144,7 @@ priv fn bind_published(mut s: Studio) needs { dsp.Math } {
 }
 
 priv fn restore(mut s: Studio) needs { dsp.Math } {
+    nav_reset(mut s)
     s.pencil = Pencil {}
     if !s.live.playable { bind_score(mut s); return }
     let .Some(versions) = s.benches.remove(s.live.project) else { bind_score(mut s); return }
@@ -207,6 +209,7 @@ priv fn completed(mut lib: catalog.Library, ticket: u64, live: session.Desk) -> 
 }
 
 priv fn cancel_open(mut s: Studio) {
+    s.upgrade = .None
     s.load = .None
     if s.health.watch.open != 0 {
         if s.health.watch.open == s.library.generation { s.health.watch.reload = true }
@@ -216,6 +219,7 @@ priv fn cancel_open(mut s: Studio) {
 }
 
 priv fn rejected(mut s: Studio, ticket: u64, error: str) {
+    nav_reset(mut s)
     if s.library.pending == s.live.project {
         s.health.watch.problem = error.clone()
         s.health.watch.reload = false
@@ -310,7 +314,17 @@ priv fn finish_open(mut s: Studio, move job: Preparing) needs { std.sys.Fs, outp
     if switching {
         let error = if s.managed { relay.desk(mut incoming, next.project, s.live.daemon) }
             else { relay.connect(mut incoming, next.project, "forbidden", "desk") }
-        if !error.is_empty() { rejected(mut s, ticket, error); return }
+        if !error.is_empty() {
+            if relay.legacy_restart(incoming) {
+                // Pending consent is not a failed compile. Keep this request
+                // open until the operator decides or the project changes.
+                nav_reset(mut s)
+                s.upgrade = .Some(LegacyPrompt { path: next.project.clone(), client: move incoming, direct: false })
+                return
+            }
+            rejected(mut s, ticket, error)
+            return
+        }
         if incoming.root == s.client.root && s.client.id != 0 {
             relay.close(mut incoming); switching = false
         } else if compatible && session.resumes_install(s.live, job.plan) {
@@ -333,6 +347,7 @@ priv fn finish_open(mut s: Studio, move job: Preparing) needs { std.sys.Fs, outp
         s.disconnected = false
     }
     let _ = catalog.finish_form(mut s.library, ticket, "", job.edges, job.signature)
+    browse_remember(mut s.shelf, s.library.active, s.library.previous)
     health_installed(mut s)
     s.shelf.error = ""
     let stay = s.page == .Library && s.library.moved
@@ -390,9 +405,14 @@ priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, 
 priv fn request_root(mut s: Studio, path: str) needs { std.sys.Env } {
     let dir = home_path(path)
     if !s.roots.contains(dir) { s.roots.push(dir.clone()) }
-    let ticket = catalog.begin_refresh(mut s.library)
-    s.scan = .Some(.Roots { ticket, primary: s.primary.clone(), roots: s.roots.clone() })
+    scan_library(mut s)
     s.live.status = "Scanning $dir…"
+}
+
+priv fn scan_library(mut s: Studio) {
+    let ticket = catalog.begin_refresh(mut s.library)
+    s.shelf.scanning = ticket
+    s.scan = .Some(.Roots { ticket, primary: s.primary.clone(), roots: s.roots.clone() })
 }
 
 priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, bpm: u64, part: str)
@@ -480,6 +500,7 @@ priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env,
     s.shelf.error = ""
     let ticket = catalog.begin(mut s.library, dest)
     let _ = completed(mut s.library, ticket, s.live)
+    browse_remember(mut s.shelf, s.library.active, s.library.previous)
     restore(mut s)
     s.page = .Arrange
     let label = s.live.status.clone()
@@ -511,9 +532,14 @@ priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.
                     }
                     .Roots { ticket, index } => {
                         if catalog.finish_refresh(mut s.library, ticket, move index) {
-                            if s.shelf.mode == .Picker { s.shelf.picker = browse_find(s.library.index, s.shelf.picker.query.clone()) }
+                            s.shelf.scanning = 0
+                            browse_refreshed(mut s)
                             if !s.library.index.warnings.is_empty() { s.shelf.error = s.library.index.warnings[0].clone() }
-                            if s.live.status.starts_with("Scanning ") { s.live.status = "Library · ${s.library.index.nodes.len()} entries" }
+                            if s.live.status.starts_with("Scanning ") {
+                                s.live.status = if s.live.project.is_empty() && !s.library.index.launch.is_empty() {
+                                    "Choose a score · Enter to open · Ctrl+K to search all folders"
+                                } else { "Library · ${s.library.index.nodes.len()} entries" }
+                            }
                         }
                     }
                 }

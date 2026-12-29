@@ -2,9 +2,17 @@
 
 **Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. G7a keeps playback responsive during freeze, but Fast seek still trails Rust on all four measured scores. Smooth tuning remains the default; 12 stepped-tuning windows remain outside the original limits.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the required journeys. [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G7b Desk navigation and upgrades
+
+**Library first.** `bmz desk --library --root DIRECTORY` indexes without opening a score or starting its supervisor. On Linux, a matched installation can automatically replace its own superseded, idle supervisor. A compatible listener stays in place. A separate installation, explicit daemon selection, connected client or job blocks takeover. A pre-handoff server cannot exclude a connection arriving during restart: close other windows and explicitly approve the one-time restart, or cancel. No force-stop is part of automatic opening.
+
+**Native review.** One independent reviewer compared 20 matched views on the public `centrifuge_band` and `decision` fixtures at 800×560 and 1280×800. Real window input covered search and focus return, previous score, playhead-relative section steps, loop bounds, zoomed drag-pan, mute/solo and the active blind comparison clock. On a 32-track, four-bus fixture, wheel and keyboard browsing, collapse and direct reveal reached the last track; the mixer kept Master visible on a later page. A paced silent sink exercised transport, not listening credit or physical recovery.
+
+**Reproduction.** `make test-windows` includes an independently built incompatible listener, pending and busy clients, leases, replacement, matching-build reuse and explicit modes. The one-time path was also exercised against G7a on disposable copies: Esc and Enter cancelled, a late reader blocked confirmation, Retry succeeded after it left, and Play acquired transport without an edit lease. No score source changed. This does not qualify historical DAW sessions or retire the G7a playback gap.
 
 ## G7a Play, seek and freeze
 

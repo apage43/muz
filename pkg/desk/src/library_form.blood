@@ -8,7 +8,7 @@ priv fn browse_number(mut v: ui.View<Msg>, id: str, title: str, value: str, fiel
 }
 
 priv fn browse_blank_form(mut v: ui.View<Msg>, blank: BrowseBlank) {
-    caption(mut v, "fileLabel", "First save  /  Standalone score")
+    caption(mut v, "fileLabel", "First save path   /   Standalone .mz file")
     browse_field(mut v, "name", "Filename.mz", blank.path, .Name)
     caption(mut v, "partLabel", "Part name")
     browse_field(mut v, "part", "Part identifier", blank.part, .Part)
@@ -24,18 +24,20 @@ priv fn browse_form_info(mut v: ui.View<Msg>, shelf: Shelf, width: f32) {
     v.scroll("info", ui.Box { w: .Fixed(width), h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0), style: surface(mut v, PLANE) }) { mut v =>
         match shelf.mode {
             .New => {
-                caption(mut v, "type", "BLANK FORM   /   STUDIO SYNTH")
+                caption(mut v, "type", "NEW SCORE   /   STUDIO SYNTH")
                 text_block(mut v, "help", "Start with one empty part. Play a phrase in Keys, select the notes to keep, then send them to Sketch.", 14.0, INK, ui.FACE_REGULAR)
                 text_block(mut v, "meter", "For 6/8, set Beats to 6 and Beat unit to 8. Use letters, numbers and underscores for the part name; start with a letter or underscore.", 13.0, DIM, ui.FACE_REGULAR)
                 text_block(mut v, "save", "Nothing is written until you save.", 13.0, MINT, ui.FACE_MEDIUM)
             }
             .Open => {
-                caption(mut v, "type", "OPEN A SCORE")
-                text_block(mut v, "help", "Enter the path to a standalone .mz file, an isolated part, or a project directory. Use Add root to browse a folder of pieces.", 14.0, INK, ui.FACE_REGULAR)
+                caption(mut v, "type", "OPEN BY PATH")
+                text_block(mut v, "help", "Enter a standalone .mz file, an isolated part or a project directory. To browse a collection of pieces, choose Add root instead.", 14.0, INK, ui.FACE_REGULAR)
+                text_block(mut v, "paths", "Paths can be absolute, relative or start with ~/ for your home folder.", 13.0, DIM, ui.FACE_REGULAR)
             }
             .Root => {
                 caption(mut v, "type", "LIBRARY ROOTS")
-                text_block(mut v, "help", "Add a directory to the tree. Discovery reads source without playing it. Archived revisions stay searchable even when collapsed.", 14.0, INK, ui.FACE_REGULAR)
+                text_block(mut v, "help", "Add a directory to this window. Scanning reads scores without playing them. Search also finds archived revisions in collapsed folders.", 14.0, INK, ui.FACE_REGULAR)
+                text_block(mut v, "jump", "Choose a root in the sidebar or press Alt+Up or Alt+Down to move between roots.", 13.0, DIM, ui.FACE_REGULAR)
                 browse_button(mut v, "examples", "Browse examples", false, .Examples)
             }
             .Split => {
@@ -58,9 +60,9 @@ priv fn browse_form(mut v: ui.View<Msg>, s: Studio, width: f32) {
         .Split => ("Split into parts", "Check and split")
         _ => return
     }
-    let side = std.f32.min(440.0, width * 0.365)
+    let side = browse_side(width)
     v.row("form", ui.Box { h: .Fill, gap: 1.0, style: surface(mut v, HAIRLINE) }) { mut v =>
-        v.scroll("editor", ui.Box { h: .Fill, style: surface(mut v, PANEL), gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.scroll("editor", ui.Box { h: .Fill, style: surface(mut v, PANEL), gap: 9.0, pad: ui.Insets.all(16.0) }) { mut v =>
             label(mut v, "title", title, 18.0, INK, ui.FACE_SEMIBOLD)
             v.describe_heading()
             match shelf.mode {

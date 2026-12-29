@@ -201,17 +201,34 @@ priv fn flow_cost(c: MixCost) -> str {
     if c.live { "$time live" } else { "$time offline" }
 }
 
+// The renderer projects audibility through buses and solos. Selection and
+// a silent meter say nothing about whether a strip belongs to the mix.
+priv fn mix_hearing(t: session.StripView) -> str {
+    if t.mute { return if t.solo { "Mute + solo" } else { "Muted" } }
+    if !t.audible { return if t.solo { "Solo · out" } else { "Out of mix" } }
+    if t.solo { "Solo" } else { "In mix" }
+}
+
+priv fn mix_tone(t: session.StripView) -> u32 {
+    if t.mute { ROSE } else if t.solo { AMBER } else if !t.audible { DIM }
+    else if t.frozen || !t.captured.is_empty() { ACCENT } else { DIM }
+}
+
 priv fn flow_state(t: session.StripView) -> str {
+    if t.mute || t.solo || !t.audible {
+        let state = mix_hearing(t)
+        if !t.captured.is_empty() { return "$state · captured" }
+        if t.frozen { return "$state · frozen" }
+        return state
+    }
     if !t.captured.is_empty() { return "Captured by ${t.captured}" }
     if t.frozen { return "Frozen" }
-    if t.mute { return "Muted" }
-    if t.solo { return "Solo" }
     if t.devices.is_empty() { return "Pass through" }
     "${t.devices.len()} in chain"
 }
 
 priv fn mix_pan(pan: f64) -> str {
-    if pan == 0.0 { return "C" }
+    if pan == 0.0 { return "Center" }
     let side = if pan < 0.0 { "L" } else { "R" }
     "$side${std.text.fmt_f64_fixed(pan.abs() * 100.0, 1)}"
 }

@@ -137,5 +137,74 @@ test "Arrange scrolls over headers and notes, captures a thumb drag and switches
         key_in(mut scene, mut s, .Down)
         assert s.live.selected == 1 && scene.rect_of(lanes.index(1)).is_some()
         assert scene.rect_of(lanes.index(11)).is_none() && geometry_ok(scene)
+        scene.input_with(mut s, .Key { key: .PageDown, mods: ui.Mods { cmd: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert scene.rect_of(lanes.index(1)).is_none() && s.live.selected == 1 && s.live.frame == cue
+        key_in(mut scene, mut s, .Char('z'))
+        assert scene.rect_of(lanes.index(1)).is_some() && s.live.selected == 1 && s.live.frame == cue
+    }
+}
+
+test "compact Arrange fits a bus and four tracks, restores resized rows and pans time independently of the cue" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-time-rail")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, r#"piece rail
+form a:1
+part line in a : Mono { score { | c4:q r:h. | } }
+track lead = line -> synth.studio() -> room
+track bass = line -> synth.studio() -> room
+track strings = line -> synth.studio() -> room
+track bell = line -> synth.studio() -> master
+bus room = [] -> master
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let body = ui.key("desk").child("body")
+        let lanes = body.child("viewport").child("lanes")
+        let .Some(view) = scene.rect_of(lanes) else { assert false; return }
+        let .Some(first) = scene.rect_of(lanes.index(0)) else { assert false; return }
+        let .Some(last) = scene.rect_of(lanes.index(3)) else { assert false; return }
+        assert first.y >= view.y + TL_FOLDER && last.y + last.h <= view.y + view.h
+        let shift = ui.Mods { shift: true }
+        scene.input_with(mut s, .Key { key: .Up, mods: shift }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(grown) = scene.rect_of(lanes.index(0)) else { assert false; return }
+        assert grown.h == first.h + 16.0
+        scene.input_with(mut s, .Key { key: .Char('R'), mods: shift }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(reset) = scene.rect_of(lanes.index(3)) else { assert false; return }
+        assert reset.y + reset.h <= view.y + view.h
+        let cue = s.live.frame
+        let event = s.event
+        scene.input_with(mut s, .Key { key: .Char('='), mods: ui.Mods { cmd: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let bar = body.child("timeScroll").child("bar")
+        let .Some(rail) = scene.rect_of(bar) else { assert false; return }
+        let .Some(notes) = scene.rect_of(lanes.index(0).child("main").child("notes")) else { assert false; return }
+        assert rail.x == notes.x && rail.w == notes.w
+        scene.input_with(mut s, .Wheel { x: notes.x + 20.0, y: notes.y + 10.0, dx: notes.w * 0.125,
+            dy: 0.0, precise: true }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let glided = tl_current(s)
+        assert glided.left > 0 && glided.left < glided.span / 2
+        let .Some(thumb) = scene.rect_of(bar.child("thumb")) else { assert false; return }
+        let y = thumb.y + thumb.h * 0.5
+        let x = rail.x + rail.w + 8.0
+        for input in [ui.Input.Down { x: thumb.x + 5.0, y }, .Move { x, y }, .Up { x, y }] {
+            scene.input_with(mut s, input, studio_draw, enqueue)
+            dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        }
+        let end = tl_current(s)
+        assert end.left > 0 && end.left + end.span == tl_total(s)
+        assert !visible(end, tl_hit(s.live.tracks[0].events[event]))
+        key_in(mut scene, mut s, .Char('z'))
+        assert visible(tl_current(s), tl_hit(s.live.tracks[0].events[event]))
+        assert s.live.frame == cue && s.live.selected == 0 && s.event == event && !s.live.requested
+        key_in(mut scene, mut s, .Char('0'))
+        assert scene.rect_of(bar).is_none() && geometry_ok(scene)
     }
 }

@@ -77,13 +77,13 @@ priv fn tl_diamond(mut g: ui.canvas.Ctx, d: DrumGlyph, rx: f32, ry: f32, color: 
 priv fn tl_strike(mut g: ui.canvas.Ctx, d: DrumGlyph, w: f32) {
     if d.end - d.x > d.rx * 2.0 {
         g.set_alpha(if d.selected { 0.88 } else { 0.36 })
-        line(mut g, std.f32.max(0.0, d.x), d.y, std.f32.min(w, d.end), d.y, 1.3, if d.selected { LIME } else { d.color })
+        line(mut g, std.f32.max(0.0, d.x), d.y, std.f32.min(w, d.end), d.y, 1.3, if d.selected { ACCENT } else { d.color })
         g.set_alpha(1.0)
     }
     if d.x + d.rx <= 0.0 { return }
-    line(mut g, d.x, d.y - d.stem, d.x, d.y + d.stem, 1.3, if d.selected { LIME } else { d.color })
+    line(mut g, d.x, d.y - d.stem, d.x, d.y + d.stem, 1.3, if d.selected { ACCENT } else { d.color })
     if d.selected {
-        tl_diamond(mut g, d, d.rx, d.ry, LIME)
+        tl_diamond(mut g, d, d.rx, d.ry, ACCENT)
         tl_diamond(mut g, d, d.rx - 1.55, d.ry - 1.55, BASE)
         tl_diamond(mut g, d, d.rx - 2.5, d.ry - 2.5, d.color)
     } else {

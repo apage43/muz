@@ -31,6 +31,7 @@ priv struct Timeline {
     thumb_grab: f32 = 0.0
     browsing: bool = false
     content: f32 = 0.0
+    manual_rows: bool = false
     slots: u64 = 0
     curves: u64 = 0
     layout: TrackLayout = TrackLayout {}
@@ -43,6 +44,7 @@ priv struct Timeline {
     group_page: u64 = 0
     groups: Vec<TimelineGroup> = []
     folded_groups: u64 = 0
+    foldable: bool = false
     lanes: Vec<TimelineLane> = []
     plots: Vec<TimelinePlots> = []
     auxiliary: Vec<TimelineScale> = []
@@ -62,6 +64,10 @@ priv enum TimelineAction {
     ToggleLoop
     Fit
     Pan { forward: bool }
+    Glide { fraction: f32 }
+    Slide { left: u64, grab: f32 }
+    Browse { height: f32, down: bool }
+    Locate
     Scroll { y: f32, grab: f32 }
     Zoom { inward: bool, pivot: u64 }
     Follow
@@ -75,6 +81,8 @@ priv enum TimelineAction {
     Auxiliary { index: u64, compact: bool }
     ResizeStart { height: f32, offset: f32 }
     Resize { track: u64, height: f32 }
+    Nudge { height: f32, grow: bool }
+    AutoRows
     Trace { track: u64, event: u64 }
 }
 
@@ -82,6 +90,7 @@ priv enum TimelineAction {
 // are addressed by the source, mix and playback views as well).
 priv fn timeline_bind(mut s: Studio) {
     s.timeline.lanes.clear()
+    s.timeline.manual_rows = false
     s.timeline.plots.clear()
     s.timeline.auxiliary.clear()
     s.timeline.aux_index = 0
@@ -113,8 +122,6 @@ priv fn tl_curves_scene(mut s: Studio) needs { dsp.Math } {
     if s.timeline.lanes[track].channels > 1 { s.timeline.lanes[track].control = 1 }
     select_strip(mut s, track)
 }
-
-priv fn tl_grouped(t: Timeline) -> bool { t.groups.any({ g => g.members.len() > 1 }) }
 
 priv fn tl_total(s: Studio) -> u64 { s.live.sections[s.live.sections.len() - 1].end }
 
@@ -148,6 +155,21 @@ priv fn tl_zoom_msg(s: Studio, inward: bool) -> Msg {
     let head = s.live.frame
     let pivot = if head >= c.left && head < c.left + c.span { head } else { c.left + c.span / 2 }
     .Timeline(.Zoom { inward, pivot })
+}
+
+priv fn tl_pan_to(mut t: Timeline, c: Camera, left: u64) {
+    if left == c.left { return }
+    t.camera = Camera { left, ..c }
+    t.follow = false
+    t.drag = .None
+}
+
+priv fn tl_size_row(mut t: Timeline, track: u64, height: f32) {
+    let h = height.clamp(TL_ROW, 400.0)
+    if t.lanes[track].height == h { return }
+    t.lanes[track].height = h
+    t.manual_rows = true
+    tl_measure_rows(mut t)
 }
 
 priv fn timeline_action(mut s: Studio, action: TimelineAction)
@@ -194,10 +216,38 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             s.timeline.thumb_grab = grab
         }
         .Pan(forward) => {
-            pan(mut c, tl_total(s), forward)
-            s.timeline.follow = false
-            s.timeline.camera = c
-            s.timeline.drag = .None
+            let next = c
+            pan(mut next, tl_total(s), forward)
+            tl_pan_to(mut s.timeline, c, next.left)
+        }
+        .Glide(fraction) => {
+            let left = c.left.to_f64() + c.span.to_f64() * fraction.to_f64()
+            let limit = tl_total(s) - c.span
+            tl_pan_to(mut s.timeline, c, left.round().clamp(0.0, limit.to_f64()).to_u64())
+        }
+        .Slide { left, grab } => {
+            s.timeline.thumb_grab = grab
+            tl_pan_to(mut s.timeline, c, left)
+        }
+        .Browse { height, down } => {
+            let page = tl_pane(s, c, height).layout
+            if page.limit == 0.0 { return }
+            let step = page.room - TL_ROW
+            s.timeline.scroll_y = (page.offset + (if down { step } else { -step })).clamp(0.0, page.limit)
+            s.timeline.browsing = true
+        }
+        .Locate => {
+            // A view operation: leave the cue, selected event and mix alone.
+            tl_unfold_owner(mut s.timeline, c.track)
+            let lane = s.live.tracks[c.track]
+            if c.event < lane.events.len() {
+                let mark = tl_hit(lane.events[c.event])
+                if !visible(c, mark) {
+                    reveal(mut c, tl_total(s), mark)
+                    s.timeline.camera = c
+                    s.timeline.follow = false
+                }
+            }
         }
         .Zoom { inward, pivot } => {
             let next = tl_zoom(c, tl_total(s), pivot, inward)
@@ -245,8 +295,19 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             s.timeline.browsing = true
             s.timeline.scroll_y = offset
         }
-        .Resize { track, height } => {
-            s.timeline.lanes[track].height = std.f32.clamp(height, 56.0, 400.0)
+        .Resize { track, height } => tl_size_row(mut s.timeline, track, height)
+        .Nudge { height, grow } => {
+            let page = tl_pane(s, c, height).layout
+            let extra = tl_curve_count(s.timeline, c.track).to_f32() * page.extra
+            let h = tl_height(s.timeline, page, c.track) - extra
+            s.timeline.browsing = false
+            if (grow && h >= 400.0) || (!grow && h <= TL_ROW) { return }
+            tl_size_row(mut s.timeline, c.track, h + (if grow { 16.0f32 } else { -16.0f32 }))
+        }
+        .AutoRows => {
+            for lane in mut s.timeline.lanes { lane.height = 0.0 }
+            s.timeline.manual_rows = false
+            s.timeline.browsing = false
             tl_measure_rows(mut s.timeline)
         }
         .Trace { track, event } => {
@@ -292,8 +353,14 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if s.live.tracks.is_empty() { return }
     let i = s.live.selected
     let lane = s.timeline.lanes[i]
-    let h = if lane.height == 0.0 { 84.0f32 } else { lane.height }
+    let height = desk_body(s, v.height())
+    v.key(.PageUp, ctrl, .Timeline(.Browse { height, down: false }))
+    v.key(.PageDown, ctrl, .Timeline(.Browse { height, down: true }))
+    v.key(.Char('z'), m, .Timeline(.Locate))
+    if s.timeline.manual_rows { v.key(.Char('R'), shift, .Timeline(.AutoRows)) }
     if !s.timeline.groups[lane.visible_group].folded {
+        v.key(.Up, shift, .Timeline(.Nudge { height, grow: true }))
+        v.key(.Down, shift, .Timeline(.Nudge { height, grow: false }))
         v.key(.Char('e'), m, .Timeline(.Control { track: i, index: (lane.control + 1) % lane.channels, compact: lane.compact }))
         if s.timeline.details && lane.channels > 1 {
             v.key(.Char('D'), shift, .Timeline(.Control { track: i, index: lane.control, compact: !lane.compact }))
@@ -302,7 +369,7 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('G'), shift, .Timeline(.Group(.Editor)))
     v.key(.Char('g'), ctrl, .Timeline(.Group(.Menu(.Group))))
     v.key(.Char('s'), ui.Mods { opt: true }, .Timeline(.Group(.Menu(.Sort))))
-    if tl_grouped(s.timeline) { fold_keys(mut v, .Timeline) }
+    if s.timeline.foldable { fold_keys(mut v, .Timeline) }
     let group = lane.visible_group
     while s.timeline.groups[group].members.len() == 1 && s.timeline.groups[group].parent != std.u64.MAX {
         group = s.timeline.groups[group].parent
@@ -316,8 +383,6 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         v.key(.Char('m'), m, .Act(.Mute(i)))
         v.key(.Char('j'), m, .Act(.Solo(i)))
     }
-    v.key(.Up, shift, .Timeline(.Resize { track: i, height: h + 16.0 }))
-    v.key(.Down, shift, .Timeline(.Resize { track: i, height: h - 16.0 }))
     let bus = s.live.tracks[i].bus
     if read_valid(s.live.files, bus) { v.key(.Char('j'), ctrl, .Read(.Bus(bus))) }
 }
