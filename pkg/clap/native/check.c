@@ -369,6 +369,11 @@ int main(int argc, char **argv) {
     lanes->set_automation(synth.p, 1, CLAP_PARAM_INDICATION_AUTOMATION_OVERRIDING, NULL);
     unchanged(&synth, &last);
     synth.p->deactivate(synth.p);
+    Chunk drums = builtin("synth.drums");
+    CHECK(load(&synth, &drums));
+    activate(&synth, RATE);
+    play(&synth, drum_clock, NULL, NULL);
+    synth.p->deactivate(synth.p);
     Chunk wind = builtin("synth.woodwind");
     CHECK(load(&synth, &wind));
     activate(&synth, RATE);

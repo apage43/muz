@@ -121,6 +121,35 @@ test "woodwind note-off velocity drains breath independently of attack velocity 
     }
 }
 
+test "a hosted drum follows the song sample, not stopped processing time" {
+    provide { patch.Jit } {
+        let site = roll.Site {}
+        let d = Device { id: "synth.drums", path: "kit", strip: 0, site, origin: site,
+            instrument: true, values: device.bind("synth.drums", [], 120.0, site)?.values }
+        let on = PlugEvent { kind: 1, channel: 0, key: 38, note_id: 12, index: 0, value: 0.8 }
+        let kernels: Vec<patch.State> = []
+        for rate in [44100u64, 48000] {
+            let first = Vec.filled<Pair>(512, Pair {})
+            let peak = 0.0f32
+            let changed = false
+            for pass in 0..3 {
+                let s = plug_voice(d, "Poly", rate, mut kernels)?
+                let idle = if pass == 0 { 0u64 } else { 81017u64 }
+                let at = rate * 5 + (if pass == 2 { 1u64 } else { 0u64 })
+                let start = Time { frame: idle, seconds: at.to_f64() / rate.to_f64() }
+                plug_note(mut s, d, mut kernels, on, start)
+                for i in 0..first.len() {
+                    let y = plug_sample(mut s, d, mut kernels, d.values, Time { frame: idle + i, ..start })
+                    if pass == 0 { first[i] = y; peak = peak.max(y.l.abs()) }
+                    else if pass == 1 { assert y.l == first[i].l && y.r == first[i].r }
+                    else if y.l != first[i].l { changed = true }
+                }
+            }
+            assert peak > 0.001 && changed
+        }
+    }
+}
+
 test "instrument reset discards pending keys and rewinds the sounding player and random streams" {
     provide { patch.Jit } {
         let site = roll.Site {}

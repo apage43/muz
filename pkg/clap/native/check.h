@@ -28,6 +28,7 @@ void play(Fixture *f, Scenario scenario, Fixture *other, Scenario parallel);
 void instrument(Audio *a);
 void onset(Audio *a);
 void lane_replay(Audio *a);
+void drum_clock(Audio *a);
 void woodwind(Audio *a);
 void midi_controls(Audio *a);
 void automation(Audio *a);

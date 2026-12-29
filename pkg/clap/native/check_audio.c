@@ -330,6 +330,41 @@ void lane_replay(Audio *a) {
     flush(a, 1, 1200);
 }
 
+void drum_clock(Audio *a) {
+    clap_event_transport_t clock = {.header = HEADER(CLAP_EVENT_TRANSPORT, clock, 0),
+        .flags = CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING};
+    a->block.transport = &clock;
+    clap_event_note_t on = {.header = HEADER(CLAP_EVENT_NOTE_ON, on, 0), .key = 42, .note_id = 1, .velocity = 0.8};
+    float hit[2][BLOCK], tail[2][BLOCK];
+    CHECK(render(a, EVENTS(&on.header)) > 0.01f);
+    memcpy(hit, a->wet, sizeof hit);
+    clock.song_pos_seconds = BLOCK * CLAP_SECTIME_FACTOR / RATE;
+    CHECK(render(a, NULL) > 0.01f);
+    memcpy(tail, a->wet, sizeof tail);
+
+    // Let the hit ring out. Loop without resetting the instance, then
+    // jump while it is sounding: the clock seeds attacks, not tails.
+    for (int i = 0; i < 24; i++) {
+        clock.song_pos_seconds += BLOCK * CLAP_SECTIME_FACTOR / RATE;
+        render(a, NULL);
+    }
+    clock.song_pos_seconds = 0;
+    CHECK(render(a, EVENTS(&on.header)) > 0.01f);
+    CHECK(!memcmp(hit, a->wet, sizeof hit));
+    clock.song_pos_seconds = 5 * CLAP_SECTIME_FACTOR;
+    render(a, NULL);
+    CHECK(!memcmp(tail, a->wet, sizeof tail));
+
+    // Bitwig's latency compensation puts time zero at offset 24. Round
+    // the negative block origin down to a representable CLAP clock tick.
+    reset(a);
+    on.header.time = 24;
+    clock.song_pos_seconds = -(24 * CLAP_SECTIME_FACTOR + RATE - 1) / RATE;
+    CHECK(render(a, EVENTS(&on.header)) > 0.01f);
+    for (int ch = 0; ch < 2; ch++)
+        CHECK(!memcmp(hit[ch], a->wet[ch] + 24, (BLOCK - 24) * sizeof(float)));
+}
+
 typedef float WindTake[8][2][BLOCK];
 static void wind_take(Audio *a, const clap_event_header_t *edge, WindTake take) {
     clap_event_note_t on = {.header = HEADER(CLAP_EVENT_NOTE_ON, on, 0), .key = 69, .note_id = 1, .velocity = 0.8};

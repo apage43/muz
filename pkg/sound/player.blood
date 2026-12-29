@@ -375,7 +375,7 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
             let event = s.events[s.cursor]
             s.cursor += 1
             if d.bank is .Some(bank) { sample_event(mut s, bank, plan, event) }
-            else { voice_event(mut s, d, plan, event, s.bank.values, mut kernels) }
+            else { voice_event(mut s, d, plan, event, event.frame, s.bank.values, mut kernels) }
         }
         // All events at this frame, including a chased attack and its
         // expression, have landed. Never batch across the next one or a

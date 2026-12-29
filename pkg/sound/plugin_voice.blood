@@ -111,7 +111,7 @@ priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e:
     // batch at this same frame before accepting more, never part of a
     // wildcard. No sample, clock advance or growing vector is involved.
     if e.kind != 5 && e.kind != 6 && s.pending.len() > PLUG_GESTURES - s.keys.len() {
-        plug_drain(mut s, d, mut kernels, d.values, t.frame)
+        plug_drain(mut s, d, mut kernels, d.values, t)
     }
     if e.kind == 2 || e.kind == 3 {
         // A choke carries no lift velocity. A malformed lift must still
@@ -167,7 +167,7 @@ priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e:
 }
 
 priv fn plug_dispatch(mut p: Player, mut live: perform.Plan, d: Device, mut kernels: Vec<patch.State>,
-                      values: [f64], frame: u64, g: PlugGesture) needs { patch.Jit } {
+                      values: [f64], frame: u64, seed_frame: u64, g: PlugGesture) needs { patch.Jit } {
     let i = g.slot
     let e = Event { frame, order: g.order, slot: if p.mono { 0u64 } else { i }, index: i }
     if g.order == 0 { e.value = g.value }
@@ -200,22 +200,32 @@ priv fn plug_dispatch(mut p: Player, mut live: perform.Plan, d: Device, mut kern
         live.controls[g.lane].value = g.value
     }
     if d.bank is .Some(bank) { sample_event(mut p, bank, live, e) }
-    else { voice_event(mut p, d, live, e, values, mut kernels) }
+    else { voice_event(mut p, d, live, e, seed_frame, values, mut kernels) }
 }
 
-priv fn plug_drain(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], frame: u64) needs { patch.Jit } {
+priv fn plug_drain(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], t: Time) needs { patch.Jit } {
+    // Hosts process an arbitrary amount of stopped audio. A repeat must
+    // excite the same drum at the same song sample, without rewinding the
+    // monotonic clock that owns live gates, ramps and ringing tails.
+    let seed_frame = t.frame
+    if d.id == "synth.drums" {
+        // CLAP seconds are fixed point. A compensated block starting
+        // before zero can put the downbeat a fraction of a sample early.
+        let sample = (t.seconds * s.player.rate.to_f64()).round()
+        if sample >= 0.0 { seed_frame = sample.to_u64() }
+    }
     for g in s.pending {
         // The shared string bridge collects simultaneous attacks before
         // assigning fingers. Only the last owner per slot can be present.
         if s.player.kind == .String && g.tone != s.keys[g.slot].tone { continue }
-        plug_dispatch(mut s.player, mut s.live, d, mut kernels, values, frame, g)
+        plug_dispatch(mut s.player, mut s.live, d, mut kernels, values, t.frame, seed_frame, g)
     }
     s.pending.clear()
 }
 
 priv fn plug_sample(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], t: Time) -> Pair needs { patch.Jit } {
     if !s.pending.is_empty() {
-        plug_drain(mut s, d, mut kernels, values, t.frame)
+        plug_drain(mut s, d, mut kernels, values, t)
     }
     voice_frame(mut s.player, d, values, t, mut kernels)
 }
