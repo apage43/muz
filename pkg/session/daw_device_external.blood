@@ -87,6 +87,11 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
                 daw_member(mut state_xml, mut files, "clap-preset", move preset)
             }
         }
+    } else {
+        // A class identifies the receiver, not a restorable instance.
+        // Bitwig can omit the whole device when State is absent. Don't
+        // instantiate third-party code or invent a preset during export.
+        x_record(mut report, "device.external_state_absent", path, "Approximated")
     }
     if by_path && id == cfg.path { x_record(mut report, "device.external_reference_path", path, "Approximated") }
     // Format the XML identifier only after writing any native preset.

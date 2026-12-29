@@ -727,6 +727,21 @@ def external(cli):
         plugin = ET.fromstring(z.read('project.xml')).find(".//Vst3Plugin[@name='soloist.instrument']")
         assert plugin.find('State') is None
 
+    # Not requesting a preset differs from requesting an unreadable one.
+    # The track and class survive permissive export even if the receiver
+    # cannot instantiate the device. Strict publication must stay atomic.
+    for path, ident, tag in [('Guest.clap', voice, 'ClapPlugin'), ('Guest.vst3', uid, 'Vst3Plugin')]:
+        (cli.root / 'plugins.json').write_text(json.dumps({'keys': {'path': path, 'class': ident}}))
+        before = dest.read_bytes()
+        report = export(cli, dest, '--strict', refused=True)
+        assert dest.read_bytes() == before and export(cli, dest) == report
+        assert ('device.external_state_absent', 'soloist.instrument', 'Approximated') in report[0], report
+        with ZipFile(dest) as z:
+            root = ET.fromstring(z.read('project.xml'))
+            dev = root.find(f".//{tag}[@name='soloist.instrument']")
+            assert dev.get('deviceID').replace('-', '') == ident and dev.find('State') is None
+            assert [n.get('key') for n in root.iter('Note')] == ['60']
+
 
 def track(*events):
     data, last = bytearray(), 0
