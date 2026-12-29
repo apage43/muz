@@ -10,12 +10,16 @@ priv fn dl_point(mut xml: str, tick: u64, value: f64, ramp: bool) {
     xml.push(if ramp { "\" interpolation=\"linear\"/>" } else { "\" interpolation=\"hold\"/>" })
 }
 
+@derive(Copy, Eq)
+priv enum DlSwitchMode { Unsupported, Transient, Latched }
+
 // The host feeds tuning to a pitch glide unless the instrument itself reads
 // the tuning slot. Hosted third-party plugins receive channel and note data
 // directly; do not apply the native plug-in's MIDI resolution policy to them.
 @derive(Copy)
 priv struct DlTarget {
     native: bool = true
+    switches: DlSwitchMode = .Unsupported
     tuning: bool = false
     lanes: u64 = 0
     bend_up: f64 = 2.0
@@ -123,6 +127,20 @@ priv fn dl_expression(mut lanes: Vec<DlExpression>, c: conductor.Clock, part: st
     if conflict { x_record(mut report, "note.expression_conflict", part, "Approximated") }
 }
 
+priv fn dl_note_open(mut xml: str, start: u64, end: u64, key: u64, velocity: f32) {
+    xml.push("<Note time=\"")
+    std.text.push_f64_shortest(mut xml, dl_beats(start))
+    xml.push("\" duration=\"")
+    std.text.push_f64_shortest(mut xml, dl_beats(end - start))
+    xml.push("\" channel=\"0\" key=\"$key\" vel=\"")
+    std.text.push_f32_shortest(mut xml, velocity)
+}
+
+priv fn dl_switch_note(mut xml: str, start: u64, end: u64, key: u64) {
+    dl_note_open(mut xml, start, end, key, 100.0f32 / 127.0f32)
+    xml.push("\" rel=\"0\"/>")
+}
+
 priv fn dl_note(mut xml: str, c: conductor.Clock, plan: perform.Plan, pattern: roll.Pattern, note: XNote,
                 target: DlTarget, mut next: u64, mut report: Fidelity) needs { dsp.Math } {
     let first = plan.tones[note.tones[0]]
@@ -137,12 +155,8 @@ priv fn dl_note(mut xml: str, c: conductor.Clock, plan: perform.Plan, pattern: r
         }
         if velocity != first.velocity { gain = true }
     }
-    xml.push("<Note time=\"")
-    std.text.push_f64_shortest(mut xml, dl_beats(note.start))
-    xml.push("\" duration=\"")
-    std.text.push_f64_shortest(mut xml, dl_beats(note.end - note.start))
-    xml.push("\" channel=\"0\" key=\"${key.to_u64()}\" vel=\"")
-    std.text.push_f32_shortest(mut xml, if first.velocity.is_finite() { first.velocity.clamp(0.0, 1.0).to_f32() } else { 0.0 })
+    let velocity = if first.velocity.is_finite() { first.velocity.clamp(0.0, 1.0).to_f32() } else { 0.0f32 }
+    dl_note_open(mut xml, note.start, note.end, key.to_u64(), velocity)
     let lanes = Vec.new<DlExpression>()
     if note.tones.len() > 1 || first.pitch != key {
         lanes.push(dl_pitch(c, plan, note, key, target, mut report))

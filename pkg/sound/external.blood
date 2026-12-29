@@ -66,7 +66,12 @@ priv fn module_digest(path: str) -> (str, u64) needs { std.sys.Fs } fails { std.
 
 // Structural export can resolve an alias without opening the binary. Apply
 // the same score overrides and validation as the playback worker.
-pub fn apply_bend_range(d: Device, mut spec: plugs.Resolved) fails { plugs.Error } {
+pub fn apply_host_gestures(d: Device, mut spec: plugs.Resolved) fails { plugs.Error } {
+    let mode = std.text.ascii_lower_str(muse.field(d.call, "keyswitch_mode").text)
+    if !mode.is_empty() {
+        if !(mode is "latched" | "transient") { fail plugs.Error { message: "keyswitch_mode must be latched or transient" } }
+        spec.keyswitch_mode = move mode
+    }
     let range = muse.field(d.call, "bend_range")
     if range.kind == "num" { spec.bend_up = range.n; spec.bend_down = range.n }
     if range.kind == "record" {
@@ -91,12 +96,7 @@ priv fn resolve_plugin(mut d: Device, root: str, retain: bool) needs { std.sys.F
         std.sys.IoError { kind, .. } => fail plugs.Error { message: "cannot read plugin $path ($kind)" },
         _ => ?
     }
-    let mode = std.text.ascii_lower_str(muse.field(d.call, "keyswitch_mode").text)
-    if !mode.is_empty() {
-        if !(mode is "latched" | "transient") { fail plugs.Error { message: "keyswitch_mode must be latched or transient" } }
-        spec.keyswitch_mode = move mode
-    }
-    apply_bend_range(d, mut spec)?
+    apply_host_gestures(d, mut spec)?
     let offline = muse.field(d.call, "offline")
     if offline.kind == "bool" { d.offline = .Some(offline.n != 0.0) }
     let preset = muse.field(d.call, "state")

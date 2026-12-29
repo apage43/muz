@@ -122,14 +122,25 @@ priv struct Chunks {
     id: str = ""
 }
 
+// Presets carry 32 hex digits; DAWproject uses the same class as a UUID.
+// A display name accepted by the plugin scanner is not a portable ID.
+pub fn valid_vst_class(id: str) -> bool {
+    let dashed = id.len() == 36
+    if !dashed && id.len() != 32 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if dashed && (i is 8 | 13 | 18 | 23) {
+            if b != 45 { return false }
+        } else if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 70) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
 priv fn preset(data: [u8], plugin_id: str) -> Chunks fails { Error } {
     if data.len() < 56 || std.bytes.load_u32_le(data, 4) != 1 { fail invalid("bad .vstpreset header") }
     let id = std.text.from_utf8_slice(data[8..40]) ?? ""
     if id.len() != 32 || (!plugin_id.is_empty() && !same_id(id, plugin_id, "Vst3")) { fail invalid("invalid or mismatched VST3 class ID") }
-    for i in 0..32 {
-        let b = id.byte(i)
-        if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 70) && !(b >= 97 && b <= 102) { fail invalid("bad VST3 class ID") }
-    }
+    if !valid_vst_class(id) { fail invalid("bad VST3 class ID") }
     let list = std.bytes.load_u64_le(data, 40)
     if list < 48 || list > data.len() - 8 || std.bytes.load_u32_be(data, list) != 0x4c697374 { fail invalid("bad .vstpreset List offset") }
     let count = std.bytes.load_u32_le(data, list + 4).to_u64()

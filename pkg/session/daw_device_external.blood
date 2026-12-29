@@ -52,16 +52,13 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
     let reference = muse.field(d.call, "bundle").text
     let cfg = try {
         let resolved = plugs.daw_reference(p.root, reference, d.id)?
-        sound.apply_bend_range(d, mut resolved)?
+        sound.apply_host_gestures(d, mut resolved)?
         resolved
     } catch {
         plugs.Error { message } => fail Error { message: "${d.path}: $message" }
     }
     let vst = cfg.format == "Vst3"
     if (d.id == "clap" && vst) || (d.id == "vst3" && !vst) { fail Error { message: "${d.path}: $reference is ${cfg.format}, not ${d.id}" } }
-    if d.instrument {
-        result.clip.target = DlTarget { native: false, bend_up: cfg.bend_up, bend_down: cfg.bend_down }
-    }
     let lower = std.text.ascii_lower_str(cfg.path)
     let by_path = cfg.plugin_id.is_empty() && (cfg.path.contains("/") || cfg.path.contains("\\") || lower.ends_with(".clap") || lower.ends_with(".vst3"))
     let path = x_authored(p.music.routing, d.path).to_owned()
@@ -69,11 +66,17 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
     let params = ""
     daw_external_params(mut params, d, cfg, path, mut next, mut report)
     let id = if cfg.plugin_id.is_empty() { cfg.path.clone() } else { cfg.plugin_id.clone() }
+    // Bare references can be unresolved aliases. Only a configured class or
+    // a matching preset identifies the receiver of additional MIDI notes.
+    let identified = !cfg.plugin_id.is_empty()
     let state_xml = ""
     let preset_state = daw_external_state(p.root, d, cfg, if by_path { "" } else { id })
     if move preset_state is .Some(state) {
-        if !state.loss.is_empty() { x_record(mut report, state.loss, path, "Dropped") }
-        else {
+        if !state.loss.is_empty() {
+            identified = false
+            x_record(mut report, state.loss, path, "Dropped")
+        } else {
+            if !state.plugin_id.is_empty() { identified = true }
             if by_path && !state.plugin_id.is_empty() { id = move state.plugin_id }
             if vst { daw_member(mut state_xml, mut files, "vstpreset", move state.data) }
             else if state.wrapped { daw_member(mut state_xml, mut files, "clap-preset", move state.data) }
@@ -86,6 +89,18 @@ priv fn daw_external(p: Project, d: sound.Device, mut next: u64, mut files: Vec<
         }
     }
     if by_path && id == cfg.path { x_record(mut report, "device.external_reference_path", path, "Approximated") }
+    // Format the XML identifier only after writing any native preset.
+    if vst {
+        if !plugs.valid_vst_class(id) { identified = false }
+        else if id.len() == 32 {
+            id = "${id[..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..]}"
+        }
+    }
+    if d.instrument {
+        let switches: DlSwitchMode = if !identified { .Unsupported }
+            else if cfg.keyswitch_mode == "latched" { .Latched } else { .Transient }
+        result.clip.target = DlTarget { native: false, switches, bend_up: cfg.bend_up, bend_down: cfg.bend_down }
+    }
     let tag = if vst { "Vst3Plugin" } else { "ClapPlugin" }
     let role = if d.instrument { "instrument" } else { "audioFX" }
     let leaf = std.path.file_name(cfg.path) ?? cfg.path.clone()

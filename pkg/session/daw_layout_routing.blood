@@ -1,6 +1,6 @@
 namespace session
 
-priv struct DlSend { edge: u64, destination: u64 }
+priv struct DlSend { edge: u64, destination: u64, lanes: Vec<u64> }
 
 // Index this table with the prepared rig index, never with the display
 // position. Compact kit pads are internal voices; expanded pads have tracks.
@@ -12,6 +12,7 @@ priv struct DlStrip {
     volume: f64 = 0.0
     sends: Vec<DlSend> = []
     receives_send: bool = false
+    recovery: str = ""
 }
 
 priv struct DlLayout { strips: Vec<DlStrip>, order: Vec<u64> = [] }
@@ -23,7 +24,7 @@ priv fn dl_output(p: Project, r: sound.Route) -> str {
 }
 
 priv fn dl_before_fader(p: Project, r: sound.Route) -> str {
-    if !r.chain.is_empty() { return x_authored(p.music.routing, p.rig.devices[r.chain[r.chain.len() - 1]].path).to_owned() }
+    if !r.chain.is_empty() { return p.rig.devices[r.chain[r.chain.len() - 1]].path.clone() }
     if r.kind == "track" && p.music.routing.tracks[r.track].expanded { return "${r.id}.kit_sum" }
     p.rig.devices[r.source].path.clone()
 }
@@ -38,16 +39,80 @@ priv fn dl_unmapped(mut report: Fidelity, source: str, dest: str) {
     x_record(mut report, "edge.unmapped", "$source->$dest", "Dropped")
 }
 
-// The topology has native, post-insert stereo faders. Hosts can tap their
-// output, but cannot tap ahead of a plugin in the middle of a device chain.
-// Preserve the source node paths when a send or mute stage is unplaceable.
+// Track.comment and MetaData/Comment share this escaped text. Don't use
+// Device.comment: on BMZ plug-ins that field transports the preset.
+priv fn dl_recovery(mut strip: DlStrip, text: str) {
+    if !strip.recovery.is_empty() { strip.recovery.push("&#10;") }
+    strip.recovery.push(x_xml(text))
+}
+
+priv fn dl_gain_text(db: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest(mut text, db)
+    text.push(" dB")
+    text
+}
+
+// DAWproject 1.0 sends target a Channel, never a device input. Turning
+// this into a Send would sum the detector signal into the audible mix.
+priv fn dl_detector(mut strip: DlStrip, p: Project, r: sound.Route, dest: u64, e: wire.Edge, mut report: Fidelity) {
+    let source = dl_output(p, r)
+    x_record(mut report, "edge.sidechain", "$source->${e.stage}", "Dropped")
+    let target = p.rig.routes[dest]
+    // An insert follows the instrument or unity summing device. Keep the
+    // occurrence-qualified address even where two plug-in labels coincide.
+    let position = if target.chain.find_index({ j => p.rig.devices[j].path == e.stage }) is .Some(n) {
+        "device ${n + 2}"
+    } else if target.source != std.u64.MAX && p.rig.devices[target.source].path == e.stage {
+        "device 1"
+    } else { "rebuild the nested rack first" }
+    dl_recovery(mut strip, "Sidechain not connected on ${e.to}: reconnect ${e.from} post-fader output ($source) to ${e.stage} ($position) sidechain input only, not the main input. Set sidechain feed gain to ${dl_gain_text(e.db)}.")
+}
+
+// One send volume can express a dB lane OR a linear multiplier, not their
+// product or a polarity inversion. Never substitute an audible static send.
+priv fn dl_send_controls(routing: wire.Routing, ids: [u64]) -> bool {
+    if ids.is_empty() { return true }
+    let name = routing.automation[ids[0]].name
+    (name.ends_with(".gain_db") || name.ends_with(".gain_linear")) &&
+        !ids.any({ id => routing.automation[id].name != name })
+}
+
+priv fn dl_missing_send(mut strip: DlStrip, p: Project, r: sound.Route, bus: sound.Route, e: wire.Edge,
+                        ids: [u64], mut report: Fidelity) {
+    let tap = match e.tap {
+        "insert" => dl_before_fader(p, r),
+        "input" => "${r.id}.in",
+        _ => dl_output(p, r),
+    }
+    let kind = match e.tap { "insert" => "pre-fader", "input" => "pre-insert", _ => "output" }
+    let input = dl_bus_input(bus)
+    let text = "Send ${e.stage} not connected: route ${e.from} $kind tap ($tap) to ${e.to} ($input), base gain ${dl_gain_text(e.db)}."
+    if ids.is_empty() { dl_unmapped(mut report, tap, input) }
+    else {
+        dl_unmapped(mut report, tap, e.stage)
+        dl_unmapped(mut report, e.stage, input)
+        x_record(mut report, "device.unrouted", e.stage, "Dropped")
+        let previous = ""
+        for id in ids {
+            let lane = p.music.routing.automation[id]
+            x_record(mut report, "automation.unmapped_param", daw_lane_path(p.music, lane), "Dropped")
+            if lane.name == previous { continue }
+            text.push(" Restore ${lane.name} automation.")
+            previous = lane.name.clone()
+        }
+    }
+    dl_recovery(mut strip, text)
+}
+
 priv fn dl_edges(mut layout: DlLayout, p: Project, by_name: Map<str, u64>, mut report: Fidelity) {
     let routing = p.music.routing
-    let automated = Set.new<str>()
-    for a in routing.automation {
-        if a.name.contains(".send.") {
-            let end = a.name.rfind(".") ?? continue
-            automated.insert_str_view(a.name[..end])
+    let automated = Map.new<str, Vec<u64>>()
+    for i in 0..routing.automation.len() {
+        let name = routing.automation[i].name
+        if name.contains(".send.") {
+            let end = name.rfind(".") ?? continue
+            automated.push_entry(name[..end].clone(), i)
         }
     }
     for i in 0..routing.edges.len() {
@@ -55,32 +120,34 @@ priv fn dl_edges(mut layout: DlLayout, p: Project, by_name: Map<str, u64>, mut r
         let source = by_name.get(e.from) ?? continue
         if layout.strips[source].track.is_empty() { continue }
         let r = p.rig.routes[source]
-        if e.kind == "sidechain" {
-            x_record(mut report, "edge.sidechain", "${dl_output(p, r)}->${x_authored(routing, e.stage)}", "Dropped")
-            continue
-        }
-        if e.kind == "pad" {
-            dl_unmapped(mut report, dl_output(p, r), "${e.to}.kit_sum")
-            continue
-        }
         let dest = by_name.get(e.to) ?? continue
+        if e.kind == "sidechain" {
+            dl_detector(mut layout.strips[dest], p, r, dest, e, mut report)
+            continue
+        }
+        if e.kind == "pad" { continue } // Main output to the kit's summing channel.
         let bus = p.rig.routes[dest]
         let muted = bus.windows && bus.chain.is_empty()
         if e.kind == "output" {
             if muted { dl_unmapped(mut report, dl_output(p, r), dl_bus_input(bus)) }
             continue
         }
-        if automated.contains(e.stage) || e.tap != "output" || muted {
-            let tap = match e.tap {
-                "insert" => dl_before_fader(p, r),
-                "input" => "${r.id}.in",
-                _ => dl_output(p, r),
-            }
-            if automated.contains(e.stage) {
-                dl_unmapped(mut report, tap, e.stage)
-                dl_unmapped(mut report, e.stage, dl_bus_input(bus))
-            } else { dl_unmapped(mut report, tap, dl_bus_input(bus)) }
+        let ids = automated.remove(e.stage) ?? []
+        // Host Pre means before the channel fader, but *after* all plug-ins.
+        // The track's BMZ .out must be transparent at every instant. A bus
+        // input ahead of inserts cannot be selected by either send type.
+        let transparent = r.db == 0.0 && r.pan == 0.0 && !r.windows && r.gain.is_empty() && r.balance.is_empty()
+        if muted || e.tap == "input" || (e.tap == "insert" && !transparent) || !dl_send_controls(routing, ids) {
+            dl_missing_send(mut layout.strips[source], p, r, bus, e, ids, mut report)
             continue
+        }
+        if e.tap == "insert" {
+            x_record(mut report, "edge.pre_fader", e.stage, "Approximated")
+            dl_recovery(mut layout.strips[source], "Check ${e.stage}: the host Pre tap follows ${r.id}.out. Leave that device at unity and use the ${r.id} channel fader.")
+        }
+        if e.stage.contains("#") && layout.strips[source].sends.any({ s => s.destination == dest }) {
+            x_record(mut report, "edge.parallel_sends", e.stage, "Approximated")
+            dl_recovery(mut layout.strips[source], "Check both Pre and Post sends from ${e.from} to ${e.to}; some mixers have only one send per return.")
         }
         // A return can also receive a track's main output. Only an emitted
         // send makes it an effect channel; a plain submix has no send input.
@@ -88,8 +155,9 @@ priv fn dl_edges(mut layout: DlLayout, p: Project, by_name: Map<str, u64>, mut r
             // The terminal channel cannot also be a return. Some readers
             // discard this send even though the destination ID is valid.
             x_record(mut report, "edge.send_to_master", e.stage, "Approximated")
+            dl_recovery(mut layout.strips[source], "Check ${e.stage} (${dl_gain_text(e.db)}): some mixers ignore sends to the master.")
         } else { layout.strips[dest].receives_send = true }
-        layout.strips[source].sends.push(DlSend { edge: i, destination: dest })
+        layout.strips[source].sends.push(DlSend { edge: i, destination: dest, lanes: move ids })
     }
     for i in layout.order {
         let r = p.rig.routes[i]
@@ -131,13 +199,12 @@ priv fn dl_layout(p: Project, mut next: u64, mut report: Fidelity) -> DlLayout {
         if r.kind == "master" {
             if r.db != 0.0 || !r.output.is_empty() { x_record(mut report, "channel.terminal_gain", r.id, "Approximated") }
         } else {
-            // Expanded pad bindings name the parent track's output bus. The
-            // additional pad -> kit_sum edge isn't a DAWProject bus send.
-            let output = if r.kind == "pad" { tracks[r.track].output.clone() } else { r.output.clone() }
-            let dest = by_name.lookup(output)
+            // An expanded pad feeds its parent kit_sum, not the kit's
+            // downstream bus. Otherwise it bypasses the whole kit chain.
+            let dest = by_name.lookup(r.output)
             strip.destination = dest ?? rig.master
             let bus = rig.routes[strip.destination]
-            if dest.is_none() || r.kind == "pad" || (bus.windows && bus.chain.is_empty()) {
+            if dest.is_none() || (bus.kind != "track" && bus.windows && bus.chain.is_empty()) {
                 x_record(mut report, "channel.unrouted", r.id, "Approximated")
             }
         }
@@ -159,36 +226,83 @@ priv fn dl_volume(mut xml: str, id: str, db: f64) {
     xml.push("\" min=\"${db.min(-96.0)}\" max=\"${db.max(24.0)}\"/>")
 }
 
-priv fn dl_track(mut xml: str, p: Project, layout: DlLayout, i: u64, devices: str, mut next: u64) {
+priv fn dl_send_level(mut xml: str, mut automation: str, m: score.Score, send: DlSend, offset: f64,
+                      mut next: u64, mut report: Fidelity) needs { dsp.Math } {
+    let e = m.routing.edges[send.edge]
+    let target = "send${send.edge}"
+    if send.lanes.is_empty() { dl_volume(mut xml, target, e.db - offset); return }
+    let lane = m.routing.automation[send.lanes[0]]
+    let path = daw_lane_path(m, lane)
+    let linear = lane.name.ends_with(".gain_linear")
+    let unit = if linear { "linear" } else { "decibel" }
+    // Linear lanes multiply a fixed dB gain. Keep zeros and straight ramps
+    // in the linear domain instead of approximating them with dB ramps.
+    let db = e.db.clamp(-160.0, 60.0)
+    let initial = if linear { 1.0 } else { db }
+    let scale = if linear { std.f64.pow(10.0, (db - offset) / 20.0) } else { 1.0 }
+    if linear {
+        xml.push("<Volume id=\"$target\" name=\"Volume\" unit=\"linear\" value=\"")
+        std.text.push_f64_shortest(mut xml, scale)
+        xml.push("\" min=\"0\" max=\"${scale.max(1.0)}\"/>")
+    } else { dl_volume(mut xml, target, db - offset) }
+    let ticks = Map.new<u64, u64>()
+    let end = 0u64
+    for id in send.lanes {
+        let segment = m.routing.automation[id]
+        if segment.points[0].at < end { x_record(mut report, "automation.overlap", path, "Approximated") }
+        end = std.num.max(end, segment.points[segment.points.len() - 1].at)
+        for point in segment.points {
+            let frame = (x_seconds(m.env.clock, point.at) * 48000.0).round().to_u64()
+            if !ticks.contains(frame) { ticks.insert(frame, point.at) }
+        }
+    }
+    let points = sound.daw_curve(m, send.lanes, initial, 1.0)
+    if points.is_empty() { x_record(mut report, "automation.unmapped_param", path, "Dropped"); return }
+    if points.any({ pt => pt.value != initial }) { x_record(mut report, "automation.host_smoothed", path, "Approximated") }
+    automation.push("<Points id=\"${x_id(mut next)}\" unit=\"$unit\"><Target parameter=\"$target\"/>")
+    for point in points {
+        let tick = if ticks.lookup(point.frame) is .Some(at) { at } else { x_tick(m.env.clock, point.frame.to_f64() / 48000.0) }
+        let value = if linear { point.value * scale } else { point.value - offset }
+        dl_point(mut automation, tick, value, point.ramp)
+    }
+    automation.push("</Points>")
+}
+
+priv fn dl_track(mut xml: str, p: Project, layout: DlLayout, i: u64, mut devices: DawDevices, mut next: u64,
+                 mut report: Fidelity) needs { dsp.Math } {
     let r = p.rig.routes[i]
     let strip = layout.strips[i]
+    let kit = r.kind == "track" && p.music.routing.tracks[r.track].expanded
     let role = match r.kind {
         "master" => "master",
         "bus" => if strip.receives_send { "effect" } else { "submix" },
-        _ => "regular",
+        _ => if kit { "submix" } else { "regular" },
     }
-    let content = if r.kind is "track" | "pad" { "notes" } else { "audio" }
-    xml.push("<Track id=\"${strip.track}\" name=\"${x_xml(r.id)}\" contentType=\"$content\" loaded=\"true\">")
+    let content = if !kit && (r.kind is "track" | "pad") { "notes" } else { "audio" }
+    xml.push("<Track id=\"${strip.track}\" name=\"${x_xml(r.id)}\" contentType=\"$content\" loaded=\"true\"")
+    if !strip.recovery.is_empty() { xml.push(" comment=\"${strip.recovery}\"") }
+    xml.push(">")
     xml.push("<Channel id=\"${strip.channel}\" role=\"$role\" audioChannels=\"2\" solo=\"false\"")
     if strip.destination != std.u64.MAX { xml.push(" destination=\"${layout.strips[strip.destination].channel}\"") }
     xml.push("><Devices>")
-    xml.push(devices)
+    xml.push(devices.xml)
     let mute = x_id(mut next)
     xml.push("</Devices><Mute id=\"$mute\" name=\"Mute\" value=\"false\"/>")
     xml.push("<Pan id=\"pan$i\" name=\"Pan\" unit=\"normalized\" value=\"0.5\" min=\"0\" max=\"1\"/>")
-    dl_volume(mut xml, "vol$i", strip.volume)
     if !strip.sends.is_empty() {
         xml.push("<Sends>")
         for send in strip.sends {
-            let j = send.edge
-            let e = p.music.routing.edges[j]
+            let e = p.music.routing.edges[send.edge]
+            let kind = if e.pre { "pre" } else { "post" }
             let id = x_id(mut next)
             let enable = x_id(mut next)
-            xml.push("<Send id=\"$id\" destination=\"${layout.strips[send.destination].channel}\" type=\"post\">")
-            dl_volume(mut xml, "send$j", e.db - strip.volume)
-            xml.push("<Enable id=\"$enable\" name=\"Enable\" value=\"true\"/></Send>")
+            xml.push("<Send id=\"$id\" destination=\"${layout.strips[send.destination].channel}\" type=\"$kind\">")
+            xml.push("<Enable id=\"$enable\" name=\"Enable\" value=\"true\"/>")
+            dl_send_level(mut xml, mut devices.clip.automation, p.music, send, if e.pre { 0.0 } else { strip.volume }, mut next, mut report)
+            xml.push("</Send>")
         }
         xml.push("</Sends>")
     }
+    dl_volume(mut xml, "vol$i", strip.volume)
     xml.push("</Channel></Track>")
 }

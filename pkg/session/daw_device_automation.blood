@@ -71,7 +71,8 @@ priv fn daw_automation(m: score.Score, ids: [u64], target: str, slot: DawSlot, i
 priv fn daw_unmapped(m: score.Score, route: sound.Route, mut report: Fidelity) {
     if m.routing.automation.is_empty() { return }
     for port in m.routing.ports {
-        if port.owner != route.id || (!port.nested && !(port.kind is "send" | "mute")) { continue }
+        // The layout owns send automation, including unsupported tap losses.
+        if port.owner != route.id || (!port.nested && port.kind != "mute") { continue }
         let lost = false
         let prefix = "${port.address}."
         for lane in m.routing.automation {

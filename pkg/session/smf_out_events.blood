@@ -36,6 +36,8 @@ priv fn smf_gestures(mut events: Vec<SmfEvent>, c: conductor.Clock, plan: perfor
         smf_cc(mut events, 0, 101, 127)
         smf_cc(mut events, 0, 100, 127)
     }
+    let rpn_msb = 127u8
+    let rpn_lsb = 127u8
     for i in gestures {
         let g = plan.controls[i]
         let value = g.value.to_f32().to_f64()
@@ -51,7 +53,24 @@ priv fn smf_gestures(mut events: Vec<SmfEvent>, c: conductor.Clock, plan: perfor
             }
             let scaled = if value.is_finite() { value.clamp(0.0, 1.0) * 127.0 } else { 0.0 }
             if (scaled - scaled.round()).abs() > 0.001 { x_record(mut report, "gesture.cc_quantized", plan.part, "Approximated") }
-            smf_cc(mut events, at, g.number.to_u8(), scaled.round().to_u8())
+            let data = scaled.round().to_u8()
+            // The generated wheel values assume the sensitivity written at
+            // tick zero. Preserve authored CC bytes, but don't certify a file
+            // that also edits pitch-bend sensitivity (RPN 0) as exact.
+            if range > 0.0 {
+                match g.number {
+                    101 => rpn_msb = data,
+                    100 => rpn_lsb = data,
+                    98 | 99 => { rpn_msb = 127; rpn_lsb = 127 }
+                    6 | 38 | 96 | 97 => {
+                        if rpn_msb == 0 && rpn_lsb == 0 {
+                            x_record(mut report, "gesture.cc_reserved", plan.part, "Approximated")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            smf_cc(mut events, at, g.number.to_u8(), data)
         } else if g.kind == "bend" {
             if !value.is_finite() {
                 x_record(mut report, "gesture.pitch_bend_invalid", plan.part, "Dropped")

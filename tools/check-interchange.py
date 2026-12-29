@@ -120,7 +120,7 @@ def bundle(cli, dest, accents):
         meta, root = (ET.fromstring(z.read(name + '.xml')) for name in ('metadata', 'project'))
         assert meta.tag == 'MetaData' and meta.findtext('Title') == 'interchange'
         assert root.tag == 'Project' and root.get('version') == '1.0'
-        assert meta.find('Application').attrib == root.find('Application').attrib
+        assert meta.find('Application') is None
         app = root.find('Application')
         assert (app.get('name'), app.get('version')) == tuple(run(cli, '--version').stdout.split())
         ids = [e.get('id') for e in root.iter() if 'id' in e.attrib]
@@ -128,7 +128,7 @@ def bundle(cli, dest, accents):
         links = {e.get('id'): e.tag for e in root.iter() if 'id' in e.attrib}
         for e in root.iter():
             for attr, targets in [('track', ('Track',)), ('destination', ('Channel',)),
-                                  ('parameter', ('Tempo', 'TimeSignature', 'RealParameter'))]:
+                                  ('parameter', ('Tempo', 'TimeSignature', 'RealParameter', 'Volume'))]:
                 if attr in e.attrib:
                     assert links[e.get(attr)] in targets, (e.tag, e.attrib)
         assert {e.get('path') for e in root.iter() if e.tag in ('State', 'File')} == set(z.namelist()) - {'project.xml', 'metadata.xml'}
@@ -161,6 +161,8 @@ def bundle(cli, dest, accents):
         assert strip.get('role') == 'regular' and strip.get('destination') == channels['band'].get('id')
         send, = strip.iter('Send')
         assert send.get('destination') == channels['room'].get('id') and send.get('type') == 'post'
+        assert [p.tag for p in strip] == ['Devices', 'Mute', 'Pan', 'Sends', 'Volume']
+        assert [p.tag for p in send] == ['Enable', 'Volume']
         assert send.find('Volume').get('unit') == 'decibel' and float(send.find('Volume').get('value')) == -12
         assert float(strip.find('Pan').get('value')) == .5 and float(strip.find('Volume').get('value')) == 0
         plugins = {p.get('name'): p for p in root.iter('ClapPlugin')}
@@ -325,6 +327,66 @@ def exports(cli):
     assert channels == [*range(9), *range(10, 16), 0], channels
 
 
+def controller_range(cli):
+    dest = cli.root / 'sensitivity.mid'
+    selection = SPINE + '''part line : Poly {
+  score { | c4:q@cc(101,0%) d4:q@cc(100,0%) e4:q@cc(6,0%) f4:q@bend(1st) | }
+  with gate(50%)
+}
+track lead = line -> synth.studio() -> master
+'''
+    # NRPN data entry cannot overwrite our RPN 0 setup.
+    cli.score(selection.replace('cc(101,', 'cc(99,').replace('cc(100,', 'cc(98,'))
+    export(cli, dest, '--strict')
+    before = dest.read_bytes()
+    cli.score(selection)
+    issues, _ = export(cli, dest, '--strict', refused=True)
+    assert ('gesture.cc_reserved', 'line', 'Approximated') in issues and dest.read_bytes() == before
+    export(cli, dest)
+    events = midi_tracks(dest)['lead']
+    assert (2 * SMF, 0xb0, 6, 0) in events and (3 * SMF, 0xe0, 0, 96) in events
+
+
+def switches(cli):
+    dest = cli.root / 'switch.dawproject'
+    registry = cli.root / 'plugins.json'
+    config = {'path': 'Missing.clap', 'class': 'org.example.voice'}
+    transient = ('part line = stack(note(C4, 1beats, gate = 1.0), '
+                 'cc_pattern([ks_event(0,0), ks_event(127,0), ks_event(0,0.001), ks_event(24,4)]))\n')
+    latched = 'part line : Poly { score { | c4:q@ks(24) d4:q@ks(24) e4:q@ks(25) r:q | } }\n'
+
+    def read(part, settings, grade, override=''):
+        registry.write_text(json.dumps({'guest': settings}))
+        cli.score(SPINE + part + f'track lead = line -> clap("guest"{override}) -> master\n')
+        report = export(cli, dest)
+        assert ('gesture.keyswitch', 'line', grade) in report[0], report
+        before = dest.read_bytes()
+        assert export(cli, dest, '--strict', refused=True) == report and dest.read_bytes() == before
+        with ZipFile(dest) as archive:
+            root = ET.fromstring(archive.read('project.xml'))
+        clip, = root.iter('Clip')
+        notes = [(int(n.get('key')), float(n.get('time')), float(n.get('duration'))) for n in clip.iter('Note')]
+        assert all(at + length <= float(clip.get('duration')) + 1e-9 for _, at, length in notes)
+        return notes
+
+    notes = read(transient, config, 'Approximated')
+    assert [(k, at) for k, at, _ in notes] == [(0, 0), (127, 0), (60, 0), (0, .001), (24, 4)], notes
+    for (_, _, length), expected in zip(notes, [.001, 64 / 24000, 1, 64 / 24000, 64 / 24000], strict=True):
+        assert isclose(length, expected, abs_tol=1 / PPQ), notes
+    notes = read(latched, {**config, 'keyswitch_mode': 'latched'}, 'Approximated')
+    assert [(k, at) for k, at, _ in notes] == [(24, 0), (60, 0), (62, 1), (25, 2), (64, 2)], notes
+    assert [length for key, _, length in notes if key < 60] == [2, 2]
+    assert read(latched, config, 'Approximated', ', keyswitch_mode = "LaTcHeD"') == notes
+    for settings in ({'path': 'Missing.clap'}, {**config, 'state': 'unavailable.state'}):
+        assert read(transient, settings, 'Dropped') == [(60, 0, 1)]
+    collision = 'part line = stack(note(C4, 1beats, gate = 1.0), cc_pattern([ks_event(60,0.5)]))\n'
+    assert read(collision, config, 'Dropped') == [(60, 0, 1)]
+    near = 'part line = stack(note(C4, 1beats, gate = 1.0).shift(0.001beats), cc_pattern([ks_event(60,0)]))\n'
+    assert read(near, config, 'Dropped') == [(60, .001, 1)]
+    sticky = read(transient, {**config, 'keyswitch_mode': 'latched'}, 'Approximated')
+    assert sticky[-1][0:2] == (24, 4) and sticky[-1][2] >= 1 / 24000 - 1 / PPQ
+
+
 def returns_and_wheel(cli):
     dest = cli.root / 'wheel.dawproject'
     phrase = SPINE + '''part line : Poly {
@@ -347,9 +409,55 @@ bus wet = -> master
     assert send.get('destination') == wet.get('id') and send.get('type') == 'post'
     assert float(send.find('Volume').get('value')) == -9
 
+    def approximate(source):
+        cli.score(source)
+        before = dest.read_bytes()
+        report = export(cli, dest, '--strict', refused=True)
+        assert dest.read_bytes() == before and export(cli, dest) == report
+        with ZipFile(dest) as z:
+            return report[0], ET.fromstring(z.read('project.xml')), ET.fromstring(z.read('metadata.xml'))
+
+    pre = routing.replace('wet: -9dB', 'wet: {gain: -9dB, pre: true}')
+    issues, root, _ = approximate(phrase + pre)
+    assert ('edge.pre_fader', 'lead.send.wet', 'Approximated') in issues, issues
+    assert root.find('.//Send').get('type') == 'pre'
+    assert root.find(".//Track[@name='wet']/Channel").get('role') == 'effect'
+
+    issues, root, meta = approximate(phrase + '''track direct = note(E4) -> synth.studio() -> master
+track lead = line -> synth.studio() -> [fx.comp(sidechain = direct @ -9.25dB), fx.comp(sidechain = direct)] -> master
+''')
+    assert root.find('.//Send') is None
+    reconnect = root.find(".//Track[@name='lead']").get('comment')
+    for index, gain in enumerate(('-9.25 dB', '0 dB'), 1):
+        stage = f'lead.comp#{index}'
+        assert ('edge.sidechain', 'direct.out->' + stage, 'Dropped') in issues, issues
+        line, = [line for line in reconnect.splitlines() if stage in line]
+        assert line in meta.findtext('Comment') and all(s in line for s in ('direct.out', 'post-fader', gain, 'sidechain'))
+
+    issues, root, _ = approximate(phrase + routing + 'automate lead.send.wet: -12dB -> -3dB linear\n')
+    assert ('automation.host_smoothed', 'lead.send.wet', 'Approximated') in issues, issues
+    assert not any(code == 'automation.unmapped_param' for code, _, _ in issues)
+    volume = root.find('.//Send/Volume')
+    lane, = [p for p in root.iter('Points') if p.find('Target').get('parameter') == volume.get('id')]
+    assert lane.get('unit') == volume.get('unit') == 'decibel'
+    assert points(lane) == [(0, -12, 'linear'), (4, -3, 'hold')], points(lane)
+    multiplier = 'automate lead.send.wet.gain_linear = curve([[1, 0%], [2, 50%]], "step")\n'
+    issues, root, _ = approximate(phrase + routing + multiplier)
+    volume = root.find('.//Send/Volume')
+    lane, = [p for p in root.iter('Points') if p.find('Target').get('parameter') == volume.get('id')]
+    assert lane.get('unit') == volume.get('unit') == 'linear'
+    base = 10 ** (-9 / 20)
+    for (t, value, mode), (time, gain) in zip(points(lane), [(0, base), (1, 0), (2, base / 2)], strict=True):
+        assert t == time and isclose(value, gain, abs_tol=1e-6) and mode == 'hold'
+    issues, root, _ = approximate(phrase + routing + multiplier + 'automate lead.send.wet.gain_db: -6dB -> -3dB\n')
+    assert root.find('.//Send') is None
+    assert {path for code, path, _ in issues if code == 'automation.unmapped_param'} == {
+        'lead.send.wet.gain_linear', 'lead.send.wet.gain_db'}
+
     # A rejected tap must not turn a normal submix into an effect return.
-    for send, code in [('wet: {gain: -9dB, pre: true}', 'edge.unmapped'), ('master: -9dB', 'edge.send_to_master')]:
-        cli.score(phrase + routing.replace('wet: -9dB', send))
+    for graph, code in [(pre.replace('master, sends', 'master @ -3dB, sends'), 'edge.unmapped'),
+                        (routing.replace('wet: -9dB', 'master: -9dB'), 'edge.send_to_master')]:
+        cli.score(phrase + graph)
         before = dest.read_bytes()
         refusal = export(cli, dest, '--strict', refused=True)
         assert dest.read_bytes() == before and any(c == code for c, _, _ in refusal[0]), refusal
@@ -452,6 +560,9 @@ automate band.out.gain_db: -1dB -> -3dB
     issues, _ = export(cli, dest)
     with ZipFile(dest) as z:
         root = ET.fromstring(z.read('project.xml'))
+        strips = {t.get('name'): t.find('Channel') for t in root.findall('Structure/Track')}
+        assert strips['beat.kick'].get('destination') == strips['beat'].get('id')
+        assert strips['beat'].get('role') == 'submix' and strips['beat'].get('destination') == strips['band'].get('id')
         for device, param, start, stop in [('beat.kit_sum', 'pan', .25, .75),
                                            ('band.in', 'gain_db', 96 / 120, 84 / 120),
                                            ('band', 'gain_db', 95 / 120, 93 / 120)]:
@@ -566,7 +677,8 @@ def external(cli):
         export(cli, dest, '--strict')
         with ZipFile(dest) as z:
             plugin = ET.fromstring(z.read('project.xml')).find(".//Vst3Plugin[@name='soloist.instrument']")
-            assert plugin.get('deviceID') == uid and plugin.get('deviceRole') == 'instrument'
+            assert plugin.get('deviceID') == '11223344-5566-7788-99AA-BBCCDDEEFF01'
+            assert plugin.get('deviceRole') == 'instrument'
             path = plugin.find('State').get('path')
             assert path == f'plugins/{sha256(preset).hexdigest()}.vstpreset' and z.read(path) == preset
     before = dest.read_bytes()
@@ -749,6 +861,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='bmz-interchange-') as directory:
         cli = record['Cli'](Path(directory), Path(sys.argv[1]).resolve(strict=True))
         exports(cli)
+        controller_range(cli)
+        switches(cli)
         returns_and_wheel(cli)
         conductor_title(cli)
         meters(cli)

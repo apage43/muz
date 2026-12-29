@@ -1,6 +1,87 @@
 namespace session
 
-priv struct DlClip { notes: str = "", gestures: str = "", automation: str = "", target: DlTarget = DlTarget {} }
+priv struct DlLatch { offset: u64, start: u64, key: u64 }
+
+priv struct DlClip {
+    notes: str = ""
+    latch: Option<DlLatch> = .None
+    gestures: str = ""
+    automation: str = ""
+    target: DlTarget = DlTarget {}
+}
+
+@derive(Copy)
+priv struct DlSwitch { start: u64, end: u64, key: u64 }
+
+// Distinct score ticks can still share a sample in the hosted performance.
+priv fn dl_key_overlap(c: conductor.Clock, release: u64, attack: u64) -> bool needs { dsp.Math } {
+    release >= attack || (x_seconds(c, release) * 48000.0).round() >= (x_seconds(c, attack) * 48000.0).round()
+}
+
+// DAWproject has no articulation event. Only the hosted player actually
+// presses these keys. Its transients last 64 frames at the handoff's 48 kHz;
+// re-presses lift the same key, whereas a latch replaces any other latch.
+priv fn dl_switches(c: conductor.Clock, plan: perform.Plan, gestures: [u64], mode: DlSwitchMode,
+                    mut report: Fidelity) -> Vec<DlSwitch> needs { dsp.Math } {
+    let switches = Vec.new<DlSwitch>()
+    if mode == .Unsupported || gestures.is_empty() { return switches }
+    let last = [std.u64.MAX; 128]
+    for i in gestures {
+        let g = plan.controls[i]
+        if g.kind != "ks" { continue }
+        if g.number < 0 || g.number > 127 {
+            x_record(mut report, "gesture.keyswitch", plan.part, "Dropped")
+            continue
+        }
+        let key = g.number.to_u64()
+        let slot = if mode == .Latched { 0u64 } else { key }
+        let previous = last[slot]
+        if previous != std.u64.MAX && mode == .Latched && switches[previous].key == key { continue }
+        let start = x_tick(c, g.at)
+        if previous != std.u64.MAX && switches[previous].end >= start {
+            // A re-press in the very same sample has no positive duration.
+            let first = switches[previous].start
+            switches[previous].end = if dl_key_overlap(c, first, start) { 0u64 } else { start }
+        }
+        let end = if mode == .Latched { std.u64.MAX } else {
+            x_tick(c, ((g.at * 48000.0).round() + 64.0) / 48000.0)
+        }
+        last[slot] = switches.len()
+        switches.push(DlSwitch { start, end, key })
+    }
+    switches
+}
+
+// A MIDI receiver cannot distinguish two held IDs on one channel/key.
+// Sweep both ordered streams, protecting musical notes on either side of
+// the switch. Coincident release/attack edges also depend on host ordering.
+priv fn dl_switch_collisions(mut switches: Vec<DlSwitch>, c: conductor.Clock, plan: perform.Plan, notes: [XNote]) needs { dsp.Math } {
+    let release = [0u64; 128]
+    let last = [std.u64.MAX; 128]
+    let i = 0u64
+    let j = 0u64
+    while i < switches.len() || j < notes.len() {
+        if i < switches.len() && (j == notes.len() || switches[i].start <= notes[j].start) {
+            let key = switches[i].key
+            if release[key] != 0 {
+                if dl_key_overlap(c, release[key], switches[i].start) { switches[i].end = 0 }
+                else { release[key] = 0 }
+            }
+            last[key] = i
+            i += 1
+        } else {
+            let note = notes[j]
+            let key = plan.tones[note.tones[0]].pitch.round().clamp(0.0, 127.0).to_u64()
+            let index = last[key]
+            if index != std.u64.MAX {
+                if dl_key_overlap(c, switches[index].end, note.start) { switches[index].end = 0 }
+                last[key] = std.u64.MAX
+            }
+            release[key] = std.num.max(release[key], note.end)
+            j += 1
+        }
+    }
+}
 
 // Pitch wheel first, then CC number. Within a timeline the generic
 // performance's order matters, including steps at exactly the same time.
@@ -46,7 +127,10 @@ priv fn dl_gestures(mut xml: str, c: conductor.Clock, plan: perform.Plan, gestur
                 }
                 value = if travel == 0.0 { 0.5 } else { 0.5 + 0.5 * (value / travel).clamp(-1.0, 1.0) }
             }
-            "ks" => { x_record(mut report, "gesture.keyswitch", plan.part, "Dropped"); continue }
+            "ks" => {
+                if target.switches == .Unsupported { x_record(mut report, "gesture.keyswitch", plan.part, "Dropped") }
+                continue
+            }
             _ => { x_record(mut report, "gesture.unsupported", plan.part, "Dropped"); continue }
         }
         let at = x_tick(c, g.at)
@@ -82,9 +166,34 @@ priv fn dl_performance(mut clip: DlClip, m: score.Score, plan: perform.Plan,
     let pattern = score_pattern(m, plan.part)?
     let c = m.env.clock
     let notes = x_notes(c, plan)
+    let switches = dl_switches(c, plan, gestures, target.switches, mut report)
+    if !switches.is_empty() { dl_switch_collisions(mut switches, c, plan, notes) }
     let id = x_id(mut next)
     clip.notes = "<Notes id=\"$id\">"
-    for note in notes {
+    let j = 0u64
+    for i in 0..=notes.len() {
+        // Preserve control order before same-time attacks. Importers can
+        // reorder tied times; a finite clip also cannot hold a key forever.
+        while j < switches.len() && (i == notes.len() || switches[j].start <= notes[i].start) {
+            let sw = switches[j]
+            j += 1
+            if sw.end <= sw.start {
+                x_record(mut report, "gesture.keyswitch", plan.part, "Dropped")
+                continue
+            }
+            x_record(mut report, "gesture.keyswitch", plan.part, "Approximated")
+            if sw.end == std.u64.MAX {
+                // The last latch follows even a later track's overhang.
+                clip.latch = .Some(DlLatch { offset: clip.notes.len(), start: sw.start, key: sw.key })
+                let minimum = x_tick(c, x_seconds(c, sw.start) + 1.0 / 48000.0)
+                end = std.num.max(end, std.num.max(minimum, sw.start.saturating_add(1)))
+            } else {
+                dl_switch_note(mut clip.notes, sw.start, sw.end, sw.key)
+                end = std.num.max(end, sw.end)
+            }
+        }
+        if i == notes.len() { break }
+        let note = notes[i]
         end = std.num.max(end, note.end)
         dl_note(mut clip.notes, c, plan, pattern, note, target, mut next, mut report)
     }
@@ -105,7 +214,11 @@ priv fn dl_lane(mut xml: str, track: str, clip: DlClip, end: u64, mut next: u64)
             let group = x_id(mut next)
             xml.push("<Lanes id=\"$group\">")
         }
-        xml.push(clip.notes)
+        if clip.latch is .Some(latch) {
+            xml.push(clip.notes[..latch.offset])
+            dl_switch_note(mut xml, latch.start, end, latch.key)
+            xml.push(clip.notes[latch.offset..])
+        } else { xml.push(clip.notes) }
         if !clip.gestures.is_empty() {
             xml.push(clip.gestures)
             xml.push("</Lanes>")
