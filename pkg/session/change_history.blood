@@ -114,7 +114,7 @@ priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys
     if !req.review_id.is_empty() && req.review_id != result.review {
         fail conflict("review does not match these values, scope, source or owners; request a fresh preview")
     }
-    if result.draft.linked && result.draft.controls.len() > 1 && req.review_id.is_empty() && !direct_levels(p, result.draft) {
+    if result.draft.linked && result.draft.controls.len() > 1 && req.review_id.is_empty() {
         fail conflict("${scope_text(result.draft)}\nReview every linked value with --linked --review-id ${result.review}")
     }
     for bus in result.draft.buses {
@@ -179,7 +179,7 @@ priv fn history_reply(root: str, generation: u64, history: bool, revision: Optio
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("revision", generation)
-    if history && revision is .Some(base) { w.field_str("tree_digest", base) } else { w.field_null("tree_digest") }
+    if revision is .Some(base) { w.field_str("tree_digest", base) } else { w.field_null("tree_digest") }
     w.field_str("applicability", if known { "known" } else { "unknown" })
     if !known { w.field_str("source_error", problem) }
     w.key("changes")

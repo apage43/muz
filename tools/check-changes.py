@@ -307,6 +307,8 @@ def broken_score(root):
     valid = run(root, 'changes', 'list', '.', '--all')
     current = next(r for r in valid['changes'] if r['id'] == pending)
     assert valid['applicability'] == 'known' and valid['tree_digest'] == current['base_tree_digest']
+    active = run(root, 'changes', 'list', '.')
+    assert active['tree_digest'] == valid['tree_digest'] and active['changes'] == [current]
     assert current['applicability'] == 'current' and current['stale'] is False
 
     source.write_text(missing)

@@ -270,14 +270,6 @@ priv fn check_scope(old: Change, now: Change) fails { Error } {
     }
 }
 
-priv fn direct_levels(p: Project, c: Change) -> bool {
-    if c.param != "gain_db" || c.binding.is_empty() { return false }
-    let .Ok(group) = try score.impact(p.music, c.node) else { return false }
-    if group != c.impact { return false }
-    for m in c.controls { if m.from_value != c.from_db || m.to_value != c.to_db { return false } }
-    true
-}
-
 priv fn scope_text(c: Change) -> str {
     let out = c.diff.clone()
     for m in c.controls {

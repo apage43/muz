@@ -179,9 +179,9 @@ track lead = line -> synth.studio() -> master @ -12dB
     print('Scope passed: silent passage, full review, unverified cache claims and policy-bound retries')
 
 
-def stage(root, scope):
+def stage(root, *scope, error=0):
     return run(root, 'stage', '.', '--node', 'reed', '--param', 'gain_db', '--from=-12',
-               '--to=-9', scope, '--summary', 'Bring out the reply')
+               '--to=-9', *scope, '--summary', 'Bring out the reply', error=error)
 
 
 def decision(root):
@@ -197,7 +197,13 @@ def decision(root):
     assert original[second['byte_start']:second['byte_end']] == second['written'].encode() == b'd4:q'
     assert not (root / '.bmz').exists()
 
-    local, linked = stage(root, '--local'), stage(root, '--linked')
+    preview = stage(root)
+    assert preview['preview'] and preview['impact'] == ['reed', 'flute']
+    refusal = stage(root, '--linked', error=4)
+    assert preview['review'] in refusal['error']['message']
+    assert not run(root, 'changes', 'list', '.')['changes'] and source.read_bytes() == original
+    local = stage(root, '--local')
+    linked = stage(root, '--linked', '--review-id', preview['review'])
     assert local['impact'] == ['reed'] and linked['impact'] == ['reed', 'flute']
     change = local['change']
     assert stage(root, '--local')['change'] == change
@@ -264,6 +270,9 @@ def decision(root):
     third = original + b'\ntrack oboe = reed_line -> synth.studio() -> air @ winds\n'
     source.write_bytes(third)
     assert run(root, 'eval', '.')['tracks'][0]['linked'] == ['reed', 'flute', 'oboe']
+    pending = run(root, 'changes', 'list', '.')
+    assert 'fresh preview' in stage(root, '--linked', preview['review'], error=4)['error']['message']
+    assert run(root, 'changes', 'list', '.') == pending
     run(root, 'apply', linked['change'], '--as-reviewed', 'linked.wav.receipt.json', '--acknowledge-whole-piece', error=4)
     run(root, 'eval', '.', '--change', linked['change'], error=4)
     assert source.read_bytes() == third and not list((root / '.bmz').glob('applied-*'))
