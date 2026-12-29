@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BMZ · Arrange comparison</title>
+<style>
+  :root { color-scheme:dark; background:#101114; color:#f2f3f4; font:14px system-ui }
+  body { margin:0 }
+  header, fieldset { display:flex; align-items:center; flex-wrap:wrap; gap:4px }
+  header { padding:10px 16px; gap:16px; border-bottom:1px solid #303338; background:#191b1f }
+  fieldset { margin:0; padding:0; border:0 }
+  strong { margin-right:auto; font-weight:600 }
+  label { position:relative; padding:7px 12px; border-radius:4px; cursor:pointer; color:#b4bac4 }
+  label:hover { background:#30343b }
+  label:has(:checked) { background:#194451; color:#79def8 }
+  label:has(:focus-visible) { outline:2px solid #79def8 }
+  input { position:absolute; opacity:0 }
+  a { color:#79def8 }
+  img { display:block; margin:16px auto; max-width:100%; height:auto }
+  footer { text-align:center; padding:0 16px 12px; color:#b4bac4 }
+</style>
+<header>
+  <strong>Arrange &nbsp; / &nbsp; centrifuge</strong>
+  <fieldset aria-label="Source">
+    <label><input type="radio" name="source" value="Native" checked>Native</label>
+    <label><input type="radio" name="source" value="Phrases">Phrases</label>
+    <label><input type="radio" name="source" value="Lanes">Lanes</label>
+  </fieldset>
+  <fieldset aria-label="Frame size">
+    <label><input type="radio" name="width" value="800">800 × 560</label>
+    <label><input type="radio" name="width" value="1440" checked>1440 × 900</label>
+  </fieldset>
+  <a href="components.png">Controls</a>
+</header>
+<img src="Native-1440.png" alt="Native Arrange at 1440 pixels">
+<footer>Still frames · Tab between groups, arrow keys to compare. Check playback state, selection, next action and small-window losses.</footer>
+<script>
+  function show() {
+    const source = document.querySelector('[name=source]:checked').value;
+    const width = document.querySelector('[name=width]:checked').value;
+    const frame = document.querySelector('img');
+    frame.src = `${source}-${width}.png`;
+    frame.alt = `${source} Arrange at ${width} pixels`;
+  }
+  addEventListener('change', show);
+  addEventListener('pageshow', show);
+</script>
+</html>
