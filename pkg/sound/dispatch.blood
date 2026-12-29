@@ -13,7 +13,7 @@ priv fn input_wave(feeds: [Feed], depth: [u64]) -> u64 {
 // independent returns can then run together even if one return needs a
 // native submix and another needs a hosted instrument first. Every path
 // between two hosted routes strictly increases this count upstream.
-priv fn group_hosts(channels: [Channel], choice: Selection, mut depth: [u64]) {
+priv fn group_hosts(channels: [Channel], choice: Selection, mut depth: [u64], parallel: bool) {
     let stage = Vec.filled<u64>(depth.len(), 0)
     let ready: Vec<u64> = [0]
     for c in channels { depth[c.route] = input_wave(choice.through[c.route], depth) }
@@ -31,8 +31,29 @@ priv fn group_hosts(channels: [Channel], choice: Selection, mut depth: [u64]) {
         if i == ready.len() { ready.push(depth[at]) }
         else { ready[i] = std.num.max(ready[i], depth[at]) }
     }
+    let first = std.u64.MAX
+    let last = 0u64
     for c in channels {
-        if !c.hosts.is_empty() { depth[c.route] = ready[stage[c.route]] }
+        let i = c.route
+        let start = input_wave(choice.through[i], depth)
+        depth[i] = if c.hosts.is_empty() { start } else { std.num.max(start, ready[stage[i]]) }
+        if !c.hosts.is_empty() { first = std.num.min(first, depth[i]) }
+        last = std.num.max(last, depth[i])
+    }
+    if !parallel || first == 0 { return }
+    // A slow native instrument need not hold up unrelated hosted inserts.
+    // Reuse the stage table for latest legal starts. Pin each host and
+    // leave one wave per edge, including detectors. Only move branches
+    // with enough slack to overlap the first host without adding a wave.
+    std.slice.fill(mut stage, last)
+    left = channels.len()
+    while left > 0 {
+        left -= 1
+        let c = channels[left]
+        let i = c.route
+        if !c.hosts.is_empty() { stage[i] = depth[i] }
+        for f in choice.through[i] { stage[f.source] = std.num.min(stage[f.source], stage[i] - 1) }
+        depth[i] = std.num.max(depth[i], std.num.min(stage[i], first))
     }
 }
 
@@ -41,8 +62,9 @@ priv fn group_hosts(channels: [Channel], choice: Selection, mut depth: [u64]) {
 // Stable grouping leaves each channel's own reduction order untouched.
 priv fn plan_waves(mut e: Engine, choice: Selection) needs { std.tasks.Tasks } {
     let depth = Vec.filled<u64>(choice.active.len(), 0)
+    let parallel = std.tasks.Tasks.width() > 1
     if e.channels.count({ c => !c.hosts.is_empty() }) > 1 {
-        group_hosts(e.channels, choice, mut depth)
+        group_hosts(e.channels, choice, mut depth, parallel)
     }
     // A target is a lower bound. Propagate every delayed producer through
     // the actual edges, including native buses between two hosted stages.
@@ -54,7 +76,7 @@ priv fn plan_waves(mut e: Engine, choice: Selection) needs { std.tasks.Tasks } {
     }
     if e.waves.len() < e.channels.len() {
         e.channels.sort_by { a, b => depth[a.route].cmp(depth[b.route]) }
-        e.parallel = std.tasks.Tasks.width() > 1
+        e.parallel = parallel
     }
     let end = 0u64
     for count in mut e.waves { end += count; count = end }

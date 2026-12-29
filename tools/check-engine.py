@@ -364,6 +364,30 @@ track lead = note(A4, 12beats, gate = 1.0) -> clap("voice") -> [rack([[vst3("bra
     assert first['pcm_blake3'] == second['pcm_blake3']
     assert first['seek']['latency_frames'] == second['seek']['latency_frames']
 
+    # The hosted return needs the source and a separate detector. The
+    # unconnected native branch can start later, but its own bus must
+    # follow it. Serial playback keeps the original earliest-start plan.
+    (root / 'spine.mz').write_text('''piece sibling
+meter 4/4
+tempo 120bpm
+form line:3
+tail 0s
+track source = note(A4, 12beats) -> synth.studio() -> group
+track key = note(E4, 1beats).shift(9beats) -> synth.studio() -> master
+track lead = note(C4, 12beats) -> clap("voice") -> master
+track dry = note(G4, 1beats).shift(10beats) -> synth.studio() -> native
+bus group = [plugin("branch", sidechain = "key", params = {Gain: 0.5})] -> final_bus
+bus final_bus = [fx.gain(-3dB)] -> master
+bus native = [fx.gain(-6dB)] -> master
+''')
+    serial = check(root, dict(env, BLOOD_THREADS='1'), 'play', 480)
+    packed = check(root, dict(env, BLOOD_THREADS='4'), 'play', 480)
+    for r in (serial, packed):
+        assert r['seek']['chase_frames'] == 192000 and r['seek']['latency_frames'] > 0, r
+        assert r['sink_peak'] > 0 and r['pcm_blake3'] == r['reference_blake3'], r
+        assert r['missing_frames'] == r['sink_underruns'] == r['seek']['starved_frames'] == 0, r
+    assert serial['pcm_blake3'] == packed['pcm_blake3']
+
 
 def main(root):
     env = environment(root)
