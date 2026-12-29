@@ -209,23 +209,70 @@ priv fn applies(b: Block, s: conductor.Section) -> bool {
     b.target.is_empty() || b.target == s.name || b.target == s.id
 }
 
+/// Authored placement in half-open score ticks, independent of sounding
+/// attacks. Local bars are one-based [first, past); zeroes mean whole form.
 @derive(Copy)
-priv struct Window { start: u64, end: u64, section: u64, block: u64 }
+pub struct Window {
+    start: u64, end: u64, section: u64
+    priv block: u64
+    site: roll.Site
+    replacement: bool = false
+    first: u64 = 0, past: u64 = 0
+}
+
+priv fn placement_bars(clock: conductor.Clock, part: str, section: u64) -> [conductor.Bar] {
+    // The conductor appends scopes in section order. Skip unrelated
+    // occurrences even for a part with its own meter throughout a long form.
+    let lo = 0u64
+    let hi = clock.locals.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if clock.locals[mid].section < section { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < clock.locals.len() && clock.locals[lo].section == section {
+        let scope = clock.locals[lo]
+        if scope.part == part && !scope.bars.is_empty() { return scope.bars.view_of() }
+        lo += 1
+    }
+    let s = clock.sections[section]
+    clock.bars.view_of()[s.first..s.first + s.bars]
+}
 
 priv fn replacement(clock: conductor.Clock, b: Block, i: u64, section: u64) -> Window fails { roll.Error } {
     let s = clock.sections[section]
-    if b.past == 0 { return Window { start: s.start, end: s.end, section, block: i } }
-    let bars = clock.bars.view_of()[s.first..s.first + s.bars]
-    for scope in clock.locals {
-        if scope.section == section && scope.part == b.name && !scope.bars.is_empty() {
-            bars = scope.bars.view_of()
-            break
-        }
-    }
+    let w = Window { start: s.start, end: s.end, section, block: i, site: b.site, replacement: true, first: b.first, past: b.past }
+    let bars = placement_bars(clock, b.name, section)
+    if b.past == 0 { w.past = bars.len() + 1; return w }
     if b.past <= b.first || b.past > bars.len() + 1 {
         fail issue(b.site, "E0363", "${s.id} has ${bars.len()} bars, not [${b.first}..${b.past})")
     }
-    Window { start: bars[b.first - 1].start, end: bars[b.past - 2].end, section, block: i }
+    w.start = bars[b.first - 1].start
+    w.end = bars[b.past - 2].end
+    w
+}
+
+// Open placements use an unlimited end while inferring the score length.
+// Fill their display bounds and local bar counts only on the final clock.
+priv fn finish_windows(mut binding: Reading, clock: conductor.Clock) {
+    for w in mut binding.windows {
+        if w.end == std.u64.MAX { w.end = clock.end }
+        // Inferring a shorter form can cut off a provisional replacement.
+        // A longer form must not expand it over attacks it never replaced.
+        if w.replacement && w.end > clock.sections[w.section].end && w.start < clock.sections[w.section].end {
+            w.end = clock.sections[w.section].end
+            w.past = 0
+        }
+        if w.first != 0 && w.past == 0 {
+            w.past = placement_bars(clock, binding.part, w.section).len() + 1
+        }
+    }
+}
+
+/// Declaration order for base placements, then generic and occurrence
+/// overrides. Inline track expressions have no separate part reading.
+pub fn placements(s: Score, part: str) -> Option<[Window]> {
+    if s.index.reads.get_view(part) is .Some(r) { return .Some(r.windows[..]) }
+    .None
 }
 
 priv fn windows(clock: conductor.Clock, blocks: [Block], open_end: bool, mut warnings: Vec<roll.Error>) -> Vec<Window> fails { roll.Error } {
@@ -258,7 +305,7 @@ priv fn windows(clock: conductor.Clock, blocks: [Block], open_end: bool, mut war
         if b.replacement || b.defaults { continue }
         if b.rank == 0 {
             let end = if open_end { std.u64.MAX } else { std.num.min(clock.tail_end, clock.end + std.num.min(b.spill, clock.tail_end)) }
-            result.push(Window { start: 0, end, block: i, section: 0 })
+            result.push(Window { start: 0, end, block: i, section: 0, site: b.site })
             continue
         }
         for j in 0..clock.sections.len() {
@@ -267,7 +314,7 @@ priv fn windows(clock: conductor.Clock, blocks: [Block], open_end: bool, mut war
             let limit = if s.end == clock.end { clock.tail_end } else { clock.end }
             let start = s.start - std.num.min(s.start, b.pickup)
             let end = if open_end { std.u64.MAX } else { std.num.min(limit, s.end + std.num.min(b.spill, limit)) }
-            result.push(Window { start, end, block: i, section: j })
+            result.push(Window { start, end, block: i, section: j, site: b.site, first: 1 })
         }
     }
     // An occurrence-specific replacement may cover a generic replacement.

@@ -18,6 +18,7 @@ priv struct Reading {
     group_count: u64 = 0
     // Moved into Score.writing once the implicit form length is known.
     events: Vec<perform.Atom> = []
+    windows: Vec<Window> = []
     clips: Vec<u64> = []
     resolved: bool = false
     lyrics: Map<u64, str> = Map.new<u64, str>()

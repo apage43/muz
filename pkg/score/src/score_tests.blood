@@ -203,6 +203,10 @@ test "a narrow override can clip an incoming sustain but cannot double-own a wri
         assert events[1].pitch == 67 && events[1].dur == 4 * roll.PPQ && events[2].pitch == 69
         let overlap = try reading("${src}override a#2 / x [bars 1..3] { score { | r:w | } }\n", .None)
         assert overlap is .Err(e) && e.code == "E0364"
+        let .Some(places) = placements(s, "x") else { assert false; return }
+        assert places.len() == 3 && places[0].section == 0 && places[1].section == 1
+        assert places[0].site == events[0].placement && places[1].site == events[1].placement
+        assert places[2].replacement && places[2].site == events[2].placement
     }
 }
 
@@ -228,6 +232,10 @@ override a#2 / x [bars 3..4] { score { | a4:h | } }
         assert notes[3].pitch == 65 && notes[3].at == 11 * roll.PPQ
         assert notes[4].occurrence == 1 && notes[4].pitch == 69 && notes[4].at == 14 * roll.PPQ
         assert notes[5].pitch == 71 && notes[5].at == 16 * roll.PPQ
+        let .Some(places) = placements(s, "x") else { assert false; return }
+        assert places[0].past == 2 && places[1].past == 4 && places[2].past == 2
+        assert places[3].first == 3 && places[3].past == 4
+        assert places[3].start == 14 * roll.PPQ && places[3].end == 16 * roll.PPQ
         for bad in ["a#1 / x [bars 2..3]", "a#2 / x [bars 3..5]", "a#2 / x [bars 3..3]", "a#2 / x [bars 3..2]"] {
             let result = try reading(src.replace("a#2 / x [bars 3..4]", bad), .None)
             assert result is .Err(e) && e.code == "E0363"

@@ -12,10 +12,19 @@ pub struct Hit {
     generated: bool = false
 }
 
+/// Placement bounds in Desk frames. [first, past) counts local bars from
+/// one within the occurrence; both are zero for an unscoped declaration.
+@derive(Copy)
+pub struct Phrase {
+    start: u64, end: u64, section: u64, site: roll.Site
+    replacement: bool, first: u64, past: u64
+}
+
 pub struct Lane {
     name: str, db: f64, events: Vec<Hit> = [], binding: str, linked: Vec<str>
     part: str, instrument: str, output: str, site: roll.Site, device: roll.Site, bus: roll.Site = roll.Site {}
     automation: Vec<roll.Lane> = [], modifiers: Vec<Vec<roll.Site>> = []
+    phrases: Vec<Phrase> = []
     peak: f32 = 0.0, mute: bool = false, solo: bool = false
     pan: f64 = 0.0
     ink: Vec<ContourPoint> = []
@@ -141,6 +150,29 @@ priv fn line_index(offsets: [u64], pos: u64) -> u64 {
     lo
 }
 
+priv fn project_phrases(mut lane: Lane, music: score.Score, sections: [Section], site: roll.Site) needs { dsp.Math } {
+    let .Some(order) = score.placements(music, lane.part) else {
+        // Inline track patterns are placed over the form by wire.inline_parts.
+        lane.phrases.push(Phrase { start: 0, end: sections[sections.len() - 1].end,
+            section: 0, site, replacement: false, first: 0, past: 0 })
+        return
+    }
+    lane.phrases.reserve(order.len())
+    let clock = music.env.clock
+    // Whole-form attacks yield to scoped declarations regardless of source
+    // order. Keep all base windows beneath the compiler-ordered overrides.
+    for whole in [true, false] {
+        for w in order {
+            if (w.first == 0) != whole { continue }
+            let section = clock.sections[w.section]
+            let start = if w.start == section.start { sections[w.section].start } else { conductor.frame(clock, w.start, RATE) }
+            let end = if w.end == section.end { sections[w.section].end } else { conductor.frame(clock, w.end, RATE) }
+            lane.phrases.push(Phrase { start, end, section: w.section, site: w.site,
+                replacement: w.replacement, first: w.first, past: w.past })
+        }
+    }
+}
+
 priv fn project_hits(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], offsets: [Vec<u64>],
         clock: conductor.Clock, values: [f64]) needs { dsp.Math } {
     let through = 0u64
@@ -189,6 +221,7 @@ priv fn projection(mut s: Desk, p: Project) needs { dsp.Math, std.tasks.Tasks } 
         if !automation.is_empty() { lane.automation = std.mem.replace(mut automation[i], []) }
         if music.env.parts.get_view(t.part) is .Some(value) {
             let pattern = music.env.patterns[value.id]
+            project_phrases(mut lane, music, s.sections, value.site)
             lane.percussion = lane.percussion || pattern.drums
             s.notes.push(pattern.notes.clone())
             for a in pattern.lanes { lane.automation.push(a.clone()) }

@@ -80,6 +80,9 @@ priv fn bind_one(mut env: muse.Env, mut index: Index, part: str, group: Group, i
     let hit = previous.is_some()
     if move previous is .Some((old, binding)) {
         env.next_group += binding.group_count
+        // A cache hit keeps the same block order, not the old byte offsets.
+        // Silent windows have no note whose provenance could refresh them.
+        for w in mut binding.windows { w.site = group.blocks[w.block].site }
         for e in binding.warnings { env.warnings.push(e.clone()) }
         for d in binding.dependencies { env.dependencies.push(d.clone()) }
         index.reads.insert(part.clone(), move binding)
@@ -375,7 +378,10 @@ pub fn compile(move files: Vec<roll.Source>, entry: u64, isolated: bool, move me
     for binding in mut placed {
         let .Some(value) = env.parts.get_view(binding.part) else { continue }
         let events = std.mem.take(mut binding.events)
-        if !binding.resolved { perform.finish_writing(env.patterns[value.id], mut events, env.clock.tail_end, binding.clips) }
+        if !binding.resolved {
+            finish_windows(mut binding, env.clock)
+            perform.finish_writing(env.patterns[value.id], mut events, env.clock.tail_end, binding.clips)
+        }
         writing.insert(binding.part.clone(), move events)
     }
     let holds: Vec<roll.Note> = []

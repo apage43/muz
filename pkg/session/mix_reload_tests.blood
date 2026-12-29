@@ -42,3 +42,55 @@ test "compatible Desk reload keeps absolute moves by identity and projects audib
         assert s.strips[1].audible && !s.strips[bus].mute && !s.preview
     }
 }
+
+test "Desk projects silent replacements above repeated pickup windows and rebases them on reuse" {
+    provide { std.sys.Host, waves.Codec, Rendering } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-phrase-reload")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let src = r#"piece repeated
+tempo 120bpm
+form intro:1 a:2 a:2
+part line in a [pickup = 1beats, spill = 1beats] = note(C4)
+part line = note(D4)
+override a#2 / line [bars 2..3] { score { | r:w | } }
+override a / line { score { | r:w | r:w | } }
+track lead = line -> synth.studio() -> master
+track double = line -> synth.studio() -> master
+"#
+        std.sys.write_text(path, src)?
+        let before = from_snapshot(book.load(path)?, 0, .None)?
+        let moved = "// moved\n$src"
+        std.sys.write_text(path, moved)?
+        let p = from_snapshot(book.load(path)?, 0, .Some(before.music))?
+        assert p.music.reused == 1
+        let s = Desk { project: path.clone() }
+        projection(mut s, p)?
+        let a = s.tracks[0].phrases
+        assert a.len() == 6 && a[0].first == 0 && a[0].past == 0 && a[0].start == 0 && a[0].end == 480000
+        assert a[1].section == 1 && a[1].start == 72000 && a[1].end == 312000
+        assert a[2].section == 2 && a[2].start == 264000 && a[2].end == 504000
+        assert a[1].site == a[2].site && a[2].site == s.tracks[1].phrases[2].site
+        assert a[3].replacement && a[3].site == a[4].site && a[4].start == 288000 && a[4].end == 480000
+        let top = a[5]
+        assert top.replacement && top.first == 2 && top.past == 3 && top.start == 384000 && top.end == a[4].end
+        assert moved[top.site.start..top.site.end] == "override a#2 / line [bars 2..3] { score { | r:w | } }"
+    }
+}
+
+test "Desk uses the inferred form for both a part and an inline track pattern" {
+    provide { std.sys.Host, waves.Codec, Rendering } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-implicit-phrases")?
+        defer temp.close_quiet()
+        let path = temp.join("song.mz")?
+        let src = "part line = note(D4, 5beats)\ntrack lead = line -> synth.studio() -> master\ntrack pad = note(E4) -> synth.studio() -> master\n"
+        std.sys.write_text(path, src)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let s = Desk { project: path.clone() }
+        projection(mut s, p)?
+        assert s.tracks[0].phrases[0].end == 192000
+        let inline = s.tracks[1].phrases[0]
+        assert inline.start == 0 && inline.end == 192000 && inline.first == 0 && inline.past == 0
+        assert src[inline.site.start..inline.site.end] == "note(E4)"
+    }
+}

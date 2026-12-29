@@ -489,6 +489,7 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
         binding.vocal = .Some(move book)
     }
     binding.clips.sort()
+    binding.windows = move order
     // Written gestures retain declaration order. The performer orders
     // their placed events, including same-frame ties, independently.
     out
