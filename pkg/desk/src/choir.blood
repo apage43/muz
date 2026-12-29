@@ -112,6 +112,7 @@ priv fn choir_source(mut s: Studio) {
     let word = voice.phrases[c.phrase].words[c.word]
     let site = s.live.tracks[voice.track].events[word.event].written
     if !read_valid(s.live.files, site) { return }
+    s.timeline.picked_phrase = .None
     s.event = word.event
     s.choir.source_return = .Some(s.library.generation)
     expression(mut s, site)

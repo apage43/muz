@@ -147,6 +147,7 @@ priv fn enqueue(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
 }
 
 priv fn seek_selection(mut s: Studio) needs { dsp.Math } {
+    s.timeline.picked_phrase = .None
     s.event = first_event(s.live)
     s.reader = Reader {}
     if s.pencil.mode != 0 || s.pad.scope.track != s.live.tracks[s.live.selected].name { sketch_scope(mut s, s.pencil.mode) }
@@ -167,6 +168,7 @@ priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, st
     if track >= s.live.tracks.len() || event >= s.live.tracks[track].events.len() { return }
     if track != s.live.selected { select_strip(mut s, track) }
     if track != s.live.selected { return }
+    s.timeline.picked_phrase = .None
     let h = s.live.tracks[track].events[event]
     s.event = event
     s.reader = Reader {}
@@ -240,7 +242,14 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
                     select_strip(mut s, track)
                 }
                 s.page = p
-                if p == .Source && s.live.playable { session.act(mut s.live, .Trace(s.event)) }
+                if p == .Source && s.live.playable {
+                    if page == .Arrange && !s.timeline.performance && s.timeline.picked_phrase.is_some() {
+                        s.reader = Reader { authored: true }
+                    } else {
+                        if s.reader.authored { s.reader = Reader {} }
+                        session.act(mut s.live, .Trace(s.event))
+                    }
+                }
                 if p is .Keys | .Sketch { sketch_scope(mut s, s.pencil.mode); keys_guide(mut s) }
             }
         }
@@ -325,7 +334,11 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
         .Save => request_save(mut s)
         .Unstage => edit_proposal(mut s)
     }
-    if selected != s.live.selected { s.timeline.browsing = false }
+    if selected != s.live.selected {
+        s.timeline.browsing = false
+        s.timeline.hover_phrase = .None
+        if s.timeline.picked_phrase is .Some(pick) && pick.track != s.live.selected { s.timeline.picked_phrase = .None }
+    }
     if s.page != page {
         s.health.confirm_restart = false
         if page == .Review { session.cancel_comparison(mut s.live) }
@@ -336,6 +349,7 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
         if page == .Sketch || (page == .Keys && !(s.page == .Sketch && s.keyboard.docked)) { disarm(mut s) }
         if page == .Sketch && s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
         s.timeline.drag = .None
+        s.timeline.hover_phrase = .None
         s.timeline.menu = .Closed
         s.console.drag = .None
         if page == .Patch { inspector_leave(mut s) }

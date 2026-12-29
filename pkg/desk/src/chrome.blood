@@ -433,6 +433,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let progress = !fault && (freezing || comparing)
         let saved = diagnostic == "Saved · 1 track" || diagnostic == "Saved · ${live.tracks.len()} tracks"
         let message = if progress { if freezing { session.freeze_status(live) } else { session.comparison_status(live) } }
+            else if !fault && s.page == .Arrange && s.timeline.hover_phrase is .Some(pick) { phrase_hint(s, pick) }
             else if saved && s.page == .Arrange && width < TL_CONTEXT_WIDTH {
                 let group = tl_summary_text(s.timeline.layout, .Group, 1)
                 let order = tl_summary_text(s.timeline.layout, .Sort, 1)

@@ -6,6 +6,7 @@ namespace desk
 priv struct Ribbon {
     left: f32, right: f32, pitch: f32, y: f32, rise: f32,
     width: f32, height: f32, weight: f32, color: u32, selected: bool
+    quiet: bool = false
 }
 
 @derive(Copy)
@@ -186,10 +187,11 @@ priv fn ink_hit(r: Ribbon, points: [session.ContourPoint], x: f32, y: f32) -> bo
 
 // Colour is interpolated by the mesh, independently of the level envelope.
 // Keep the midpoint at the lane's own colour, with room both to dim and shine.
-priv fn ink_light(base: ui.Color, light: f32) -> ui.Color {
+priv fn ink_light(base: ui.Color, light: f32, quiet: bool) -> ui.Color {
     if light == 0.5 { return base }
     let gain = std.f32.min(1.0, 0.36 + 1.28 * light)
-    let white = std.f32.max(0.0, light - 0.5) * 0.88
+    // A bright contour may lift a muted note, but not back to full white.
+    let white = std.f32.max(0.0, light - 0.5) * (if quiet { 0.2f32 } else { 0.88f32 })
     ui.Color { r: base.r * (gain - white) + white, g: base.g * (gain - white) + white,
         b: base.b * (gain - white) + white, a: base.a }
 }
@@ -232,7 +234,7 @@ priv fn ink_layer(mut g: ui.canvas.Ctx, r: Ribbon, points: [session.ContourPoint
         if band.a.x < lo { band.a = ink_between(band.a, band.b, lo) }
         if band.b.x > hi { band.b = ink_between(band.a, band.b, hi) }
         if extra > 0.0 { ink_band(mut g, band, base, base) }
-        else { ink_band(mut g, band, ink_light(base, band.a.light), ink_light(base, band.b.light)) }
+        else { ink_band(mut g, band, ink_light(base, band.a.light, r.quiet), ink_light(base, band.b.light, r.quiet)) }
     }
 }
 

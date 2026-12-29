@@ -1,0 +1,231 @@
+namespace desk
+
+// A replacement can cut the same source placement into multiple visible
+// fragments. Keep the authored index for links and the run for navigation.
+@derive(Copy, Eq)
+priv struct PhraseRun { start: u64, end: u64, index: u64 }
+
+// Compiler order is precedence, not chronology. Sweep once when binding the
+// score; the greatest still-active index wins, even for nested overrides.
+priv fn tl_phrase_runs(phrases: [session.Phrase]) -> Vec<PhraseRun> {
+    let runs = Vec.with_capacity<PhraseRun>(phrases.len())
+    let order = Vec.with_capacity<u64>(phrases.len())
+    for i in 0..phrases.len() { order.push(i) }
+    order.sort_unstable_by { a, b => phrases[a].start.cmp(phrases[b].start) }
+    let active = std.BinaryHeap.new<u64>()
+    let next = 0u64
+    let at = 0u64
+    loop {
+        while next < order.len() && phrases[order[next]].start <= at {
+            active.push(order[next])
+            next += 1
+        }
+        while active.peek_cloned() is .Some(i) && phrases[i].end <= at { let _ = active.pop() }
+        let .Some(index) = active.peek_cloned() else {
+            if next == order.len() { break }
+            at = phrases[order[next]].start
+            continue
+        }
+        let end = phrases[index].end
+        if next < order.len() { end = std.num.min(end, phrases[order[next]].start) }
+        let n = runs.len()
+        if n > 0 && runs[n - 1].index == index { runs[n - 1].end = end }
+        else { runs.push(PhraseRun { start: at, end, index }) }
+        at = end
+    }
+    runs
+}
+
+priv fn tl_first_run(runs: [PhraseRun], frame: u64) -> u64 {
+    let lo = 0u64
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid].end <= frame { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn tl_phrase_cap(performance: bool, h: f32) -> f32 {
+    if performance { 0.0 } else if h < 50.0 { 10.0 } else if h < 88.0 { 16.0 } else { 21.0 }
+}
+
+// Only a tiny override's header flag expands beyond its bar interval. The
+// body always uses the exact half-open interval, including over note glyphs.
+priv const TL_FLAG: f32 = 4.0
+
+priv fn tl_phrase_pick(s: Studio, c: Camera, track: u64, w: f32, x: f32, header: bool) -> Option<PhrasePick> {
+    if x < 0.0 || x >= w { return .None }
+    let runs = s.timeline.plots[track].runs
+    let reach = if header { TL_FLAG } else { 0.0f32 }
+    let frame = tl_pixel(c, w, x - reach).saturating_sub(1)
+    let first = tl_first_run(runs, std.num.max(c.left, frame))
+    let exact: Option<PhrasePick> = .None
+    let flag: Option<PhrasePick> = .None
+    let nearest = reach
+    for i in first..runs.len() {
+        let r = runs[i]
+        if r.start >= c.left + c.span { break }
+        let a = frame_x(c, w, r.start)
+        if a > x + reach { break }
+        let b = frame_x(c, w, r.end)
+        let pick = PhrasePick { track, index: r.index, run: i }
+        let patch = s.live.tracks[track].phrases[r.index].replacement
+        if x >= a && x < b {
+            if !header || patch { return .Some(pick) }
+            exact = .Some(pick)
+        }
+        if header && patch && b - a < TL_FLAG * 2.0 {
+            let distance = (x - (a + b) * 0.5).abs()
+            if distance <= nearest { flag = .Some(pick); nearest = distance }
+        }
+    }
+    if flag.is_some() { flag } else { exact }
+}
+
+priv fn tl_link_site(s: Studio, pick: Option<PhrasePick>) -> Option<roll.Site> {
+    let .Some(p) = pick else { return .None }
+    .Some(s.live.tracks[p.track].phrases[p.index].site)
+}
+
+priv fn tl_link_stamp(site: Option<roll.Site>) -> u64 {
+    let .Some(p) = site else { return 0 }
+    ui.Stamp.stamp((p.file, p.start, p.end))
+}
+
+priv fn tl_phrase_label(mut v: ui.View<Msg>, s: Studio, track: u64, run: u64, p: session.Phrase,
+        a: f32, b: f32, cap: f32, color: u32) {
+    let inset = if p.replacement { 1.0f32 } else { 4.0f32 }
+    let x = a + inset
+    let w = b - x - inset
+    if cap < 14.0 || w < 14.0 { return }
+    let part = s.live.tracks[track].part
+    let font = ui.Font { size_pt: if cap < 18.0 { 11.0 } else { 12.0 }, face: ui.FACE_SEMIBOLD,
+        explicit_face: true, tabular_digits: true }
+    let label = ""
+    if p.replacement {
+        font.align = .Center
+        if w < 24.0 { font.size_pt = 9.5 }
+        if v.measure_text("Override", font) <= w { label = "Override" }
+        else if v.measure_text("OVR", font) <= w { label = "OVR" }
+        else if v.measure_text("OV", font) <= w { label = "OV" }
+    } else {
+        let occurrence = if p.first == 0 { 0u64 } else { s.live.clock.sections[p.section].occurrence }
+        let name = v.measure_text(part, font)
+        if occurrence > 0 && name + 36.0 < w {
+            let caption = "$part · ${section_title(s.live.clock, p.section)}"
+            if v.measure_text(caption, font) <= w { label = move caption }
+        }
+        if label.is_empty() && occurrence > 1 {
+            let suffix = "#$occurrence"
+            let width = v.measure_text(suffix, font)
+            if name + width + 5.0 <= w { label = "$part $suffix" }
+        }
+        if label.is_empty() && name > w && occurrence > 0 {
+            let section = section_title(s.live.clock, p.section)
+            if v.measure_text(section, font) <= w { label = move section }
+        }
+    }
+    if label.is_empty() && (p.replacement || v.measure_text(part, font) > w) { return }
+    let text: view str = if label.is_empty() { part } else { label }
+    v.row_at("phrase", run, ui.Box { w: .Fixed(x + w), h: .Fixed(cap), pad: ui.Insets { left: x }, align: .Center }) { mut v =>
+        let ink = if p.replacement { BASE } else { color }
+        v.text_box("name", text, .Fixed(w), .Fixed(cap), v.style(ui.Style {
+            font, color: .Some(rgb(ink)), clip_children: true, skip_text_measure: true
+        }))
+    }
+}
+
+priv fn tl_phrase_region(mut g: ui.canvas.Ctx, size: ui.Size, cap: f32, a: f32, b: f32, tint: u32,
+        patch: bool, quiet: bool, hover: bool, picked: bool) {
+    let focus = hover || picked
+    let edge = if picked { ACCENT } else if hover { INK } else { tint }
+    let gain = if quiet && !focus { 0.55f32 } else { 1.0f32 }
+    let width = b - a
+    let gap = if width >= 10.0 { 1.0f32 } else { 0.0f32 }
+    let right = b - gap
+    let h = size.h
+    if width > 0.0 {
+        g.set_alpha(gain * (if focus { 0.23f32 } else if patch { 0.18f32 } else { 0.115f32 }))
+        line(mut g, a, (cap + h) * 0.5, right, (cap + h) * 0.5, h - cap, tint)
+        g.set_alpha(if patch { if quiet && !focus { 0.70 } else { 1.0 } }
+            else { gain * (if focus { 0.42f32 } else { 0.24f32 }) })
+        line(mut g, a, cap * 0.5, right, cap * 0.5, cap, tint)
+        g.set_alpha(gain * (if focus || patch { 1.0f32 } else { 0.67f32 }))
+        line(mut g, a, 1.0, right, 1.0, if focus || cap < 14.0 { 2.0 } else { 1.0 }, edge)
+        if focus { line(mut g, a, h - 1.0, right, h - 1.0, 2.0, edge) }
+        if patch || focus {
+            let rim = width.min(1.5)
+            line(mut g, a + rim * 0.5, cap, a + rim * 0.5, h, rim, edge)
+            if width > 4.0 { line(mut g, b - rim * 0.5, cap, b - rim * 0.5, h, rim, edge) }
+        }
+    }
+    g.set_alpha(gain)
+    if patch && width < TL_FLAG * 2.0 {
+        let center = (a + b) * 0.5
+        g.tri_solid(ui.canvas.Pt.new((center - TL_FLAG).max(0.0), 2.0),
+            ui.canvas.Pt.new((center + TL_FLAG).min(size.w), 2.0), ui.canvas.Pt.new(center, cap - 2.0), rgb(AMBER), 0)
+    }
+    g.set_alpha(1.0)
+}
+
+// Keep the linked backdrop separate from the score memo. Moving between
+// occurrences of one definition changes neither mesh, even across tracks.
+priv fn tl_phrases(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, h: f32, cap: f32, quiet: bool) {
+    let hover = tl_link_site(s, s.timeline.hover_phrase)
+    let picked = tl_link_site(s, s.timeline.picked_phrase)
+    let chosen = if s.timeline.picked_phrase is .Some(pick) && pick.track == track { pick.run } else { std.u64.MAX }
+    let size = ui.Size { w, h }
+    let source = ui.Stamp.stamp((s.timeline.projection, track, c.left, c.span))
+    let links = ui.Stamp.stamp((tl_link_stamp(hover), tl_link_stamp(picked), chosen))
+    let stamp = ui.Stamp.stamp((source, links, size, (cap, quiet)))
+    let .Some(group) = v.begin_memo("placements", stamp) else { return }
+    let runs = s.timeline.plots[track].runs
+    let phrases = s.live.tracks[track].phrases
+    let i = tl_first_run(runs, c.left)
+    let tint = family(track)
+    // Bound geometry even when thousands of fragments project into a pixel.
+    // Preserve separate flag and link marks; exact input uses the full index.
+    let last = [-1.0f32; 4]
+    let ids = [0u64; 32]
+    while i < runs.len() && runs[i].start < c.left + c.span {
+        let n = 0u64
+        while n < 32 && i < runs.len() && runs[i].start < c.left + c.span {
+            let j = i
+            i += 1
+            let r = runs[j]
+            let a = frame_x(c, w, r.start)
+            let b = frame_x(c, w, r.end)
+            if b - a < 1.0 {
+                let p = phrases[r.index]
+                let kind = if p.replacement { 1u64 } else { 0u64 }
+                if hover == .Some(p.site) || picked == .Some(p.site) { kind += 2 }
+                let pixel = ((a + b) * 0.5).floor()
+                if last[kind] == pixel { continue }
+                last[kind] = pixel
+            }
+            ids[n] = j
+            n += 1
+        }
+        if n == 0 { break }
+        v.canvas_static("regions-${ids[0]}", size) { mut g =>
+            g.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+            for k in 0..n {
+                let r = runs[ids[k]]
+                let p = phrases[r.index]
+                tl_phrase_region(mut g, size, cap, frame_x(c, w, r.start), frame_x(c, w, r.end),
+                    if p.replacement { AMBER } else { tint }, p.replacement, quiet,
+                    hover == .Some(p.site) || picked == .Some(p.site), chosen == ids[k])
+            }
+        }
+        if cap < 14.0 { continue }
+        for k in 0..n {
+            let r = runs[ids[k]]
+            let p = phrases[r.index]
+            let color = if hover == .Some(p.site) || picked == .Some(p.site) { INK }
+                else if quiet { DIM } else if p.replacement { AMBER } else { tint }
+            tl_phrase_label(mut v, s, track, ids[k], p, frame_x(c, w, r.start), frame_x(c, w, r.end), cap, color)
+        }
+    }
+    v.end_memo(move group)
+}

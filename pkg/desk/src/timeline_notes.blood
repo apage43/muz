@@ -18,15 +18,30 @@ priv fn tl_window(events: [session.Hit], c: Camera) -> TimelineRange {
     TimelineRange { start: first, end: lo }
 }
 
-priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, m: LaneInk, layout: TimelineLayout, move e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, m: LaneInk,
+        layout: TimelineLayout, cap: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
     let w = e.rect.w
     match e.kind {
         .Down { button: .Left, clicks } => {
-            if tl_pick_ink(s.live.tracks[track], m, c, track, window, e.x, e.y) is .Some(j) {
-                if e.mods.ctrl || e.mods.cmd || clicks == 2 { return .Send(.Timeline(.Trace { track, event: j })) }
+            let trace = e.mods.ctrl || e.mods.cmd || clicks == 2
+            if e.y < cap && tl_phrase_pick(s, c, track, w, e.x, true) is .Some(pick) {
+                return .Send(.Timeline(.PickPhrase { pick, trace }))
+            }
+            if tl_pick_ink(s.live.tracks[track], m, c, track, window, e.x, e.y - cap) is .Some(j) {
+                if trace { return .Send(.Timeline(.Trace { track, event: j })) }
                 return .Send(.Hit { track, event: j })
             }
             .Send(.Timeline(.Seek(tl_pixel(c, w, e.x))))
+        }
+        .Move if cap > 0.0 => {
+            let pick: Option<PhrasePick> = if e.y >= 0.0 && e.y < e.rect.h { tl_phrase_pick(s, c, track, w, e.x, e.y < cap) } else { .None }
+            if pick == s.timeline.hover_phrase { .Pass } else { .Send(.Timeline(.HoverPhrase { pick })) }
+        }
+        .Leave | .Cancel => {
+            if s.timeline.hover_phrase is .Some(p) && p.track == track {
+                return .Send(.Timeline(.HoverPhrase { pick: .None }))
+            }
+            .Pass
         }
         _ => tl_scroll(c, layout, w, e.x, e)
     }
@@ -42,42 +57,34 @@ priv fn tl_plot_stamp(t: Timeline, c: Camera, track: u64, w: f32, h: f32) -> u64
 }
 
 priv fn tl_notes(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32,
-        marks: [TimelineLine], quiet: bool, window: TimelineRange, layout: TimelineLayout) {
+        marks: [TimelineLine], quiet: bool, window: TimelineRange, layout: TimelineLayout, area: NoteArea) {
     let lane = s.live.tracks[track]
-    let rows = if !s.timeline.lanes[track].vocal || height < 42.0 { 0u64 }
-        else if height >= 146.0 { 3u64 } else if height >= 88.0 { 2u64 } else { 1u64 }
-    let lyrics = height - rows.to_f32() * 18.0
-    let annotated = false
-    // Dense or sung passages need the room for rhythms and syllables.
-    // The selected event's articulation remains in the detail strip.
-    if lyrics >= 60.0 && rows == 0 && (window.end - window.start).to_f32() * 54.0 <= w {
-        for j in window.start..window.end {
-            let e = lane.events[j]
-            if !e.generated && e.end > c.left && !tl_annotation(s.live.notes[track][e.note]).is_empty() { annotated = true; break }
-        }
-    }
-    let h = if annotated { lyrics - 18.0 } else { lyrics }
-    let m = tl_ink(w, h, lane.low_pitch, lane.high_pitch, family(track), quiet)
+    let h = area.h
+    let m = tl_lane_ink(w, h, lane, family(track), quiet)
     v.stack("notes", ui.Box { w: .Fixed(w), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let stamp = ui.Stamp.stamp((tl_plot_stamp(s.timeline, c, track, w, h), height, quiet))
-        if v.begin_memo("score", stamp) is .Some(group) {
-            tl_grid_ticks(mut v, marks, w, height, false)
-            if lane.percussion {
-                v.canvas_static("drums", ui.Size { w, h: height }) { mut g =>
-                    for band in 0..3u64 {
-                        let y = tl_drum_y(h, band)
-                        line(mut g, 0.0, y, w, y, 1.0, EDGE)
+        if area.cap > 0.0 { tl_phrases(mut v, s, c, track, w, height, area.cap, quiet) }
+        v.stack("performance", ui.Box { w: .Fixed(w), h: .Fixed(height), pad: ui.Insets { top: area.cap } }) { mut v =>
+            let body = height - area.cap
+            let stamp = ui.Stamp.stamp((tl_plot_stamp(s.timeline, c, track, w, h), body, quiet))
+            if v.begin_memo("score", stamp) is .Some(group) {
+                tl_grid_ticks(mut v, marks, w, body, false)
+                if lane.percussion {
+                    v.canvas_static("drums", ui.Size { w, h: body }) { mut g =>
+                        for band in 0..3u64 {
+                            let y = tl_drum_y(h, band)
+                            line(mut g, 0.0, y, w, y, 1.0, EDGE)
+                        }
                     }
                 }
+                tl_paint_ink(mut v, lane, m, c, track, window)
+                v.end_memo(move group)
             }
-            tl_paint_ink(mut v, lane, m, c, track, window)
-            v.end_memo(move group)
+            if area.annotated { tl_annotations(mut v, s, c, track, window, w, h) }
+            if area.rows > 0 { tl_lyrics(mut v, s, c, track, window, w, area.lyrics, area.rows) }
         }
-        if annotated { tl_annotations(mut v, s, c, track, window, w, h) }
-        if rows > 0 { tl_lyrics(mut v, s, c, track, window, w, lyrics, rows) }
         v.canvas_static("cursor", ui.Size { w, h: height }) { mut g => tl_head(mut g, s, c, w, height) }
     }
-    v.on_input() { move e => tl_notes_input(s, c, track, window, m, layout, move e) }
+    v.on_input() { move e => tl_notes_input(s, c, track, window, m, layout, area.cap, move e) }
 }
 
 priv fn tl_after_tick(points: [roll.Point], tick: u64) -> u64 {

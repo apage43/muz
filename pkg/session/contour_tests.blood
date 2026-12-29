@@ -10,6 +10,21 @@ priv fn contour_lane(p: roll.Pattern, mode: str, instrument: str) -> Lane needs 
     lane
 }
 
+test "dead strokes never expand the plotted pitch range or absorb a real note on the playback key" {
+    provide { dsp.Math } {
+        let p = roll.Pattern { notes: [
+            roll.Note { pitch: 40, muted: true }, roll.Note { at: roll.PPQ, pitch: 69 },
+            roll.Note { at: 2 * roll.PPQ, pitch: 40, muted: true }
+        ] }
+        let lane = contour_lane(p, "Poly", "synth.studio")?
+        assert lane.low_pitch == 69.0 && lane.high_pitch == 69.0 && lane.dead_hits == 2
+        assert lane.events[0].dead && !lane.events[1].dead && lane.events[2].dead
+        p.notes[1].pitch = 40
+        let same = contour_lane(p, "Poly", "synth.studio")?
+        assert same.low_pitch == 40.0 && !same.events[1].dead
+    }
+}
+
 test "desk contours combine performed glide, tuning, delayed vibrato, independent wheel and swelling" {
     provide { dsp.Math } {
         let p = roll.Pattern { notes: [

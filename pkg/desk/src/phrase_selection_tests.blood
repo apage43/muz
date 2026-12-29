@@ -1,0 +1,54 @@
+namespace desk
+
+test "Arrange moves between audible part fragments and reads a silent override without seeking" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-phrases")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        std.sys.write_text(path, r#"piece song
+meter 4/4
+tempo 120bpm
+form a:4 a:4
+part p in a : Poly { score { | c4:w | * 4 } }
+override a#2 / p [bars 2..3] { score { | r:w | } }
+track one = p -> synth.studio() -> master
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('.'))
+        let .Some(first) = s.timeline.picked_phrase else { assert false; return }
+        key_in(mut scene, mut s, .Char('.'))
+        let .Some(second) = s.timeline.picked_phrase else { assert false; return }
+        assert first.index != second.index && s.event == 4
+        let lane = s.live.tracks[0]
+        assert lane.phrases[first.index].site == lane.phrases[second.index].site
+        timeline_action(mut s, .Zoom { inward: true, pivot: 0 })
+        key_in(mut scene, mut s, .Char('.'))
+        let .Some(cut) = s.timeline.picked_phrase else { assert false; return }
+        let camera = tl_current(s)
+        assert camera.left > 0 && camera.span < tl_total(s)
+        assert s.event == s.live.tracks[0].events.len()
+        key_in(mut scene, mut s, .Char('x'))
+        assert s.timeline.performance && geometry_ok(scene)
+        key_in(mut scene, mut s, .Char('x'))
+        assert !s.timeline.performance && s.timeline.picked_phrase == .Some(cut)
+        assert tl_current(s).left == camera.left && tl_current(s).span == camera.span && !s.timeline.follow
+        key_in(mut scene, mut s, .Char('t'))
+        assert s.page == .Source
+        let trace = read_trace(s)
+        assert trace.stops[0].title == "Override" && trace.stops[1].title == "Base part"
+        let doc = read_document(s, trace)
+        assert read_line(doc.text, doc.site.start) == 6
+        read_action(mut s, .Step(1))
+        let base = read_document(s, read_trace(s))
+        assert read_line(base.text, base.site.start) == 5
+        key_in(mut scene, mut s, .Char('1'))
+        key_in(mut scene, mut s, .Char('.'))
+        assert s.event == 5 && s.live.frame == 0 && !s.live.requested && !tl_looped(s)
+        key_in(mut scene, mut s, .Right)
+        assert s.event == 6 && s.timeline.picked_phrase.is_none()
+    }
+}

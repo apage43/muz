@@ -52,6 +52,7 @@ priv fn nav_commands(mut n: Navigator, s: Studio) {
     if !s.live.playable { return }
     if s.page == .Arrange && s.timeline.menu == .Closed {
         nav_command(mut n, "Fit whole piece", "0", .Timeline(.Fit))
+        nav_command(mut n, if s.timeline.performance { "Show Structure" } else { "Show Performance" }, "X", .Timeline(.Projection))
         nav_add(mut n, "Command", "Zoom in", "Ctrl+=", .Zoom(true))
         nav_add(mut n, "Command", "Zoom out", "Ctrl+-", .Zoom(false))
         nav_command(mut n, "Follow playhead", "F", .Timeline(.Follow))

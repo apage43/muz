@@ -1,0 +1,71 @@
+namespace desk
+
+test "nested and crossing replacements expose only the winning fragments, including after a gap" {
+    let part = session.Phrase { start: 100, end: 300, first: 1, past: 5, section: 0,
+        site: roll.Site { start: 1, end: 10 }, replacement: false }
+    let patch = session.Phrase { start: 120, end: 260, replacement: true, site: roll.Site { start: 11, end: 20 }, ..part }
+    let runs = tl_phrase_runs([
+        session.Phrase { start: 400, end: 500, section: 1, ..part }, part, patch,
+        session.Phrase { start: 150, end: 170, ..patch },
+        session.Phrase { start: 240, end: 280, ..patch }
+    ])
+    assert runs.len() == 7
+    assert runs[0] == PhraseRun { start: 100, end: 120, index: 1 }
+    assert runs[1] == PhraseRun { start: 120, end: 150, index: 2 }
+    assert runs[2] == PhraseRun { start: 150, end: 170, index: 3 }
+    assert runs[3] == PhraseRun { start: 170, end: 240, index: 2 }
+    assert runs[4] == PhraseRun { start: 240, end: 280, index: 4 }
+    assert runs[5] == PhraseRun { start: 280, end: 300, index: 1 }
+    assert runs[6] == PhraseRun { start: 400, end: 500, index: 0 }
+    assert tl_first_run(runs, 149) == 1 && tl_first_run(runs, 150) == 2
+    assert tl_first_run(runs, 300) == 6 && tl_first_run(runs, 500) == 7
+}
+
+test "subpixel override flag broadens only the header; note clicks, trace, hover and seek keep their targets" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
+        let s = Studio { live: session.open("") }
+        let lane = sk_test_lane(0)
+        lane.events = [ribbon_event(60)]
+        let part = session.Phrase { start: 80, end: 320, section: 0, first: 1, past: 5,
+            site: roll.Site { start: 1, end: 20 }, replacement: false }
+        lane.phrases = [part, session.Phrase { start: 152, end: 153, first: 2, past: 3,
+            site: roll.Site { start: 21, end: 40 }, replacement: true, ..part }]
+        s.timeline.plots.push(tl_plots(lane, []))
+        s.live.tracks.push(move lane)
+        let c = Camera { span: 400 }
+        let window = tl_window(s.live.tracks[0].events, c)
+        let layout = TimelineLayout { stretch: 0, first: 0, last: 1, room: 60.0, extra: 0.0 }
+        let cap = tl_phrase_cap(false, 60.0)
+        let m = tl_ink(200.0, 60.0 - cap, 60.0, 60.0, MINT, false)
+        let flag = PhrasePick { track: 0, index: 1, run: 1 }
+        let base = PhrasePick { track: 0, index: 0, run: 2 }
+        assert tl_phrase_pick(s, c, 0, m.w, 76.0, false) == .Some(flag)
+        assert tl_phrase_pick(s, c, 0, m.w, 76.5, false) == .Some(base)
+        let click = ui.InputEvent { kind: .Move, x: 78.0, y: 4.0,
+            rect: ui.Rect.new(0.0, 0.0, m.w, 60.0), mods: ui.Mods {}, time_ns: 0 }
+        let down = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, ..click }
+        let .Send(.Timeline(.PickPhrase { pick, trace })) = tl_notes_input(s, c, 0, window, m, layout, cap,
+            move down) else { assert false; return }
+        assert pick == flag && !trace
+        let double = ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, ..click }
+        let .Send(.Timeline(.PickPhrase { pick: open, trace: jump })) = tl_notes_input(s, c, 0, window, m, layout, cap,
+            move double) else { assert false; return }
+        assert open == flag && jump
+        let y = cap + m.h * 0.5
+        let motion = ui.InputEvent { y, kind: .Move, ..click }
+        let .Send(.Timeline(.HoverPhrase(over))) = tl_notes_input(s, c, 0, window, m, layout, cap, move motion) else { assert false; return }
+        assert over == .Some(base)
+        s.timeline.hover_phrase = over
+        let leave = ui.InputEvent { kind: .Leave, ..click }
+        assert tl_notes_input(s, c, 0, window, m, layout, cap, move leave) is .Send(.Timeline(.HoverPhrase(.None)))
+        let note = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, y, ..click }
+        let .Send(.Hit { track, event }) = tl_notes_input(s, c, 0, window, m, layout, cap, move note) else { assert false; return }
+        assert track == 0 && event == 0
+        let trace_note = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, y, mods: ui.Mods { ctrl: true }, ..click }
+        let .Send(.Timeline(.Trace { track: t, event: j })) = tl_notes_input(s, c, 0, window, m, layout, cap,
+            move trace_note) else { assert false; return }
+        assert t == 0 && j == 0
+        let gap = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 180.0, ..click }
+        assert tl_notes_input(s, c, 0, window, m, layout, cap, move gap) is .Send(.Timeline(.Seek(360)))
+    }
+}

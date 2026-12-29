@@ -184,6 +184,54 @@ test "arrange projects octaves and performed extremes monotonically, and drum co
     assert tl_drum_hit(kick, kick.end - 1.0, kick.y) && !tl_drum_hit(kick, kick.end, kick.y)
 }
 
+test "velocity remains legible at compact height and cyan strike corners can be picked" {
+    let m = tl_ink(160.0, 34.0, 36.0, 42.0, MINT, false)
+    let c = Camera { span: 400 }
+    let hit = ribbon_event(38)
+    hit.velocity = 0.25
+    let soft = tl_drum(m, c, hit, false)
+    hit.velocity = 1.0
+    let loud = tl_drum(m, c, hit, false)
+    let outlined = tl_drum(m, c, hit, true)
+    let x = outlined.x - outlined.half + 0.2
+    let y = outlined.y - outlined.stem + 0.2
+    assert soft.stem < loud.stem && soft.half < loud.half && soft.color != loud.color
+    assert tl_drum_hit(outlined, x, y) && !tl_drum_hit(loud, x, y)
+    assert !tl_drum_hit(outlined, x - 0.5, y) && !tl_drum_hit(outlined, x, y - 0.5)
+}
+
+test "mute strokes and real notes on the same MIDI key occupy distinct selectable rows" {
+    let c = Camera { span: 400 }
+    let lane = sk_test_lane(0)
+    let hit = ribbon_event(40)
+    lane.events = [hit, session.Hit { dead: true, ..hit }]
+    lane.dead_hits = 1
+    lane.low_pitch = 40.0
+    lane.high_pitch = 40.0
+    let m = tl_lane_ink(160.0, 42.0, lane, MINT, false)
+    let pitched = tl_pitch_y(m, 40.0)
+    let mute = tl_dead_y(m)
+    let window = tl_window(lane.events, c)
+    assert mute - pitched > 12.0
+    assert tl_pick_ink(lane, m, c, 0, window, 50.0, pitched) == .Some(0)
+    assert tl_pick_ink(lane, m, c, 0, window, 50.0, mute) == .Some(1)
+    lane.events[0].dead = true
+    lane.dead_hits = 2
+    let all = tl_lane_ink(160.0, 42.0, lane, MINT, false)
+    assert tl_pick_ink(lane, all, c, 0, window, 50.0, 21.0) == .Some(0)
+}
+
+test "a bright contour on a muted track stays dimmer than ordinary unmuted ink" {
+    let m = tl_ink(160.0, 96.0, 58.0, 65.0, MINT, false)
+    let c = Camera { span: 400 }
+    let hit = ribbon_event(60)
+    let normal = tl_ribbon(m, c, hit, false)
+    m.quiet = true
+    let quiet = tl_ribbon(m, c, hit, false)
+    let shine = ink_light(rgb(quiet.color), 1.0, quiet.quiet)
+    assert shine.g < rgb(normal.color).g && shine.g > rgb(quiet.color).g
+}
+
 test "lyric rows keep sustained syllables at the left edge and never reuse occupied space" {
     let words: Vec<session.ChoirWord> = [
         session.ChoirWord { text: "hold", event: 0, start: 20, end: 80 },

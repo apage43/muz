@@ -167,7 +167,7 @@ priv fn tl_menu(mut v: ui.View<Msg>, t: Timeline, width: f32, height: f32, ancho
     // group actions. Neither popover consumes space in the scrolling list.
     let h = 80.0 + 38.0 * rows.to_f32() + (if group { 69.0f32 } else { 0.0f32 })
     let w = 724.0f32
-    let start = if width >= TL_CONTEXT_WIDTH { LABEL } else { 8.0f32 }
+    let start = if width >= TL_CONTEXT_WIDTH { TRACK_LABEL } else { 8.0f32 }
     let trigger = if group { start } else { start + tl_dropdown_width(width, .Group) + tl_tool_gap(width) }
     let x = trigger.min(width - w - 8.0)
     let y = anchor.min(height - h - 4.0).max(0.0)

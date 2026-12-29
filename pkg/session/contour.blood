@@ -225,8 +225,6 @@ priv fn ink_sample(mut ink: Vec<ContourPoint>, curves: [InkCurve], at: u64, end:
 priv fn lane_contours(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], clock: conductor.Clock, values: [f64]) needs { dsp.Math } {
     lane.percussion = lane.percussion || plan.mode == "Drums" || (plan.instrument is "synth.kit" | "synth.drums")
     if plan.tones.is_empty() { return }
-    lane.low_pitch = plan.tones[0].pitch.to_f32()
-    lane.high_pitch = lane.low_pitch
     let local = Map.new<u64, Vec<u64>>()
     let strings = !plan.strings.is_empty()
     let curves = Vec.filled<InkCurve>(if strings { 23 } else { 10 }, InkCurve {})
@@ -262,8 +260,18 @@ priv fn lane_contours(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], cl
         let start = hit.start
         let end = std.num.max(start + 1, hit.end)
         let pitch = t.pitch.to_f32()
-        lane.low_pitch = lane.low_pitch.min(pitch)
-        lane.high_pitch = lane.high_pitch.max(pitch)
+        // A written :x has a playback key but no place on the pitch scale.
+        let dead = t.index < notes.len() && notes[t.index].muted
+        if dead {
+            lane.events[i].dead = true
+            lane.dead_hits += 1
+        } else if i == lane.dead_hits {
+            lane.low_pitch = pitch
+            lane.high_pitch = pitch
+        } else {
+            lane.low_pitch = lane.low_pitch.min(pitch)
+            lane.high_pitch = lane.high_pitch.max(pitch)
+        }
         let prior = voices[t.voice]
         let slide = InkSlide { id: t.id, at: start, from: t.pitch, to: t.pitch }
         // Generated wheel rows are the transport encoding of @bend and
@@ -358,8 +366,10 @@ priv fn lane_contours(mut lane: Lane, plan: perform.Plan, notes: [roll.Note], cl
         for k in first..lane.ink.len() {
             let p = lane.ink[k]
             if p.pitch != hit.key.to_f32() || p.level != 1.0 || p.brightness != 0.5 { plain = false }
-            lane.low_pitch = lane.low_pitch.min(p.pitch)
-            lane.high_pitch = lane.high_pitch.max(p.pitch)
+            if !dead {
+                lane.low_pitch = lane.low_pitch.min(p.pitch)
+                lane.high_pitch = lane.high_pitch.max(p.pitch)
+            }
         }
         if plain { lane.ink.truncate(first) }
         else { lane.events[i].ink_start = first; lane.events[i].ink_end = lane.ink.len() }

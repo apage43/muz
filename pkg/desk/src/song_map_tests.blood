@@ -23,7 +23,7 @@ test "zoom retains the whole form: narrow pickup and last reprise remain timed s
         let total = tl_total(s)
         s.live.loop_end = total
         s.timeline.camera = Camera { span: total / 8 }
-        for width in [622.0f32, 702.0f32, 1262.0f32] {
+        for width in [568.0f32, 582.0f32, 702.0f32, 1222.0f32] {
             let scene = ui.Scene.open<Msg>(128, width, MAP_HEIGHT)
             let shell = ui.FakeShell {}
             let _ = scene.step_with(s, mut shell, ui.OutlineText {}, map_draw)
@@ -71,7 +71,8 @@ test "overview strides restart at meter and section boundaries; zoomed beats sta
         let bridge = tl_frame(clock, clock.sections[1].start)
         let end = tl_frame(clock, clock.sections[1].end)
         let c = Camera { span: tl_frame(clock, clock.end) }
-        let marks = tl_grid(clock, c, 620.0)
+        let meters = tl_meter_bars(clock)
+        let marks = tl_grid(clock, c, 620.0, meters)
         let sections = 0u64
         for m in marks {
             assert m.weight != .Beat
@@ -82,11 +83,58 @@ test "overview strides restart at meter and section boundaries; zoomed beats sta
         }
         assert sections == 3
         let zoom = Camera { left: bridge, span: end - bridge }
-        let beats = tl_grid(clock, zoom, 900.0)
+        let beats = tl_grid(clock, zoom, 900.0, meters)
         assert beats[0].weight == .Section && beats[0].x == 0.0
         let second = tl_frame(clock, clock.sections[1].start + roll.PPQ / 2)
         assert beats[1].weight == .Beat && beats[1].x == frame_x(zoom, 900.0, second)
         assert beats[7].weight == .Bar && beats[7].index == 18
+    }
+}
+
+priv fn map_draw_bars(clock: conductor.Clock, mut v: ui.View<Msg>) needs { dsp.Math } {
+    let c = Camera { span: tl_frame(clock, clock.end) }
+    let w = v.width()
+    let marks = tl_grid(clock, c, w, tl_meter_bars(clock))
+    v.stack("tape", ui.Box { h: .Fill }) { mut v =>
+        let _ = tl_bar_labels(mut v, clock, marks, w)
+    }
+}
+
+test "compact bar numbers and signatures fit side by side across a short bridge and its return" {
+    provide { dsp.Math } {
+        let clock = map_clock("meter 4/4, bridge: 7/8\nform intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4\n")?
+        let c = Camera { span: tl_frame(clock, clock.end) }
+        for width in [568.0f32, 582.0f32, 1222.0f32] {
+            let scene = ui.Scene.open<Msg>(128, width, TL_SCALE)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(clock, mut shell, ui.OutlineText {}, map_draw_bars)
+            let right = 0.0f32
+            for i in [0u64, 36u64, 40u64] {
+                let bar = ui.key("tape").child("bar").index(i)
+                let .Some(number) = scene.rect_of(bar.child("number")) else { assert false; return }
+                let .Some(meter) = scene.rect_of(bar.child("meter")) else { assert false; return }
+                let at = frame_x(c, width, tl_frame(clock, clock.bars[i].start))
+                assert number.x >= at && number.x <= at + 6.0 && number.x > right
+                assert meter.x > number.x + number.w && meter.w > 0.0
+                right = meter.x + meter.w
+            }
+        }
+    }
+}
+
+test "overview stride preserves an off-grid change of meter inside a section" {
+    provide { dsp.Math } {
+        let clock = map_clock("meter 4/4, verse [bar 6]: 3/4\nform verse:256\n")?
+        let c = Camera { span: tl_frame(clock, clock.end) }
+        let marks = tl_grid(clock, c, 568.0, tl_meter_bars(clock))
+        let found = false
+        for m in marks {
+            if m.index == 5 && m.meter {
+                assert m.x == frame_x(c, 568.0, tl_frame(clock, clock.bars[5].start))
+                found = true
+            }
+        }
+        assert found
     }
 }
 

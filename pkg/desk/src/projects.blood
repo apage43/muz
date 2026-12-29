@@ -175,6 +175,8 @@ priv fn restore(mut s: Studio) needs { dsp.Math } {
             session.restore_recordings(mut s.live, move b.recordings)
             s.timeline = std.mem.replace(mut b.timeline, Timeline {})
             s.timeline.drag = .None
+            s.timeline.picked_phrase = .None
+            s.timeline.hover_phrase = .None
             match b.staged.take() {
                 .Some(d) => {
                     session.restore_draft(mut s.live, move d)

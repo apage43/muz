@@ -52,12 +52,14 @@ priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.
             let section = s.live.sections[i]
             let active = s.live.frame >= section.start && (s.live.frame < section.end || section.end == overview.span)
             let (shade, tint) = map_tint(clock.sections[i].name)
-            let compact = width < 60.0
-            let font = ui.Font { size_pt: if compact { 12.0 } else { 13.0 }, face: ui.FACE_SEMIBOLD, explicit_face: true, tabular_digits: true }
-            let gap = if width < 16.0 { 0.0f32 } else if compact { 1.0f32 } else { 7.0f32 }
+            let compact = w < 760.0 || width < 64.0
+            let pt = if width < 44.0 { 10.0f32 } else if compact { 11.5f32 } else { 13.0f32 }
+            let font = ui.Font { size_pt: pt, face: ui.FACE_SEMIBOLD, explicit_face: true, tabular_digits: true }
+            if compact { font.align = .Center }
+            let gap = if width < 44.0 { 1.0f32 } else if compact { 3.0f32 } else { 7.0f32 }
             let title = section_title(clock, i)
             let bar = clock.sections[i].start_bar
-            let available = width - 2.0 - 2.0 * gap
+            let available = width - 2.0 * gap
             let measured = if available >= 12.0 { v.measure_text(title, font) } else { 0.0f32 }
             let clipped = available < 12.0 || measured > available
             if clipped && v.is_hovered(v.id_at("section", i)) { reveal = .Some(i) }
@@ -67,21 +69,24 @@ priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.
                 else if available >= 42.0 { fit_label(mut v, title, font, available) }
                 else if available >= 12.0 && v.measure_text("$bar", font) <= available { "$bar" }
                 else { "" }
+            let ink = if active { PLAYHEAD } else { tint }
             let style = v.style(ui.Style {
-                bg: .Some(rgb(if active { ACTIVE } else { shade })),
-                hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), clip_children: true
+                bg: .Some(rgb(if active { 0x3b3226 } else { shade })),
+                hover_bg: .Some(rgb(if active { 0x50412e } else { HOVER })), pressed_bg: .Some(rgb(PRESSED)), clip_children: true
             })
-            v.row_at("section", i, ui.Box { w: .Fixed(width), h: .Fill, align: .Center, gap, pad: ui.Insets { right: gap }, style }) { mut v =>
-                v.rect("cue", ui.Box { w: .Fixed(std.f32.min(2.0, width)), h: .Fixed(16.0), style: surface(mut v, tint) })
+            v.stack_at("section", i, ui.Box { w: .Fixed(width), h: .Fill, style }) { mut v =>
+                v.rect("cue", ui.Box { w: .Fixed(std.f32.max(0.0, width - 1.0)), h: .Fixed(2.0), style: surface(mut v, ink) })
                 if !clipped || !short.is_empty() {
-                    v.text_box("title", if clipped { short } else { title }, .Fill, .Fixed(18.0), v.style(ui.Style {
-                        font, color: .Some(rgb(if active { INK } else { tint })), hover_color: .Some(rgb(INK)), inherit_hover: true, clip_children: true
-                    }))
-                    if !clipped && measured + gap + 32.0 <= available {
-                        v.text_box("bar", "$bar", .Fixed(32.0), .Fixed(18.0), v.style(ui.Style {
-                            font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, align: .Right, tabular_digits: true },
-                            color: .Some(rgb(if active { ACCENT } else { DIM })), clip_children: true
+                    v.row("caption", ui.Box { h: .Fill, align: .Center, gap, pad: ui.Insets.xy(gap, 0.0) }) { mut v =>
+                        v.text_box("title", if clipped { short } else { title }, .Fill, .Fixed(18.0), v.style(ui.Style {
+                            font, color: .Some(rgb(ink)), hover_color: .Some(rgb(if active { AMBER } else { INK })), inherit_hover: true, clip_children: true
                         }))
+                        if !compact && !clipped && measured + gap + 32.0 <= available {
+                            v.text_box("bar", "$bar", .Fixed(32.0), .Fixed(18.0), v.style(ui.Style {
+                                font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, align: .Right, tabular_digits: true },
+                                color: .Some(rgb(if active { PLAYHEAD } else { DIM })), clip_children: true
+                            }))
+                        }
                     }
                 }
             }
@@ -111,7 +116,9 @@ priv fn song_map(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.
                 line(mut g, a, 1.0, a, 6.0, 2.0, ACCENT)
                 line(mut g, b, 1.0, b, 6.0, 2.0, ACCENT)
             }
-            tl_head(mut g, s, overview, w, MAP_HEIGHT)
+            if tl_position(s, overview, w) is .Some(x) {
+                line(mut g, x, MAP_HEIGHT - 7.0, x, MAP_HEIGHT, 2.0, PLAYHEAD)
+            }
         }
         // A narrow pickup keeps its real hit area; only its non-interactive
         // label expands on hover. Brackets still step through tiny sections.

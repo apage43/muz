@@ -3,6 +3,7 @@ namespace desk
 @derive(Copy)
 priv struct Reader {
     tab: ReadTab = .Trace
+    authored: bool = false
     file: u64 = 0
     origin: u64 = 0
     follow: bool = false

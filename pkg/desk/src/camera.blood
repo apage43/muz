@@ -9,7 +9,8 @@ priv const DURATION: u64 = STEPS * TICK
 priv const STRIP: f32 = 164.0
 priv const FOOT: f32 = 42.0
 priv const LANE: f32 = 42.0
-priv const LABEL: f32 = 178.0
+priv const TRACK_LABEL: f32 = 178.0
+priv const LABEL: f32 = TRACK_LABEL + 40.0
 
 @derive(Copy, Eq)
 priv struct Camera {

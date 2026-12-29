@@ -30,12 +30,12 @@ priv fn selection_strip(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.
     let changed = live.candidate_db != track.db
     let wide = width >= 980.0
     let trace = if wide { 112.0f32 } else { 60.0f32 }
-    let name = if wide { std.f32.min(268.0, width * 0.19) } else { LABEL }
+    let name = if wide { std.f32.min(268.0, width * 0.19) } else { TRACK_LABEL }
     v.row("selection", ui.Box { h: .Fixed(TL_PICK), gap: 4.0, align: .Center, pad: ui.Insets { right: 8.0 }, style: surface(mut v, PLANE) }) { mut v =>
         v.row("track", ui.Box { w: .Fixed(name), h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: surface(mut v, ACTIVE) }) { mut v =>
             v.row("locate", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0),
                     style: v.style(ui.Style { hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
-                chrome_action(mut v, .Timeline(.Locate), ui.SELECTED, "Show ${track.name} and its selected event · Z")
+                chrome_action(mut v, .Timeline(.Locate), ui.SELECTED, "Show selection on ${track.name} · Z")
                 desk_icon(mut v, "target", .Locate, ACCENT)
                 tl_field(mut v, "selected", track.name, name - 90.0, 13.0, INK, ui.FACE_SEMIBOLD)
             }
@@ -52,7 +52,8 @@ priv fn selection_strip(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.
             chrome_action(mut v, .View(.Source), 0, "$info · Trace to source · T")
             tl_field(mut v, "info", info, room, 12.5, if live.strips[i].audible { INK } else { AMBER }, ui.FACE_MEDIUM)
         }
-        tl_tool(mut v, "trace", if wide { "Trace to source" } else { "Source" }, trace, false, .View(.Source), "Trace selected event to source · T")
+        let subject = if !s.timeline.performance && s.timeline.picked_phrase.is_some() { "phrase" } else { "event" }
+        tl_tool(mut v, "trace", if wide { "Trace to source" } else { "Source" }, trace, false, .View(.Source), "Trace selected $subject to source · T")
         if routed { tl_tool(mut v, "bus", "Bus", 42.0, false, .Read(.Bus(track.bus)), "Show bus definition · Ctrl+J") }
         tl_tool(mut v, "mix", "Mix", 42.0, false, .View(.Mix), "Show in mixer · 3")
         let bg = if s.level_open { ACTIVE } else { RAISED }
@@ -77,8 +78,8 @@ priv fn fader(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
     let rail = std.f32.min(440.0, width - (if wide { 682.0f32 } else { 592.0f32 }))
     v.row("fader", ui.Box { h: .Fixed(TL_FADER), pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
         let state = if linked { "${db(track.db)}  ·  ${track.linked.len()} linked" } else { "Saved  ${db(track.db)}" }
-        v.row("level", ui.Box { w: .Fixed(LABEL - 16.0), h: .Fill, align: .Center }) { mut v =>
-            tl_field(mut v, "before", state, LABEL - 16.0, 12.5, DIM, ui.FACE_MEDIUM)
+        v.row("level", ui.Box { w: .Fixed(TRACK_LABEL - 16.0), h: .Fill, align: .Center }) { mut v =>
+            tl_field(mut v, "before", state, TRACK_LABEL - 16.0, 12.5, DIM, ui.FACE_MEDIUM)
         }
         pick_step(mut v, "subtract", .Minus, .Act(.Audition(value - 0.5)), "Lower by 0.5 dB · −")
         v.canvas_static("gain", ui.Size { w: rail, h: 30.0 }) { mut g =>

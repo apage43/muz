@@ -26,6 +26,13 @@ priv fn read_performance(mut v: ui.View<Msg>, s: Studio, trace: ReadTrace) needs
         return
     }
     let lane = live.tracks[live.selected]
+    if s.reader.authored && s.timeline.picked_phrase is .Some(pick) {
+        let p = lane.phrases[pick.index]
+        read_metric(mut v, "part", lane.part, INK)
+        read_metric(mut v, "scope", phrase_scope(s, p), ACCENT)
+        if p.replacement { read_metric(mut v, "override", "Override · compare the underlying origins below", AMBER) }
+        return
+    }
     if mix_history(live) { read_metric(mut v, "take", "Score only · no note data from the take", AMBER) }
     let bar = conductor.bar(live.clock, lane.part, trace.tick)
     let tempo = std.text.fmt_f64_fixed(conductor.bpm(live.clock, trace.tick), 1)

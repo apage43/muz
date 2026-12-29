@@ -47,6 +47,10 @@ priv fn read_trace(s: Studio) -> ReadTrace needs { dsp.Math } {
     let events = lane.events
     trace.track = if read_valid(files, lane.site) { lane.site } else { read_decl(files, "track", lane.name, roll.Site {}) }
     trace.bus = if read_valid(files, lane.bus) { lane.bus } else { read_decl(files, "bus", lane.output, roll.Site {}) }
+    if reader.authored && s.timeline.picked_phrase is .Some(pick) {
+        phrase_trace(mut trace, s, pick)
+        return trace
+    }
     let following = reader.follow && live.playing && !mix_history(live)
     let exact = !following && reader.meter.is_none() && s.event < events.len()
     trace.frame = if following { read_now(live) } else if reader.meter is .Some(frame) { frame }
@@ -154,6 +158,7 @@ priv fn read_pin(mut s: Studio) {
 }
 
 priv fn read_meter(mut s: Studio, pad: u64) needs { dsp.Math } {
+    s.timeline.picked_phrase = .None
     s.reader = Reader { meter: .Some(read_now(s.live)), pad_note: pad }
     if s.live.selected >= s.live.tracks.len() { return }
     let trace = read_trace(s)
@@ -250,6 +255,7 @@ priv fn read_action(mut s: Studio, action: ReadAction) needs { dsp.Math } {
             let trace = read_trace(s)
             if trace.tones.is_empty() { return }
             let index = read_cycle(trace.tone, delta, trace.tones.len())
+            s.timeline.picked_phrase = .None
             s.event = trace.tones[index]
             s.reader = Reader { meter: .Some(trace.frame), pad_note: s.reader.pad_note }
         }

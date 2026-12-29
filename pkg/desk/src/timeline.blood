@@ -18,6 +18,10 @@ priv struct TimelineLane {
 
 priv struct Timeline {
     projection: u64 = 0
+    performance: bool = false
+    hover_phrase: Option<PhrasePick> = .None
+    picked_phrase: Option<PhrasePick> = .None
+    meter_bars: Vec<u64> = []
     camera: Camera = Camera { span: 0 }
     follow: bool = true
     snap: bool = true
@@ -55,6 +59,10 @@ priv struct Timeline {
 
 @derive(Copy)
 priv enum TimelineAction {
+    Projection
+    HoverPhrase { pick: Option<PhrasePick> }
+    PickPhrase { pick: PhrasePick, trace: bool }
+    StepPhrase { forward: bool }
     Unit
     Seek { frame: u64 }
     Mark { span: TimelineRange }
@@ -89,6 +97,9 @@ priv enum TimelineAction {
 // Index once per projection. Grouping does not reorder session tracks (which
 // are addressed by the source, mix and playback views as well).
 priv fn timeline_bind(mut s: Studio) {
+    s.timeline.picked_phrase = .None
+    s.timeline.hover_phrase = .None
+    s.timeline.meter_bars = tl_meter_bars(s.live.clock)
     s.timeline.lanes.clear()
     s.timeline.manual_rows = false
     s.timeline.plots.clear()
@@ -132,7 +143,7 @@ priv fn tl_current(s: Studio) -> Camera {
     let c = tl_camera(s.timeline.camera, tl_total(s), s.live.frame, s.timeline.follow)
     c.track = s.live.selected
     c.event = s.event
-    if !s.timeline.follow && c.track < s.live.tracks.len() && (c.track != s.timeline.camera.track || c.event != s.timeline.camera.event) {
+    if !s.timeline.follow && s.timeline.picked_phrase.is_none() && c.track < s.live.tracks.len() && (c.track != s.timeline.camera.track || c.event != s.timeline.camera.event) {
         let t = s.live.tracks[c.track]
         if c.event < t.events.len() { reveal(mut c, tl_total(s), tl_hit(t.events[c.event])) }
     }
@@ -175,7 +186,18 @@ priv fn tl_size_row(mut t: Timeline, track: u64, height: f32) {
 priv fn timeline_action(mut s: Studio, action: TimelineAction)
         needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     let c = tl_current(s)
+    if !(action is .HoverPhrase(_)) { s.timeline.hover_phrase = .None }
     match action {
+        .Projection => s.timeline.performance = !s.timeline.performance
+        .HoverPhrase(pick) => {
+            if !s.timeline.performance && s.page == .Arrange { s.timeline.hover_phrase = pick }
+        }
+        .PickPhrase { pick, trace } => phrase_select(mut s, pick, trace)
+        .StepPhrase(forward) => {
+            let pick = phrase_step(s, forward)
+            phrase_select(mut s, pick, false)
+            timeline_action(mut s, .Locate)
+        }
         .Unit => s.timeline.unit = match s.timeline.unit {
             .Beat => .Bar, .Bar => .Section, .Section => .Time, .Time => .Beat
         }
@@ -192,7 +214,10 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             if span.start < span.end { timeline_loop(mut s, span.start, span.end) }
         }
         .Drag(drag) => s.timeline.drag = .Some(drag)
-        .Cancel => s.timeline.drag = .None
+        .Cancel => {
+            if s.timeline.drag.is_none() { s.timeline.picked_phrase = .None }
+            s.timeline.drag = .None
+        }
         .Edge(start) => {
             let at = tl_nearest(s.live.clock, s.live.frame, s.timeline.unit, s.timeline.snap)
             let other = if start { s.live.loop_end } else { s.live.loop_start }
@@ -240,8 +265,9 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             // A view operation: leave the cue, selected event and mix alone.
             tl_unfold_owner(mut s.timeline, c.track)
             let lane = s.live.tracks[c.track]
-            if c.event < lane.events.len() {
-                let mark = tl_hit(lane.events[c.event])
+            if s.timeline.picked_phrase.is_some() || c.event < lane.events.len() {
+                let mark = if s.timeline.picked_phrase is .Some(pick) { phrase_mark(s, pick) }
+                    else { tl_hit(lane.events[c.event]) }
                 if !visible(c, mark) {
                     reveal(mut c, tl_total(s), mark)
                     s.timeline.camera = c
@@ -315,6 +341,7 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
         .Trace { track, event } => {
             if track != s.live.selected { session.act(mut s.live, .Select(track)) }
             if track == s.live.selected {
+                s.timeline.picked_phrase = .None
                 s.event = event
                 s.live.section = conductor.bar(s.live.clock, "", s.live.tracks[track].events[event].at).section
                 s.reader = Reader {}
@@ -329,6 +356,7 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let m = ui.Mods {}
     let shift = ui.Mods { shift: true }
     let ctrl = ui.Mods { cmd: true }
+    v.key(.Char('x'), m, .Timeline(.Projection))
     v.key(.Home, m, .Timeline(.Seek(0)))
     v.key(.End, m, .Timeline(.Seek(tl_total(s) - 1)))
     v.key(.Left, shift, .Timeline(tl_step_action(s, false)))
@@ -355,6 +383,10 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if s.live.tracks.is_empty() { return }
     let i = s.live.selected
     let lane = s.timeline.lanes[i]
+    if !s.timeline.performance && !s.timeline.plots[i].runs.is_empty() {
+        v.key(.Char(','), m, .Timeline(.StepPhrase(false)))
+        v.key(.Char('.'), m, .Timeline(.StepPhrase(true)))
+    }
     let height = desk_body(s, v.height())
     v.key(.PageUp, ctrl, .Timeline(.Browse { height, down: false }))
     v.key(.PageDown, ctrl, .Timeline(.Browse { height, down: true }))

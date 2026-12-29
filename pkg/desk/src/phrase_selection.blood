@@ -1,0 +1,86 @@
+namespace desk
+
+// Indices point into the current score projection, not the visible row order.
+@derive(Copy, Eq)
+priv struct PhrasePick { track: u64, index: u64, run: u64 }
+
+priv fn tl_projection(mut v: ui.View<Msg>, s: Studio) {
+    let open = s.timeline.performance
+    let title = if open { "Performance" } else { "Structure" }
+    let hint = if open { "Show authored phrases, repeats and overrides · X" }
+        else { "Show the open performance · X   /   Select phrases with comma and period" }
+    tl_tool(mut v, "projection", "$title  ›", 108.0, true, .Timeline(.Projection), hint)
+}
+
+priv fn phrase_scope(s: Studio, p: session.Phrase) -> str {
+    if p.first == 0 { return "Whole form" }
+    let name = s.live.clock.sections[p.section].id
+    if !p.replacement { return name.clone() }
+    if p.past == p.first + 1 { "$name · bar ${p.first}" } else { "$name · bars ${p.first}–${p.past - 1}" }
+}
+
+priv fn phrase_hint(s: Studio, pick: PhrasePick) -> str {
+    let lane = s.live.tracks[pick.track]
+    let p = lane.phrases[pick.index]
+    let kind = if p.replacement { "Override" } else { "Part" }
+    "$kind ${lane.part}  ·  ${phrase_scope(s, p)}  ·  Click header to select, double-click for source"
+}
+
+// Navigate the same audible fragments as the pointer, not declaration order.
+priv fn phrase_step(s: Studio, forward: bool) -> PhrasePick {
+    let track = s.live.selected
+    let runs = s.timeline.plots[track].runs
+    let run = if s.timeline.picked_phrase is .Some(pick) {
+        read_cycle(pick.run, if forward { 1 } else { -1 }, runs.len())
+    } else if forward { 0u64 } else { runs.len() - 1 }
+    PhrasePick { track, run, index: runs[run].index }
+}
+
+priv fn phrase_mark(s: Studio, pick: PhrasePick) -> Mark {
+    let r = s.timeline.plots[pick.track].runs[pick.run]
+    Mark { start: r.start, end: r.end, key: 0 }
+}
+
+priv fn phrase_select(mut s: Studio, pick: PhrasePick, trace: bool) needs { dsp.Math } {
+    if pick.track != s.live.selected { select_strip(mut s, pick.track) }
+    if pick.track != s.live.selected { return }
+    let lane = s.live.tracks[pick.track]
+    let p = lane.phrases[pick.index]
+    let r = s.timeline.plots[pick.track].runs[pick.run]
+    s.timeline.picked_phrase = .Some(pick)
+    s.live.section = p.section
+    // Humanization may put the performed onset outside the authored window.
+    // A rest-only replacement owns a source site but no sounding event.
+    s.event = lane.events.len()
+    for j in 0..lane.events.len() {
+        let hit = lane.events[j]
+        if hit.placement != p.site { continue }
+        let onset = tl_frame(s.live.clock, hit.at)
+        if r.start <= onset && onset < r.end { s.event = j; break }
+    }
+    s.reader = Reader { authored: trace }
+    if trace { s.page = .Source }
+}
+
+priv fn phrase_trace(mut trace: ReadTrace, s: Studio, pick: PhrasePick) needs { dsp.Math } {
+    let lane = s.live.tracks[pick.track]
+    let p = lane.phrases[pick.index]
+    trace.frame = s.timeline.plots[pick.track].runs[pick.run].start
+    trace.tick = conductor.frame_tick(s.live.clock, trace.frame, 48000)
+    read_link(mut trace.stops, s.live.files, if p.replacement { "Override" } else { "Part" }, p.site)
+    // Include the exact underlying declaration(s), not a name search: the
+    // same part can have different definitions in two occurrences.
+    if p.replacement {
+        for i in 0..pick.index {
+            let base = lane.phrases[i]
+            if base.end <= p.start || base.start >= p.end { continue }
+            let label = if base.replacement { "Prior override" } else { "Base part" }
+            read_link(mut trace.stops, s.live.files, label, base.site)
+        }
+    }
+    if p.first != 0 { read_link(mut trace.stops, s.live.files, "Section", s.live.clock.sections[p.section].site) }
+    read_link(mut trace.stops, s.live.files, "Track", trace.track)
+    read_link(mut trace.stops, s.live.files, "Device", lane.device)
+    read_link(mut trace.stops, s.live.files, "Bus", trace.bus)
+    if s.reader.origin < trace.stops.len() { trace.selected = s.reader.origin }
+}

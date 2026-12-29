@@ -107,6 +107,7 @@ priv fn read_select_owner(mut s: Studio, line: roll.Site, delta: i64, size: Read
     let pos = read_owner_position(doc, read_position(doc, s.reader, size), size, owner.site)
     s.link = .None
     if owner.track != s.live.selected { select_strip(mut s, owner.track) }
+    s.timeline.picked_phrase = .None
     s.event = owner.event
     s.reader = Reader { owner: .Some(cursor), manual: .Some(pos) }
     if cursor.index < cursor.sounding { s.reader.meter = .Some(cursor.frame) }

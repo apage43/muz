@@ -49,6 +49,7 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
                 "signal-flow" => .List, "flow-devices" => .Devices, "signal-flow-graph" => .Graph, _ => .Strips
             }
         }
+        if args.scene is "structure" | "performance" { app.timeline.performance = args.scene == "performance" }
         if args.scene == "auto-lanes" { tl_curves_scene(mut app) }
         if args.record || args.scene == "record" { app.page = .Record }
         if args.scene == "review" { app.page = .Review; discussion_open(mut app) }
@@ -60,7 +61,10 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
 
 priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if s.live.active || s.live.requested {
+        let watching = s.timeline.hover_phrase.is_some() && s.timeline.follow
+        let left = if watching { tl_current(s).left } else { 0u64 }
         session.act(mut s.live, .Refresh)
+        if watching && left != tl_current(s).left { s.timeline.hover_phrase = .None }
         midi_tick(mut s)
     }
     if !s.live.recorder.busy {
@@ -147,6 +151,10 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             let rect = scene.rect_of(titlebar) ?? ui.Rect.zero()
             let vp = scene.vp()
             if rect != registered || vp != viewport {
+                if vp != viewport && app.timeline.hover_phrase.is_some() {
+                    app.timeline.hover_phrase = .None
+                    scene.invalidate()
+                }
                 ui.Titlebar.set_region(win.host_handle(), rect.x, rect.y, rect.w, rect.h, vp.w, vp.h)
                 registered = rect
                 viewport = vp

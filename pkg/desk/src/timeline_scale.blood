@@ -1,0 +1,95 @@
+namespace desk
+
+// Layout once per visible track. Ink, picking, captions and the scale use
+// the same origin below the phrase cap; none of them shrink the plot twice.
+@derive(Copy)
+priv struct NoteArea { cap: f32, rows: u64, lyrics: f32, annotated: bool, h: f32 }
+
+priv fn tl_note_area(s: Studio, c: Camera, track: u64, window: TimelineRange, w: f32, height: f32) -> NoteArea {
+    let lane = s.live.tracks[track]
+    let cap = if lane.phrases.is_empty() { 0.0f32 } else { tl_phrase_cap(s.timeline.performance, height) }
+    let body = height - cap
+    let rows = if !s.timeline.lanes[track].vocal || body < 32.0 { 0u64 }
+        else if body >= 146.0 { 3u64 } else if body >= 88.0 { 2u64 } else { 1u64 }
+    let lyrics = body - rows.to_f32() * 18.0
+    let annotated = false
+    // Dense and sung passages keep the room for rhythms and syllables.
+    // Only inspect notes when the visible passage can fit individual marks.
+    if lyrics >= 60.0 && rows == 0 && (window.end - window.start).to_f32() * 54.0 <= w {
+        for j in window.start..window.end {
+            let e = lane.events[j]
+            if !e.generated && e.end > c.left && !tl_annotation(s.live.notes[track][e.note]).is_empty() {
+                annotated = true
+                break
+            }
+        }
+    }
+    NoteArea { cap, rows, lyrics, annotated, h: if annotated { lyrics - 18.0 } else { lyrics } }
+}
+
+priv fn tl_scale_mark(mut v: ui.View<Msg>, id: u64, text: str, y: f32, size: f32, color: u32) {
+    let half = size * 0.62
+    let top = (y - half).max(0.0)
+    let style = v.style(ui.Style {
+        font: ui.Font { size_pt: size, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true, align: .Right },
+        color: .Some(rgb(color)), skip_text_measure: true
+    })
+    v.row_at("mark", id, ui.Box { w: .Fixed(40.0), h: .Fixed(top + 2.0 * half),
+            pad: ui.Insets { top }, align: .Center, gap: 3.0 }) { mut v =>
+        v.text_box("name", text, .Fixed(33.0), .Fixed(2.0 * half), style)
+        v.rect("tick", ui.Box { w: .Fixed(4.0), h: .Fixed(1.0), style: surface(mut v, EDGE) })
+    }
+}
+
+priv fn tl_pitch_marks(mut v: ui.View<Msg>, lane: session.Lane, area: NoteArea, color: u32) {
+    let m = tl_lane_ink(40.0, area.h, lane, color, false)
+    if m.mute_band > 0.0 {
+        tl_scale_mark(mut v, 128, "Mute", area.cap + tl_dead_y(m), 10.0, color)
+        if lane.dead_hits == lane.events.len() { return }
+    }
+    // A slide or vibrato can cross the limits of a MIDI keyboard. Label
+    // semitones inside the performed range, never the edge of a clipped box.
+    let low = lane.low_pitch.ceil().clamp(0.0, 127.0).to_u64()
+    let high = lane.high_pitch.floor().clamp(0.0, 127.0).to_u64()
+    let top = tl_pitch_y(m, high.to_f32())
+    let bottom = tl_pitch_y(m, low.to_f32())
+    if bottom - top < 15.0 {
+        let pitch = m.center.round().clamp(0.0, 127.0).to_u64()
+        tl_scale_mark(mut v, pitch, keys.note_name(pitch), area.cap + tl_pitch_y(m, pitch.to_f32()), 10.5, color)
+        return
+    }
+    tl_scale_mark(mut v, high, keys.note_name(high), area.cap + top, 10.5, color)
+    if m.mute_band == 0.0 || tl_dead_y(m) - bottom >= 12.0 {
+        tl_scale_mark(mut v, low, keys.note_name(low), area.cap + bottom, 10.5, color)
+    }
+    // Add octave landmarks only where they won't obscure the two limits.
+    let last = bottom
+    let pitch = (low / 12 + 1) * 12
+    while pitch < high {
+        let y = tl_pitch_y(m, pitch.to_f32())
+        if last - y >= 22.0 && y - top >= 22.0 {
+            tl_scale_mark(mut v, pitch, keys.note_name(pitch), area.cap + y, 10.5, color)
+            last = y
+        }
+        pitch += 12
+    }
+}
+
+priv fn tl_scale(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool, area: NoteArea) {
+    let lane = s.live.tracks[track]
+    v.stack("scale", ui.Box { w: .Fixed(40.0), h: .Fixed(h),
+            style: v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true }) }) { mut v =>
+        let stamp = ui.Stamp.stamp((s.timeline.projection, area.cap, area.h, quiet))
+        if v.begin_memo("axis", stamp) is .Some(group) {
+            let color = if quiet { 0x858c96u32 } else { DIM }
+            if lane.percussion {
+                let size = (area.h * 0.24).clamp(8.0, 10.5)
+                for band in 0..3u64 {
+                    let text = match band { 0 => "Hat", 1 => "Snare", _ => "Kick" }
+                    tl_scale_mark(mut v, band, text, area.cap + tl_drum_y(area.h, band), size, color)
+                }
+            } else if !lane.events.is_empty() { tl_pitch_marks(mut v, lane, area, color) }
+            v.end_memo(move group)
+        }
+    }
+}

@@ -6,27 +6,50 @@ priv const TL_HARMONY: f32 = 20.0
 priv const TL_HANDLES: f32 = TL_SCALE - 8.0
 
 @derive(Copy, Eq)
-priv enum GridWeight { Section, Bar, Beat }
+priv enum GridWeight { Section, Bar, Minor, Beat }
 
 @derive(Copy)
-priv struct TimelineLine { x: f32, index: u64, weight: GridWeight }
+priv struct TimelineLine { x: f32, index: u64, weight: GridWeight, meter: bool = false }
 
-// Keep a musical subdivision at every scale. Never stride past the start of
-// a section, even if its pickup or meter change is shorter than the stride.
-priv fn tl_grid(clock: conductor.Clock, c: Camera, w: f32) -> Vec<TimelineLine> needs { dsp.Math } {
+// Meter may change inside a section. Index its barlines once at bind, not
+// on each playback frame or for every bar hidden by the overview stride.
+priv fn tl_meter_bars(clock: conductor.Clock) -> Vec<u64> {
+    let changes: Vec<u64> = []
+    for i in 0..clock.bars.len() {
+        if i == 0 || clock.bars[i].num != clock.bars[i - 1].num || clock.bars[i].den != clock.bars[i - 1].den {
+            changes.push(i)
+        }
+    }
+    changes
+}
+
+priv fn tl_grid(clock: conductor.Clock, c: Camera, w: f32, meters: [u64]) -> Vec<TimelineLine> needs { dsp.Math } {
     let marks: Vec<TimelineLine> = []
     let i = tl_bar(clock, c.left)
     let last = tl_bar(clock, c.left + c.span - 1)
+    let count = (last - i + 1).to_f32()
     let stride = 1u64
-    while stride.to_f32() * w < (last - i + 1).to_f32() * 26.0 { stride *= 2 }
+    while stride.to_f32() * w < count * 9.0 { stride *= 2 }
+    let major = stride
+    let spacing = std.f32.clamp(w / 15.0, 38.0, 60.0)
+    while major.to_f32() * w < count * spacing { major *= 2 }
+    let next = 0u64
+    let hi = meters.len()
+    while next < hi {
+        let mid = (next + hi) / 2
+        if meters[mid] < i { next = mid + 1 } else { hi = mid }
+    }
     while i <= last {
         let b = clock.bars[i]
         let section = clock.sections[b.section]
         let offset = i - section.first
         let frame = tl_frame(clock, b.start)
-        if frame >= c.left && offset % stride == 0 {
-            let weight = if offset == 0 { GridWeight.Section } else { GridWeight.Bar }
-            marks.push(TimelineLine { x: frame_x(c, w, frame), index: i, weight })
+        let meter = next < meters.len() && meters[next] == i
+        if meter { next += 1 }
+        if frame >= c.left && (meter || offset % stride == 0) {
+            let weight = if offset == 0 { GridWeight.Section }
+                else if meter || offset % major == 0 { GridWeight.Bar } else { GridWeight.Minor }
+            marks.push(TimelineLine { x: frame_x(c, w, frame), index: i, weight, meter })
         }
         if stride == 1 {
             let beat = conductor.meter_length(1, b.den)
@@ -43,6 +66,7 @@ priv fn tl_grid(clock: conductor.Clock, c: Camera, w: f32) -> Vec<TimelineLine> 
             }
         }
         i = std.num.min(i + stride - offset % stride, section.first + section.bars)
+        if next < meters.len() { i = std.num.min(i, meters[next]) }
     }
     marks
 }
@@ -57,11 +81,12 @@ priv fn tl_grid_ticks(mut v: ui.View<Msg>, marks: [TimelineLine], w: f32, h: f32
             for i in start..end {
                 let m = marks[i]
                 if ruler {
-                    let y = match m.weight { .Section => TL_HARMONY, .Bar => 26.0f32, .Beat => 31.0f32 }
-                    line(mut g, m.x, y, m.x, TL_HANDLES + 1.0, 1.0, if m.weight == .Section { DIM } else { EDGE })
+                    let y = match m.weight { .Section => 26.0f32, .Bar => 29.0f32, .Minor => 31.0f32, .Beat => 33.0f32 }
+                    let ink = if m.weight is .Section | .Bar { DIM } else { EDGE }
+                    line(mut g, m.x, y, m.x, TL_HANDLES + 1.0, 1.0, ink)
                 } else {
-                    let ink = if m.weight == .Section { EDGE } else { HAIRLINE }
-                    let width = match m.weight { .Section => 1.25f32, .Bar => 1.0f32, .Beat => 0.55f32 }
+                    let ink = match m.weight { .Section => 0x3c424au32, .Bar => HAIRLINE, .Minor | .Beat => 0x23262bu32 }
+                    let width = match m.weight { .Section | .Bar => 1.0f32, .Minor => 0.8f32, .Beat => 0.55f32 }
                     line(mut g, m.x, 0.0, m.x, h, width, ink)
                 }
             }
@@ -99,22 +124,48 @@ priv fn tl_at<M>(mut v: ui.View<M>, kind: str, id: u64, text: str, x: f32, y: f3
 }
 
 priv fn tl_bar_labels<M>(mut v: ui.View<M>, clock: conductor.Clock, marks: [TimelineLine], w: f32) -> bool {
-    let next = 0.0f32
+    let compact = w < 760.0
+    let inset = if compact { 3.0f32 } else { 5.0f32 }
+    let gap = if compact { 2.0f32 } else { 6.0f32 }
+    let number = ui.Font { size_pt: if compact { 11.0 } else { 12.0 }, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true }
+    let signature = ui.Font { size_pt: if compact { 10.0 } else { 11.5 }, face: ui.FACE_SEMIBOLD, explicit_face: true, tabular_digits: true }
+    let next = 0u64
     let through = 0.0f32
-    for m in marks {
-        if m.weight == .Beat || m.x < through { continue }
-        let i = m.index
-        let b = clock.bars[i]
-        let changed = i > 0 && (clock.bars[i - 1].num != b.num || clock.bars[i - 1].den != b.den)
-        if !changed && m.weight == .Bar && m.x < next { continue }
-        let text = if changed { "${b.number}   ${b.num}/${b.den}" } else { "${b.number}" }
-        let width = std.f32.max(12.0, v.measure_text(text, ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true }) + 3.0)
-        if m.x + width + 5.0 <= w {
-            let ink = if changed { ACCENT } else if m.weight == .Section { INK } else { DIM }
-            tl_at(mut v, "bar", i, text, m.x + 5.0, TL_HARMONY - 1.0, width, ink)
-            through = m.x + width + 5.0
-            next = m.x + 56.0
+    for j in 0..marks.len() {
+        let m = marks[j]
+        let x = m.x + inset
+        if (m.weight is .Minor | .Beat) || x < through { continue }
+        // Reserve the next signature before placing an ordinary number.
+        // At extreme density keep the meter even if its number must go.
+        if next <= j {
+            next = j + 1
+            while next < marks.len() && !marks[next].meter { next += 1 }
         }
+        let limit = if next < marks.len() { marks[next].x + inset - 2.0 } else { w }
+        let b = clock.bars[m.index]
+        let text = "${b.number}"
+        let meter = if m.meter { "${b.num}/${b.den}" } else { "" }
+        let bar_w = v.measure_text(text, number) + 1.0
+        let meter_w = if m.meter { v.measure_text(meter, signature) + 1.0 } else { 0.0f32 }
+        let both = bar_w + (if m.meter { gap + meter_w } else { 0.0f32 })
+        let numbered = x + both <= limit
+        if !numbered && (!m.meter || x + meter_w > w) { continue }
+        let width = if numbered { both } else { meter_w }
+        v.row_at("bar", m.index, ui.Box { w: .Fixed(x + width), h: .Fixed(TL_HARMONY + 16.0), gap,
+                pad: ui.Insets { left: x, top: TL_HARMONY - 1.0 } }) { mut v =>
+            if numbered {
+                let ink = if m.weight == .Section || m.meter { INK } else { DIM }
+                v.text_box("number", text, .Fixed(bar_w), .Fixed(17.0), v.style(ui.Style {
+                    font: number, color: .Some(rgb(ink)), skip_text_measure: true
+                }))
+            }
+            if m.meter {
+                v.text_box("meter", meter, .Fixed(meter_w), .Fixed(17.0), v.style(ui.Style {
+                    font: signature, color: .Some(rgb(ACCENT)), skip_text_measure: true
+                }))
+            }
+        }
+        through = x + width + 2.0
     }
     through > 0.0
 }
@@ -218,12 +269,12 @@ priv fn tl_harmony(mut v: ui.View<Msg>, clock: conductor.Clock, part: str, c: Ca
     v.canvas_static("changes", ui.Size { w, h: TL_HARMONY }) { mut g =>
         for cell in cells {
             line(mut g, cell.left, 3.0, cell.left, TL_HARMONY - 3.0, 1.0, EDGE)
-            if at >= cell.at && at < cell.end { line(mut g, cell.left, TL_HARMONY - 1.0, cell.right, TL_HARMONY - 1.0, 2.0, ACCENT) }
+            if at >= cell.at && at < cell.end { line(mut g, cell.left, TL_HARMONY - 1.0, cell.right, TL_HARMONY - 1.0, 2.0, PLAYHEAD) }
         }
     }
     for cell in cells {
         if conductor.chord_at(clock, part, cell.at) is .Some(change) {
-            let ink = if at >= cell.at && at < cell.end { ACCENT } else { INK }
+            let ink = if at >= cell.at && at < cell.end { PLAYHEAD } else { INK }
             tl_at(mut v, "chord", cell.at, change.symbol, cell.left + 5.0, 1.0, cell.right - cell.left - 8.0, ink)
         }
     }
@@ -291,7 +342,7 @@ priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [Time
     v.row("form", ui.Box { h: .Fixed(MAP_HEIGHT), style: surface(mut v, PANEL) }) { mut v =>
         v.col("summary", ui.Box { w: .Fixed(LABEL), h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             v.row("song", ui.Box { h: .Fill, align: .Center }) { mut v =>
-                label(mut v, "title", "Song map", 13.0, INK, ui.FACE_SEMIBOLD)
+                tl_projection(mut v, s)
                 v.space()
                 let first = s.timeline.first_note
                 if first >= 48000 && first < tl_total(s) && s.live.frame < first {

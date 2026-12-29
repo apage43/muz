@@ -10,6 +10,7 @@ pub struct Hit {
     written: roll.Site, pitch_site: roll.Site, call: roll.Site, placement: roll.Site
     ink_start: u64 = 0, ink_end: u64 = 0
     generated: bool = false
+    dead: bool = false
 }
 
 /// Placement bounds in Desk frames. [first, past) counts local bars from
@@ -29,6 +30,7 @@ pub struct Lane {
     pan: f64 = 0.0
     ink: Vec<ContourPoint> = []
     low_pitch: f32 = 0.0, high_pitch: f32 = 0.0, percussion: bool = false
+    dead_hits: u64 = 0
 }
 
 @derive(Copy)

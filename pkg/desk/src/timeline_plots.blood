@@ -6,6 +6,7 @@ priv struct NoteAxis { name: str, scale: TimelineScale }
 priv struct TimelinePlots {
     scales: Vec<TimelineScale> = []
     expression: Vec<NoteAxis> = []
+    runs: Vec<PhraseRun> = []
     vocal: bool = false
 }
 
@@ -33,10 +34,10 @@ priv fn tl_expr_axis(arg: roll.Arg) -> TimelineScale {
     TimelineScale { low, high }
 }
 
-// Cache only display domains. The original curves stay on the written
-// notes, so overlapping voices never get joined into a fictitious ramp.
+// Cache display domains and the visible fragments of authored placements.
+// The original curves stay on the written notes, one per voice.
 priv fn tl_plots(track: session.Lane, notes: [roll.Note]) -> TimelinePlots {
-    let plots = TimelinePlots {}
+    let plots = TimelinePlots { runs: tl_phrase_runs(track.phrases) }
     for lane in track.automation { plots.scales.push(tl_curve_axis(lane)) }
     let index = Map.new<str, u64>()
     for note in notes {

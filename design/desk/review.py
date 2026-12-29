@@ -144,8 +144,9 @@ def main():
     with tempfile.TemporaryDirectory() as home:
         env = dict(PATH=os.environ['PATH'], HOME=home, XDG_RUNTIME_DIR=home, LC_ALL='C.UTF-8')
         for w, h in SIZES:
-            subprocess.run([BUILD / 'bmz-desk', SCORE, '--silent', '--no-daemon', '--size', f'{w}x{h}',
-                            '--check-render', out / f'Native-{w}.png'], check=True, env=env)
+            for view in ('Structure', 'Performance'):
+                subprocess.run([BUILD / 'bmz-desk', SCORE, '--silent', '--no-daemon', '--size', f'{w}x{h}',
+                                '--scene', view.lower(), '--check-render', out / f'{view}-{w}.png'], check=True, env=env)
     shutil.copyfile(Path(__file__).with_name('compare.html'), out / 'index.html')
     print((out / 'index.html').as_uri())
 

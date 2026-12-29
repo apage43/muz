@@ -3,16 +3,32 @@ namespace desk
 @derive(Copy)
 priv struct LaneInk {
     w: f32, h: f32, center: f32, rise: f32, weight: f32, color: u32, quiet: bool
+    mute_band: f32 = 0.0
 }
 
 priv fn tl_ink(w: f32, h: f32, low: f32, high: f32, color: u32, quiet: bool) -> LaneInk {
     // A single absolute, octave-preserving transform for the entire lane.
     // A narrow melody still has room to bend; a single pitch sits mid-lane.
-    let weight = std.f32.clamp(h * 0.085, 3.2, 6.0)
+    let weight = std.f32.clamp(h * 0.061, 2.6, 6.5)
     let inset = weight * 0.825 + INK_RIM + std.f32.clamp(h * 0.05, 1.0, 10.0)
     let rise = std.f32.max(1.0, h - 2.0 * inset) / std.f32.max(8.0, high - low)
-    LaneInk { w, h, center: (low + high) * 0.5, rise, weight, color, quiet }
+    // Separate close chord tones as the lane shrinks without making a
+    // many-octave part disappear at song zoom.
+    LaneInk { w, h, center: (low + high) * 0.5, rise, weight: weight.min((rise * 1.85).max(2.0)), color, quiet }
 }
+
+priv fn tl_lane_ink(w: f32, h: f32, lane: session.Lane, color: u32, quiet: bool) -> LaneInk {
+    let band = if lane.percussion || lane.dead_hits == 0 { 0.0f32 }
+        else if lane.dead_hits == lane.events.len() { h } else { (h * 0.35).min(16.0) }
+    let m = tl_ink(w, h - band, lane.low_pitch, lane.high_pitch, color, quiet)
+    m.h = h
+    m.mute_band = band
+    m
+}
+
+priv fn tl_pitch_y(m: LaneInk, pitch: f32) -> f32 { (m.h - m.mute_band) * 0.5 - (pitch - m.center) * m.rise }
+
+priv fn tl_dead_y(m: LaneInk) -> f32 { m.h - m.mute_band * 0.5 }
 
 priv fn tl_project(c: Camera, w: f32, frame: u64) -> f32 {
     let delta = if frame >= c.left { (frame - c.left).to_f32() } else { -(c.left - frame).to_f32() }
@@ -32,38 +48,43 @@ priv fn tl_ribbon(m: LaneInk, c: Camera, e: session.Hit, selected: bool) -> Ribb
     let left = tl_project(c, m.w, e.start)
     let right = tl_project(c, m.w, e.end)
     let velocity = std.f32.clamp(e.velocity.to_f32(), 0.0, 1.0)
-    Ribbon { left, right: std.f32.max(left + 1.1, right), pitch, y: m.h * 0.5 - (pitch - m.center) * m.rise,
-        rise: m.rise, width: m.w, height: m.h, weight: m.weight,
-        color: tl_shade(m.color, velocity, m.quiet), selected }
+    let y = if e.dead { tl_dead_y(m) } else { tl_pitch_y(m, pitch) }
+    Ribbon { left, right: std.f32.max(left + (if e.dead { 2.0f32 } else { 1.1f32 }), right), pitch, y,
+        rise: if e.dead { 0.0 } else { m.rise }, width: m.w, height: m.h, weight: m.weight * (0.72 + velocity * 0.28),
+        color: tl_shade(m.color, velocity, m.quiet), quiet: m.quiet, selected }
 }
 
 @derive(Copy)
 priv struct DrumGlyph {
-    x: f32, y: f32, end: f32, rx: f32, ry: f32, stem: f32, color: u32, accent: bool, selected: bool
+    x: f32, y: f32, end: f32, rx: f32, ry: f32, stem: f32, half: f32, color: u32, accent: bool, selected: bool
 }
 
-priv fn tl_drum_y(h: f32, band: u64) -> f32 { h * (0.22 + 0.28 * band.to_f32()) }
+priv fn tl_drum_y(h: f32, band: u64) -> f32 { h * (0.19 + 0.31 * band.to_f32()) }
 
 priv fn tl_drum(m: LaneInk, c: Camera, e: session.Hit, selected: bool) -> DrumGlyph {
     // General MIDI: keep toms with snare/clap, separate from the metal row.
     let band = if e.key <= 36 { 2u64 } else if (e.key is 42 | 44 | 46 | 49) || e.key >= 51 { 0u64 } else { 1u64 }
-    let color: u32 = match band { 0 => 0x63d7da, 1 => 0xc3b0f8, _ => 0x73aafc }
     let velocity = std.f32.clamp(e.velocity.to_f32(), 0.0, 1.0)
     let x = tl_project(c, m.w, e.start)
     let end = tl_project(c, m.w, e.end)
-    let rx = std.f32.min(1.9 + velocity * 2.2, std.f32.max(1.25, (end - x) * 0.44))
-    let ry = std.f32.min(2.1 + velocity * 3.0, m.h * 0.1)
-    let extra = if selected { 2.0f32 } else { 0.0f32 }
-    DrumGlyph { x, y: tl_drum_y(m.h, band), end, rx: rx + extra, ry: ry + extra,
-        stem: std.f32.min(m.h * 0.13, 3.1 + velocity * 5.0) + extra,
-        color: tl_shade(color, velocity, m.quiet), accent: !m.quiet && velocity >= 0.85, selected }
+    // Keep the track hue across the kit. Metal reads lighter in weight
+    // than the backbeat and bass drum; height and value carry velocity.
+    let half = 0.48 + 0.27 * velocity + 0.12 * band.to_f32()
+    let stem = (m.h * 0.14).min(12.0) * (0.42 + 0.58 * velocity)
+    let rx = (1.5 + velocity * 1.5).min(((end - x) * 0.32).max(half))
+    let ry = stem * 0.56
+    let strength = if band == 0 { velocity * 0.8 } else { velocity }
+    let extra = if selected { 2.25f32 } else { 0.0f32 }
+    DrumGlyph { x, y: tl_drum_y(m.h, band), end, rx, ry, stem: stem + extra, half: half + extra,
+        color: tl_shade(m.color, strength, m.quiet), accent: !m.quiet && velocity >= 0.85, selected }
 }
 
 priv fn tl_drum_hit(d: DrumGlyph, x: f32, y: f32) -> bool {
     let dx = (x - d.x).abs()
     let dy = (y - d.y).abs()
-    dx / d.rx + dy / d.ry <= 1.0 || (dx <= 0.65 && dy <= d.stem) ||
-        (d.end - d.x > d.rx * 2.0 && x >= d.x && x < d.end && dy <= 0.65)
+    if dx <= d.half && dy <= d.stem { return true }
+    if !d.selected && d.rx > d.half && dx / d.rx + dy / d.ry <= 1.0 { return true }
+    d.end - d.x > d.rx * 2.0 && x >= d.x && x < d.end && dy <= 0.65
 }
 
 priv fn tl_diamond(mut g: ui.canvas.Ctx, d: DrumGlyph, rx: f32, ry: f32, color: u32) {
@@ -76,17 +97,18 @@ priv fn tl_diamond(mut g: ui.canvas.Ctx, d: DrumGlyph, rx: f32, ry: f32, color: 
 
 priv fn tl_strike(mut g: ui.canvas.Ctx, d: DrumGlyph, w: f32) {
     if d.end - d.x > d.rx * 2.0 {
-        g.set_alpha(if d.selected { 0.88 } else { 0.36 })
+        g.set_alpha(if d.selected { 0.88 } else { 0.24 })
         line(mut g, std.f32.max(0.0, d.x), d.y, std.f32.min(w, d.end), d.y, 1.3, if d.selected { ACCENT } else { d.color })
         g.set_alpha(1.0)
     }
-    if d.x + d.rx <= 0.0 { return }
-    line(mut g, d.x, d.y - d.stem, d.x, d.y + d.stem, 1.3, if d.selected { ACCENT } else { d.color })
+    if d.x + d.rx.max(d.half) <= 0.0 { return }
+    line(mut g, d.x, d.y - d.stem, d.x, d.y + d.stem, d.half * 2.0, if d.selected { ACCENT } else { d.color })
     if d.selected {
-        tl_diamond(mut g, d, d.rx, d.ry, ACCENT)
-        tl_diamond(mut g, d, d.rx - 1.55, d.ry - 1.55, BASE)
-        tl_diamond(mut g, d, d.rx - 2.5, d.ry - 2.5, d.color)
-    } else {
+        // Box the whole strike, not only the head. Leave a dark keyline
+        // between the family colour and cyan, even in a dense roll.
+        line(mut g, d.x, d.y - d.stem + 1.25, d.x, d.y + d.stem - 1.25, d.half * 2.0 - 2.5, BASE)
+        line(mut g, d.x, d.y - d.stem + 2.25, d.x, d.y + d.stem - 2.25, d.half * 2.0 - 4.5, d.color)
+    } else if d.rx > d.half {
         tl_diamond(mut g, d, d.rx, d.ry, d.color)
         if d.accent { tl_diamond(mut g, d, d.rx * 0.42, d.ry * 0.42, INK) }
     }

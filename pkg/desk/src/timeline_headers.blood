@@ -1,0 +1,111 @@
+namespace desk
+
+// The displayed leaf, not the next track in score order, owns the branch.
+// Its last member gets an elbow even when the list is scrolled or sorted.
+priv fn tl_branch_continues(t: Timeline, track: u64) -> bool {
+    let g = t.groups[t.lanes[track].visible_group]
+    !g.folded && g.members[g.members.len() - 1] != track
+}
+
+priv fn tl_header_pair(mut v: ui.View<Msg>, id: str, text: str, tone: u32, status: str, value: str, color: u32, w: f32) {
+    let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, tabular_digits: true, align: .Right }
+    let end = v.measure_text(value, font) + 2.0
+    tl_field(mut v, id, text, w - end - 5.0, 12.0, tone, ui.FACE_MEDIUM)
+    v.text_box(status, value, .Fixed(end), .Fixed(18.0), v.style(ui.Style {
+        font, color: .Some(rgb(color)), skip_text_measure: true
+    }))
+}
+
+priv fn tl_track_count(n: u64, hits: bool) -> str {
+    if hits { if n == 1 { "1 hit" } else { "$n hits" } }
+    else if n == 1 { "1 note" } else { "$n notes" }
+}
+
+priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool, active: bool) {
+    let t = s.live.tracks[track]
+    let lane = s.timeline.lanes[track]
+    let grouped = tl_has_header(s.timeline, track)
+    let through = grouped && tl_branch_continues(s.timeline, track)
+    let w = LABEL - 44.0
+    let inner = w - 22.0 - 7.0
+    // Keep two lines even at minimum height. Move the meter below the
+    // readouts as soon as it fits, leaving the routing line free for counts.
+    let sound = h >= 58.0
+    let tall = h >= 94.0
+    let lines = if tall { 54.0f32 } else if sound { 36.0f32 } else { 18.0f32 }
+    let bar = h >= 22.0 + lines + 6.0
+    let head = (h - lines - (if bar { 6.0f32 } else { 0.0f32 })).min(44.0)
+    let peak = if quiet { 0.0f32 } else { t.peak }
+    let tint = if quiet { DIM } else { family(track) }
+    let gain = s.live.strips[track].db
+    let level = if gain == t.db { DIM } else { ACCENT }
+    let route: view str = if t.output.is_empty() { "master" } else { t.output }
+    let target = if quiet && t.mute { "Muted" } else if quiet { "Not audible" } else if t.solo { "Solo · $route" } else { "›  $route" }
+    let tone = if quiet { ROSE } else if t.solo { AMBER } else { DIM }
+    v.col("title", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { right: 7.0 },
+            style: surface(mut v, if active { ACTIVE } else { PLANE }) }) { mut v =>
+        v.row("name", ui.Box { h: .Fixed(head), gap: 4.0, align: .Center }) { mut v =>
+            if grouped {
+                v.canvas_static("branch", ui.Size { w: 18.0, h: head }) { mut g =>
+                    let y = (head * 0.5).floor() + 0.5
+                    line(mut g, 8.5, 0.0, 8.5, if through { head } else { y }, 1.0, DIM)
+                    line(mut g, 8.0, y, 18.0, y, 1.0, DIM)
+                }
+            } else { v.rect("indent", ui.Box { w: .Fixed(18.0), h: .Fill }) }
+            v.row("select", ui.Box { h: .Fill, align: .Center, gap: 5.0, style: v.style(ui.Style {
+                    hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
+                v.on_click(.Act(.Select(track)))
+                v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, t.name)
+                let number = two(track + 1)
+                let font = ui.Font { size_pt: 12.0, face: ui.FACE_BOLD, tabular_digits: true }
+                let digits = v.measure_text(number, font) + 2.0
+                v.text_box("index", number, .Fixed(digits), .Fixed(18.0), v.style(ui.Style { font, color: .Some(rgb(tint)), skip_text_measure: true }))
+                let available = inner - 54.0 - digits - 5.0
+                let size = if tall { 17.0f32 } else { 15.0f32 }
+                if v.measure_text(t.name, ui.Font { size_pt: size, face: ui.FACE_BOLD }) > available - 2.0 { size = 13.0 }
+                tl_field(mut v, "track", t.name, available, size, if quiet && !active { DIM } else { INK }, ui.FACE_BOLD)
+            }
+            mix_switch(mut v, "M", 23.0, 22.0, false, t.mute, .Act(.Mute(track)))
+            mix_switch(mut v, "S", 23.0, 22.0, true, t.solo, .Act(.Solo(track)))
+        }
+        v.row("details", ui.Box { h: .Fill }) { mut v =>
+            v.on_click(.Act(.Select(track)))
+            v.describe(0, "${t.name} · Output · $route")
+            if through {
+                v.canvas_static("stem", ui.Size { w: 22.0, h: h - head }) { mut g =>
+                    line(mut g, 8.5, 0.0, 8.5, h - head, 1.0, DIM)
+                }
+            } else { v.rect("indent", ui.Box { w: .Fixed(22.0), h: .Fill }) }
+            v.col("readouts", ui.Box { h: .Fill }) { mut v =>
+                if sound {
+                    let end = std.text.find_byte_in(t.instrument, 0, t.instrument.len(), '(')
+                    let start = if std.bytes.rfind_byte(t.instrument[0..end], '.') is .Some(k) { k + 1 } else { 0u64 }
+                    let kind: view str = if lane.vocal { "Vocal" } else { t.instrument[start..end] }
+                    v.row("sound", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
+                        if tall { tl_field(mut v, "instrument", kind, inner, 12.0, DIM, ui.FACE_MEDIUM) }
+                        else { tl_header_pair(mut v, "instrument", kind, DIM, "level", db(gain), level, inner) }
+                    }
+                }
+                if tall {
+                    let count = tl_track_count(t.events.len(), tl_percussive(lane.family))
+                    tl_field(mut v, "count", count, inner, 12.0, DIM, ui.FACE_MEDIUM)
+                }
+                v.space()
+                v.row("routing", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
+                    if !bar {
+                        tl_field(mut v, "route", target, inner - 53.0, 12.0, tone, ui.FACE_MEDIUM)
+                        v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
+                    } else if tall || !sound {
+                        tl_header_pair(mut v, "route", target, tone, "level", db(gain), level, inner)
+                    } else {
+                        let count = tl_track_count(t.events.len(), tl_percussive(lane.family))
+                        tl_header_pair(mut v, "route", target, tone, "count", count, DIM, inner)
+                    }
+                }
+                if bar {
+                    v.canvas_static("peak", ui.Size { w: inner, h: 6.0 }) { mut g => tl_meter(mut g, inner, 3.0, peak) }
+                }
+            }
+        }
+    }
+}

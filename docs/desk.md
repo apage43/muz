@@ -14,6 +14,10 @@ To hear how the music carries into the cue, start a few bars earlier or make an 
 
 In **Arrange**, **[** and **]** follow the playhead, not the selected event. **B** toggles a section loop. **Ctrl+G** opens grouping, **Alt+S** opens sorting, **Ctrl+Page Up/Down** browses the tracks, and **Z** reveals your selection again. Click **Level** in the selection strip or press **F4** for the audition fader, revert and local or linked review. **−** and **+** adjust the level even with the fader closed.
 
+**Structure** shows where written parts play. Hover a region to find other uses of that definition. Click its header to select it, or use **comma** and **period** to step through the selected track’s regions. Double-click the header or press **T** on a selection to read its source. For an override, choose **Base part** in Source to see what it replaced. Click a note instead to inspect the event.
+
+Press **X** or click **Structure** above the tracks to switch to **Performance**. This hides the regions without moving your view, changing your selection or interrupting playback. Repeat to switch back.
+
 In **Mix**, **M** mutes the selected strip and **Alt+S** solos it. Check the strip’s **In mix**, **Muted**, **Solo** or **Out of mix** state separately from the cyan selection.
 
 Desk and the shell share source, notes, requests, answers and pending changes. A loop sets the audition window, not the edit scope. Keep the original recording, review the diff and resolve ownership before applying. `bmz docs skills` gives the corresponding shell workflows and receipt checks. If an anchor no longer fits, keep the draft rather than silently moving the edit to a new note.
