@@ -47,12 +47,13 @@ priv fn retire(mut s: Player, i: u64) {
     if s.sounding.find_index({ slot => slot == i }) is .Some(j) { let _ = try s.sounding.remove(j) }
 }
 
-priv fn release_gate(mut s: Player, d: Device, i: u64, mut kernels: Vec<patch.State>) {
+priv fn release_gate(mut s: Player, d: Device, i: u64, mut kernels: Vec<patch.State>, velocity: f64 = 0.0) {
     s.voices[i].gate = false
     s.voices[i].pedal = false
     if d.program is .Some(p) {
         if !patch.release(p, mut kernels[s.programs[i]], s.voices[i].pitch.value, s.voices[i].velocity) { retire(mut s, i) }
     } else if s.kind == .Basic { voices.basic_off(mut s.basic[i]) }
+    else if s.kind == .Wind { voices.wind_off(mut s.wind[i], velocity) }
 }
 
 priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, values: [f64], mut kernels: Vec<patch.State>) needs { dsp.Math } {
@@ -176,7 +177,7 @@ priv fn voice_event(mut s: Player, d: Device, plan: perform.Plan, e: Event, valu
         let i = e.slot
         if s.voices[i].id != id || !s.voices[i].gate { return }
         if s.sustain { s.voices[i].pedal = true }
-        else { release_gate(mut s, d, i, mut kernels) }
+        else { release_gate(mut s, d, i, mut kernels, e.value) }
     } else if e.order == 1 { controller(mut s, d, plan.controls[e.index], e.frame, mut kernels) }
     else if e.order == 2 {
         for i in s.sounding { s.voices[i].choke = s.rate / 125 }

@@ -8,7 +8,7 @@
 
 // The entire advertised backlog is usable by any event. Keep additional
 // space for one release per voice, and an unconditional reset fence.
-enum { RESET_DEVICE = 0, MAX_QUEUED = BMZ_DEFERRED + 16 };
+enum { RESTORE_ORIGIN = -1, RESET_DEVICE = 0, MAX_QUEUED = BMZ_DEFERRED + 16 };
 
 typedef struct {
     bmz_info info; // Immutable, including the values at construction.
@@ -33,12 +33,18 @@ typedef struct {
     atomic_bool busy, tail_changed;
     atomic_uint tail;
     _Atomic double values[BMZ_MAX_PARAMS];
+    // The host owns a playing lane. Its last sample is not the project's
+    // base knob value. NaN marks controls without an active indication.
+    _Atomic double origin[BMZ_MAX_PARAMS];
 
     // CLAP serializes process, reset and active flush. The installer must not
     // touch this queue until the host has deactivated the plugin.
     bmz_event deferred[MAX_QUEUED + 1];
     uint32_t queued;
     bool flush_error;
+    uint32_t transport_flags;
+    clap_beattime beat;
+    clap_sectime seconds;
 } Instance;
 
 static Instance *instance(const clap_plugin_t *p) { return p->plugin_data; }
@@ -82,8 +88,12 @@ static void install(Instance *s, Prepared *next) {
     while (!acquire(s)) sched_yield();
     Prepared *old = s->live;
     s->live = next;
-    for (uint32_t i = 0; i < next->info.count; i++)
+    bool keep = old && same_layout(&old->info, &next->info);
+    for (uint32_t i = 0; i < next->info.count; i++) {
         atomic_store_explicit(&s->values[i], next->info.params[i].value, memory_order_relaxed);
+        bool automated = keep && isfinite(atomic_load_explicit(&s->origin[i], memory_order_relaxed));
+        atomic_store_explicit(&s->origin[i], automated ? next->info.params[i].value : NAN, memory_order_relaxed);
+    }
     if (atomic_exchange(&s->tail, next->info.tail) != next->info.tail)
         atomic_store(&s->tail_changed, true);
     release(s);
@@ -102,9 +112,11 @@ static void install_preset(Instance *s, Prepared *next, bool layout_changed) {
 static uint8_t *snapshot(Instance *s, size_t *size) {
     Prepared *a = s->pending ? s->pending : s->live;
     double values[BMZ_MAX_PARAMS];
-    for (uint32_t i = 0; i < a->info.count; i++)
+    for (uint32_t i = 0; i < a->info.count; i++) {
+        double base = atomic_load_explicit(&s->origin[i], memory_order_relaxed);
         values[i] = s->pending ? a->info.params[i].value :
-                    atomic_load_explicit(&s->values[i], memory_order_relaxed);
+                    isfinite(base) ? base : atomic_load_explicit(&s->values[i], memory_order_relaxed);
+    }
     return bmz_save(a->device, values, size);
 }
 
@@ -209,6 +221,7 @@ static bool replay(Instance *s);
 static void deactivate(const clap_plugin_t *p) {
     Instance *s = instance(p);
     s->active = s->processing = false;
+    s->transport_flags = 0;
     // No more audio callbacks before activation. Commit accepted automation
     // to the snapshot, but never apply old IDs to a replacement layout.
     if (!s->pending) replay(s);
@@ -277,6 +290,27 @@ static bool param_get(const clap_plugin_t *p, clap_id id, double *out) {
     return true;
 }
 
+// CLAP's mapping callback only supplies visual decoration for a plugin
+// editor. BMZ has no plugin editor; the host owns that display.
+static void mapping(const clap_plugin_t *p, clap_id id, bool mapped, const clap_color_t *color,
+                    const char *label, const char *description) {
+    (void)p; (void)id; (void)mapped; (void)color; (void)label; (void)description;
+}
+static void automation(const clap_plugin_t *p, clap_id id, uint32_t state, const clap_color_t *color) {
+    (void)color;
+    Instance *s = instance(p);
+    const bmz_param *v = find_param(&s->live->info, id);
+    if (!v || !v->automatable) return;
+    uint32_t i = (uint32_t)(v - s->live->info.params);
+    if (state != CLAP_PARAM_INDICATION_AUTOMATION_PLAYING) {
+        // An override, recording pass or removed lane owns its new value.
+        atomic_store_explicit(&s->origin[i], NAN, memory_order_relaxed);
+    } else if (!isfinite(atomic_load_explicit(&s->origin[i], memory_order_relaxed))) {
+        double base = atomic_load_explicit(&s->values[i], memory_order_relaxed);
+        atomic_store_explicit(&s->origin[i], base, memory_order_relaxed);
+    }
+}
+
 // Catalogue labels use spaces between choices and '|' between aliases.
 static bool param_text(const clap_plugin_t *p, clap_id id, double value, char *out, uint32_t cap) {
     const bmz_param *v = find_param(&instance(p)->live->info, id);
@@ -328,6 +362,7 @@ static void clear_audio(Prepared *a) {
     a->fault = !bmz_reset(a->device);
 }
 static void queue_reset(Instance *s) {
+    s->transport_flags = 0;
     if (!s->queued || s->deferred[s->queued - 1].kind != RESET_DEVICE)
         s->deferred[s->queued++] = (bmz_event){.kind = RESET_DEVICE};
 }
@@ -354,7 +389,20 @@ static bool defer(Instance *s, bmz_event e) {
 static bool deliver(Instance *s, bmz_event e, bool busy) {
     if (busy) return defer(s, e);
     Prepared *a = s->live;
-    if (e.kind == BMZ_PARAM) {
+    if (e.kind == RESTORE_ORIGIN) {
+        // The first automation event may arrive *after* the first note.
+        // Use the base only at timeline zero, never anticipate a later
+        // event, and leave voices and effect history intact.
+        for (uint32_t i = 0; i < a->info.count; i++) {
+            double base = atomic_load_explicit(&s->origin[i], memory_order_relaxed);
+            if (!isfinite(base)) continue;
+            bmz_event seed = {.kind = BMZ_PARAM_CHASE, .index = (int32_t)i, .value = base};
+            if (!bmz_apply(a->device, &seed)) return false;
+            atomic_store_explicit(&s->values[i], base, memory_order_relaxed);
+        }
+        return true;
+    }
+    if (e.kind == BMZ_PARAM || e.kind == BMZ_PARAM_CHASE) {
         const bmz_param *v = find_param(&a->info, (clap_id)e.index);
         if (!v) return true;
         e.index = (int32_t)(v - a->info.params);
@@ -383,19 +431,35 @@ typedef struct {
     float *main[2], *side[2], *out[2];
     uint32_t frames, at;
     double tempo, slope;
+    bool chase;
 } Block;
 
 static bool transport(Instance *s, Block *b, const clap_event_transport_t *t, bool busy) {
+    // A host may process many idle blocks after restoring the last saved
+    // target. Only automation at the play edge or rewind is a starting value.
+    uint32_t common = s->transport_flags & t->flags;
+    bool start = (t->flags & CLAP_TRANSPORT_IS_PLAYING) &&
+        (!(common & CLAP_TRANSPORT_IS_PLAYING) ||
+         (s->transport_flags & ~t->flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL) ||
+         ((common & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) && t->song_pos_beats < s->beat) ||
+         ((common & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE) && t->song_pos_seconds < s->seconds));
+    s->transport_flags = t->flags;
+    b->chase = (t->flags & CLAP_TRANSPORT_IS_PLAYING) && (b->chase || start);
+    bool origin = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) ? t->song_pos_beats == 0 :
+                  (t->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE) && t->song_pos_seconds == 0;
+    if (start && origin && !deliver(s, (bmz_event){.kind = RESTORE_ORIGIN}, busy)) return false;
     if ((t->flags & CLAP_TRANSPORT_HAS_TEMPO) && t->tempo > 0 && isfinite(t->tempo)) {
         b->tempo = t->tempo;
         b->slope = isfinite(t->tempo_inc) ? t->tempo_inc : 0;
         if (!deliver(s, (bmz_event){.kind = BMZ_TEMPO, .value = t->tempo}, busy)) return false;
     }
     if (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
+        s->beat = t->song_pos_beats;
         double beat = t->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
         if (!deliver(s, (bmz_event){.kind = BMZ_BEAT, .value = beat}, busy)) return false;
     }
     if (t->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE) {
+        s->seconds = t->song_pos_seconds;
         double seconds = t->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
         if (!deliver(s, (bmz_event){.kind = BMZ_SECONDS, .value = seconds}, busy)) return false;
     }
@@ -438,11 +502,17 @@ static bool events(Instance *s, Block *b, const clap_input_events_t *list, bool 
         if (h.type != CLAP_EVENT_PARAM_VALUE && (!b || (!s->instrument && !clock))) continue;
         bmz_event e;
         if (clock ? h.size < sizeof(clap_event_transport_t) : !decode(bytes, &h, &e)) continue;
-        if (b && !busy) {
+        if (b) {
             // A late event lands on the last sample. A backwards timestamp
             // never rewinds the device or subtracts from an unsigned offset.
             uint32_t at = h.time < b->frames ? h.time : b->frames - 1;
-            if (at > b->at && !render_to(s->live, b, at)) return false;
+            if (at > b->at) {
+                b->chase = false;
+                if (busy) b->at = at;
+                else if (!render_to(s->live, b, at)) return false;
+            }
+            if (!clock && b->chase && e.kind == BMZ_PARAM && !(h.flags & CLAP_EVENT_IS_LIVE))
+                e.kind = BMZ_PARAM_CHASE;
         }
         if (clock) {
             clap_event_transport_t t;
@@ -550,6 +620,7 @@ static const void *extension(const clap_plugin_t *p, const char *id) {
     static const clap_plugin_audio_ports_t audio = {audio_count, audio_info};
     static const clap_plugin_note_ports_t notes = {note_count, note_info};
     static const clap_plugin_params_t params = {param_count, param_info, param_get, param_text, param_parse, flush};
+    static const clap_plugin_param_indication_t indication = {mapping, automation};
     static const clap_plugin_state_t state = {save, load};
     static const clap_plugin_latency_t delay = {latency};
     static const clap_plugin_tail_t decay = {tail};
@@ -557,6 +628,7 @@ static const void *extension(const clap_plugin_t *p, const char *id) {
     if (!strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &audio;
     if (!strcmp(id, CLAP_EXT_NOTE_PORTS) && instance(p)->instrument) return &notes;
     if (!strcmp(id, CLAP_EXT_PARAMS)) return &params;
+    if (!strcmp(id, CLAP_EXT_PARAM_INDICATION)) return &indication;
     if (!strcmp(id, CLAP_EXT_STATE)) return &state;
     if (!strcmp(id, CLAP_EXT_LATENCY)) return &delay;
     if (!strcmp(id, CLAP_EXT_TAIL)) return &decay;
@@ -596,7 +668,10 @@ static const clap_plugin_t *create(const clap_plugin_factory_t *f, const clap_ho
     atomic_init(&s->busy, false);
     atomic_init(&s->tail, 0);
     atomic_init(&s->tail_changed, false);
-    for (uint32_t k = 0; k < BMZ_MAX_PARAMS; k++) atomic_init(&s->values[k], 0);
+    for (uint32_t k = 0; k < BMZ_MAX_PARAMS; k++) {
+        atomic_init(&s->values[k], 0);
+        atomic_init(&s->origin[k], NAN);
+    }
     install(s, initial);
     return &s->api;
 }

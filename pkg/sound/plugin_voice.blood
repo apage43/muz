@@ -114,11 +114,14 @@ priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e:
         plug_drain(mut s, d, mut kernels, d.values, t.frame)
     }
     if e.kind == 2 || e.kind == 3 {
+        // A choke carries no lift velocity. A malformed lift must still
+        // close its gate rather than leave the note held.
+        let value = if e.kind == 2 && e.value.is_finite() { e.value } else { 0.0 }
         for i in 0..s.keys.len() {
             if !plug_selects(e, s.keys[i]) { continue }
             s.keys[i].held = false
             s.keys[i].released = t.frame
-            plug_queue(mut s.pending, PlugGesture { slot: i, order: 0, tone: s.keys[i].tone })
+            plug_queue(mut s.pending, PlugGesture { slot: i, order: 0, tone: s.keys[i].tone, value })
         }
         return
     }
@@ -167,7 +170,8 @@ priv fn plug_dispatch(mut p: Player, mut live: perform.Plan, d: Device, mut kern
                       values: [f64], frame: u64, g: PlugGesture) needs { patch.Jit } {
     let i = g.slot
     let e = Event { frame, order: g.order, slot: if p.mono { 0u64 } else { i }, index: i }
-    if g.order == 3 {
+    if g.order == 0 { e.value = g.value }
+    else if g.order == 3 {
         let old = live.tones[i].id
         // A stolen mono key is no longer addressable. Drop it before reusing
         // its tone record, or a later foreground release could resurrect it.

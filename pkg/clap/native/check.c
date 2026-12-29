@@ -349,7 +349,31 @@ int main(int argc, char **argv) {
     play(&synth, instrument, &fx, automation);
     CHECK(value(&synth, 3) == 2 && value(&fx, 0) == -6);
     synth.p->deactivate(synth.p);
-    CHECK(value(&synth, 3) == 1);
+    CHECK(value(&synth, 3) == 1 && value(&synth, 1) == 1200);
+    Chunk last = save(&synth);
+    synth.p->destroy(synth.p);
+    create(&synth, factory, true);
+    CHECK(load(&synth, &last) && value(&synth, 1) == 1200);
+    unchanged(&synth, &last);
+    activate(&synth, RATE);
+    play(&synth, onset, NULL, NULL);
+    CHECK(value(&synth, 1) == 1800);
+    const clap_plugin_param_indication_t *lanes = synth.p->get_extension(synth.p, CLAP_EXT_PARAM_INDICATION);
+    CHECK(lanes);
+    Chunk base = save(&synth);
+    lanes->set_automation(synth.p, 1, CLAP_PARAM_INDICATION_AUTOMATION_PLAYING, NULL);
+    play(&synth, lane_replay, NULL, NULL);
+    CHECK(value(&synth, 1) == 1200);
+    lanes->set_automation(synth.p, 1, CLAP_PARAM_INDICATION_AUTOMATION_PLAYING, NULL);
+    unchanged(&synth, &base);
+    lanes->set_automation(synth.p, 1, CLAP_PARAM_INDICATION_AUTOMATION_OVERRIDING, NULL);
+    unchanged(&synth, &last);
+    synth.p->deactivate(synth.p);
+    Chunk wind = builtin("synth.woodwind");
+    CHECK(load(&synth, &wind));
+    activate(&synth, RATE);
+    play(&synth, woodwind, NULL, NULL);
+    synth.p->deactivate(synth.p);
     // The strict CLI export contains an actual sine patch with an envelope.
     // Unlike the Studio oscillator, it consumes sustain and the pitch wheel.
     Chunk patch = {0};

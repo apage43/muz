@@ -113,13 +113,14 @@ pub fn plug_reset(mut u: PlugUnit) needs { patch.Jit } {
     else { plug_fx_reset(mut u.fx[0], u.d) }
 }
 
-// First-frame controls are the starting state. Live continuous gestures glide
-// for 20 ms; another gesture retargets from the current interpolated value.
-priv fn plug_set(mut u: PlugUnit, i: u64, target: f64) {
+// Chased controls initialize playback even when the host has already run
+// idle blocks. Repeating a target must not restart its 20 ms live glide.
+priv fn plug_set(mut u: PlugUnit, i: u64, target: f64, chase: bool) {
     let old = u.ramps[i]
+    if !chase && old.target == target { return }
     if old.end != 0 { u.moving -= 1 }
     let ramp = PlugRamp { target, stepped: old.stepped, start: u.now.frame, from: u.d.values[i] }
-    if old.stepped || u.now.frame == 0 || ramp.from == target { u.d.values[i] = target }
+    if chase || old.stepped || u.now.frame == 0 || ramp.from == target { u.d.values[i] = target }
     else {
         ramp.end = u.now.frame + std.num.max(1u64, (u.rate + 25) / 50)
         u.moving += 1
@@ -130,7 +131,7 @@ priv fn plug_set(mut u: PlugUnit, i: u64, target: f64) {
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn plug_apply(mut u: PlugUnit, e: PlugEvent) needs { patch.Jit } {
     match e.kind {
-        7 => plug_set(mut u, e.index.to_u64(), e.value.to_f32().to_f64()),
+        7 | 12 => plug_set(mut u, e.index.to_u64(), e.value.to_f32().to_f64(), e.kind == 12),
         8 => u.now.bpm = e.value,
         9 => u.now.beats = e.value,
         10 => u.now.seconds = e.value,

@@ -29,7 +29,7 @@ priv fn daw_fraction(value: f64, low: f64, high: f64) -> f64 {
 }
 
 priv fn daw_automation(m: score.Score, ids: [u64], target: str, slot: DawSlot, initial: f64,
-                       mut next: u64, mut xml: str, mut report: Fidelity) needs { dsp.Math } {
+                       mut next: u64, mut xml: str, mut report: Fidelity) -> f64 needs { dsp.Math } {
     let path = daw_lane_path(m, m.routing.automation[ids[0]])
     let valid = Vec.with_capacity<u64>(ids.len())
     let ticks = Map.new<u64, u64>()
@@ -48,7 +48,7 @@ priv fn daw_automation(m: score.Score, ids: [u64], target: str, slot: DawSlot, i
             if !ticks.contains(frame) { ticks.insert(frame, point.at) }
         }
     }
-    if valid.is_empty() { return }
+    if valid.is_empty() { return initial }
     let points = sound.daw_curve(m, valid, initial, slot.factor)
     let low = slot.min.min(initial).min(slot.reset)
     let high = slot.max.max(initial).max(slot.reset)
@@ -64,6 +64,13 @@ priv fn daw_automation(m: score.Score, ids: [u64], target: str, slot: DawSlot, i
         dl_point(mut xml, tick, daw_fraction(point.value, low, high), point.ramp)
     }
     xml.push("</Points>")
+    // A host can deliver the first point after audio has started. Seed
+    // both the state and its mirrored knob, without changing the CLAP
+    // range that the normalized points above were encoded against.
+    if points.is_empty() { return initial }
+    let start = points[0].value
+    if slot.min.min(start).min(slot.reset) == low && slot.max.max(start).max(slot.reset) == high { start }
+    else { initial }
 }
 
 // A send gain or mute window is a separate graph node, not an insert on

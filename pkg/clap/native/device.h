@@ -27,10 +27,11 @@ typedef struct {
 
 enum bmz_event_kind {
     BMZ_ON = 1, BMZ_OFF, BMZ_CHOKE, BMZ_EXPRESSION, BMZ_BEND, BMZ_CC,
-    BMZ_PARAM, BMZ_TEMPO, BMZ_BEAT, BMZ_SECONDS, BMZ_PRESSURE
+    BMZ_PARAM, BMZ_TEMPO, BMZ_BEAT, BMZ_SECONDS, BMZ_PRESSURE, BMZ_PARAM_CHASE
 };
 /* Expression ids and values are CLAP's; bend is in semitones. CC and
- * pressure are normalized. PARAM is a plain value, not normalized. */
+ * pressure are normalized. PARAM and PARAM_CHASE carry plain values; the
+ * latter initializes a lane at a transport boundary without a live glide. */
 typedef struct {
     int32_t kind, channel, key, note_id, index;
     double value;

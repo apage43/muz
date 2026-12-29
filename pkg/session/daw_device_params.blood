@@ -105,7 +105,6 @@ priv fn daw_control(mut state: DawNative, m: score.Score, i: u64, name: str, raw
     }
     state.data.push_u16_le(i.to_u16())
     daw_string(mut state.data, name)?
-    state.data.push_u32_le(value.to_bits())
     if state.patch || slot.sync { daw_param_spec(mut state.specs, i, name, slot) }
     let target = x_id(mut next)
     let native = value.to_f64()
@@ -113,8 +112,9 @@ priv fn daw_control(mut state: DawNative, m: score.Score, i: u64, name: str, raw
         let unit = match slot.scale { "log_hz" => "hertz", "decibel" => "decibel", _ => "linear" }
         daw_real_param(mut state.params, target, i, name, unit, native, slot.min, slot.max)
     } else {
+        native = daw_automation(m, ids, target, slot, native, mut next, mut automation, mut report)
         let normalized = daw_fraction(native, slot.min.min(native).min(slot.reset), slot.max.max(native).max(slot.reset))
         daw_real_param(mut state.params, target, i, name, "normalized", normalized, 0.0, 1.0)
-        daw_automation(m, ids, target, slot, native, mut next, mut automation, mut report)
     }
+    state.data.push_u32_le(native.to_f32().to_bits())
 }

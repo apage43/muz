@@ -200,11 +200,12 @@ def vlq(stream):
     raise AssertionError('overlong MIDI quantity')
 
 
-def midi_tracks(dest):
-    stream = BytesIO(dest.read_bytes())
+def midi_chunks(raw):
+    # Stream by ordinal: the conductor and a played track may share a title.
+    stream = BytesIO(raw)
     header, length, fmt, count, division = struct.unpack('>4sIHHH', stream.read(14))
     assert (header, length, fmt, division) == (b'MThd', 6, 1, SMF)
-    tracks = {}
+    assert count > 0
     for _ in range(count):
         tag, size = struct.unpack('>4sI', stream.read(8))
         assert tag == b'MTrk'
@@ -230,11 +231,18 @@ def midi_tracks(dest):
                 msg = data.read(n)
                 assert len(msg) == n and max(msg) < 128
                 events.append((tick, status, *msg))
-        assert events[-1][1:] == (255, 47, b'') and not any(e[1:3] == (255, 47) for e in events[:-1])
+        assert events and events[-1][1:] == (255, 47, b'')
+        assert not any(e[1:3] == (255, 47) for e in events[:-1])
+        yield events
+    assert not stream.read()
+
+
+def midi_tracks(dest):
+    tracks = {}
+    for events in midi_chunks(dest.read_bytes()):
         name, = [e[3].decode() for e in events if e[:3] == (0, 255, 3)]
         assert name not in tracks
         tracks[name] = events
-    assert not stream.read()
     return tracks
 
 
@@ -569,10 +577,31 @@ automate band.out.gain_db: -1dB -> -3dB
             target = root.find(f".//ClapPlugin[@name='{device}']//RealParameter[@name='{param}']")
             lane, = [p for p in root.iter('Points') if p.find('Target').get('parameter') == target.get('id')]
             assert lane.get('unit') == target.get('unit') == 'normalized'
+            assert isclose(float(target.get('value')), start, abs_tol=1e-7)
+            plugin = root.find(f".//ClapPlugin[@name='{device}']")
+            _, knobs, _ = native_state(z, plugin)
+            expected = -0.5 if param == 'pan' else start * 120 - 96
+            assert isclose(knobs[param], expected, abs_tol=1e-6)
             assert points(lane) == [(0, start, 'linear'), (4, stop, 'hold')], (device, points(lane))
     for path in ('beat.kit_sum.pan', 'band.in.gain_db', 'band.out.gain_db'):
         assert ('automation.host_smoothed', path, 'Approximated') in issues, issues
         assert ('automation.unmapped_param', path, 'Dropped') not in issues, issues
+
+    # An automation lane can start well after the attack. Don't anticipate
+    # that point or disturb an unrelated constructor setting.
+    cli.score(SPINE + '''track lead = note(C4) -> synth.studio(cutoff = 1200Hz, waveform = "sine") -> master
+automate lead.instrument.cutoff_hz = curve([[1beats, 1800Hz], [2beats, 400Hz]], "step")
+''')
+    export(cli, dest)
+    with ZipFile(dest) as z:
+        root = ET.fromstring(z.read('project.xml'))
+        synth = root.find(".//ClapPlugin[@name='lead.instrument']")
+        _, knobs, _ = native_state(z, synth)
+        assert (knobs['cutoff_hz'], knobs['waveform']) == (1200, 2)
+        target = synth.find(".//RealParameter[@name='cutoff_hz']")
+        lane, = [p for p in root.iter('Points') if p.find('Target').get('parameter') == target.get('id')]
+        assert isclose(float(target.get('value')), (1200 - 20) / 19980, abs_tol=1e-7)
+        assert [(t, round(20 + 19980 * v)) for t, v, _ in points(lane)] == [(0, 1200), (1, 1800), (2, 400)]
 
 
 def envelope(payload, **fields):

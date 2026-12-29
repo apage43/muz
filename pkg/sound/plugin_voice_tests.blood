@@ -71,6 +71,56 @@ test "dense live expressions reach every polyphonic gate and still release" {
     }
 }
 
+priv fn plug_wind_tail(d: Device, edge: PlugEvent, reuse: bool = false) -> Vec<f32> needs { patch.Jit } fails { roll.Error } {
+    let kernels: Vec<patch.State> = []
+    let s = plug_voice(d, "MonoLegato", 48000, mut kernels)?
+    let on = PlugEvent { kind: 1, channel: 2, key: 69, note_id: 16, index: 0, value: 0.8 }
+    if reuse {
+        // Press and lift every slot before the first sample. The new owner
+        // of slot zero must survive both its queued and its late old lift.
+        for id in 0..16 {
+            let old = PlugEvent { note_id: id.to_i32(), ..on }
+            plug_note(mut s, d, mut kernels, old, Time {})
+            plug_note(mut s, d, mut kernels, PlugEvent { kind: 2, value: 1.0, ..old }, Time {})
+        }
+    }
+    plug_note(mut s, d, mut kernels, on, Time {})
+    if reuse { plug_note(mut s, d, mut kernels, PlugEvent { kind: 2, note_id: 0, ..on }, Time {}) }
+    let lift = 3073u64
+    for frame in 0..lift { let _ = plug_sample(mut s, d, mut kernels, d.values, Time { frame }) }
+    plug_note(mut s, d, mut kernels, edge, Time { frame: lift })
+    let tail = Vec.filled<f32>(4096 - lift, 0.0)
+    for i in 0..tail.len() {
+        let y = plug_sample(mut s, d, mut kernels, d.values, Time { frame: lift + i })
+        assert y.l == y.r && y.l.is_finite()
+        tail[i] = y.l
+    }
+    move tail
+}
+
+test "woodwind note-off velocity drains breath independently of attack velocity and previous slot owners" {
+    provide { patch.Jit } {
+        let site = roll.Site {}
+        let id = "synth.woodwind"
+        let d = Device { id: id.clone(), path: id.clone(), strip: 0, site, origin: site,
+            instrument: true, values: device.bind(id, [], 120.0, site)?.values }
+        let off = PlugEvent { kind: 2, channel: 2, key: -1, note_id: -1, index: 0, value: 0.0 }
+        // After 45 ms a held note follows pressure with a 5 ms time constant.
+        // Pressure zero is an independent reference for an 11 - 7 * (6/7) ms lift.
+        let pressure = plug_wind_tail(d, PlugEvent { kind: 11, ..off })?
+        assert pressure.any({ x => x != 0.0 })
+        assert plug_wind_tail(d, PlugEvent { value: 6.0 / 7.0, ..off })? == pressure
+        let slow = plug_wind_tail(d, off)?
+        let fast = plug_wind_tail(d, PlugEvent { value: 1.0, ..off })?
+        assert slow != pressure && fast != pressure && slow != fast
+        assert plug_wind_tail(d, PlugEvent { value: 2.0, ..off })? == fast
+        assert plug_wind_tail(d, PlugEvent { value: -1.0, ..off })? == slow
+        assert plug_wind_tail(d, PlugEvent { value: std.f64.NAN, ..off })? == slow
+        assert plug_wind_tail(d, PlugEvent { kind: 3, value: 1.0, ..off })? == slow
+        assert plug_wind_tail(d, off, true)? == slow
+    }
+}
+
 test "instrument reset discards pending keys and rewinds the sounding player and random streams" {
     provide { patch.Jit } {
         let site = roll.Site {}

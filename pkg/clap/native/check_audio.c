@@ -275,8 +275,102 @@ void instrument(Audio *a) {
     deferred(a, &on);
     // Stop before another process call: deactivation must commit pending
     // automation to the project, not discard it with the live voices.
-    clap_event_param_value_t pending = param(0, 3, 1);
-    CHECK(busy(a, EVENTS(&pending.header)) == 0);
+    clap_event_param_value_t pending = param(0, 3, 1), last = param(0, 1, 1200);
+    CHECK(busy(a, EVENTS(&pending.header, &last.header)) == 0);
+}
+
+void onset(Audio *a) {
+    // Reopened at the last cutoff (1200 Hz), not the lane start (1800 Hz).
+    // Run 1024 stopped frames, then attack on the same frame as the chase.
+    clap_event_transport_t clock = {.header = HEADER(CLAP_EVENT_TRANSPORT, clock, 0),
+        .flags = CLAP_TRANSPORT_HAS_TEMPO, .tempo = 120};
+    a->block.transport = &clock;
+    CHECK(render(a, NULL) == 0 && render(a, NULL) == 0);
+    clock.flags |= CLAP_TRANSPORT_IS_PLAYING;
+    clap_event_param_value_t first = param(0, 1, 1800);
+    clap_event_note_t on = {.header = HEADER(CLAP_EVENT_NOTE_ON, on, 0), .key = 60, .note_id = 1, .velocity = 0.8};
+    float attack[3][2][BLOCK];
+    for (int i = 0; i < 3; i++) {
+        CHECK(render(a, i ? NULL : EVENTS(&on.header, &first.header)) > 0.01f);
+        memcpy(attack[i], a->wet, sizeof a->wet);
+    }
+    // The cold control has no lane events. Compare past the full glide
+    // and filter decay, not just the steady portion of the note.
+    reset(a);
+    flush(a, 1, 1800);
+    for (int i = 0; i < 3; i++) {
+        render(a, i ? NULL : EVENTS(&on.header));
+        CHECK(!memcmp(attack[i], a->wet, sizeof a->wet));
+    }
+}
+
+void lane_replay(Audio *a) {
+    clap_event_transport_t clock = {.header = HEADER(CLAP_EVENT_TRANSPORT, clock, 0),
+        .flags = CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING};
+    a->block.transport = &clock;
+    clap_event_note_t on = {.header = HEADER(CLAP_EVENT_NOTE_ON, on, 0), .key = 60, .note_id = 1, .velocity = 0.8};
+    clap_event_param_value_t point = param(64, 1, 1800);
+    float first[2][BLOCK];
+    for (int i = 0; i < 2; i++) {
+        // As observed in Bitwig: note-on at zero, first point 64 frames
+        // later. The second pass starts after the cutoff ended at 1200.
+        reset(a);
+        CHECK(render(a, EVENTS(&on.header, &point.header)) > 0.01f);
+        if (!i) memcpy(first, a->wet, sizeof first);
+        else CHECK(!memcmp(first, a->wet, sizeof first));
+        clap_event_param_value_t end = param(91, 1, 1200);
+        render(a, EVENTS(&end.header));
+        render(a, NULL);
+    }
+    // A seek into the middle must *not* inject the origin before its cue.
+    reset(a);
+    clock.song_pos_beats = 4 * CLAP_BEATTIME_FACTOR;
+    CHECK(render(a, EVENTS(&on.header, &point.header)) > 0.01f);
+    CHECK(memcmp(first, a->wet, sizeof first));
+    flush(a, 1, 1200);
+}
+
+typedef float WindTake[8][2][BLOCK];
+static void wind_take(Audio *a, const clap_event_header_t *edge, WindTake take) {
+    clap_event_note_t on = {.header = HEADER(CLAP_EVENT_NOTE_ON, on, 0), .key = 69, .note_id = 1, .velocity = 0.8};
+    reset(a);
+    for (int b = 0; b < 8; b++) {
+        render(a, b == 0 ? EVENTS(&on.header) : b == 6 ? EVENTS(edge) : NULL);
+        memcpy(take[b], a->wet, sizeof a->wet);
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        float peak = 0;
+        for (int i = 0; i < BLOCK; i++) peak = fmaxf(peak, fabsf(take[7][ch][i]));
+        CHECK(peak > 0);
+    }
+}
+
+void woodwind(Audio *a) {
+    // At frame 3073 the attack has settled. Cutting pressure to zero
+    // and releasing with velocity 6/7 both drain the breath over 5 ms.
+    clap_event_note_t off = {.header = HEADER(CLAP_EVENT_NOTE_OFF, off, 1),
+        .key = 69, .note_id = 1, .velocity = 6.0 / 7.0};
+    clap_event_note_expression_t pressure = {.header = HEADER(CLAP_EVENT_NOTE_EXPRESSION, pressure, 1),
+        .expression_id = CLAP_NOTE_EXPRESSION_PRESSURE, .key = 69, .note_id = 1, .value = 0};
+    WindTake reference, actual;
+    wind_take(a, &pressure.header, reference);
+    wind_take(a, &off.header, actual);
+    CHECK(!memcmp(reference, actual, sizeof actual));
+
+    off.velocity = 0;
+    wind_take(a, &off.header, actual);
+    CHECK(!memcmp(reference, actual, 6 * sizeof actual[0]) && memcmp(reference, actual, sizeof actual));
+    clap_event_note_t choke = off;
+    choke.header.type = CLAP_EVENT_NOTE_CHOKE;
+    wind_take(a, &choke.header, reference);
+    CHECK(!memcmp(reference, actual, sizeof actual));
+
+    off.velocity = 109.0 / 127.0;
+    clap_event_midi_t release = midi(0x80, 69, 109);
+    release.header.time = 1;
+    wind_take(a, &off.header, reference);
+    wind_take(a, &release.header, actual);
+    CHECK(!memcmp(reference, actual, sizeof actual));
 }
 
 void midi_controls(Audio *a) {
@@ -302,6 +396,41 @@ static void input(Audio *a, float left, float right) {
 static void check_gain(Audio *a, int i, float factor) {
     for (int ch = 0; ch < 2; ch++) CHECK(fabsf(a->wet[ch][i] - a->dry[ch][i] * factor) < 2e-6f);
 }
+static void transport_gain(Audio *a) {
+    clap_event_transport_t clock = {.header = HEADER(CLAP_EVENT_TRANSPORT, clock, 0),
+        .flags = CLAP_TRANSPORT_HAS_BEATS_TIMELINE};
+    a->block.transport = &clock;
+    clap_event_transport_t start = clock;
+    start.flags |= CLAP_TRANSPORT_IS_PLAYING;
+    start.header.time = 37;
+    start.song_pos_beats = 8 * CLAP_BEATTIME_FACTOR;
+    clap_event_param_value_t first = param(37, 0, -12), change = param(0, 0, -24);
+    render(a, EVENTS(&start.header, &first.header));
+    check_gain(a, 36, powf(10, -6.0f / 20));
+    check_gain(a, 37, powf(10, -12.0f / 20));
+
+    // A new block is not a new playback. A rewind to beat zero is, even
+    // if the lane happens to target a value we're already gliding toward.
+    clock.flags = start.flags;
+    clock.song_pos_beats = 9 * CLAP_BEATTIME_FACTOR;
+    render(a, EVENTS(&change.header));
+    check_gain(a, 0, powf(10, -12.0f / 20));
+    check_gain(a, 480, powf(10, -18.0f / 20));
+    clock.song_pos_beats = 0;
+    render(a, EVENTS(&change.header));
+    check_gain(a, 0, powf(10, -24.0f / 20));
+
+    clock.flags &= ~CLAP_TRANSPORT_IS_PLAYING;
+    render(a, NULL);
+    clock.flags |= CLAP_TRANSPORT_IS_PLAYING;
+    change.value = -6;
+    change.header.flags = CLAP_EVENT_IS_LIVE;
+    render(a, EVENTS(&change.header));
+    check_gain(a, 0, powf(10, -24.0f / 20));
+    render(a, NULL);
+    check_gain(a, BLOCK - 1, powf(10, -6.0f / 20));
+    a->block.transport = NULL;
+}
 void automation(Audio *a) {
     input(a, 0.5f, -0.25f);
     clap_event_param_value_t invert = param(17, 1, 1), normal = param(119, 1, 0);
@@ -310,7 +439,10 @@ void automation(Audio *a) {
     clap_event_param_value_t change = param(83, 0, -24);
     float previous = 0.5f;
     for (int b = 0; b < 3; b++) {
-        render(a, b ? NULL : EVENTS(&change.header));
+        // Refresh the same target in the middle of the ramp. Its deadline
+        // must not depend on the host's parameter update cadence.
+        if (b == 1) change.header.time = 0;
+        render(a, b == 2 ? NULL : EVENTS(&change.header));
         for (int i = 0; i < BLOCK; i++) {
             int t = b * BLOCK + i - 83;
             if (t < 0) check_gain(a, i, 1);
@@ -328,6 +460,7 @@ void automation(Audio *a) {
     reset(a);
     render(a, NULL);
     check_gain(a, 0, powf(10, -6.0f / 20));
+    transport_gain(a);
 
     // Re-entrant parameter flush under the process gate: keep the last
     // target, even across reset. Reset is never a factory-preset recall.

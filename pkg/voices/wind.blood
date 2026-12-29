@@ -24,6 +24,7 @@ pub struct WindVoice {
     priv pressure: f32 = -1.0
     priv rng: u32 = 1
     priv breath: f32 = 0.0
+    priv release: f32 = 0.011
     priv aperture: f32 = 0.0
     priv lip: f32 = 0.0
     priv phase: f32 = 0.0
@@ -47,6 +48,11 @@ pub fn wind_new(id: str, rate: u64, values: [f64]) -> WindVoice {
 }
 
 pub fn wind_active(v: WindVoice) -> bool { v.active }
+
+/// A quicker lift drains the mouth reservoir faster without cutting the bore.
+pub fn wind_off(mut v: WindVoice, velocity: f64) {
+    v.release = 0.011f32 - 0.007 * velocity.to_f32().clamp(0.0, 1.0)
+}
 
 /// All sound off discards the player and bore, unlike a normal release.
 /// History before the new write origin is unreadable, so retain the storage.
@@ -198,7 +204,7 @@ priv fn wind_player(mut v: WindVoice, p: [f64], g: Gesture, noise: f32, bend: f6
     let target = if g.gate {
         (pressure.min(1.0) * p[2].to_f32() * cc_breath * cc_expression * g.expression.to_f32().max(0.0)).clamp(0.0, 1.0)
     } else { 0.0 }
-    let time = if !g.gate { 0.011f32 } else if elapsed < 0.045 { 0.005 + 0.012 * (1.0 - velocity) } else { 0.005 }
+    let time = if !g.gate { v.release } else if elapsed < 0.045 { 0.005 + 0.012 * (1.0 - velocity) } else { 0.005 }
     v.breath += (target - v.breath) / (1.0 + rate * time)
     if target == 0.0 && v.breath < 0.0000001 { v.breath = 0.0 }
 
