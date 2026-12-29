@@ -69,7 +69,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
     let opts = request.opts
     let e = sound.prepare_playback(graph.music, graph.rig, opts, graph.cuts, queue.meter)?
     if !request.seek { return render_exact(queue, graph, move e)? }
-    defer sound.close(mut e)
+    defer sound.retire_playback(mut e)
     if resident_limit(request.start, e.end) is .Some(err) {
         return SetupResult { failure: .Some(move err) }
     }
@@ -165,7 +165,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 page.runtime += std.perf.now_ns() - started
                 let next = sound.prepare_playback(graph.music, graph.rig, repeat, graph.cuts, queue.meter)?
                 if limiter.is_some() { sound.pair_master(graph.rig, mut next) }
-                sound.close(mut e)
+                sound.retire_playback(mut e)
                 e = move next
                 started = std.perf.now_ns()
                 seam = false

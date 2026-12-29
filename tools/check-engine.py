@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Qualify the live graph and clocked null device: tools/check-engine.py build/bmz."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -272,6 +277,10 @@ track echo = note(E4, 0.5beats).shift(0.5beats) -> synth.studio() -> rack([[rack
         (root / 'plugins.json').write_text(json.dumps({'aux': {'path': str(module), 'class': 'Probe Effect'}}))
         reference = check(root, env, 'play', 480)
         assert reference['master_peak'] > 0 and reference['seek']['latency_frames'] == 0
+        if fmt == 'vst3':
+            # A broken editor factory cannot take down an audio-only worker.
+            audio = check(root, dict(env, BMZ_PROBE_FAULT='view'), 'play', 480)
+            assert audio['pcm_blake3'] == reference['pcm_blake3'] and audio['sink_peak'] > 0
         for fault, latency in [('settle', 5), ('live-change', 39)]:
             r = check(root, dict(env, BMZ_PROBE_FAULT=fault), 'play', 480)
             q = r['seek']
@@ -280,6 +289,80 @@ track echo = note(E4, 0.5beats).shift(0.5beats) -> synth.studio() -> rack([[rack
             assert r['frames'] == r['paced_frames'] == 12000 and q['rendered_frames'] == 12000 + latency, r
             assert not r['missing_frames'] and not r['sink_underruns'], r
             assert r['pcm_blake3'] == reference['pcm_blake3'], (fmt, fault, r)
+
+
+def concurrent_seek(root, env, crash):
+    # Hold every worker in its first setup callback. A serial opener
+    # cannot pass this barrier, regardless of how fast the machine is.
+    path = root / ('failed.sock' if crash else 'ready.sock')
+    env = dict(env, BLOOD_THREADS='4', BMZ_PROBE_RENDEZVOUS=str(path), BMZ_PROBE_STARTUP='1')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as gate, \
+            ThreadPoolExecutor(1) as pool, ExitStack() as stack:
+        gate.bind(str(path))
+        gate.listen(3)
+        gate.settimeout(5)
+        if crash:
+            job = pool.submit(subprocess.run, [BMZ, 'desk', '.', '--check-engine', '--json', '--period', '480'],
+                              cwd=root, env=dict(env, BMZ_PROFILE='play'), stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=10)
+        else:
+            job = pool.submit(check, root, env, 'play', 480)
+        workers = []
+        # Successful playback is independently rendered by a new graph.
+        for _ in range(1 if crash else 2):
+            group = {}
+            for _ in range(3):
+                conn = stack.enter_context(gate.accept()[0])
+                conn.settimeout(2)
+                tag = conn.recv(2)
+                pid, _, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                workers.append(fd)
+                group[tag] = conn, fd
+            assert set(group) == {b'Cs', b'Ve', b'Ce'}, group
+            if crash:
+                # Fail the last insert first. The instrument must win the
+                # diagnostic and the healthy nested VST3 must still close.
+                for tag in (b'Ce', b'Cs'):
+                    conn, fd = group.pop(tag)
+                    conn.sendall(b'x')
+                    assert select.select([fd], [], [], 1)[0]
+            for conn, _ in group.values():
+                conn.sendall(b'r')
+        result = job.result()
+        assert len(select.select(workers, [], [], 0)[0]) == len(workers), 'host leaked after concurrent setup'
+        if crash:
+            reason = (result.stdout + result.stderr).lower()
+            assert 0 < result.returncode < 128 and b'lead.instrument' in reason and b'crash' in reason, reason
+        return result
+
+
+def hosted_seek(root, env):
+    # Off-grid cue in a sustained voice. Preparation may overlap inside
+    # this one strip; processing must still follow its serial/rack order.
+    modules = BMZ.parent / 'host/fixtures'
+    aliases = {name: {'path': str((modules / f'Probe.{kind}').resolve(strict=True)), 'class': 'Probe ' + role}
+               for name, kind, role in [('voice', 'clap', 'Synth'), ('branch', 'vst3', 'Effect'), ('last', 'clap', 'Effect')]}
+    (root / 'plugins.json').write_text(json.dumps(aliases))
+    (root / 'spine.mz').write_text('''piece chased
+meter 4/4
+tempo 120bpm
+form line:3
+tail 0s
+track lead = note(A4, 12beats, gate = 1.0) -> clap("voice") -> [rack([[vst3("branch", params = {Gain: 0.25})], [fx.gain(-6dB)]]), clap("last", params = {Gain: 0.5})] -> master
+''')
+    env = dict(env, BMZ_SEEK_AT='216001', BMZ_PROBE_FAULT='settle')
+    first = check(root, dict(env, BLOOD_THREADS='1'), 'play', 480)
+    second = concurrent_seek(root, env, False)
+    concurrent_seek(root, env, True)
+    for r in (first, second):
+        q = r['seek']
+        assert q['cue'] == 216001 and q['chase_frames'] == 192000 and q['latency_frames'] > 0, q
+        assert r['pcm_blake3'] == r['reference_blake3'] and r['sink_peak'] > 0, r
+        assert r['missing_frames'] == r['sink_underruns'] == q['starved_frames'] == 0, r
+    assert first['pcm_blake3'] == second['pcm_blake3']
+    assert first['seek']['latency_frames'] == second['seek']['latency_frames']
 
 
 def main(root):
@@ -325,6 +408,7 @@ def main(root):
     long_cues(root, env)
     assert not list(root.rglob('*.receipt.json')) and not list(root.rglob('*.wav'))
     plugin_latency(root, env)
+    hosted_seek(root, env)
 
 
 if __name__ == '__main__':

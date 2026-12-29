@@ -33,6 +33,40 @@ automate lead.gain_db = curve([[0, 0dB], [4beats, -6dB]])
     }
 }
 
+test "a sparse hosted chase preserves switch expiry, coincident gestures and a short expression ramp" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"piece sparse
+tempo 120bpm
+form a:1
+track lead = note(C4, 4beats) -> plugin("test") -> master
+"#)?
+        let p = prepare(mut m, "sparse")?
+        let d = p.devices[0]
+        let plan = m.tracks[0]
+        plan.controls = [
+            perform.Control { kind: "ks", at: 0.25, number: 30, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 4064.0 / 8000.0, number: 1, value: 0.5, site: roll.Site {} },
+            perform.Control { kind: "ks", at: 4073.0 / 8000.0, number: 31, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "expression", tone: plan.tones[0].id, lane: "pan", at: 4080.0 / 8000.0,
+                duration: 0.002, endpoint: 4096.0 / 8000.0, previous: 0.0, target: 1.0, value: 1.0, site: roll.Site {} }]
+        let s = Player { rate: 8000, kind: .Hosted }
+        schedule(mut s, plan, m.routing, p.routes[0], 4000)
+        let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
+        assert instrument_events(mut h, mut s, d, plan, 4000, 64) == 64
+        assert h.events.len() == 2 && h.events[0].key == 30 && h.events[1].key == 60
+        let chased = h.events[0].note
+        let held = h.events[1].note
+        h.events.clear()
+        assert instrument_events(mut h, mut s, d, plan, 4064, 89) == 89
+        let ev = h.events
+        assert ev.len() == 5 && ev[0].kind == 4 && ev[0].offset == 0
+        assert ev[1].kind == 2 && ev[1].note == chased && ev[1].offset == 0
+        assert ev[2].kind == 1 && ev[2].key == 31 && ev[2].offset == 9
+        assert ev[3].kind == 8 && ev[3].note == held && ev[3].offset == 32 && ev[3].value == 1.0
+        assert ev[4].kind == 2 && ev[4].note == ev[2].note && ev[4].offset == 73
+    }
+}
+
 test "a chased strip meter and paired master keep the same limiter history as continuous playback" {
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece aligned

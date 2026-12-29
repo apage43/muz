@@ -222,7 +222,7 @@ priv fn play_events(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan,
         s.cursor += 1
         match e.order {
             0 => { if h.notes[e.slot].tone == plan.tones[e.index].id { release_slot(mut h, e.slot, offset) } }
-            2 => { for slot in 0..s.voices.len() { release_slot(mut h, slot, offset) } }
+            2 => { for slot in 0..h.notes.len() { release_slot(mut h, slot, offset) } }
             3 => hosted_attack(mut h, d, plan, e, s.rate, offset),
             _ => hosted_control(mut h, d, plan.controls[e.index], e, offset),
         }

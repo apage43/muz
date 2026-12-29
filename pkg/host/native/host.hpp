@@ -62,6 +62,7 @@ struct Plugin {
     WindowHost window;
     double rate = 48000;
     bool offline = false, editor = false, visible = false, active = false;
+    bool probe_editor = true;
     bool note_input = false, midi = false, wheel = false, note_expression = false;
     std::atomic<bool> dirty{false}, restart_requested{false};
     std::atomic<bool> preview_pending{false};

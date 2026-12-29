@@ -238,9 +238,11 @@ public:
         parameters = ext<clap_plugin_params_t>(CLAP_EXT_PARAMS);
         state = ext<clap_plugin_state_t>(CLAP_EXT_STATE);
 #ifdef BMZ_HOST_X11
-        gui = ext<clap_plugin_gui_t>(CLAP_EXT_GUI);
-        editor = gui && (gui->is_api_supported(plug, CLAP_WINDOW_API_X11, true) ||
-                         gui->is_api_supported(plug, CLAP_WINDOW_API_X11, false));
+        if (probe_editor) {
+            gui = ext<clap_plugin_gui_t>(CLAP_EXT_GUI);
+            editor = gui && (gui->is_api_supported(plug, CLAP_WINDOW_API_X11, true) ||
+                             gui->is_api_supported(plug, CLAP_WINDOW_API_X11, false));
+        }
 #endif
     }
     void activate() override {

@@ -177,7 +177,7 @@ priv fn prepare_effect(d: Device, opts: Options, meter: Setup, mut kernels: Vec<
 }
 
 priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u64, inputs: [Feed],
-                  mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut stages: Vec<Processor>, meter: Setup) -> u64
+                  mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut opened: Vec<Opening>, mut stages: Vec<Processor>, meter: Setup) -> u64
         needs { patch.Jit, host.Worker } fails { roll.Error } {
     let d = p.devices[index]
     if d.unavailable is .Some(e) { fail e.clone() }
@@ -193,7 +193,7 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
     }
     match state.effect.algorithm {
         .Hosted => {
-            state.effect.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut state.counts, meter)?
+            state.effect.kernel = launch(mut hosts, mut opened, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut state.counts, meter)?
             state.latency = state.counts.latency
             state.tail = state.counts.tail
         }
@@ -205,7 +205,7 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
                 let leg = Leg { dry: planes(opts.block), levels: [b.db, b.pan, 0.0, 0.0] }
                 let tail = 0u64
                 for sub in b.chain {
-                    let slot = processor(m, p, opts, sub, origin, inputs, mut kernels, mut hosts, mut stages, meter)?
+                    let slot = processor(m, p, opts, sub, origin, inputs, mut kernels, mut hosts, mut opened, mut stages, meter)?
                     tail = tail.saturating_add(stages[slot].tail)
                     leg.processors.push(slot)
                 }

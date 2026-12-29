@@ -48,7 +48,7 @@ priv fn editor_run(mut h: EditorHost, r: EditorRequest, mut reply: EditorResult)
         .Load | .Restore => {
             host.close(mut h.session)
             let .Some(load) = r.load else { fail conflict("Missing editor input") }
-            try { sound.open_plugin(mut h.session, load.device, RATE, false, load.bytes, load.class_id)? }
+            try { sound.open_plugin(mut h.session, load.device, RATE, false, load.bytes, load.class_id, false)? }
                 catch { err => fail conflict(err.message) }
             h.stopped = false
             h.format = sound.host_settings(load.device).format.clone()

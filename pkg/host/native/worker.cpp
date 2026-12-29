@@ -348,6 +348,7 @@ struct Module {
         plugin->desc = *chosen;
         plugin->rate = m.rate;
         plugin->offline = m.flags & 1;
+        plugin->probe_editor = !(m.flags & BMZ_HOST_AUDIO_ONLY);
         plugin->create();
         if (!state.empty()) plugin->load(state);
         plugin->activate();

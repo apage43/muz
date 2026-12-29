@@ -82,25 +82,88 @@ priv fn run_wave(mut channels: [Channel], m: score.Score, p: Plan, buses: [Bus],
     for c in mut channels { if c.problem.take() is .Some(err) { fail move err } }
 }
 
-// Wiring needs no upstream audio. Each host still initializes and settles
-// on its own process's main thread. Cap simultaneous starts separately from
-// processing width: a single plugin can itself start a bank of loader threads.
+priv fn prepare_channel(m: score.Score, p: Plan, opts: Options, choice: Selection, origin: u64,
+                        key: Option<perform.Plan>, track: u64, meter: Setup, i: u64, move opened: Vec<Opening>) -> Channel
+        needs { patch.Jit, host.Worker } {
+    let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, p.routes[i]) }
+    // A cancelled or failed strip can leave starts that haven't yet been
+    // transferred to its host table, including ones inside a later rack.
+    try { wire_channel(mut c, mut opened, m, p, opts, choice.through[i], origin, key, track, meter)? }
+    catch { err => c.problem = .Some(move err) }
+    for unused in mut opened { host.close(mut unused.session) }
+    if meter.enabled && c.problem.is_none() && !setup_cancelled(meter) { let _ = meter.wired.fetch_add(1, .Release) }
+    move c
+}
+
+priv struct SetupUnit { slot: u64, device: u64 = std.u64.MAX }
+priv enum Wired { Route(Channel), Plugin(Opening) }
+priv struct StripSetup { route: u64, ready: Option<Channel> = .None, opened: Vec<Opening> = [] }
+
+// Audio flows in series through a strip, but opening, verifying and
+// settling each isolated process needs no upstream audio. Split long
+// chains without nesting task pools or raising the total loader limit.
+// Keys can suppress individual instruments: there wire only on demand.
 priv fn prepare_channels(m: score.Score, p: Plan, opts: Options, choice: Selection, origin: u64,
                          key: Option<perform.Plan>, track: u64, meter: Setup) -> Vec<Channel>
         needs { patch.Jit, host.Worker, std.tasks.Tasks } {
     let order = p.order.filter { i => choice.active[i] }
     if meter.enabled { meter.routes.store(order.len(), .Release) }
     let limit = std.num.min(std.tasks.Tasks.width(), 8u64)
-    std.tasks.for_n_bounded<Channel>(order.len(), limit) { j =>
-        let i = order[j]
-        let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, p.routes[i]) }
-        // Return even partially wired routes to the engine. It owns all
-        // workers and kernels before propagating the first error in order.
-        try { wire_channel(mut c, m, p, opts, choice.through[i], origin, key, track, meter)? }
-        catch { err => c.problem = .Some(move err) }
-        if meter.enabled && c.problem.is_none() && !setup_cancelled(meter) { let _ = meter.wired.fetch_add(1, .Release) }
-        c
+    if limit <= 1 || !opts.live_seek || key.is_some() || !order.any({ i =>
+            choice.frozen[i] == std.u64.MAX && p.routes[i].devices.count({ d => p.devices[d].hosted }) > 1
+        }) {
+        return std.tasks.for_n_bounded<Channel>(order.len(), limit) { j =>
+            prepare_channel(m, p, opts, choice, origin, key, track, meter, order[j], [])
+        }
     }
+    let jobs = Vec.with_capacity<SetupUnit>(order.len())
+    for j in 0..order.len() {
+        let i = order[j]
+        let devices = p.routes[i].devices
+        if choice.frozen[i] != std.u64.MAX || devices.count({ d => p.devices[d].hosted }) <= 1 {
+            jobs.push(SetupUnit { slot: j })
+            continue
+        }
+        // The prepared device list is instrument then depth-first inserts.
+        // Push in reverse so binding pops in precisely that same order.
+        let k = devices.len()
+        while k > 0 {
+            k -= 1
+            if p.devices[devices[k]].hosted { jobs.push(SetupUnit { slot: j, device: devices[k] }) }
+        }
+    }
+    let work = std.tasks.for_n_bounded<Wired>(jobs.len(), limit) { j =>
+        let job = jobs[j]
+        if job.device == std.u64.MAX {
+            return Wired.Route(prepare_channel(m, p, opts, choice, origin, key, track, meter, order[job.slot], []))
+        }
+        Wired.Plugin(opening(p.devices[job.device], opts, m.env.clock, origin, meter))
+    }
+    let strips = Vec.with_capacity<StripSetup>(order.len())
+    for i in order { strips.push(StripSetup { route: i }) }
+    let j = 0u64
+    for item in move work {
+        let slot = jobs[j].slot
+        match move item {
+            .Route(c) => strips[slot].ready = .Some(move c),
+            .Plugin(start) => strips[slot].opened.push(move start),
+        }
+        j += 1
+    }
+    let chunk = (strips.len() + limit - 1) / limit
+    std.tasks.par_for_chunks_mut(mut strips, chunk) { _, mut group =>
+        for strip in mut group {
+            if strip.ready.is_some() { continue }
+            strip.ready = .Some(prepare_channel(m, p, opts, choice, origin, key, track, meter, strip.route,
+                std.mem.take(mut strip.opened)))
+        }
+    }
+    let channels = Vec.with_capacity<Channel>(order.len())
+    for strip in move strips {
+        let .Some(c) = move strip.ready else { assert false; continue }
+        channels.push(move c)
+    }
+    move channels
 }
 
 priv fn exchange_buses(mut channels: [Channel], mut buses: [Bus]) {

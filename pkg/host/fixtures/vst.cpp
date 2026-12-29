@@ -223,7 +223,10 @@ public:
     double getParamNormalized(ParamID id) override { return value(id); }
     tresult setParamNormalized(ParamID id, double x) override { parameter(id, x); return kResultOk; }
     tresult setComponentHandler(IComponentHandler *h) override { handler = h; return kResultOk; }
-    IPlugView *createView(FIDString name) override { return !strcmp(name, ViewType::kEditor) ? new View(handler, settings.gain) : nullptr; }
+    IPlugView *createView(FIDString name) override {
+        if (probe::fault("view")) abort();
+        return !strcmp(name, ViewType::kEditor) ? new View(handler, settings.gain) : nullptr;
+    }
     tresult getMidiControllerAssignment(int32 bus, int16 channel, CtrlNumber cc, ParamID &id) override {
         if (!instrument || bus || channel || (cc != 1 && cc != kPitchBend)) return kResultFalse;
         if (cc == kPitchBend && probe::fault("cc-only")) return kResultFalse;

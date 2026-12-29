@@ -152,13 +152,14 @@ priv fn verify(mut s: Session, image: Image) -> bool needs { Worker } {
 }
 
 priv fn launch(mut s: Session, op: u64, path: str, format: str, class_id: str, state: [u8], rate: u64, offline: bool,
-               image: Image) -> bool needs { Worker } {
+               image: Image, audio_only: bool = false) -> bool needs { Worker } {
     if s.channel.fd >= 0 { s.error = "Close the previous plugin session first"; return false }
     s = Session {}
     let flags = if offline { 1u64 } else { 0u64 }
     if format == "Clap" || format == "clap" || format == "CLAP" { flags += 2 }
     else if format == "Vst3" || format == "vst3" || format == "VST3" { flags += 4 }
     else if !format.is_empty() { s.error = "Unsupported plugin format"; return false }
+    if audio_only { flags += 8 }
     if op == 14 && (image.path.is_empty() || image.size == 0 || image.blake3.len() != 64 || format.is_empty()) {
         s.error = "Missing prepared plugin module identity"
         return false
@@ -179,8 +180,9 @@ pub fn scan_as(mut s: Session, path: str, format: str) -> bool needs { Worker } 
     launch(mut s, 1, path, format, "", [], 48000, true, Image {})
 }
 pub fn scan(mut s: Session, path: str) -> bool needs { Worker } { scan_as(mut s, path, "") }
-pub fn open_verified(mut s: Session, image: Image, format: str, class_id: str, rate: u64, offline: bool) -> bool needs { Worker } {
-    launch(mut s, 14, "", format, class_id, [], rate, offline, image)
+pub fn open_verified(mut s: Session, image: Image, format: str, class_id: str, rate: u64, offline: bool,
+                     audio_only: bool) -> bool needs { Worker } {
+    launch(mut s, 14, "", format, class_id, [], rate, offline, image, audio_only)
 }
 pub fn open_as(mut s: Session, path: str, format: str, class_id: str, state: [u8], rate: u64, offline: bool) -> bool needs { Worker } {
     launch(mut s, 2, path, format, class_id, state, rate, offline, Image {})

@@ -138,7 +138,9 @@ priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routin
         }
         if off { out.events.push(Event { frame: release, order: 0, index: i, slot }) }
     }
-    out.voices = Vec.filled<Voice>(slots, Voice {})
+    // Hosted notes have their own note IDs and expression state. The
+    // sampler also owns its physical voices, independently of score slots.
+    if !(out.kind is .Hosted | .Sample) { out.voices = Vec.filled<Voice>(slots, Voice {}) }
     schedule_controls(mut out, plan, start, held)
     if !plan.strings.is_empty() { schedule_strings(mut out.events, plan, start, out.rate, held) }
 }

@@ -240,9 +240,13 @@ public:
         mapping = query<IMidiMapping>(control, IMidiMapping_iid);
         midi = mapping != nullptr;
 #ifdef BMZ_HOST_X11
-        auto *v = control->createView(ViewType::kEditor);
-        editor = v && v->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultOk;
-        drop(v);
+        // Some controllers build an entire editor just to answer this
+        // question. Keep the controller for state, MIDI and parameters.
+        if (probe_editor) {
+            auto *v = control->createView(ViewType::kEditor);
+            editor = v && v->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultOk;
+            drop(v);
+        }
 #endif
     }
     void activate() override {

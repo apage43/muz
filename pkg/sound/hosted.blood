@@ -35,12 +35,15 @@ priv fn plugin_error(d: Device, reason: str) -> roll.Error {
 
 /// A class name in an alias is not a preset identity: compare the wrapped ID
 /// to the actual selected class before restoring it.
-pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: bool, preview: [u8], expected_class: str)
+pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: bool, preview: [u8], expected_class: str,
+                   audio_only: bool)
         needs { host.Worker } fails { roll.Error } {
     let spec = d.plugin
     if d.unavailable is .Some(e) { fail e.clone() }
     if spec.path.is_empty() { fail plugin_error(d, "resolve plugin dependencies before starting audio") }
-    if !host.open_verified(mut session, d.module, spec.format, spec.plugin_id, rate, offline) { fail plugin_error(d, session.error) }
+    if !host.open_verified(mut session, d.module, spec.format, spec.plugin_id, rate, offline, audio_only) {
+        fail plugin_error(d, session.error)
+    }
     errdefer host.close(mut session)
     let expected = if !preview.is_empty() { expected_class } else { d.state_class }
     if !expected.is_empty() {
@@ -61,15 +64,36 @@ pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: boo
     }
 }
 
-priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Transport, side: bool, mut bank: Bank, mut profile: Counts)
-        needs { host.Worker } fails { roll.Error } {
+// A cold Fast graph can open several devices on one strip concurrently.
+// Keep failures with the individual sessions until the strip binds them
+// in score order; a partial start is still owned and must be closed.
+priv struct Opening { session: host.Session = host.session(), problem: Option<roll.Error> = .None }
+
+priv fn start_plugin(mut session: host.Session, d: Device, opts: Options, clock: conductor.Clock, origin: u64, meter: Setup)
+        needs { dsp.Math, host.Worker } fails { roll.Error } {
+    if setup_cancelled(meter) { fail issue(d.site, "E0381", "Playback cancelled") }
+    if meter.enabled { let _ = meter.plugins.fetch_add(1, .Release) }
+    defer finish_setup_step(meter, true)
     let offline = !opts.live && (d.offline ?? true)
     if opts.live && opts.plugins.find_index({ p => p.path == d.path }) is .Some(i) {
         let capture = opts.plugins[i]
         if capture.state.is_empty() || capture.class_id.is_empty() { fail plugin_error(d, "missing captured state or plugin class") }
-        open_plugin(mut h.session, d, opts.rate, offline, capture.state, capture.class_id)?
-    } else { open_plugin(mut h.session, d, opts.rate, offline, [], "")? }
-    if !host.settle(mut h.session, transport) { fail plugin_error(d, h.session.error) }
+        open_plugin(mut session, d, opts.rate, offline, capture.state, capture.class_id, true)?
+    } else { open_plugin(mut session, d, opts.rate, offline, [], "", true)? }
+    let (transport, _) = quantum(clock, position(clock, origin, opts.rate), opts.rate, opts.block)
+    if !host.settle(mut session, transport) { fail plugin_error(d, session.error) }
+}
+
+priv fn opening(d: Device, opts: Options, clock: conductor.Clock, origin: u64, meter: Setup)
+        -> Opening needs { dsp.Math, host.Worker } {
+    let start = Opening {}
+    try { start_plugin(mut start.session, d, opts, clock, origin, meter)? }
+    catch { err => start.problem = .Some(move err) }
+    move start
+}
+
+priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Counts)
+        fails { roll.Error } {
     let info = try { plugs.describe(h.session.info)? } catch {
         plugs.Error { message } => fail plugin_error(d, message)
     }
@@ -86,8 +110,8 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
     profile.tail = h.session.tail
     profile.restarts = h.session.restarts
     let samples = 2 * std.num.min(4096u64, opts.block)
-    h.pcm = Vec.with_capacity<f32>(samples)
-    if side { h.side = Vec.with_capacity<f32>(samples) }
+    h.pcm = Vec.filled<f32>(samples, 0.0)
+    if side { h.side = Vec.filled<f32>(samples, 0.0) }
     h.events = Vec.with_capacity<host.Event>(std.num.max(64u64, samples))
     if d.instrument {
         h.notes = Vec.filled<NoteState>(16, NoteState {})
@@ -131,15 +155,14 @@ priv fn bind_control(mut h: Hosted, d: Device, i: u64, c: plugs.Control, mut ban
     h.params.push(move param)
 }
 
-priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
+priv fn launch(mut all: Vec<Hosted>, mut opened: Vec<Opening>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
                side: bool, mut bank: Bank, mut profile: Counts, meter: Setup) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
     if setup_cancelled(meter) { fail issue(d.site, "E0381", "Playback cancelled") }
-    if meter.enabled { let _ = meter.plugins.fetch_add(1, .Release) }
-    defer finish_setup_step(meter, true)
-    let (transport, _) = quantum(clock, position(clock, origin, opts.rate), opts.rate, opts.block)
+    let start = opened.pop() ?? opening(d, opts, clock, origin, meter)
     let slot = all.len()
-    all.push(Hosted {})
-    bind_plugin(mut all[slot], d, opts, transport, side, mut bank, mut profile)?
+    all.push(Hosted { session: move start.session })
+    if start.problem.take() is .Some(err) { fail move err }
+    bind_plugin(mut all[slot], d, opts, side, mut bank, mut profile)?
     slot
 }
 
@@ -218,21 +241,22 @@ priv fn quantum(clock: conductor.Clock, t: Time, rate: u64, remaining: u64) -> (
     (transport, count)
 }
 
-priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: Planes, base: u64, mut profile: Counts)
+priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: Planes, base: u64, frames: u64, mut profile: Counts)
         needs { host.Worker } fails { roll.Error } {
     if h.events.len() > 65536 { fail plugin_error(d, "too many simultaneous events at frame ${transport.frame}") }
-    if !host.process(mut h.session, transport, h.events, mut h.pcm, h.side) { fail plugin_error(d, h.session.error) }
+    let side = if h.side.is_empty() { 0u64 } else { 2 * frames }
+    if !host.process(mut h.session, transport, h.events, mut h.pcm[..2 * frames], h.side[..side]) { fail plugin_error(d, h.session.error) }
     profile.lost = h.session.lost
     profile.restarts = h.session.restarts
     profile.tail = h.session.tail
     let expected = profile.latency - h.padding.ring.len()
     if h.padding.ring.is_empty() {
-        for i in 0..h.pcm.len() / 2 {
+        for i in 0..frames {
             block.left[base + i] = h.pcm[2 * i]
             block.right[base + i] = h.pcm[2 * i + 1]
         }
     } else {
-        for i in 0..h.pcm.len() / 2 {
+        for i in 0..frames {
             let y = aligned(mut h.padding, Pair { l: h.pcm[2 * i], r: h.pcm[2 * i + 1] })
             block.left[base + i] = y.l
             block.right[base + i] = y.r
@@ -252,8 +276,6 @@ priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: P
         resize_delay(mut h.padding, profile.latency - h.session.latency)
     }
     h.events.clear()
-    h.pcm.clear()
-    h.side.clear()
 }
 
 priv fn plugin_insert(mut h: Hosted, mut proc: Processor, d: Device, clock: conductor.Clock, sources: [Bus],
@@ -264,26 +286,53 @@ priv fn plugin_insert(mut h: Hosted, mut proc: Processor, d: Device, clock: cond
         let t = clock_at(clock, times, base, proc.offset, rate)
         let end = if base < lead { lead } else { n }
         let (transport, count) = quantum(clock, t, rate, end - base)
-        let j = 0u64
-        while j < count {
-            let i = base + j
-            let x = Pair { l: block.left[i], r: block.right[i] }
-            h.pcm.push(x.l); h.pcm.push(x.r)
-            if proc.key != std.u64.MAX {
-                let src = sources[proc.key].output
-                let key = aligned(mut proc.key_delay, Pair { l: src.left[i], r: src.right[i] })
-                h.side.push(key.l * proc.key_gain); h.side.push(key.r * proc.key_gain)
+        // Only transport boundaries need a full conductor lookup. Written
+        // and live parameter curves use the latency-aligned sample number.
+        let j = count
+        if (base >= lead && !proc.params.moves.is_empty()) || !proc.mods.is_empty() {
+            j = 0
+            while j < count {
+                let i = base + j
+                if i >= lead { host_automation(mut h, mut proc.params, Time { frame: behind(times[i].frame, proc.offset) }, j) }
+                for mod in proc.mods { queue_param(mut h, mod.slot, mod.values[i].to_f64(), j) }
+                j += 1
+                if h.events.len() >= 32768 { break }
             }
-            if i >= lead && !proc.params.moves.is_empty() {
-                host_automation(mut h, mut proc.params, clock_at(clock, times, i, proc.offset, rate), j)
-            }
-            for mod in proc.mods { queue_param(mut h, mod.slot, mod.values[i].to_f64(), j) }
-            j += 1
-            if h.events.len() >= 32768 { break }
         }
-        submit(mut h, d, transport, mut block, base, mut proc.counts)?
+        for k in 0..j {
+            h.pcm[2 * k] = block.left[base + k]
+            h.pcm[2 * k + 1] = block.right[base + k]
+        }
+        if proc.key != std.u64.MAX {
+            let src = sources[proc.key].output
+            for k in 0..j {
+                let key = aligned(mut proc.key_delay, Pair { l: src.left[base + k], r: src.right[base + k] })
+                h.side[2 * k] = key.l * proc.key_gain
+                h.side[2 * k + 1] = key.r * proc.key_gain
+            }
+        }
+        submit(mut h, d, transport, mut block, base, j, mut proc.counts)?
         base += j
     }
+}
+
+// Only skip empty event work, never the processor call. A switch expiry
+// is itself an event; gestures at that sample still run before the lift.
+priv fn instrument_events(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan, first: u64, count: u64) -> u64 {
+    let j = 0u64
+    while j < count {
+        if s.bank.moves.is_empty() && h.moving.is_empty() {
+            let next = first + count
+            if s.cursor < s.events.len() { next = std.num.min(next, s.events[s.cursor].frame) }
+            for sw in h.switches { next = std.num.min(next, sw.release) }
+            if next == first + count { return count }
+            if next > first + j { j = next - first }
+        }
+        play_events(mut h, mut s, d, plan, Time { frame: first + j }, j)
+        j += 1
+        if h.events.len() >= 32768 { break }
+    }
+    j
 }
 
 priv fn plugin_play(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan, clock: conductor.Clock,
@@ -293,20 +342,16 @@ priv fn plugin_play(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan,
     s.prime -= base
     while base < n {
         let (transport, count) = quantum(clock, clock_at(clock, times, base, s.offset, s.rate), s.rate, n - base)
-        let j = 0u64
-        while j < count {
-            let t = clock_at(clock, times, base + j, s.offset, s.rate)
-            if s.detector != std.u64.MAX {
-                let signal = buses[s.detector].output
-                h.side.push(signal.left[base + j] * s.detector_gain)
-                h.side.push(signal.right[base + j] * s.detector_gain)
+        let frames = instrument_events(mut h, mut s, d, plan, transport.frame, count)
+        std.slice.fill(mut h.pcm[..2 * frames], 0f32)
+        if s.detector != std.u64.MAX {
+            let signal = buses[s.detector].output
+            for j in 0..frames {
+                h.side[2 * j] = signal.left[base + j] * s.detector_gain
+                h.side[2 * j + 1] = signal.right[base + j] * s.detector_gain
             }
-            h.pcm.push(0.0); h.pcm.push(0.0)
-            play_events(mut h, mut s, d, plan, t, j)
-            j += 1
-            if h.events.len() >= 32768 { break }
         }
-        submit(mut h, d, transport, mut block, base, mut profile)?
-        base += j
+        submit(mut h, d, transport, mut block, base, frames, mut profile)?
+        base += frames
     }
 }

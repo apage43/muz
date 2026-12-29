@@ -84,6 +84,17 @@ pub fn close(mut e: Engine) needs { patch.Jit, host.Worker } {
     for c in mut e.channels { close_channel(mut c) }
 }
 
+/// A replacement Fast pass waits for the previous renderer to retire.
+/// Close independent process groups concurrently, still joining every
+/// close before the next graph may launch. Inline callers need no pool.
+pub fn retire_playback(mut e: Engine) needs { patch.Jit, host.Worker, std.tasks.Tasks } {
+    if std.tasks.Tasks.width() <= 1 || e.channels.count({ c => !c.hosts.is_empty() }) < 2 {
+        close(mut e)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut e.channels, 1) { _, mut group => close_channel(mut group[0]) }
+}
+
 /// Only recording jobs need per-attack history. In particular a live
 /// instrument or MIDI monitor must never grow a log on its audio thread.
 pub fn report_unanswered(mut e: Engine, m: score.Score, p: Plan) {
@@ -112,7 +123,7 @@ priv fn tap_of(edge: wire.Edge) -> Tap {
     match edge.tap { "input" => .Input, "insert" => .Insert, _ => .Output }
 }
 
-priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inputs: [Feed],
+priv fn wire_channel(mut c: Channel, mut opened: Vec<Opening>, m: score.Score, p: Plan, opts: Options, inputs: [Feed],
                      origin: u64, key: Option<perform.Plan>, track: u64, meter: Setup) needs { patch.Jit, host.Worker } fails { roll.Error } {
     if setup_cancelled(meter) { return }
     let r = p.routes[c.route]
@@ -136,7 +147,7 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
                     c.player.detector_gain = link_gain(edge.db)
                 }
             }
-            c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts, meter)?
+            c.player.plugin = launch(mut c.hosts, mut opened, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts, meter)?
         } else { c.counts.latency = c.player.latency }
     } else if !r.chain.is_empty() { c.trim = input_trim(m, opts, "${r.id}.in") }
     for feed in inputs {
@@ -148,7 +159,7 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
     }
     for index in r.chain {
         if setup_cancelled(meter) { return }
-        let slot = processor(m, p, opts, index, origin, inputs, mut c.kernels, mut c.hosts, mut c.stages, meter)?
+        let slot = processor(m, p, opts, index, origin, inputs, mut c.kernels, mut c.hosts, mut opened, mut c.stages, meter)?
         c.effects.push(slot)
     }
 }
@@ -373,9 +384,9 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
             c.bus.insert.right[i] = if k < audio.len() { audio[k + 1] } else { 0.0 }
         }
     } else {
-        // Direct sample strips overwrite both planes, including rests.
-        // Materialize the input only for a real feed, trim or input tap.
-        if c.player.kind != .Sample || !c.feeds.is_empty() || !c.bus.input.left.is_empty() ||
+        // Instruments overwrite both planes, including rests. Kits alone
+        // process the summed pad input. Never skip a real feed, trim or tap.
+        if (c.player.kind is .None | .Kit) || !c.feeds.is_empty() || !c.bus.input.left.is_empty() ||
                 !constant(c.trim.level) || !constant(c.trim.pan) {
             sum_inputs(mut c.bus.insert, mut c.feeds, buses, times, n, elapsed)
             trim_input(mut c.trim, mut c.bus.insert, times, c.bus.offset, elapsed, n)

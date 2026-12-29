@@ -10,6 +10,10 @@
 #define MAX_EVENTS 65536u
 #define MAX_FRAMES 4096u
 
+// Command.flags on open: bit 0 offline, bits 1/2 CLAP/VST3. A render
+// session never needs an editor, even in an editor-capable installation.
+#define BMZ_HOST_AUDIO_ONLY 8u
+
 // Pin: path is the selected file, parent is its expected byte count. Reply
 // streams that many sealed bytes in state. Only OpenPinned approves loading.
 enum Operation { Scan = 1, Open, Set, Load, Capture, Block, Stop, Restart, Show, Hide, StatusQuery, Close, Pin, OpenPinned, Settle, Preview };

@@ -387,6 +387,17 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
             i = end
             continue
         }
+        // These players don't tick a dormant voice. Stop at the next
+        // event, even a controller during a rest; a patch's decimator
+        // and a string instrument's coupled body still run to completion.
+        if !moving && s.kind != .String && s.sounding.is_empty() && !s.draining {
+            let end = if s.cursor == s.events.len() { count }
+                else { std.num.min(count, s.events[s.cursor].frame - times[0].frame) }
+            std.slice.fill(mut bus.left[i..end], 0f32)
+            std.slice.fill(mut bus.right[i..end], 0f32)
+            i = end
+            continue
+        }
         let pair = voice_frame(mut s, d, s.bank.values, t, mut kernels)
         bus.left[i] = pair.l
         bus.right[i] = pair.r
