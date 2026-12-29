@@ -20,6 +20,7 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
     if !args.change.is_empty() && live.playable { session.resume(mut live, args.change) }
     let app = studio(move live, args.patch || (args.scene is "patch" | "patch-inspector"))
+    dock_restore(mut app)
     if args.scene == "patch-inspector" { inspector_scene(mut app) }
     tl_open_layout(mut app)
     app.primary = move primary
@@ -88,6 +89,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
     let next_refresh = 0u64
     let suppress = 0u64
     let burst = 0u64
+    let hint = HintTimer {}
     let wiring = false
     let titlebar = ui.key("desk").child("top").child("titlebar")
     let registered = ui.Rect.zero()
@@ -136,6 +138,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             try { session.window_mix(mut app.live, setup, requests, mut wiring)? } catch { e => app.live.status = e.message.clone() }
             if !session.updating(app.live) || requested != app.live.requested { scene.invalidate() }
         }
+        if hint_tick(mut hint, scene, mut app, now) { scene.invalidate() }
         let kind = scene.step_host_with(app, mut win, studio_draw)
         if !(kind is .Idle) {
             let _ = win.present(mut scene, kind, scene.wants_frame())
@@ -184,6 +187,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
         if n == 0 { burst = 0; continue }
         burst = (burst + 1) % 8
         let ev = events[0]
+        if hint_input(mut hint, ev.kind, mut app) { scene.invalidate() }
         // Physical input precedes the host's logical key/text translation. Keep
         // its stamp across polls, including the one-element inbox boundary.
         if ev.kind == 256 || ev.kind == 257 {
@@ -200,6 +204,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             disarm(mut app)
             if app.pencil.stroke.is_some() { sk_cancel(mut app.pad, mut app.pencil) }
             app.timeline.drag = .None
+            app.docks.drag = .None
             if app.console.drag.is_some() { approval_abort(mut app) }
             app.console.drag = .None
             scene.invalidate()

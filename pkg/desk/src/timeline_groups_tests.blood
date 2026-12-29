@@ -73,10 +73,23 @@ bus far = [] -> master
         tl_group_action(mut s, .Percussion)
         assert s.timeline.groups.len() == 6 && !s.live.tracks[4].mute
         for i in 0..s.live.tracks.len() { assert s.timeline.order[i] == i }
-        tl_group_action(mut s, .Editor)
-        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
         draw_fake(mut scene, s)
-        assert geometry_ok(scene)
+        scene.input_with(mut s, .Key { key: .Char('g'), mods: ui.Mods { cmd: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let body = ui.key("desk").child("body")
+        let actions = body.child("arrangeLayers").child("ruleMenu").child("position").child("panel").child("actions")
+        let .Some(drums_button) = scene.rect_of(actions.child("drums")) else { assert false; return }
+        trace_click(mut scene, mut s, drums_button.x + 12.0, drums_button.y + 12.0)
+        assert s.timeline.layout.percussion && s.timeline.lanes[1].group == s.timeline.lanes[4].group
+        key_in(mut scene, mut s, .Char('p'))
+        assert !s.timeline.layout.percussion && s.timeline.groups.len() == 6
+        let .Some(edit) = scene.rect_of(actions.child("edit")) else { assert false; return }
+        trace_click(mut scene, mut s, edit.x + 12.0, edit.y + 12.0)
+        assert s.timeline.menu == .Closed && s.timeline.edit_groups && geometry_ok(scene)
+        let .Some(done) = scene.rect_of(body.child("destinations").child("done")) else { assert false; return }
+        trace_click(mut scene, mut s, done.x + 12.0, done.y + 12.0)
+        assert !s.timeline.edit_groups && s.live.selected == 0 && !s.live.requested
     }
 }
 
@@ -102,18 +115,39 @@ bus hall = [] -> master
         s.timeline.layout_path = tmp.join("layout.json")?
         select_strip(mut s, 2)
         let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
-        tl_group_action(mut s, .Menu(.Group))
         draw_fake(mut scene, s)
-        let panel = ui.key("desk").child("body").child("arrangeLayers").child("ruleMenu").child("position").child("panel")
+        let root = ui.key("desk").child("body")
+        let .Some(viewport) = scene.rect_of(root.child("viewport")) else { assert false; return }
+        let .Some(group) = scene.rect_of(root.child("timelineTools").child("group")) else { assert false; return }
+        trace_click(mut scene, mut s, group.x + 12.0, group.y + 12.0)
+        let panel = root.child("arrangeLayers").child("ruleMenu").child("position").child("panel")
         let .Some(bounds) = scene.rect_of(panel) else { assert false; return }
-        let behind = ui.key("desk").child("body").child("arrangeLayers").child("behind")
-        let .Some(toolbar) = scene.rect_of(behind.child("groupBar")) else { assert false; return }
+        let behind = root.child("arrangeLayers").child("behind")
+        let .Some(toolbar) = scene.rect_of(behind.child("timelineTools")) else { assert false; return }
         let .Some(body) = scene.rect_of(behind) else { assert false; return }
         assert bounds.y >= toolbar.y + toolbar.h && bounds.y + bounds.h <= body.y + body.h
+        assert scene.rect_of(behind.child("viewport")) is .Some(open) && open == viewport
+        let .Some(collapse) = scene.rect_of(panel.child("actions").child("folds").child("collapse")) else { assert false; return }
+        trace_click(mut scene, mut s, collapse.x + 12.0, collapse.y + 12.0)
+        assert s.timeline.menu == .Closed && s.timeline.order.len() == 2 && s.live.selected == 2
+        trace_click(mut scene, mut s, group.x + 12.0, group.y + 12.0)
+        let .Some(expand) = scene.rect_of(panel.child("actions").child("folds").child("expand")) else { assert false; return }
+        trace_click(mut scene, mut s, expand.x + 12.0, expand.y + 12.0)
+        assert s.timeline.menu == .Closed && s.timeline.order.len() == 5 && s.live.selected == 2
+        trace_click(mut scene, mut s, group.x + 12.0, group.y + 12.0)
         key_in(mut scene, mut s, .Right)
         key_in(mut scene, mut s, .Space)
         assert geometry_ok(scene) && !s.live.requested
         key_in(mut scene, mut s, .Escape)
+        scene.input_with(mut s, .Key { key: .Char('s'), mods: ui.Mods { opt: true } }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(bus) = scene.rect_of(panel.index(0).index(1).child("field")) else { assert false; return }
+        trace_click(mut scene, mut s, bus.x + 12.0, bus.y + 12.0)
+        key_in(mut scene, mut s, .Char('r'))
+        assert s.timeline.layout.sort[0].field == .Bus && s.timeline.layout.sort[0].descending
+        key_in(mut scene, mut s, .Char('0'))
+        key_in(mut scene, mut s, .Escape)
+        assert s.timeline.layout.sort.is_empty() && s.live.selected == 2
         let a = s.timeline.lanes[2].group
         let b = s.timeline.lanes[1].group
         let room = s.timeline.groups[a].parent

@@ -146,15 +146,15 @@ priv fn tl_loop(s: Studio) -> TimelineRange {
     TimelineRange { start: s.live.loop_start, end: s.live.loop_end }
 }
 
-priv fn tl_step_msg(s: Studio, forward: bool) -> Msg needs { dsp.Math } {
-    .Timeline(.Seek(tl_step(s.live.clock, s.live.frame, s.timeline.unit, forward)))
+priv fn tl_step_action(s: Studio, forward: bool) -> TimelineAction needs { dsp.Math } {
+    .Seek(tl_step(s.live.clock, s.live.frame, s.timeline.unit, forward))
 }
 
-priv fn tl_zoom_msg(s: Studio, inward: bool) -> Msg {
+priv fn tl_zoom_action(s: Studio, inward: bool) -> TimelineAction {
     let c = tl_current(s)
     let head = s.live.frame
     let pivot = if head >= c.left && head < c.left + c.span { head } else { c.left + c.span / 2 }
-    .Timeline(.Zoom { inward, pivot })
+    .Zoom { inward, pivot }
 }
 
 priv fn tl_pan_to(mut t: Timeline, c: Camera, left: u64) {
@@ -267,6 +267,7 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             tl_save_layout(mut s)
         }
         .FoldAll(expand) => {
+            s.timeline.menu = .Closed
             for i in 0..s.timeline.groups.len() { tl_fold(mut s.timeline, i, !expand) }
             s.timeline.browsing = false
             tl_reorder(mut s.timeline)
@@ -305,6 +306,7 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             tl_size_row(mut s.timeline, c.track, h + (if grow { 16.0f32 } else { -16.0f32 }))
         }
         .AutoRows => {
+            s.timeline.menu = .Closed
             for lane in mut s.timeline.lanes { lane.height = 0.0 }
             s.timeline.manual_rows = false
             s.timeline.browsing = false
@@ -329,15 +331,15 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let ctrl = ui.Mods { cmd: true }
     v.key(.Home, m, .Timeline(.Seek(0)))
     v.key(.End, m, .Timeline(.Seek(tl_total(s) - 1)))
-    v.key(.Left, shift, tl_step_msg(s, false))
-    v.key(.Right, shift, tl_step_msg(s, true))
+    v.key(.Left, shift, .Timeline(tl_step_action(s, false)))
+    v.key(.Right, shift, .Timeline(tl_step_action(s, true)))
     v.key(.PageUp, m, .Timeline(.Pan(false)))
     v.key(.PageDown, m, .Timeline(.Pan(true)))
     v.key(.Char('u'), m, .Timeline(.Unit))
     v.key(.Char('f'), m, .Timeline(.Follow))
     v.key(.Char('0'), m, .Timeline(.Fit))
-    v.key(.Char('='), ctrl, tl_zoom_msg(s, true))
-    v.key(.Char('-'), ctrl, tl_zoom_msg(s, false))
+    v.key(.Char('='), ctrl, .Timeline(tl_zoom_action(s, true)))
+    v.key(.Char('-'), ctrl, .Timeline(tl_zoom_action(s, false)))
     v.key(.Char('n'), m, .Timeline(.Snap))
     v.key(.Char('b'), m, .Timeline(.ToggleLoop))
     v.key(.Char('i'), m, .Timeline(.Edge(true)))

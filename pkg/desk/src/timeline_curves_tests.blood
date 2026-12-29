@@ -68,6 +68,9 @@ automate master.gain_db: 0dB -> -6dB
             y += plot.h
         }
         assert geometry_ok(large)
+        // Enlarge the note lane so the last curve starts offscreen even
+        // when the compact toolbar and closed level editor leave more room.
+        tl_size_row(mut s.timeline, 1, 108.0)
         let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
         draw_fake(mut scene, s)
         let .Some(viewport) = scene.rect_of(lanes) else { assert false; return }

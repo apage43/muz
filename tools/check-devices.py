@@ -265,10 +265,11 @@ def desk_pair(cli, windows, plugin, synth):
             # unwritten capture needs a second explicit C.
             keys('t', 'c', 'c', 'x')
             assert not dest.exists()
-            # Closed-host row at 1080×700: field then Write new preset.
-            x('mousemove', '--window', main, '420', '224', 'click', '1')
+            # At 1080×700 the closed-host row follows the shell, title and worker.
+            preset_y = str(36 + 46 + 32 + 38 + 38 + 20)
+            x('mousemove', '--window', main, '420', preset_y, 'click', '1')
             x('type', '--delay', '4', str(dest))
-            x('mousemove', '--window', main, '980', '224', 'click', '1')
+            x('mousemove', '--window', main, '980', preset_y, 'click', '1')
             until(dest.exists, f'no preset written for {dest.name}')
             assert score.read_text() == duet()
 

@@ -1,0 +1,173 @@
+namespace desk
+
+// 16-point optical grid, independent of the host's symbol font coverage.
+@derive(Copy, Eq)
+priv enum Glyph {
+    Search, Back, Next, Down, Up, Home, Play, Pause, Loop, Panel, Refresh,
+    Sliders, Grid, Wave, Mix, Code, Keys, Library, Review, Record, Arrange,
+    Sketch, Health, Close, Plus, Minus, Fit, Check, Grip, Locate
+}
+
+priv fn page_glyph(page: Page) -> Glyph {
+    match page {
+        .Arrange => .Arrange, .Source => .Code, .Mix => .Mix, .Review => .Review,
+        .Patch => .Grid, .Sketch => .Sketch, .Keys => .Keys, .Library => .Library,
+        .Record => .Record, .Control => .Sliders, .Health => .Health, .Plugin => .Panel, .Choir => .Wave
+    }
+}
+
+priv fn glyph(mut g: ui.canvas.Ctx, icon: Glyph, x: f32, y: f32, color: u32) {
+    let w = 1.6f32
+    let st = ui.canvas.StrokeStyle { width: w, ink: rgb(color) }
+    match icon {
+        .Search => {
+            g.arc(ui.canvas.Pt.new(x + 6.5, y + 6.5), 4.5, 0.0, 6.284, st)
+            line(mut g, x + 9.5, y + 9.5, x + 14.0, y + 14.0, 2.0, color)
+        }
+        .Back | .Next => {
+            let a = if icon == .Back { x + 10.0 } else { x + 6.0 }
+            let b = if icon == .Back { x + 5.5 } else { x + 10.5 }
+            line(mut g, a, y + 3.5, b, y + 8.5, w, color)
+            line(mut g, b, y + 7.5, a, y + 12.5, w, color)
+        }
+        .Up | .Down => {
+            let a = if icon == .Up { y + 10.0 } else { y + 6.0 }
+            let b = if icon == .Up { y + 5.5 } else { y + 10.5 }
+            line(mut g, x + 3.5, a, x + 8.5, b, w, color)
+            line(mut g, x + 7.5, b, x + 12.5, a, w, color)
+        }
+        .Home => {
+            line(mut g, x + 3.0, y + 2.0, x + 3.0, y + 14.0, 2.0, color)
+            g.tri_solid(ui.canvas.Pt.new(x + 4.5, y + 8.0), ui.canvas.Pt.new(x + 13.0, y + 2.0), ui.canvas.Pt.new(x + 13.0, y + 14.0), rgb(color), 0)
+        }
+        .Play => g.tri_solid(ui.canvas.Pt.new(x + 3.5, y + 1.0), ui.canvas.Pt.new(x + 14.5, y + 8.0), ui.canvas.Pt.new(x + 3.5, y + 15.0), rgb(color), 0)
+        .Pause => {
+            line(mut g, x + 5.0, y + 2.0, x + 5.0, y + 14.0, 3.5, color)
+            line(mut g, x + 11.0, y + 2.0, x + 11.0, y + 14.0, 3.5, color)
+        }
+        .Loop => {
+            line(mut g, x + 2.0, y + 9.0, x + 2.0, y + 4.0, w, color)
+            line(mut g, x + 1.25, y + 4.0, x + 12.0, y + 4.0, w, color)
+            line(mut g, x + 9.0, y + 1.2, x + 12.0, y + 4.4, w, color)
+            line(mut g, x + 9.0, y + 6.8, x + 12.0, y + 3.6, w, color)
+            line(mut g, x + 14.0, y + 7.0, x + 14.0, y + 12.0, w, color)
+            line(mut g, x + 14.75, y + 12.0, x + 4.0, y + 12.0, w, color)
+            line(mut g, x + 7.0, y + 9.2, x + 4.0, y + 12.4, w, color)
+            line(mut g, x + 7.0, y + 14.8, x + 4.0, y + 11.6, w, color)
+        }
+        .Refresh => {
+            g.arc(ui.canvas.Pt.new(x + 8.0, y + 8.0), 5.5, 0.1, 5.8, st)
+            line(mut g, x + 13.0, y + 1.0, x + 13.0, y + 6.0, w, color)
+            line(mut g, x + 9.0, y + 5.5, x + 13.0, y + 5.5, w, color)
+        }
+        .Keys | .Panel => {
+            for a in [2.0f32, 14.0f32] { line(mut g, x + a, y + 2.5, x + a, y + 13.5, w, color) }
+            for b in [3.0f32, 13.0f32] { line(mut g, x + 1.5, y + b, x + 14.5, y + b, w, color) }
+            if icon == .Panel { line(mut g, x + 6.0, y + 3.0, x + 6.0, y + 13.0, w, color) }
+            else {
+                for a in [6.0f32, 10.0f32] {
+                    line(mut g, x + a, y + 3.0, x + a, y + 9.0, 2.8, color)
+                    line(mut g, x + a, y + 9.0, x + a, y + 13.0, 1.0, color)
+                }
+            }
+        }
+        .Arrange => {
+            line(mut g, x + 1.0, y + 3.0, x + 9.0, y + 3.0, 2.5, color)
+            line(mut g, x + 11.0, y + 3.0, x + 15.0, y + 3.0, 2.5, color)
+            line(mut g, x + 5.0, y + 8.0, x + 13.0, y + 8.0, 2.5, color)
+            line(mut g, x + 1.0, y + 13.0, x + 7.0, y + 13.0, 2.5, color)
+        }
+        .Mix | .Sliders => {
+            for k in 0..3u64 {
+                let p = 3.0 + k.to_f32() * 5.0
+                let t = match k { 0 => 10.0f32, 1 => 5.0f32, _ => 8.0f32 }
+                if icon == .Mix {
+                    line(mut g, x + p, y + 1.0, x + p, y + 15.0, 1.25, color)
+                    line(mut g, x + p - 2.0, y + t, x + p + 2.0, y + t, 3.0, color)
+                } else {
+                    line(mut g, x + 1.0, y + p, x + 15.0, y + p, 1.25, color)
+                    line(mut g, x + t, y + p - 2.0, x + t, y + p + 2.0, 3.0, color)
+                }
+            }
+        }
+        .Code => {
+            line(mut g, x + 5.0, y + 4.0, x + 1.5, y + 8.5, w, color)
+            line(mut g, x + 1.5, y + 7.5, x + 5.0, y + 12.0, w, color)
+            line(mut g, x + 11.0, y + 4.0, x + 14.5, y + 8.5, w, color)
+            line(mut g, x + 14.5, y + 7.5, x + 11.0, y + 12.0, w, color)
+            line(mut g, x + 9.0, y + 2.0, x + 7.0, y + 14.0, 1.25, color)
+        }
+        .Library => {
+            for a in [2.0f32, 5.5f32, 9.0f32] { line(mut g, x + a, y + 2.0, x + a, y + 14.0, 2.0, color) }
+            line(mut g, x + 11.5, y + 3.0, x + 14.5, y + 14.0, 2.0, color)
+        }
+        .Review => {
+            for b in [5.0f32, 11.0f32] {
+                line(mut g, x + 1.0, y + b, x + 3.4, y + b + 2.0, w, color)
+                line(mut g, x + 3.0, y + b + 2.0, x + 6.5, y + b - 2.0, w, color)
+                line(mut g, x + 9.0, y + b, x + 15.0, y + b, w, color)
+            }
+        }
+        .Sketch => {
+            line(mut g, x + 4.0, y + 12.0, x + 11.5, y + 4.5, 3.6, color)
+            line(mut g, x + 12.5, y + 3.5, x + 14.0, y + 2.0, 3.6, color)
+            g.tri_solid(ui.canvas.Pt.new(x + 1.5, y + 14.5), ui.canvas.Pt.new(x + 3.0, y + 10.0), ui.canvas.Pt.new(x + 6.0, y + 13.0), rgb(color), 0)
+        }
+        .Grid => {
+            for a in [4.5f32, 11.5f32] {
+                line(mut g, x + a, y + 2.0, x + a, y + 7.0, 5.0, color)
+                line(mut g, x + a, y + 9.0, x + a, y + 14.0, 5.0, color)
+            }
+        }
+        .Wave => {
+            for k in 0..5u64 {
+                let a = x + 2.0 + k.to_f32() * 3.0
+                let h = match k { 1 => 6.0f32, 2 => 4.0f32, 3 => 5.0f32, _ => 2.0f32 }
+                line(mut g, a, y + 8.0 - h, a, y + 8.0 + h, 1.75, color)
+            }
+        }
+        .Health => {
+            line(mut g, x + 1.0, y + 9.0, x + 5.0, y + 9.0, w, color)
+            line(mut g, x + 4.3, y + 9.0, x + 6.5, y + 2.0, w, color)
+            line(mut g, x + 6.5, y + 2.0, x + 9.5, y + 14.0, w, color)
+            line(mut g, x + 9.5, y + 14.0, x + 11.7, y + 7.0, w, color)
+            line(mut g, x + 11.0, y + 7.0, x + 15.0, y + 7.0, w, color)
+        }
+        .Record | .Locate => {
+            g.arc(ui.canvas.Pt.new(x + 8.0, y + 8.0), if icon == .Record { 6.0 } else { 4.8 }, 0.0, 6.284, st)
+            if icon == .Record { line(mut g, x + 8.0, y + 5.5, x + 8.0, y + 10.5, 5.0, color) }
+            else {
+                for a in [1.0f32, 11.0f32] {
+                    line(mut g, x + a, y + 8.0, x + a + 4.0, y + 8.0, w, color)
+                    line(mut g, x + 8.0, y + a, x + 8.0, y + a + 4.0, w, color)
+                }
+            }
+        }
+        .Close => {
+            line(mut g, x + 3.0, y + 3.0, x + 13.0, y + 13.0, w, color)
+            line(mut g, x + 3.0, y + 13.0, x + 13.0, y + 3.0, w, color)
+        }
+        .Plus | .Minus => {
+            line(mut g, x + 2.0, y + 8.0, x + 14.0, y + 8.0, w, color)
+            if icon == .Plus { line(mut g, x + 8.0, y + 2.0, x + 8.0, y + 14.0, w, color) }
+        }
+        .Fit => {
+            for a in [2.0f32, 14.0f32] { line(mut g, x + a, y + 2.0, x + a, y + 14.0, w, color) }
+            line(mut g, x + 5.0, y + 8.0, x + 11.0, y + 8.0, 3.5, color)
+        }
+        .Check => {
+            line(mut g, x + 2.0, y + 8.0, x + 6.4, y + 12.4, 2.0, color)
+            line(mut g, x + 5.5, y + 12.5, x + 14.0, y + 3.5, 2.0, color)
+        }
+        .Grip => {
+            for b in [3.0f32, 8.0f32, 13.0f32] {
+                for a in [6.0f32, 10.0f32] { line(mut g, x + a, y + b - 1.0, x + a, y + b + 1.0, 2.0, color) }
+            }
+        }
+    }
+}
+
+priv fn desk_icon(mut v: ui.View<Msg>, id: str, icon: Glyph, color: u32) {
+    v.canvas_static(id, ui.Size { w: 16.0, h: 16.0 }) { mut g => glyph(mut g, icon, 0.0, 0.0, color) }
+    v.decorative()
+}

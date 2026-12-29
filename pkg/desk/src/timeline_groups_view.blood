@@ -1,38 +1,11 @@
 namespace desk
 
-priv const TL_GROUP_BAR: f32 = 32.0
-
 priv fn tl_group_button(mut v: ui.View<Msg>, id: str, text: str, w: f32, active: bool, action: GroupAction) {
-    tl_button(mut v, id, text, w, 25.0, active, .Timeline(.Group(action)))
+    tl_button(mut v, id, text, w, 26.0, active, .Timeline(.Group(action)))
     v.on_key(.Enter, ui.Mods {}, .Timeline(.Group(action)))
 }
 
-priv fn tl_group_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
-    let t = s.timeline
-    let compact = width < 930.0
-    let menu_width = if compact { 188.0f32 } else { 224.0f32 }
-    v.row("groupBar", ui.Box { h: .Fixed(TL_GROUP_BAR), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
-        tl_dropdown(mut v, t, .Group, "group", menu_width)
-        tl_dropdown(mut v, t, .Sort, "sort", if width >= 1180.0 { 264.0 } else { menu_width })
-        tl_divider(mut v, "percussionRule")
-        tl_group_button(mut v, "drums", if compact { "Percussion" } else { "Collect percussion" }, if compact { 86.0 } else { 138.0 }, t.layout.percussion, .Percussion)
-        v.describe(0, "Gather drums and percussion across buses · manual choices take precedence")
-        tl_group_button(mut v, "edit", if t.edit_groups { "Done" } else { "Edit groups" }, 94.0, t.edit_groups, .Editor)
-        v.describe(0, "Assign the selected track to a named group or leave it loose · Shift+G")
-        if width >= 1140.0 && (t.layout.overrides.len() != 0 || t.folded_groups != 0) {
-            let manual = t.layout.overrides.len()
-            let count = t.folded_groups
-            let folded = if count == 1 { "1 folded group" } else { "$count folded groups" }
-            let text = if manual != 0 && count != 0 { "$manual pinned  ·  $folded" }
-                else if manual != 0 { "$manual pinned" } else { folded.clone() }
-            tl_field(mut v, "status", "  $text", width - 948.0, 12.0, DIM, ui.FACE_MEDIUM)
-        } else { v.space() }
-        if t.foldable { fold_controls(mut v, .Timeline) }
-    }
-}
-
-// Use the existing selection and fader area, so editing groups doesn't shift
-// the tracks being organized. Keep all controls available at 800 points.
+// The editor uses the two selection rows. Keep every action available at 800.
 priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let t = s.timeline
     let track = s.live.selected
@@ -51,8 +24,11 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
         v.on_key(.Enter, ui.Mods {}, .Timeline(.Group(.Assign)))
         v.on_key(.Escape, ui.Mods {}, .Timeline(.Group(.Editor)))
         tl_group_button(mut v, "assign", "Assign", 64.0, !t.group_text.is_empty(), .Assign)
+        v.describe(0, "Assign ${lane.name} to the named group · Enter")
         tl_group_button(mut v, "loose", "Keep loose", 91.0, manual && name.is_empty(), .Loose)
+        v.describe(if manual && name.is_empty() { ui.SELECTED } else { 0 }, "Keep ${lane.name} outside automatic groups")
         tl_group_button(mut v, "auto", "Automatic", 85.0, !manual, .Auto)
+        v.describe(if !manual { ui.SELECTED } else { 0 }, "Use grouping rules for ${lane.name}")
         tl_divider(mut v, "allRule")
         tl_group_button(mut v, "reset", "All automatic", 104.0, false, .Reset)
         v.describe(0, "Remove all manual assignments in this piece")
@@ -65,7 +41,7 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let end = t.groups.len()
         let start = t.group_page
         let shown = 0u64
-        let capacity = ((width - LABEL - 172.0) / 126.0).to_u64()
+        let capacity = ((width - LABEL - 236.0) / 126.0).to_u64()
         for i in start..t.groups.len() {
             let g = t.groups[i]
             if g.name.is_empty() || g.parent != std.u64.MAX { continue }
@@ -83,6 +59,8 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
         v.space()
         if end < t.groups.len() { tl_group_button(mut v, "more", "More  ›", 70.0, false, .More(end)) }
         else if start != 0 { tl_group_button(mut v, "first", "‹  First", 70.0, false, .More(0)) }
+        tl_group_button(mut v, "done", "Done", 58.0, true, .Editor)
+        v.describe(0, "Finish editing groups · Escape or Shift+G")
     }
 }
 
@@ -119,21 +97,15 @@ priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
     let title_w = v.measure_text(title, ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }) + 6.0
     let chrome = 2.0 * inset + label_w + (if foldable { 12.0 + gap } else { 0.0f32 })
     let w = space.min(title_w + chrome)
-    let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(EDGE)) } else { .None }, radius: 3.0, clip_children: true })
+    let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(HOVER)) } else { .None }, radius: 4.0, clip_children: true })
     v.row_at("crumb", index, ui.Box { w: .Fixed(w), h: .Fixed(24.0), pad: ui.Insets.xy(inset, 0.0), gap, align: .Center, style }) { mut v =>
         if foldable {
             v.on_click(.Timeline(.Fold(index)))
             v.on_key(.Enter, ui.Mods {}, .Timeline(.Fold(index)))
             let action = if group.folded { "Expand" } else { "Collapse" }
             v.describe(0, "$action ${group.kind} ${group.name} · ${group.members.len()} tracks")
-            v.canvas_static("disclosure", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
-                if group.folded {
-                    line(mut g, 4.0, 1.0, 9.0, 6.0, 1.8, tint)
-                    line(mut g, 9.0, 6.0, 4.0, 11.0, 1.8, tint)
-                } else {
-                    line(mut g, 1.0, 4.0, 6.0, 9.0, 1.8, tint)
-                    line(mut g, 6.0, 9.0, 11.0, 4.0, 1.8, tint)
-                }
+            v.canvas_static("disclosure", ui.Size { w: 12.0, h: 16.0 }) { mut g =>
+                glyph(mut g, if group.folded { .Next } else { .Down }, -2.0, 0.0, tint)
             }
         } else { v.describe(ui.READ_ONLY, "${group.kind} · ${group.name}") }
         if !short { label(mut v, "kind", group.kind, 12.0, tint, ui.FACE_SEMIBOLD) }
@@ -252,8 +224,9 @@ priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: 
                     style: surface(mut v, if active { ACTIVE } else { PLANE }) }) { mut v =>
                 if step >= 18.0 {
                     for i in group.members {
-                        v.row_ix(i, ui.Box { h: .Fixed(step), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+                        v.row_ix(i, ui.Box { h: .Fixed(step), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
                             v.on_click(.Timeline(.Group(.Reveal(i))))
+                            v.describe(if i == c.track { ui.SELECTED } else { ui.SELECTABLE }, "Reveal ${s.live.tracks[i].name}")
                             v.rect("tint", ui.Box { w: .Fixed(9.0), h: .Fixed(3.0), style: surface(mut v, family(i)) })
                             let color = if i == c.track { ACCENT } else if !s.live.strips[i].audible { DIM } else { INK }
                             tl_field(mut v, "member", s.live.tracks[i].name, 130.0, 12.0, color, ui.FACE_MEDIUM)

@@ -23,7 +23,7 @@ test "zoom retains the whole form: narrow pickup and last reprise remain timed s
         let total = tl_total(s)
         s.live.loop_end = total
         s.timeline.camera = Camera { span: total / 8 }
-        for width in [702.0f32, 1262.0f32] {
+        for width in [622.0f32, 702.0f32, 1262.0f32] {
             let scene = ui.Scene.open<Msg>(128, width, MAP_HEIGHT)
             let shell = ui.FakeShell {}
             let _ = scene.step_with(s, mut shell, ui.OutlineText {}, map_draw)
@@ -34,6 +34,20 @@ test "zoom retains the whole form: narrow pickup and last reprise remain timed s
                 assert std.f32.abs(r.x - expected) < 1.0 && r.w > 0.0
                 assert r.x + r.w <= width + 0.1
             }
+            // The expanded label covers its neighbors visually, but neither
+            // steals focus from a reprise nor intercepts a click on the cue.
+            let .Some(pickup) = scene.rect_of(root.index(0)) else { assert false; return }
+            scene.input_with(mut s, .Move { x: pickup.x + pickup.w / 2.0, y: pickup.y + pickup.h / 2.0 }, map_draw, enqueue)
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, map_draw)
+            let .Some(name) = scene.rect_of(ui.key("map").child("reveal").child("name")) else { assert false; return }
+            assert name.x >= 0.0 && name.w > pickup.w && name.x + name.w <= width
+            scene.input_with(mut s, .Focus { id: root.index(7) }, map_draw, enqueue)
+            scene.input_with(mut s, .Key { key: .Enter }, map_draw, enqueue)
+            let .Some(.Timeline(.Seek(reprise))) = s.pending.take() else { assert false; return }
+            assert reprise == s.live.sections[7].start
+            scene.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { shift: true } }, map_draw, enqueue)
+            let .Some(.Act(.Loop(looped))) = s.pending.take() else { assert false; return }
+            assert looped == 7
             for i in [0u64, 7u64] {
                 let .Some(r) = scene.rect_of(root.index(i)) else { assert false; return }
                 let x = r.x + r.w * 0.5

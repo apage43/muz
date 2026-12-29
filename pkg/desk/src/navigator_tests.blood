@@ -1,0 +1,86 @@
+namespace desk
+
+test "Go to resolves Arrange commands at the live playhead and in the current mode" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-navigator-commands")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        std.sys.write_text(path, catalog.new_piece(4, 4, 4, 120, "lead")?)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        go_query(mut scene, mut s, "command zoom in")
+        let middle = tl_total(s) / 2
+        s.live.frame = middle
+        key_in(mut scene, mut s, .Enter)
+        let camera = s.timeline.camera
+        assert camera.left > 0 && camera.left + camera.span / 2 == middle && s.live.frame == middle
+        go_query(mut scene, mut s, "snap to grid")
+        let before = s.timeline.snap
+        s.timeline.snap = !before
+        key_in(mut scene, mut s, .Enter)
+        assert s.navigator.is_none() && s.timeline.snap == before
+        go_query(mut scene, mut s, "next boundary")
+        s.live.frame = tl_frame(s.live.clock, s.live.clock.bars[1].start)
+        key_in(mut scene, mut s, .Enter)
+        assert s.live.frame == tl_frame(s.live.clock, s.live.clock.bars[2].start)
+        assert !s.live.requested && !s.live.staged && s.client.transport == 0 && s.client.edit == 0
+    }
+}
+
+test "Go to isolates commands by page, preserves an empty query result and dismisses on an outside click" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-navigator-modal")?
+        defer dir.close_quiet()
+        let path = dir.join("song.mz")?
+        std.sys.write_text(path, catalog.new_piece(1, 4, 4, 120, "lead")?)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        sk_modified(mut scene, mut s, .Char('3'), ui.Mods { cmd: true })
+        let previous = scene.focused()
+        s.nav_return = .Some(previous)
+        go_query(mut scene, mut s, "command snap")
+        let before = s.timeline.snap
+        key_in(mut scene, mut s, .Enter)
+        assert s.navigator.is_some() && s.timeline.snap == before && s.page == .Mix
+        scene.input_with(mut s, .Down { x: 10.0, y: 175.0 }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x: 10.0, y: 175.0 }, studio_draw, enqueue)
+        dispatch(mut s)
+        assert s.navigator.is_none() && s.nav_focus.take() == .Some(previous)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        let strips = ui.key("desk").child("body").child("strips")
+        let focus = strips.child("dock").child("focus")
+        assert scene.rect_of(focus).is_none()
+        go_query(mut scene, mut s, "device panel")
+        key_in(mut scene, mut s, .Enter)
+        assert scene.rect_of(focus).is_some() && s.page == .Mix
+        key_in(mut scene, mut s, .F(6))
+        assert scene.rect_of(focus).is_none()
+        go_query(mut scene, mut s, "routing graph")
+        key_in(mut scene, mut s, .Enter)
+        assert s.page == .Mix && s.console.tab == .Graph && !s.live.requested
+    }
+}
+
+test "Go to keeps armed note keys out of search and admits panic and quick switch" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-navigator-keys")?
+        defer dir.close_quiet()
+        let s = studio(session.untitled(dir.join("draft.mz")?, catalog.new_piece(2, 4, 4, 120, "lead")?)?, false)
+        defer relay.close(mut s.client)
+        sketch_keys_scene(mut s, true)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        go_query(mut scene, mut s, "panic")
+        assert !physical(mut s, ui.engine.HostEvent { kind: 256, a: 32, b: 0, mods: 0, t_ns: 1 })
+        assert s.keys.armed && !s.keys.voices.is_empty()
+        key_in(mut scene, mut s, .F(8))
+        assert s.navigator.is_some() && s.keys.armed && s.keys.voices.is_empty()
+        sk_modified(mut scene, mut s, .Char('k'), ui.Mods { cmd: true })
+        assert s.navigator.is_none() && s.page == .Library && s.shelf.mode == .Picker && !s.keys.armed
+    }
+}

@@ -154,6 +154,9 @@ priv fn studio_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
                 .Library => browse_view(mut v, s, width, body)
             }
         }
-        status_bar(mut v, s, width)
+        v.stack("feedback", ui.Box { h: .Fixed(DESK_STATUS) }) { mut v =>
+            status_bar(mut v, s, width)
+            if s.hint is .Some(h) { draw_hint(mut v, h, width) }
+        }
     }
 }

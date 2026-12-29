@@ -17,6 +17,8 @@ priv fn page_title(page: Page) -> str {
 priv enum ExitChoice { Running, Confirm, Discard }
 
 priv enum Msg {
+    Dock { action: DockAction }
+    ToggleLevel
     Close { discard: bool }
     Legacy { accept: bool }
     Go { action: GoAction }
@@ -64,6 +66,9 @@ priv enum Msg {
 }
 
 priv struct Studio {
+    docks: Docks = Docks {}
+    level_open: bool = false
+    hint: Option<Hint> = .None
     live: session.Desk
     exit: ExitChoice = .Running
     client: relay.Client = relay.client()
@@ -186,7 +191,10 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
         if !plugin_leave(mut s) { return }
     }
     if s.console.drag.is_some() && !(msg is .Console(.Change { .. })) { approval_abort(mut s); s.console.drag = .None }
+    if s.docks.drag.is_some() && !(msg is .Dock(_)) { s.docks.drag = .None }
     match move msg {
+        .Dock(action) => dock_action(mut s, move action)
+        .ToggleLevel => s.level_open = !s.level_open
         .Close(discard) => { s.exit = if discard { .Discard } else { .Running }; return }
         .Legacy(accept) => legacy_choice(mut s, accept)
         .Go(action) => {
@@ -353,6 +361,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let ctrl = ui.Mods { cmd: true }
     let live = s.live
     if s.page == .Arrange && s.timeline.menu != .Closed { tl_menu_keys(mut v, s.timeline); return }
+    dock_keys(mut v, s)
     browse_shortcuts(mut v)
     v.key(.Char('p'), ctrl, .Go(.Open))
     if !live.playable { v.key(.Char('9'), ctrl, .View(.Health)) }
@@ -417,7 +426,10 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if s.page == .Source { return }
     v.key(.Up, m, .Act(.Select(tl_neighbor(s, -1))))
     v.key(.Down, m, .Act(.Select(tl_neighbor(s, 1))))
-    if s.page == .Arrange { timeline_keys(mut v, s) }
+    if s.page == .Arrange {
+        timeline_keys(mut v, s)
+        if level_available(s) { v.key(.F(4), m, .ToggleLevel) }
+    }
     v.key(.Left, m, .Event(-1))
     v.key(.Right, m, .Event(1))
     v.key(.Char('t'), m, .View(.Source))

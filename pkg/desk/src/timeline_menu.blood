@@ -37,27 +37,39 @@ priv fn tl_summary_text(layout: TrackLayout, which: TrackMenu, limit: u64) -> st
     if n > shown { "$text  +${n - shown}" } else { text }
 }
 
-priv fn tl_dropdown(mut v: ui.View<Msg>, t: Timeline, which: TrackMenu, id: str, w: f32) {
+priv const TL_CONTEXT_WIDTH: f32 = 1020.0
+
+priv fn tl_tool_gap(width: f32) -> f32 { if width < 880.0 { 2.0 } else { 4.0 } }
+
+priv fn tl_dropdown_width(width: f32, which: TrackMenu) -> f32 {
+    if width < 1190.0 { return if which == .Group { 78.0 } else { 66.0 } }
+    if which == .Group { 154.0 } else { 164.0 }
+}
+
+priv fn tl_dropdown(mut v: ui.View<Msg>, t: Timeline, which: TrackMenu, id: str, width: f32, context: str) {
     let grouping = which == .Group
-    let title = if grouping { "Group by" } else { "Sort by" }
-    let room = w - if grouping { 96.0 } else { 85.0 }
-    let value = tl_summary_text(t.layout, which, 2)
-    let font = ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, tabular_digits: true }
-    if v.measure_text(value, font) > room - 2.0 { value = tl_summary_text(t.layout, which, 1) }
+    let title = if grouping { "Group" } else { "Sort" }
+    let shortcut = if grouping { "Ctrl+G" } else { "Alt+S" }
+    let w = tl_dropdown_width(width, which)
     let active = t.menu == which
-    let style = v.style(ui.Style { radius: 4.0, bg: .Some(rgb(if active { ACTIVE } else { RAISED })),
-        hover_bg: .Some(rgb(EDGE)), clip_children: true })
-    v.row(id, ui.Box { w: .Fixed(w), h: .Fixed(26.0), pad: ui.Insets.xy(8.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
+    let applied = if grouping { !t.layout.levels.is_empty() || t.layout.percussion || t.layout.overrides.len() != 0 }
+        else { !t.layout.sort.is_empty() }
+    let style = control_style(mut v, active, true)
+    v.row(id, ui.Box { w: .Fixed(w), h: .Fixed(26.0), pad: ui.Insets.xy(7.0, 0.0), gap: 2.0, align: .Center, style }) { mut v =>
         v.on_click(.Timeline(.Group(.Menu(which))))
         v.on_key(.Enter, ui.Mods {}, .Timeline(.Group(.Menu(which))))
-        let shortcut = if grouping { "Ctrl+G" } else { "Alt+S" }
-        v.describe(0, "$title $value · $shortcut")
-        caption(mut v, "label", title)
-        tl_field(mut v, "value", value, room, 12.5, INK, ui.FACE_SEMIBOLD)
-        v.canvas_static("expand", ui.Size { w: 10.0, h: 10.0 }) { mut g =>
-            line(mut g, 1.0, 3.0, 5.0, 7.0, 1.5, DIM)
-            line(mut g, 5.0, 7.0, 9.0, 3.0, 1.5, DIM)
+        let value = tl_summary_text(t.layout, which, 1)
+        let hint = if grouping { "Group by $value · $shortcut · Percussion, manual groups and row controls · $context" }
+            else { "Sort by $value · $shortcut" }
+        v.describe(if active { ui.SELECTED } else { 0 }, hint)
+        if width >= 1190.0 {
+            label(mut v, "label", title, 12.0, DIM, ui.FACE_MEDIUM)
+            let room = w - if grouping { 84.0 } else { 70.0 }
+            tl_field(mut v, "value", value, room, 13.0, INK, ui.FACE_SEMIBOLD)
+        } else {
+            tl_field(mut v, "label", title, w - 32.0, 13.0, INK, ui.FACE_MEDIUM)
         }
+        desk_icon(mut v, "expand", if active { .Up } else { .Down }, if active || applied { ACCENT } else { DIM })
     }
 }
 
@@ -76,6 +88,12 @@ priv fn tl_menu_keys(mut v: ui.View<Msg>, t: Timeline) {
     v.key(.Char('0'), m, .Timeline(.Group(.Clear(which))))
     if pos > 1 { v.key(.Up, ui.Mods { shift: true }, .Timeline(.Group(.Earlier { which, at: pos - 1 }))) }
     if which == .Sort && pos != 0 { v.key(.Char('r'), m, .Timeline(.Group(.Reverse(pos - 1)))) }
+    if which == .Group {
+        v.key(.Char('p'), m, .Timeline(.Group(.Percussion)))
+        v.key(.Char('G'), ui.Mods { shift: true }, .Timeline(.Group(.Editor)))
+        if t.manual_rows { v.key(.Char('R'), ui.Mods { shift: true }, .Timeline(.AutoRows)) }
+        if t.foldable { fold_keys(mut v, .Timeline) }
+    }
     v.key(.Char('g'), ui.Mods { cmd: true }, .Timeline(.Group(.Menu(.Group))))
     v.key(.Char('s'), ui.Mods { opt: true }, .Timeline(.Group(.Menu(.Sort))))
     v.key(.Enter, m, .Timeline(.Group(.Menu(.Closed))))
@@ -89,35 +107,53 @@ priv fn tl_menu_item(mut v: ui.View<Msg>, t: Timeline, at: u64) {
     let on = pos != 0
     let cursor = t.menu_cursor == at
     let title = tl_field_name(field)
-    let color = if on { ACCENT } else { DIM }
-    let style = v.style(ui.Style { bg: .Some(rgb(if on { ACTIVE } else { PLANE })), hover_bg: .Some(rgb(EDGE)),
+    let style = v.style(ui.Style { bg: if on { .Some(rgb(ACTIVE)) } else { .None },
+        hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)),
         border: .Some(rgb(ACCENT)), radius: 4.0, border_w: if cursor { 1.0 } else { 0.0 } })
     v.row_ix(at, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
         v.row("field", ui.Box { h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.on_click(.Timeline(.Group(.Toggle { which, field })))
-            v.describe(0, if on { "Remove $title · priority $pos" } else { "Add $title" })
-            v.canvas_static("check", ui.Size { w: 16.0, h: 16.0 }) { mut g =>
-                line(mut g, 1.5, 1.5, 14.5, 1.5, 1.0, color)
-                line(mut g, 1.5, 14.5, 14.5, 14.5, 1.0, color)
-                line(mut g, 1.5, 1.5, 1.5, 14.5, 1.0, color)
-                line(mut g, 14.5, 1.5, 14.5, 14.5, 1.0, color)
-                if on {
-                    line(mut g, 4.0, 8.0, 7.0, 11.0, 2.0, color)
-                    line(mut g, 7.0, 11.0, 12.0, 5.0, 2.0, color)
-                }
+            v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, if on { "Remove $title · priority $pos · Space" } else { "Add $title · Space" })
+            if on { desk_icon(mut v, "check", .Check, ACCENT) }
+            else {
+                v.rect("check", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0),
+                    style: v.style(ui.Style { border_w: 1.0, border: .Some(rgb(DIM)), radius: 4.0 }) })
             }
-            tl_field(mut v, "title", title, 98.0, 12.5, INK, ui.FACE_MEDIUM)
+            tl_field(mut v, "title", title, 92.0, 13.0, INK, ui.FACE_MEDIUM)
             if on { label(mut v, "priority", "$pos", 12.0, ACCENT, ui.FACE_SEMIBOLD) }
         }
         if on && which == .Sort {
             let desc = t.layout.sort[pos - 1].descending
-            tl_group_button(mut v, "direction", if desc { "Desc" } else { "Asc" }, 38.0, false, .Reverse(pos - 1))
-            v.describe(0, if desc { "Descending · reverse" } else { "Ascending · reverse" })
+            tl_group_button(mut v, "direction", if desc { "Desc" } else { "Asc" }, 42.0, false, .Reverse(pos - 1))
+            v.describe(0, if desc { "Descending · Reverse with R" } else { "Ascending · Reverse with R" })
         }
         if pos > 1 {
-            tl_group_button(mut v, "promote", "‹", 25.0, false, .Earlier { which, at: pos - 1 })
-            v.describe(0, "Move $title earlier · Shift+Up")
+            tl_icon_tool(mut v, "promote", .Up, false, .Group(.Earlier { which, at: pos - 1 }), "Move $title earlier · Shift+Up")
         }
+    }
+}
+
+priv fn tl_group_options(mut v: ui.View<Msg>, t: Timeline) {
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
+    v.row("actions", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+        tl_group_button(mut v, "drums", "Collect percussion", 144.0, t.layout.percussion, .Percussion)
+        v.describe(if t.layout.percussion { ui.SELECTED } else { 0 }, "Gather drums and percussion across buses · Manual choices take precedence · P")
+        tl_group_button(mut v, "edit", if t.edit_groups { "Finish editing" } else { "Edit groups" }, 112.0, t.edit_groups, .Editor)
+        v.describe(if t.edit_groups { ui.SELECTED } else { 0 }, "Assign a track to a named group or keep it loose · Shift+G")
+        v.space()
+        if t.manual_rows {
+            tl_button(mut v, "resetRows", "Reset rows", 92.0, 26.0, false, .Timeline(.AutoRows))
+            v.on_key(.Enter, ui.Mods {}, .Timeline(.AutoRows))
+            v.describe(0, "Restore automatic track heights · Shift+R")
+        }
+        if t.foldable { fold_controls(mut v, .Timeline) }
+    }
+    v.row("status", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+        let pins = t.layout.overrides.len()
+        let n = t.folded_groups
+        let folded = if n == 1 { "1 folded group" } else { "$n folded groups" }
+        let status = if pins != 0 || n != 0 { "$pins pinned  ·  $folded" } else { "Manual assignments override grouping rules." }
+        label(mut v, "membership", status, 12.0, DIM, ui.FACE_MEDIUM)
     }
 }
 
@@ -127,9 +163,13 @@ priv fn tl_menu(mut v: ui.View<Msg>, t: Timeline, width: f32, height: f32, ancho
     let which = t.menu
     let group = which == .Group
     let rows = tl_menu_count(which) / 3
-    let h = 90.0 + 36.0 * rows.to_f32()
-    let w = 688.0f32
-    let x = if group { 10.0f32 } else { (width - w - 10.0).min(238.0) }
+    // Header, shortcut line and padding, then the checklist and optional
+    // group actions. Neither popover consumes space in the scrolling list.
+    let h = 80.0 + 38.0 * rows.to_f32() + (if group { 69.0f32 } else { 0.0f32 })
+    let w = 724.0f32
+    let start = if width >= TL_CONTEXT_WIDTH { LABEL } else { 8.0f32 }
+    let trigger = if group { start } else { start + tl_dropdown_width(width, .Group) + tl_tool_gap(width) }
+    let x = trigger.min(width - w - 8.0)
     let y = anchor.min(height - h - 4.0).max(0.0)
     let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("ruleMenu", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
@@ -137,29 +177,32 @@ priv fn tl_menu(mut v: ui.View<Msg>, t: Timeline, width: f32, height: f32, ancho
         v.on_click(.Timeline(.Group(.Menu(.Closed))))
         v.col("position", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: y, left: x } }) { mut v =>
             let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(PANEL)), border_w: 1.0,
-                border: .Some(rgb(EDGE)), radius: 7.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.52 })
-            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 5.0, pad: ui.Insets.all(10.0), style }) { mut v =>
-                v.row("top", ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
-                    label(mut v, "title", if group { "Group by" } else { "Sort by" }, 14.0, INK, ui.FACE_SEMIBOLD)
-                    let hint = if group && t.layout.levels.is_empty() { "Check in order · pins and percussion stay" }
-                        else if !group && t.layout.sort.is_empty() { "Click Asc or Desc to reverse" }
+                border: .Some(rgb(EDGE)), radius: 6.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.52 })
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 6.0, pad: ui.Insets.all(12.0), style }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+                    label(mut v, "title", if group { "Group tracks" } else { "Sort tracks" }, 15.0, INK, ui.FACE_SEMIBOLD)
+                    let hint = if group && t.layout.levels.is_empty() { "Select fields in priority order" }
+                        else if !group && t.layout.sort.is_empty() { "Score order · select a field to sort" }
                         else { tl_summary_text(t.layout, which, tl_menu_count(which)) }
-                    tl_field(mut v, "hint", hint, 362.0, 12.0, DIM, ui.FACE_MEDIUM)
-                    v.space()
-                    let clear = if group { t.layout.levels.is_empty() } else { t.layout.sort.is_empty() }
-                    tl_group_button(mut v, "reset", if group { "Clear rules" } else { "Score order" }, 90.0, clear, .Clear(which))
-                    tl_group_button(mut v, "close", "Done", 58.0, true, .Menu(.Closed))
+                    tl_field(mut v, "hint", hint, 396.0, 12.5, DIM, ui.FACE_MEDIUM)
+                    v.describe(ui.READ_ONLY, hint)
+                    tl_group_button(mut v, "reset", if group { "Clear rules" } else { "Score order" }, 98.0, false, .Clear(which))
+                    v.describe(0, if group { "Clear rules and keep manual groups and percussion · 0" } else { "Restore score order · 0" })
+                    tl_group_button(mut v, "close", "Done", 64.0, true, .Menu(.Closed))
+                    v.describe(0, "Close this menu · Enter or Escape")
                 }
                 for r in 0..rows {
-                    v.row_ix(r, ui.Box { h: .Fixed(31.0), gap: 6.0 }) { mut v =>
+                    v.row_ix(r, ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
                         for col in 0..3u64 { tl_menu_item(mut v, t, r * 3 + col) }
                     }
                 }
+                if group { tl_group_options(mut v, t) }
                 v.row("help", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    let hint = if group { "Space   Toggle     Shift+Up   Earlier     0   Clear rules" } else { "Space   Toggle     Shift+Up   Earlier     R   Reverse     0   Reset" }
-                    caption(mut v, "keys", hint)
+                    let hint = if group { "Space  Toggle     Shift+Up  Earlier     P  Percussion     0  Clear" }
+                        else { "Space  Toggle     Shift+Up  Earlier     R  Reverse     0  Reset" }
+                    label(mut v, "keys", hint, 12.0, DIM, ui.FACE_MEDIUM)
                     v.space()
-                    label(mut v, "saved", "View only · routing unchanged", 11.5, DIM, ui.FACE_MEDIUM)
+                    label(mut v, "saved", "View only · routing unchanged", 12.0, DIM, ui.FACE_MEDIUM)
                 }
             }
         }

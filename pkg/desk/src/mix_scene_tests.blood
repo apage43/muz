@@ -2,6 +2,7 @@ namespace desk
 
 priv fn mix_scene_draw(s: Studio, mut v: ui.View<Msg>) {
     v.col("console", ui.Box { h: .Fill }) { mut v =>
+        dock_keys(mut v, s)
         mix_keys(mut v, s)
         mix(mut v, s, v.width(), v.height())
     }

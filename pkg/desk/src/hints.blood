@@ -1,0 +1,79 @@
+namespace desk
+
+priv struct Hint {
+    text: str
+    anchor: ui.Rect
+}
+
+priv struct HintTimer {
+    target: ui.Id = ui.Id.none()
+    due: u64 = 0
+    pointer: bool = false
+}
+
+// Movement re-arms hints; clicking, typing, scrolling or leaving the window
+// dismisses them, even when the same control stays under the pointer.
+priv fn hint_input(mut timer: HintTimer, kind: u32, mut s: Studio) -> bool {
+    if kind == 3 { timer.pointer = true; return false }
+    if !(kind is 2 | 4 | 5 | 6 | 7 | 8 | 12 | 256) { return false }
+    timer = HintTimer {}
+    s.hint.take().is_some()
+}
+
+// Share the description already declared for accessibility. Look it up on
+// dwell, never on the pointer-move or per-frame playback path.
+priv fn hint_for(scene: ui.Scene<Msg>, id: ui.Id) -> Option<Hint> {
+    let anchor = scene.rect_of(id)?
+    if anchor.h <= 0.0 || (anchor.h > 64.0 && anchor.w > 32.0) { return .None }
+    let d = scene.slab.v.decl
+    let node = d.find(id)?
+    for m in d.marks {
+        if m.node > node { break }
+        if m.node == node && m.value_len > 0 && m.value_len <= 180 && !m.decorative {
+            let at = m.value_at.to_u64()
+            let text = std.text.from_utf8_lossy(d.bytes.view_of()[at..at + m.value_len.to_u64()])
+            if !text.contains("\n") { return .Some(Hint { text: move text, anchor }) }
+        }
+    }
+    .None
+}
+
+priv fn hint_tick(mut timer: HintTimer, scene: ui.Scene<Msg>, mut s: Studio, now: u64) -> bool {
+    if !timer.pointer { return false }
+    let id = if scene.pressed().is_none() { scene.hovered() } else { ui.Id.none() }
+    if id != timer.target {
+        timer.target = id
+        timer.due = if id.is_none() { 0 } else { now + 425_000_000 }
+        return s.hint.take().is_some()
+    }
+    if timer.due == 0 || now < timer.due { return false }
+    if s.hint.is_some() {
+        timer.due = 0
+        s.hint = .None
+        return true
+    }
+    s.hint = hint_for(scene, id)
+    timer.due = if s.hint.is_some() { now + 3_500_000_000 } else { 0 }
+    s.hint.is_some()
+}
+
+// Paint only: no pick target, focus stop, or new layout row. The status
+// stack is the last layer of the shell; coordinates are relative to its top.
+priv fn draw_hint(mut v: ui.View<Msg>, h: Hint, width: f32) {
+    let font = ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center }
+    let measured = v.measure_text(h.text, font)
+    let w = std.f32.min(measured + 24.0, width - 16.0)
+    let x = (h.anchor.x + (h.anchor.w - w) * 0.5).clamp(8.0, width - w - 8.0)
+    let height = v.height()
+    let below = h.anchor.y + h.anchor.h + 6.0
+    let y = (if below + 34.0 <= height { below } else { h.anchor.y - 36.0 }) - height + DESK_STATUS
+    let rect = ui.Rect.new(x, y, w, 30.0)
+    v.stack("hint", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: rect, fill: rgb(INK), border_w: 1.0, border_color: rgb(BASE), radius: 5.0 })
+        let run = ui.PaintText { at: ui.Rect.new(x + 10.0, y + 7.0, w - 20.0, 18.0), font, color: rgb(KEY) }
+        if measured > w - 20.0 {
+            let text = fit_label(mut v, h.text, font, w - 20.0)
+            let _ = v.paint_text(text, run)
+        } else { let _ = v.paint_text(h.text, run) }
+    }
+}

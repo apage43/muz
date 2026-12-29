@@ -4,25 +4,30 @@ priv fn rgb(value: u32) -> ui.Color {
     ui.Color.srgb((value >> 16).to_u8(), (value >> 8).to_u8(), value.to_u8(), 1.0)
 }
 
-priv const BASE: u32 = 0x0d1117
-priv const PANEL: u32 = 0x141a22
-priv const PLANE: u32 = 0x1b232d
-priv const RAISED: u32 = 0x283341
-priv const HAIRLINE: u32 = 0x27313c
-priv const EDGE: u32 = 0x3a495a
-priv const INK: u32 = 0xeff4fa
-priv const DIM: u32 = 0xaebdce
-priv const ACTIVE: u32 = 0x203f5c
-priv const ACCENT: u32 = 0x82c5ff
-priv const PLAYHEAD: u32 = 0xffb662
-priv const LIME: u32 = 0xc4ef88
-priv const AMBER: u32 = 0xf4c477
-priv const BLUE: u32 = 0x9bc9fb
-priv const MINT: u32 = 0x78dbbc
-priv const ROSE: u32 = 0xff9dab
+// Neutral surfaces keep track colours distinguishable. Cyan is selection,
+// lime starts sound and the amber playhead marks time, not the selection.
+priv const BASE: u32 = 0x101114
+priv const PANEL: u32 = 0x191b1f
+priv const PLANE: u32 = 0x212429
+priv const RAISED: u32 = 0x30343b
+priv const HAIRLINE: u32 = 0x303338
+priv const EDGE: u32 = 0x474e58
+priv const HOVER: u32 = 0x40464e
+priv const PRESSED: u32 = 0x515965
+priv const KEY: u32 = 0x101214
+priv const INK: u32 = 0xf2f3f4
+priv const DIM: u32 = 0xb4bac4
+priv const ACTIVE: u32 = 0x194451
+priv const ACCENT: u32 = 0x79def8
+priv const PLAYHEAD: u32 = 0xffbb60
+priv const LIME: u32 = 0xc1f679
+priv const AMBER: u32 = 0xffc779
+priv const BLUE: u32 = 0x9ebfff
+priv const MINT: u32 = 0x73e2be
+priv const ROSE: u32 = 0xff98ac
 
 priv fn family(index: u64) -> u32 {
-    match index % 6 { 0 => MINT, 1 => BLUE, 2 => 0xc2aff7, 3 => 0xf1bc8e, 4 => 0x83d1df, _ => ROSE }
+    match index % 6 { 0 => MINT, 1 => BLUE, 2 => 0xc7a5ff, 3 => 0xffb18c, 4 => 0x82d5e6, _ => ROSE }
 }
 
 priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -48,14 +53,14 @@ priv fn caption<Msg>(mut v: ui.View<Msg>, id: str, text: str) {
 priv fn control_style<M>(mut v: ui.View<M>, active: bool, compact: bool) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(rgb(if active { ACTIVE } else { RAISED }))
-        hover_bg: .Some(rgb(if active { 0x2c5476 } else { 0x354457 }))
-        pressed_bg: .Some(rgb(if active { 0x376489 } else { 0x405571 }))
-        color: .Some(rgb(if active { 0xd4ecff } else { INK }))
-        border: .Some(rgb(if active { 0x5489b5 } else { RAISED }))
-        hover_border: .Some(rgb(if active { ACCENT } else { 0x637890 }))
+        hover_bg: .Some(rgb(if active { 0x245969 } else { HOVER }))
+        pressed_bg: .Some(rgb(if active { 0x296877 } else { PRESSED }))
+        color: .Some(rgb(if active { ACCENT } else { INK }))
+        border: .Some(rgb(if active { 0x3d879a } else { RAISED }))
+        hover_border: .Some(rgb(if active { ACCENT } else { 0x68717c }))
         pressed_border: .Some(rgb(ACCENT))
-        font: ui.Font { size_pt: if compact { 12.0 } else { 13.0 }, face: ui.FACE_MEDIUM, align: .Center }
-        radius: 3.5, border_w: 1.0, clip_children: true
+        font: ui.Font { size_pt: if compact { 12.0 } else { 13.0 }, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true, align: .Center }
+        radius: 4.0, border_w: 1.0, clip_children: true
         pad: ui.Insets.xy(if compact { 2.0 } else { 7.0 }, 1.0)
     })
 }
@@ -71,11 +76,11 @@ priv fn line(mut g: ui.canvas.Ctx, x: f32, y: f32, ex: f32, ey: f32, width: f32,
 }
 
 priv fn brand<Msg>(mut v: ui.View<Msg>) {
-    v.canvas_static("mark", ui.Size { w: 25.0, h: 26.0 }) { mut g =>
-        for k in 0..4u64 {
-            let x = 3.0 + k.to_f32() * 6.0
-            let h = match k { 0 => 5.0f32, 1 => 11.0f32, 2 => 8.0f32, _ => 4.0f32 }
-            line(mut g, x, 13.0 - h, x, 13.0 + h, 3.5, LIME)
+    v.canvas_static("mark", ui.Size { w: 24.0, h: 24.0 }) { mut g =>
+        for k in 0..5u64 {
+            let x = 2.0 + k.to_f32() * 5.0
+            let h = match k { 0 => 4.0f32, 1 => 10.0f32, 2 => 6.0f32, 3 => 8.0f32, _ => 3.0f32 }
+            line(mut g, x, 12.0 - h, x, 12.0 + h, 3.0, LIME)
         }
     }
     label(mut v, "brand", "BMZ", 16.0, INK, ui.FACE_BOLD)

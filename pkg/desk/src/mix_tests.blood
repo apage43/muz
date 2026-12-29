@@ -17,7 +17,7 @@ test "mix filtered banks group interleaved routes, pin master and expose the las
     for k in 0..51u64 { strips.push(session.StripView { id: "horn$k", kind: "track", group: "winds" }) }
     let tracks = mix_strips(strips, [], .Tracks, false, false)
     let n = tracks.len() - 1
-    let page = mix_bank(800.0)
+    let page = mix_bank(mix_room(800.0, dock_width(Docks {}, .Devices, 800.0), true))
     let last = mix_position(tracks, strips.len() - 1)
     let first = mix_first(last, n, page)
     assert tracks[n].index == 0 && last == n - 1 && first <= last && first + page >= n

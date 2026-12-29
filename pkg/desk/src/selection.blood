@@ -1,0 +1,117 @@
+namespace desk
+
+priv const TL_FADER: f32 = 40.0
+
+priv fn level_available(s: Studio) -> bool {
+    !s.timeline.listen && !s.timeline.edit_groups && !s.live.tracks.is_empty()
+}
+
+priv fn selection_height(s: Studio) -> f32 {
+    if s.timeline.edit_groups { return TL_PICK + TL_FADER }
+    if !level_available(s) { return 0.0 }
+    if s.level_open { TL_PICK + TL_FADER } else { TL_PICK }
+}
+
+priv fn pick_step(mut v: ui.View<Msg>, id: str, icon: Glyph, move msg: Msg, hint: str) {
+    v.row(id, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center,
+            style: v.style(ui.Style { radius: 4.0, hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)) }) }) { mut v =>
+        chrome_action(mut v, move msg, 0, hint)
+        desk_icon(mut v, "icon", icon, INK)
+    }
+}
+
+priv fn selection_strip(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
+    if s.timeline.edit_groups { tl_edit_groups(mut v, s, width); return }
+    if !level_available(s) { return }
+    let live = s.live
+    let i = live.selected
+    let track = live.tracks[i]
+    let routed = read_valid(live.files, track.bus)
+    let changed = live.candidate_db != track.db
+    let wide = width >= 980.0
+    let trace = if wide { 112.0f32 } else { 60.0f32 }
+    let name = if wide { std.f32.min(268.0, width * 0.19) } else { LABEL }
+    v.row("selection", ui.Box { h: .Fixed(TL_PICK), gap: 4.0, align: .Center, pad: ui.Insets { right: 8.0 }, style: surface(mut v, PLANE) }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(name), h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: surface(mut v, ACTIVE) }) { mut v =>
+            v.row("locate", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0),
+                    style: v.style(ui.Style { hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
+                chrome_action(mut v, .Timeline(.Locate), ui.SELECTED, "Show ${track.name} and its selected event · Z")
+                desk_icon(mut v, "target", .Locate, ACCENT)
+                tl_field(mut v, "selected", track.name, name - 90.0, 13.0, INK, ui.FACE_SEMIBOLD)
+            }
+            pick_step(mut v, "up", .Up, .Act(.Select(tl_neighbor(s, -1))), "Previous track · Up")
+            pick_step(mut v, "down", .Down, .Act(.Select(tl_neighbor(s, 1))), "Next track · Down")
+        }
+        pick_step(mut v, "prev", .Back, .Event(-1), "Previous event · Left")
+        pick_step(mut v, "next", .Next, .Event(1), "Next event · Right")
+        let info = tl_info(s, !wide)
+        if track.mute { info = "Muted  ·  $info" }
+        else if !live.strips[i].audible { info = "Not audible  ·  $info" }
+        let room = width - name - trace - 268.0 - (if routed { 46.0f32 } else { 0.0f32 })
+        v.row("event", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: chrome_fill(mut v, PLANE) }) { mut v =>
+            chrome_action(mut v, .View(.Source), 0, "$info · Trace to source · T")
+            tl_field(mut v, "info", info, room, 12.5, if live.strips[i].audible { INK } else { AMBER }, ui.FACE_MEDIUM)
+        }
+        tl_tool(mut v, "trace", if wide { "Trace to source" } else { "Source" }, trace, false, .View(.Source), "Trace selected event to source · T")
+        if routed { tl_tool(mut v, "bus", "Bus", 42.0, false, .Read(.Bus(track.bus)), "Show bus definition · Ctrl+J") }
+        tl_tool(mut v, "mix", "Mix", 42.0, false, .View(.Mix), "Show in mixer · 3")
+        let bg = if s.level_open { ACTIVE } else { RAISED }
+        v.row("level", ui.Box { w: .Fixed(138.0), h: .Fixed(26.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+                style: v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
+            let state = if s.level_open { "Hide" } else { "Show" }
+            chrome_action(mut v, .ToggleLevel, if s.level_open { ui.EXPANDED } else { 0 }, "$state level controls · F4 · Adjust with − / +")
+            let ink = if changed { MINT } else { INK }
+            tl_field(mut v, "amount", "Level   ${db(live.candidate_db)}", 102.0, 12.5, ink, ui.FACE_SEMIBOLD)
+            desk_icon(mut v, "toggle", if s.level_open { .Up } else { .Down }, ink)
+        }
+    }
+    if s.level_open { fader(mut v, live, width) }
+}
+
+priv fn fader(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
+    let track = live.tracks[live.selected]
+    let value = live.candidate_db
+    let changed = value != track.db
+    let linked = track.linked.len() > 1
+    let wide = width >= 960.0
+    let rail = std.f32.min(440.0, width - (if wide { 682.0f32 } else { 592.0f32 }))
+    v.row("fader", ui.Box { h: .Fixed(TL_FADER), pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        let state = if linked { "${db(track.db)}  ·  ${track.linked.len()} linked" } else { "Saved  ${db(track.db)}" }
+        v.row("level", ui.Box { w: .Fixed(LABEL - 16.0), h: .Fill, align: .Center }) { mut v =>
+            tl_field(mut v, "before", state, LABEL - 16.0, 12.5, DIM, ui.FACE_MEDIUM)
+        }
+        pick_step(mut v, "subtract", .Minus, .Act(.Audition(value - 0.5)), "Lower by 0.5 dB · −")
+        v.canvas_static("gain", ui.Size { w: rail, h: 30.0 }) { mut g =>
+            let span = rail - 16.0
+            let x = 8.0 + span * std.f32.clamp(((value + 96.0) / 120.0).to_f32(), 0.0, 1.0)
+            line(mut g, 8.0, 15.0, rail - 8.0, 15.0, 5.0, BASE)
+            line(mut g, 8.0, 15.0, x, 15.0, 3.0, if changed { MINT } else { ACCENT })
+            for i in 0..11u64 {
+                let mark = 8.0 + span * i.to_f32() / 10.0
+                line(mut g, mark, 21.0, mark, if i == 8 { 27.0 } else { 24.0 }, 1.0, if i == 8 { DIM } else { EDGE })
+            }
+            if changed {
+                let saved = 8.0 + span * std.f32.clamp(((track.db + 96.0) / 120.0).to_f32(), 0.0, 1.0)
+                line(mut g, saved, 4.0, saved, 10.0, 2.0, DIM)
+            }
+            line(mut g, x, 6.0, x, 24.0, 8.0, if changed { MINT } else { INK })
+            line(mut g, x, 8.0, x, 22.0, 1.0, BASE)
+        }
+        v.on_drag() { e =>
+            if e.kind is .Start | .Move {
+                let t = (e.x - e.rect.x - 8.0) / (e.rect.w - 16.0)
+                let level = (std.f32.clamp(t, 0.0, 1.0).to_f64() * 240.0).round() / 2.0 - 96.0
+                if level != value { .Some(.Act(.Audition(level))) } else { .None }
+            } else { .None }
+        }
+        v.describe(0, "Audition ${track.name} · ${db(value)} · Drag to adjust")
+        pick_step(mut v, "add", .Plus, .Act(.Audition(value + 0.5)), "Raise by 0.5 dB · +")
+        if linked && width >= 1260.0 {
+            tl_field(mut v, "scope", "  ${track.binding}  ·  ${track.linked.len()} linked tracks", width - 1122.0, 12.0, DIM, ui.FACE_MEDIUM)
+        } else { v.space() }
+        tl_tool(mut v, "saved", if wide { "V  Revert" } else { "Revert" }, if wide { 74.0 } else { 55.0 }, false, .Act(.Revert), "Restore saved level · V")
+        tl_tool(mut v, "local", if wide { "S  Review local" } else { "Review local" }, if wide { 108.0 } else { 90.0 }, changed, .Act(.Stage), "Review just this track · S")
+        tl_tool(mut v, "linked", if wide { "L  Review linked" } else { "Review linked" }, if wide { 116.0 } else { 98.0 }, false, .Act(.StageLinked), "Review all linked tracks · L")
+        tl_tool(mut v, "review", if wide { "4  Review" } else { "Review" }, if wide { 78.0 } else { 58.0 }, live.staged, .View(.Review), "Open review · 4")
+    }
+}

@@ -27,7 +27,7 @@ priv fn browse_tab(mut v: ui.View<Msg>, id: str, title: str, selected: bool, act
     let width = v.measure_text(title, font) + 20.0
     let style = v.style(ui.Style {
         font, color: .Some(rgb(if selected { ACCENT } else { DIM })), hover_color: .Some(rgb(INK)),
-        bg: .Some(rgb(if selected { ACTIVE } else { PANEL })), hover_bg: .Some(rgb(RAISED)), radius: 4.0
+        bg: .Some(rgb(if selected { ACTIVE } else { PANEL })), hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0
     })
     v.button_box(id, title, .Fixed(width), .Fixed(29.0), style, .Browse(action))
     v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, title)
@@ -100,7 +100,7 @@ priv fn browse_row(mut v: ui.View<Msg>, s: Studio, id: u64, row: u64, rows: u64,
     let current = s.live.playable && n.path == s.live.project
     let (badge, color) = browse_status(lib, n, current)
     let bg = if selected { ACTIVE } else if n.folder && !picker { PLANE } else { PANEL }
-    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if selected { ACTIVE } else { RAISED })), clip_children: true })
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if selected { ACTIVE } else { HOVER })), clip_children: true })
     let depth = if picker { 0u64 } else { std.num.min(n.depth, 7) }
     let indent = 8.0f32 + depth.to_f32() * 16.0
     let folder = if picker && width >= 610.0 { width * 0.29 } else { 0.0f32 }
@@ -252,7 +252,7 @@ priv fn browse_selection(mut v: ui.View<Msg>, s: Studio, id: u64, rows: u64, roo
 }
 
 priv fn browse_location(mut v: ui.View<Msg>, i: u64, path: str, room: f32, active: bool, action: BrowseAction) {
-    let style = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), radius: 4.0 })
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 })
     v.row_ix(i, ui.Box { gap: 8.0, pad: ui.Insets.xy(4.0, 5.0), style }) { mut v =>
         v.on_click(.Browse(action))
         v.on_key(.Enter, ui.Mods {}, .Browse(action))
@@ -359,6 +359,13 @@ priv fn browse_list(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, fir
             for key in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Enter] {
                 v.on_key(key, ui.Mods {}, .Browse(.FieldNav { key, rows }))
             }
+            // Resolve these shortcuts on the field without blurring the query.
+            let viewport = v.width()
+            v.on_key(.F(6), ui.Mods {}, .Dock(.Toggle(viewport)))
+            if !dock_hidden(s.docks, .Library, viewport) {
+                v.on_key(.Char('['), ui.Mods { cmd: true }, .Dock(.Nudge { viewport, delta: -32.0 }))
+                v.on_key(.Char(']'), ui.Mods { cmd: true }, .Dock(.Nudge { viewport, delta: 32.0 }))
+            }
             if picker || !s.library.pending.is_empty() { v.on_key(.Escape, ui.Mods {}, .Browse(.Cancel)) }
             else { v.on_key(.Escape, ui.Mods {}, .Browse(.Blur)) }
             let clear = if picker { !s.shelf.picker.query.is_empty() } else { !s.shelf.filter.is_empty() || !s.library.query.is_empty() }
@@ -390,6 +397,14 @@ priv fn browse_list(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, fir
                 caption(mut v, "hint", hint)
             }
             v.space()
+            if dock_hidden(s.docks, .Library, v.width()) {
+                if !s.library.pending.is_empty() { browse_button(mut v, "cancel-open", "Opening…   Esc  Cancel", false, .Cancel) }
+                else if !s.shelf.error.is_empty() || !s.library.index.warnings.is_empty() {
+                    let title = if s.shelf.error.is_empty() { "Warnings   F6" } else { "Open error   F6" }
+                    tl_button(mut v, "show-warning", title, 120.0, 26.0, false, .Dock(.Toggle(v.width())))
+                    v.describe(0, "Show library details · F6")
+                }
+            }
             if ids.len() > rows {
                 browse_button(mut v, "up", "PgUp", false, .Navigate { key: .PageUp, rows })
                 browse_button(mut v, "down", "PgDn", false, .Navigate { key: .PageDown, rows })
@@ -403,10 +418,11 @@ priv fn browse_side(width: f32) -> f32 { std.num.clamp(width * 0.34, 288.0f32, 4
 priv fn browse_browser(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32, ids: [u64], cursor: u64, start: u64, old_rows: u64) {
     let rows = browse_rows(height)
     let first = if rows == old_rows { start } else { browse_first(start, cursor, ids.len(), rows) }
-    let side = browse_side(width)
-    v.row("browser", ui.Box { h: .Fill, gap: 1.0, style: surface(mut v, HAIRLINE) }) { mut v =>
-        browse_list(mut v, s, ids, cursor, first, rows, width - side - 1.0)
-        browse_details(mut v, s, ids, cursor, rows, side)
+    let side = dock_width(s.docks, .Library, width)
+    v.row("browser", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        browse_list(mut v, s, ids, cursor, first, rows, width - side - DOCK_GRIP)
+        dock_split(mut v, s.docks, .Library, side)
+        if side > 0.0 { browse_details(mut v, s, ids, cursor, rows, side) }
     }
 }
 

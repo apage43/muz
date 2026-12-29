@@ -1,0 +1,178 @@
+namespace desk
+
+@derive(Copy, Eq)
+priv enum DockPanel { Devices, Library }
+
+@derive(Copy, std.Json)
+priv struct DockPreference {
+    // Zero follows the window until the first explicit resize.
+    width: u64 = 0
+    collapsed: Option<bool> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct DockLayout {
+    mix: DockPreference = DockPreference {}
+    library: DockPreference = DockPreference {}
+}
+
+@derive(Copy)
+priv struct DockDrag { panel: DockPanel, start: f32, preview: f32 }
+
+priv struct Docks {
+    layout: DockLayout = DockLayout {}
+    drag: Option<DockDrag> = .None
+    path: str = ""
+}
+
+@derive(Copy)
+priv enum DockAction {
+    Toggle { viewport: f32 }
+    Nudge { viewport: f32, delta: f32 }
+    Begin { width: f32 }
+    Drag { viewport: f32, dx: f32, finish: bool }
+    Cancel
+}
+
+priv const DOCK_GRIP: f32 = 26.0
+
+priv fn dock_restore(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
+    let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !root.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? return
+        if !home.starts_with("/") { return }
+        root = "$home/.local/state"
+    }
+    s.docks.path = "$root/bmz/docks.json"
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(s.docks.path, 4096)?
+        s.docks.layout = std.json.decode_bytes<DockLayout>(bytes)?
+    } catch {
+        std.json.Bad { .. } => s.live.status = "Couldn't read saved panel sizes · using defaults"
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn dock_panel(s: Studio) -> Option<DockPanel> {
+    if s.page == .Mix && s.console.tab == .Strips && !s.console.details && s.strip < s.live.strips.len() { return .Some(.Devices) }
+    if s.page == .Library && (s.shelf.mode is .Tree | .Picker) { return .Some(.Library) }
+    .None
+}
+
+priv fn dock_pref(d: Docks, panel: DockPanel) -> DockPreference {
+    if panel == .Devices { d.layout.mix } else { d.layout.library }
+}
+
+// Keep a complete pair of channels plus Master, or the tree's filter and
+// fold controls. Clamping for a smaller window never rewrites the preference.
+priv fn dock_fit(panel: DockPanel, viewport: f32, width: f32) -> f32 {
+    let max = if panel == .Devices { mix_room(viewport, 0.0, true) - 2.0 * MIX_PITCH }
+        else { viewport - DOCK_GRIP - 448.0 }
+    width.round().clamp(288.0, max.floor().clamp(288.0, 720.0))
+}
+
+// Only the untouched layout adapts visibility on resize. Once the user
+// explicitly opens or closes a panel, that choice wins at any width.
+priv fn dock_hidden(d: Docks, panel: DockPanel, viewport: f32) -> bool {
+    dock_pref(d, panel).collapsed ?? (panel == .Devices && viewport < 1060.0)
+}
+
+priv fn dock_width(d: Docks, panel: DockPanel, viewport: f32) -> f32 {
+    let pref = dock_pref(d, panel)
+    if dock_hidden(d, panel, viewport) { return 0.0 }
+    let preferred = if d.drag is .Some(drag) && drag.panel == panel { drag.preview }
+        else if pref.width != 0 { pref.width.to_f32() }
+        else if panel == .Library { browse_side(viewport) }
+        else { (viewport * 0.36).min(544.0) }
+    dock_fit(panel, viewport, preferred)
+}
+
+priv fn dock_action(mut s: Studio, move action: DockAction) needs { std.sys.Fs } {
+    let .Some(panel) = dock_panel(s) else { return }
+    let pref = dock_pref(s.docks, panel)
+    match action {
+        .Toggle(viewport) => {
+            s.docks.drag = .None
+            pref.collapsed = .Some(!dock_hidden(s.docks, panel, viewport))
+        }
+        .Cancel => { s.docks.drag = .None; return }
+        .Begin(width) => {
+            s.docks.drag = .Some(DockDrag { panel, start: width, preview: width })
+            return
+        }
+        .Drag { viewport, dx, finish } => {
+            let .Some(drag) = s.docks.drag else { return }
+            if drag.panel != panel { return }
+            let next = dock_fit(panel, viewport, drag.start - dx)
+            if !finish { s.docks.drag = .Some(DockDrag { preview: next, ..drag }); return }
+            s.docks.drag = .None
+            if next == drag.start { return }
+            pref.width = next.to_u64()
+        }
+        .Nudge { viewport, delta } => {
+            if dock_hidden(s.docks, panel, viewport) || s.docks.drag.is_some() { return }
+            let width = dock_width(s.docks, panel, viewport)
+            let next = dock_fit(panel, viewport, width + delta)
+            if next == width { return }
+            pref.width = next.to_u64()
+        }
+    }
+    if pref.width != 0 && pref.collapsed.is_none() { pref.collapsed = .Some(false) }
+    if panel == .Devices { s.docks.layout.mix = pref } else { s.docks.layout.library = pref }
+    let path = s.docks.path
+    if path.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? return)?
+        std.sys.Fs.write_atomic(path, std.json.encode(s.docks.layout))?
+    } catch { _ => s.live.status = "Panel changed for this session only · couldn't save $path" }
+}
+
+priv fn dock_keys(mut v: ui.View<Msg>, s: Studio) {
+    let .Some(panel) = dock_panel(s) else { return }
+    if s.console.drag.is_some() || s.docks.drag.is_some() { return }
+    let viewport = v.width()
+    v.key(.F(6), ui.Mods {}, .Dock(.Toggle(viewport)))
+    if dock_hidden(s.docks, panel, viewport) { return }
+    v.key(.Char('['), ui.Mods { cmd: true }, .Dock(.Nudge { viewport, delta: -32.0 }))
+    v.key(.Char(']'), ui.Mods { cmd: true }, .Dock(.Nudge { viewport, delta: 32.0 }))
+}
+
+priv fn dock_split(mut v: ui.View<Msg>, d: Docks, panel: DockPanel, width: f32) {
+    let name = if panel == .Devices { "strip devices" } else { "library details" }
+    let open = width > 0.0
+    let active = d.drag is .Some(drag) && drag.panel == panel
+    let viewport = v.width()
+    v.col("split", ui.Box { w: .Fixed(DOCK_GRIP), h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        v.row("toggle", ui.Box { h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style {
+                hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 }) }) { mut v =>
+            v.on_click(.Dock(.Toggle(viewport)))
+            v.on_key(.Enter, ui.Mods {}, .Dock(.Toggle(viewport)))
+            v.describe(0, if open { "Hide $name · F6" } else { "Show $name · F6" })
+            desk_icon(mut v, "arrow", if open { .Next } else { .Back }, if open { DIM } else { ACCENT })
+        }
+        if open {
+            let ink = if active { ACCENT } else { EDGE }
+            v.col("grip", ui.Box { h: .Fill, align: .Center, gap: 6.0, style: v.style(ui.Style {
+                    bg: .Some(rgb(if active { ACTIVE } else { BASE })), hover_bg: .Some(rgb(HOVER)), radius: 4.0 }) }) { mut v =>
+                v.rect("above", ui.Box { w: .Fixed(1.0), h: .Fill, style: surface(mut v, ink) })
+                desk_icon(mut v, "handle", .Grip, if active { ACCENT } else { DIM })
+                v.rect("below", ui.Box { w: .Fixed(1.0), h: .Fill, style: surface(mut v, ink) })
+            }
+            v.describe(0, "Drag to resize $name · Ctrl+[ narrower · Ctrl+] wider")
+            v.on_drag() { e =>
+                match e.kind {
+                    .Start => .Some(.Dock(.Begin(width)))
+                    .Move | .End => .Some(.Dock(.Drag { viewport, dx: e.dx, finish: e.kind is .End }))
+                    .Cancel => .Some(.Dock(.Cancel))
+                }
+            }
+        } else {
+            v.col("restore", ui.Box { h: .Fill, align: .Center, justify: .Center,
+                    style: v.style(ui.Style { hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)) }) }) { mut v =>
+                v.on_click(.Dock(.Toggle(viewport)))
+                v.describe(0, "Show $name · F6")
+                desk_icon(mut v, "panel", .Panel, DIM)
+            }
+        }
+    }
+}

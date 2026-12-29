@@ -1,0 +1,97 @@
+namespace desk
+
+test "device splitter tracks the pointer across bank changes without displacing Master or the selected strip" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = Studio { live: session.open(""), page: .Mix, strip: 10 }
+        for i in 0..14u64 { s.live.strips.push(session.StripView { id: "layer$i", kind: "track", output: "master" }) }
+        s.live.strips.push(session.StripView { id: "master", kind: "master" })
+        let scene = ui.Scene.open<Msg>(512, 1120.0, 364.0)
+        mix_scene_paint(mut scene, s)
+        let strips = ui.key("console").child("strips")
+        let dock = strips.child("dock")
+        let split = dock.child("split")
+        let .Some(master) = scene.rect_of(strips.index(14)) else { assert false; return }
+        let .Some(grip) = scene.rect_of(split.child("grip")) else { assert false; return }
+        let .Some(initial) = scene.rect_of(dock.child("focus")) else { assert false; return }
+        let x = grip.x + grip.w * 0.5
+        let y = grip.y + grip.h * 0.5
+        for input in [ui.Input.Down { x, y }, .Move { x: x - 96.0, y }, .Up { x: x - 148.0, y }] {
+            scene.input_with(mut s, input, mix_scene_draw, enqueue)
+            dispatch(mut s)
+            mix_scene_paint(mut scene, s)
+            assert scene.rect_of(strips.index(14)) is .Some(pinned) && pinned == master
+            assert scene.rect_of(strips.index(10)).is_some() && s.strip == 10
+        }
+        let .Some(wider) = scene.rect_of(dock.child("focus")) else { assert false; return }
+        assert wider.w == initial.w + 148.0 && wider.x == initial.x - 148.0
+        let .Some(toggle) = scene.rect_of(split.child("toggle")) else { assert false; return }
+        for input in [ui.Input.Down { x: toggle.x + 8.0, y: toggle.y + 8.0 }, .Up { x: toggle.x + 8.0, y: toggle.y + 8.0 }] {
+            scene.input_with(mut s, input, mix_scene_draw, enqueue)
+            dispatch(mut s)
+            mix_scene_paint(mut scene, s)
+        }
+        assert scene.rect_of(dock.child("focus")).is_none() && scene.rect_of(strips.index(10)).is_some()
+        assert scene.rect_of(strips.index(14)) is .Some(pinned) && pinned == master
+        scene.input_with(mut s, .Key { key: .F(6) }, mix_scene_draw, enqueue)
+        dispatch(mut s)
+        mix_scene_paint(mut scene, s)
+        assert scene.rect_of(dock.child("focus")) is .Some(restored) && restored == wider
+    }
+}
+
+test "library dock resizing keeps the query focused and the same result selected in both browsers" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = studio(session.open(""), false)
+        s.library = catalog.browse(library_folders())
+        let browser = ui.key("desk").child("body").child("library").child("browser")
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        for mode in [BrowseMode.Tree, BrowseMode.Picker] {
+            browse_enter(mut s, mode)
+            browse_text(mut s, if mode == .Picker { .Find } else { .Filter }, "piece-17")
+            let selected = if mode == .Picker { s.shelf.picker.hits[s.shelf.picker.cursor] } else { s.library.visible[s.library.cursor] }
+            scene.invalidate(); draw_fake(mut scene, s)
+            let id = browse_input_id(mode)
+            scene.input_with(mut s, .Focus { id }, studio_draw, enqueue)
+            let .Some(before) = scene.rect_of(browser.child("rail")) else { assert false; return }
+            let key = if mode == .Tree { ']' } else { '[' }
+            scene.input_with(mut s, .Key { key: .Char(key), mods: ui.Mods { cmd: true } }, studio_draw, enqueue)
+            dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+            let .Some(after) = scene.rect_of(browser.child("rail")) else { assert false; return }
+            if mode == .Tree { assert after.w > before.w } else { assert after.w < before.w }
+            key_in(mut scene, mut s, .F(6))
+            assert scene.rect_of(browser.child("rail")).is_none() && scene.focused() == id
+            key_in(mut scene, mut s, .F(6))
+            assert scene.rect_of(browser.child("rail")) is .Some(restored) && restored == after
+            assert scene.focused() == id && scene.rect_of(browser.child("list").child("rows").index(selected)).is_some()
+            assert s.library.pending.is_empty() && geometry_ok(scene)
+        }
+    }
+}
+
+test "only committed dock widths persist, independently of collapse and temporary window constraints" {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-docks")?
+        defer tmp.close_quiet()
+        let s = Studio { live: session.open(""), page: .Library }
+        s.docks.path = tmp.join("layout.json")?
+        let first = dock_width(s.docks, .Library, 1440.0)
+        dock_action(mut s, .Begin(first))
+        dock_action(mut s, .Drag { viewport: 1440.0, dx: -120.0, finish: false })
+        assert dock_width(s.docks, .Library, 1440.0) == first + 120.0 && !std.sys.Fs.exists(s.docks.path)?
+        dock_action(mut s, .Cancel)
+        assert dock_width(s.docks, .Library, 1440.0) == first && !std.sys.Fs.exists(s.docks.path)?
+        dock_action(mut s, .Begin(first))
+        dock_action(mut s, .Drag { viewport: 1440.0, dx: -140.0, finish: true })
+        let saved = std.json.decode_bytes<DockLayout>(std.sys.Fs.read(s.docks.path)?)?
+        assert saved.library.width.to_f32() == first + 140.0
+        dock_action(mut s, .Toggle(1440.0))
+        s.page = .Mix
+        s.live.strips.push(session.StripView { id: "master", kind: "master" })
+        dock_action(mut s, .Nudge { viewport: 1440.0, delta: 32.0 })
+        let mix = dock_width(s.docks, .Devices, 1440.0)
+        let restored = Docks { layout: std.json.decode_bytes<DockLayout>(std.sys.Fs.read(s.docks.path)?)? }
+        assert dock_width(restored, .Library, 1440.0) == 0.0 && restored.layout.library.width == saved.library.width
+        assert mix_room(800.0, dock_width(restored, .Devices, 800.0), true) >= 2.0 * MIX_PITCH
+        assert dock_width(restored, .Devices, 1440.0) == mix && mix > dock_width(restored, .Devices, 800.0)
+    }
+}

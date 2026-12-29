@@ -213,21 +213,24 @@ priv fn mix_first(at: u64, count: u64, page: u64) -> u64 {
 }
 
 priv const MIX_GAP: f32 = 6.0
-priv const MIX_PITCH: f32 = 128.0
-priv const MIX_FOCUS: f32 = 336.0
+priv const MIX_PITCH: f32 = 122.0
+priv const MIX_MASTER: f32 = 128.0
 
-priv fn mix_bank(width: f32) -> u64 {
-    std.num.max(1u64, ((width - 2.0 * MIX_GAP) / MIX_PITCH).to_u64().saturating_sub(1))
+// Each channel pays its trailing gap. The spacer before the dock absorbs
+// the unused portion of a partial page, never shifting the grip or Master.
+priv fn mix_room(width: f32, side: f32, master: bool) -> f32 {
+    width - 3.0 * MIX_GAP - DOCK_GRIP - side - (if master { MIX_MASTER + MIX_GAP } else { 0.0f32 })
+}
+
+priv fn mix_bank(room: f32) -> u64 {
+    std.num.max(1u64, (room / MIX_PITCH).to_u64())
 }
 
 // Size against the *whole* bank, not the last partial page. A selection
 // or a wheel movement must never displace the master or a captured rail.
-priv fn mix_pitch(width: f32, count: u64, page: u64, master: bool) -> f32 {
-    let slots = std.num.min(count, page).to_f32() + (if master { 1.0f32 } else { 0.0f32 })
-    let room = width - 2.0 * MIX_GAP
-    if room - MIX_PITCH * slots >= MIX_FOCUS {
-        ((room - MIX_FOCUS) / slots).floor().min(148.0)
-    } else { (room / slots).floor().min(160.0) }
+priv fn mix_pitch(room: f32, count: u64, page: u64) -> f32 {
+    let slots = std.num.max(1u64, std.num.min(count, page))
+    (room / slots.to_f32()).floor().min(160.0)
 }
 
 priv fn mix_move(d: MixDrag, x: f32, y: f32, fine: bool) -> f64 {

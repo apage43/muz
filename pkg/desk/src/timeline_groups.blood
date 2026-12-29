@@ -219,6 +219,15 @@ priv fn tl_unfold_owner(mut t: Timeline, track: u64) {
     tl_reorder(mut t)
 }
 
+// Keep keyboard actions on the rule most recently handled with the mouse,
+// even as its priority changes in the ordered list.
+priv fn tl_focus_rule(mut t: Timeline, which: TrackMenu, field: TrackField) {
+    if t.menu != which { return }
+    for i in 0..tl_menu_count(which) {
+        if tl_menu_field(which, i) == field { t.menu_cursor = i; return }
+    }
+}
+
 priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, output.Linux, session.Rendering } {
     let track = s.live.selected
     if track >= s.live.tracks.len() { return }
@@ -230,13 +239,19 @@ priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, 
             return
         }
         .Cursor(at) => { s.timeline.menu_cursor = at; return }
-        .Editor => { s.timeline.edit_groups = !s.timeline.edit_groups; s.timeline.group_page = 0; return }
+        .Editor => {
+            s.timeline.menu = .Closed
+            s.timeline.edit_groups = !s.timeline.edit_groups
+            s.timeline.group_page = 0
+            return
+        }
         .More(start) => { s.timeline.group_page = start; return }
         .Clear(which) => {
             if which == .Group { s.timeline.layout.levels.clear() }
             else { s.timeline.layout.sort.clear() }
         }
         .Toggle { which, field } => {
+            tl_focus_rule(mut s.timeline, which, field)
             let pos = tl_rule_position(s.timeline.layout, which, field)
             if which == .Group {
                 if pos == 0 { s.timeline.layout.levels.push(field) }
@@ -247,10 +262,16 @@ priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, 
             }
         }
         .Earlier { which, at } => {
+            let field = if which == .Group { s.timeline.layout.levels[at] } else { s.timeline.layout.sort[at].field }
+            tl_focus_rule(mut s.timeline, which, field)
             if which == .Group { s.timeline.layout.levels.swap(at, at - 1) }
             else { s.timeline.layout.sort.swap(at, at - 1) }
         }
-        .Reverse(at) => s.timeline.layout.sort[at].descending = !s.timeline.layout.sort[at].descending
+        .Reverse(at) => {
+            let field = s.timeline.layout.sort[at].field
+            tl_focus_rule(mut s.timeline, .Sort, field)
+            s.timeline.layout.sort[at].descending = !s.timeline.layout.sort[at].descending
+        }
         .Percussion => s.timeline.layout.percussion = !s.timeline.layout.percussion
         .Auto => { let _ = s.timeline.layout.overrides.remove(key) }
         .Loose => s.timeline.layout.overrides.insert(key.clone(), "")

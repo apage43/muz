@@ -2,6 +2,8 @@ namespace desk
 
 priv const TL_SCALE: f32 = 42.0
 priv const TL_RULER: f32 = MAP_HEIGHT + TL_SCALE
+priv const TL_HARMONY: f32 = 20.0
+priv const TL_HANDLES: f32 = TL_SCALE - 8.0
 
 @derive(Copy, Eq)
 priv enum GridWeight { Section, Bar, Beat }
@@ -55,8 +57,8 @@ priv fn tl_grid_ticks(mut v: ui.View<Msg>, marks: [TimelineLine], w: f32, h: f32
             for i in start..end {
                 let m = marks[i]
                 if ruler {
-                    let y = match m.weight { .Section => 18.0f32, .Bar => 26.0f32, .Beat => 31.0f32 }
-                    line(mut g, m.x, y, m.x, 35.0, 1.0, EDGE)
+                    let y = match m.weight { .Section => TL_HARMONY, .Bar => 26.0f32, .Beat => 31.0f32 }
+                    line(mut g, m.x, y, m.x, TL_HANDLES + 1.0, 1.0, if m.weight == .Section { DIM } else { EDGE })
                 } else {
                     let ink = if m.weight == .Section { EDGE } else { HAIRLINE }
                     let width = match m.weight { .Section => 1.25f32, .Bar => 1.0f32, .Beat => 0.55f32 }
@@ -77,6 +79,10 @@ priv fn tl_position(s: Studio, c: Camera, w: f32) -> Option<f32> {
 
 priv fn tl_head(mut g: ui.canvas.Ctx, s: Studio, c: Camera, w: f32, h: f32) {
     if tl_position(s, c, w) is .Some(x) { line(mut g, x, 0.0, x, h, 1.6, PLAYHEAD) }
+}
+
+priv fn tl_loop_marked(s: Studio) -> bool {
+    tl_looped(s) || (s.timeline.drag is .Some(d) && d.moved)
 }
 
 // A real text node on the same logical frame coordinate as the canvas. Its
@@ -103,9 +109,10 @@ priv fn tl_bar_labels<M>(mut v: ui.View<M>, clock: conductor.Clock, marks: [Time
         if !changed && m.weight == .Bar && m.x < next { continue }
         let text = if changed { "${b.number}   ${b.num}/${b.den}" } else { "${b.number}" }
         let width = std.f32.max(12.0, v.measure_text(text, ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true }) + 3.0)
-        if m.x + width + 4.0 <= w {
-            tl_at(mut v, "bar", i, text, m.x + 4.0, 18.0, width, if changed { ACCENT } else { DIM })
-            through = m.x + width + 4.0
+        if m.x + width + 5.0 <= w {
+            let ink = if changed { ACCENT } else if m.weight == .Section { INK } else { DIM }
+            tl_at(mut v, "bar", i, text, m.x + 5.0, TL_HARMONY - 1.0, width, ink)
+            through = m.x + width + 5.0
             next = m.x + 56.0
         }
     }
@@ -125,9 +132,9 @@ priv fn tl_time_labels<M>(mut v: ui.View<M>, c: Camera, w: f32) {
         let ms = at / 48 % 1000
         let text = "${seconds / 60}:${two(seconds % 60)}"
         if step < 48000 { text.push(".${ms / 100}${two(ms % 100)}") }
-        let x = frame_x(c, w, at) + 3.0
+        let x = frame_x(c, w, at) + 5.0
         if x + text.len().to_f32() * 7.5 <= w {
-            tl_at(mut v, "time", at, text, x, 18.0, std.f32.min(w - x, 82.0), DIM)
+            tl_at(mut v, "time", at, text, x, TL_HARMONY - 1.0, std.f32.min(w - x, 82.0), DIM)
         }
         at += step
     }
@@ -186,40 +193,38 @@ priv fn tl_chord_cells(clock: conductor.Clock, part: str, c: Camera, w: f32) -> 
     .Some(move cells)
 }
 
-priv fn tl_readout<M>(mut v: ui.View<M>, clock: conductor.Clock, part: str, at: u64, w: f32) {
+priv fn tl_readout(mut v: ui.View<Msg>, clock: conductor.Clock, part: str, at: u64, w: f32) {
     let next = tl_next_chord(clock, part, at)
-    v.row("readout", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+    v.row("readout", ui.Box { w: .Fixed(w), h: .Fixed(TL_HARMONY), align: .Center, gap: 2.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
         label(mut v, "now", "Now", 12.0, DIM, ui.FACE_MEDIUM)
         if conductor.chord_at(clock, part, at) is .Some(chord) {
-            label(mut v, "symbol", chord.symbol, 13.0, INK, ui.FACE_SEMIBOLD)
+            label(mut v, "symbol", chord.symbol, 14.0, INK, ui.FACE_SEMIBOLD)
         } else { label(mut v, "rest", "No chord", 12.0, DIM, ui.FACE_MEDIUM) }
         if conductor.chord_at(clock, part, next) is .Some(change) {
-            label(mut v, "next", "·   Next", 12.0, DIM, ui.FACE_MEDIUM)
-            label(mut v, "change", change.symbol, 12.5, BLUE, ui.FACE_SEMIBOLD)
+            desk_icon(mut v, "next", .Next, DIM)
+            label(mut v, "change", change.symbol, 13.0, BLUE, ui.FACE_SEMIBOLD)
             let bar = conductor.bar(clock, "", next)
             label(mut v, "at", "bar ${bar.number}", 12.0, DIM, ui.FACE_MEDIUM)
         }
-        v.space()
-        label(mut v, "zoom", "Zoom in for chord grid", 12.0, DIM, ui.FACE_MEDIUM)
     }
 }
 
-priv fn tl_harmony<M>(mut v: ui.View<M>, clock: conductor.Clock, part: str, c: Camera, w: f32, at: u64) needs { dsp.Math } {
+priv fn tl_harmony(mut v: ui.View<Msg>, clock: conductor.Clock, part: str, c: Camera, w: f32, at: u64) needs { dsp.Math } {
     let .Some(cells) = tl_chord_cells(clock, part, c, w) else {
         tl_readout(mut v, clock, part, at, w)
         return
     }
-    if cells.is_empty() { tl_at(mut v, "rest", 0, "No chord", 7.0, 0.0, w - 7.0, DIM); return }
-    v.canvas_static("changes", ui.Size { w, h: 18.0 }) { mut g =>
+    if cells.is_empty() { tl_at(mut v, "rest", 0, "No chord", 9.0, 1.0, w - 9.0, DIM); return }
+    v.canvas_static("changes", ui.Size { w, h: TL_HARMONY }) { mut g =>
         for cell in cells {
-            line(mut g, cell.left, 2.0, cell.left, 16.0, 1.0, EDGE)
-            if at >= cell.at && at < cell.end { line(mut g, cell.left, 17.0, cell.right, 17.0, 1.5, PLAYHEAD) }
+            line(mut g, cell.left, 3.0, cell.left, TL_HARMONY - 3.0, 1.0, EDGE)
+            if at >= cell.at && at < cell.end { line(mut g, cell.left, TL_HARMONY - 1.0, cell.right, TL_HARMONY - 1.0, 2.0, ACCENT) }
         }
     }
     for cell in cells {
         if conductor.chord_at(clock, part, cell.at) is .Some(change) {
-            let ink = if at >= cell.at && at < cell.end { INK } else { DIM }
-            tl_at(mut v, "chord", cell.at, change.symbol, cell.left + 5.0, 0.0, cell.right - cell.left - 8.0, ink)
+            let ink = if at >= cell.at && at < cell.end { ACCENT } else { INK }
+            tl_at(mut v, "chord", cell.at, change.symbol, cell.left + 5.0, 1.0, cell.right - cell.left - 8.0, ink)
         }
     }
 }
@@ -241,7 +246,7 @@ priv fn tl_gesture(t: Timeline, clock: conductor.Clock, c: Camera, span: Timelin
     match e.kind {
         .Down { button: .Left, clicks } => {
             if clicks == 2 { return .Some(.Mark(tl_cell(clock, raw, t.unit))) }
-            .Some(.Drag(tl_begin(c, w, e.x, e.y >= 34.0, span, raw)))
+            .Some(.Drag(tl_begin(c, w, e.x, e.y >= TL_HANDLES, span, raw)))
         }
         .Move | .Up { button: .Left } => {
             let .Some(d) = t.drag else { return .None }
@@ -281,64 +286,69 @@ priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [Time
     let at = std.num.min(clock.end - 1, studio_tick(s))
     let part: view str = if s.live.tracks.is_empty() { "" } else { s.live.tracks[c.track].part }
     let b = conductor.bar(clock, part, at)
-    let key = clock.sections[conductor.bar(clock, "", at).section].key
-    let bpm = std.text.fmt_f64_fixed(conductor.bpm(clock, at), 1)
+    let global = conductor.bar(clock, "", at)
+    let key = clock.sections[global.section].key
     v.row("form", ui.Box { h: .Fixed(MAP_HEIGHT), style: surface(mut v, PANEL) }) { mut v =>
         v.col("summary", ui.Box { w: .Fixed(LABEL), h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            v.row("song", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
-                label(mut v, "title", "Song map", 12.0, INK, ui.FACE_SEMIBOLD)
+            v.row("song", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                label(mut v, "title", "Song map", 13.0, INK, ui.FACE_SEMIBOLD)
                 v.space()
                 let first = s.timeline.first_note
                 if first >= 48000 && first < tl_total(s) && s.live.frame < first {
-                    tl_button(mut v, "first", "First note  ›", 78.0, 19.0, false, .Timeline(.Seek(first)))
+                    tl_button(mut v, "first", "First note", 78.0, 26.0, false, .Timeline(.Seek(first)))
                     v.describe(0, "Skip to the first performed note")
                 } else {
                     let count = clock.sections.len()
                     label(mut v, "count", if count == 1 { "1 section" } else { "$count sections" }, 12.0, DIM, ui.FACE_MEDIUM)
                 }
             }
-            label(mut v, "hint", "Seek · Shift-click to loop", 12.0, DIM, ui.FACE_MEDIUM)
         }
         song_map(mut v, s, c, w)
     }
     v.row("ruler", ui.Box { h: .Fixed(TL_SCALE), style: surface(mut v, PANEL) }) { mut v =>
-        v.col("conductor", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(RAISED)) }) }) { mut v =>
+        v.col("conductor", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)) }) }) { mut v =>
             v.on_click(.Read(.Meter))
+            v.on_key(.Enter, ui.Mods {}, .Read(.Meter))
             v.describe(0, "Show the meter and tempo in source · Ctrl+R")
-            v.row("harmony", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
-                label(mut v, "title", "Harmony", 12.0, DIM, ui.FACE_SEMIBOLD)
+            v.row("harmony", ui.Box { h: .Fixed(TL_HARMONY), align: .Center }) { mut v =>
+                label(mut v, "title", "Harmony", 12.5, DIM, ui.FACE_MEDIUM)
                 if key.root >= 0 {
                     let roots = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
                     v.space()
-                    label(mut v, "key", "${roots[key.root.to_u64()]} ${key.mode}", 12.0, INK, ui.FACE_MEDIUM)
+                    label(mut v, "key", "${roots[key.root.to_u64()]} ${key.mode}", 13.0, INK, ui.FACE_SEMIBOLD)
                 }
             }
-            label(mut v, "clock", "${b.num}/${b.den}  ·  $bpm BPM", 12.0, DIM, ui.FACE_MEDIUM)
+            v.row("origin", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                let local = b.num != global.num || b.den != global.den
+                label(mut v, "meter", if local { "Part meter  ${b.num}/${b.den}" } else { "Meter source" }, 12.0, DIM, ui.FACE_MEDIUM)
+                v.space()
+                desk_icon(mut v, "source", .Code, DIM)
+            }
         }
         v.stack("tape", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true }) }) { mut v =>
             tl_harmony(mut v, clock, part, c, w, at)
             tl_grid_ticks(mut v, marks, w, TL_SCALE, true)
             v.canvas_static("grid", ui.Size { w, h: TL_SCALE }) { mut g =>
-                line(mut g, 0.0, 18.0, w, 18.0, 1.0, HAIRLINE)
+                line(mut g, 0.0, TL_HARMONY, w, TL_HARMONY, 1.0, HAIRLINE)
                 let span = tl_loop(s)
-                let color = if tl_looped(s) || s.timeline.drag is .Some(_) { PLAYHEAD } else { EDGE }
+                let color = if tl_loop_marked(s) { MINT } else { EDGE }
                 let a = frame_x(c, w, span.start)
                 let b = frame_x(c, w, span.end)
                 if b > a {
-                    line(mut g, a, 38.5, b, 38.5, 2.0, color)
-                    if span.start >= c.left { line(mut g, a + 2.0, 35.0, a + 2.0, TL_SCALE, 4.0, color) }
-                    if span.end <= c.left + c.span { line(mut g, b - 2.0, 35.0, b - 2.0, TL_SCALE, 4.0, color) }
+                    line(mut g, a, TL_SCALE - 3.0, b, TL_SCALE - 3.0, 2.0, color)
+                    if span.start >= c.left { line(mut g, a + 2.0, TL_HANDLES + 1.0, a + 2.0, TL_SCALE, 4.0, color) }
+                    if span.end <= c.left + c.span { line(mut g, b - 2.0, TL_HANDLES + 1.0, b - 2.0, TL_SCALE, 4.0, color) }
                 }
                 if tl_position(s, c, w) is .Some(x) {
-                    line(mut g, x, 18.0, x, TL_SCALE, 1.6, PLAYHEAD)
-                    g.tri_solid(ui.canvas.Pt.new(x - 4.0, 35.0), ui.canvas.Pt.new(x + 4.0, 35.0),
+                    line(mut g, x, TL_HARMONY, x, TL_SCALE, 1.6, PLAYHEAD)
+                    g.tri_solid(ui.canvas.Pt.new(x - 4.0, TL_HANDLES + 1.0), ui.canvas.Pt.new(x + 4.0, TL_HANDLES + 1.0),
                         ui.canvas.Pt.new(x, TL_SCALE), rgb(PLAYHEAD), 0)
                 }
             }
             // At sub-beat zoom a bar boundary can be many pages away.
             if s.timeline.unit == .Time || !tl_bar_labels(mut v, clock, marks, w) { tl_time_labels(mut v, c, w) }
         }
-        v.describe(0, "Seek · Drag to set a loop · Shift for free timing · Wheel to zoom")
+        v.describe(0, "Seek · Drag to loop · Shift for free timing · Wheel to zoom into chords")
         v.on_input() { move e =>
             if tl_gesture(s.timeline, clock, c, tl_loop(s), e) is .Some(action) { .Send(.Timeline(action)) } else { .Pass }
         }

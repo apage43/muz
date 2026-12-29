@@ -13,6 +13,44 @@ priv fn key_in(mut scene: ui.Scene<Msg>, mut s: Studio, key: ui.KeyIn)
     draw_fake(mut scene, s)
 }
 
+test "level disclosure is clickable through its hint and can hide without losing the audition" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = studio(session.open("examples/decision/spine.mz"), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let body = ui.key("desk").child("body")
+        let button = body.child("selection").child("level")
+        let slider = body.child("fader").child("gain")
+        let .Some(r) = scene.rect_of(button) else { assert false; return }
+        let x = r.x + r.w / 2.0
+        let y = r.y + r.h / 2.0
+        let timer = HintTimer {}
+        let _ = hint_input(mut timer, 3, mut s)
+        scene.input_with(mut s, .Move { x, y }, studio_draw, enqueue)
+        assert !hint_tick(mut timer, scene, mut s, 1)
+        assert !hint_tick(mut timer, scene, mut s, 100_000_000)
+        assert hint_tick(mut timer, scene, mut s, 600_000_000)
+        assert s.hint is .Some(h) && h.text.contains("F4")
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert scene.rect_of(slider).is_none()
+        assert hint_input(mut timer, 4, mut s)
+        scene.input_with(mut s, .Down { x, y }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
+        dispatch(mut s)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert scene.rect_of(slider).is_some() && geometry_ok(scene)
+        let saved = s.live.candidate_db
+        key_in(mut scene, mut s, .Char('-'))
+        key_in(mut scene, mut s, .F(4))
+        assert scene.rect_of(slider).is_none() && s.live.candidate_db == saved - 0.5
+        key_in(mut scene, mut s, .Char('v'))
+        assert s.live.candidate_db == saved && !s.live.staged && s.live.frame == 0
+    }
+}
+
 test "trace and inspect the second occurrence without changing source, transport or selection" {
     provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-desk")?
@@ -302,7 +340,7 @@ test "Go to addresses the pickup as bar zero and keeps the last meter change on 
         for number in [0u64, 1u64, 3u64] {
             let _ = go_action(mut s, .Open)
             let _ = go_action(mut s, .Query("$number"))
-            let .Some(.Timeline(.Seek(frame))) = go_action(mut s, .Accept) else { assert false; return }
+            let .Some(.Timeline(.Seek(frame))) = go_action(mut s, .Choose { row: 0, viewport: 800.0 }) else { assert false; return }
             assert frame == tl_frame(s.live.clock, s.live.clock.bars[number].start)
             assert conductor.bar(s.live.clock, "", conductor.frame_tick(s.live.clock, frame, 48000)).number == number
         }
