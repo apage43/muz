@@ -28,13 +28,12 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
     let through = grouped && tl_branch_continues(s.timeline, track)
     let w = LABEL - 44.0
     let inner = w - 22.0 - 7.0
-    // Keep two lines even at minimum height. Move the meter below the
-    // readouts as soon as it fits, leaving the routing line free for counts.
+    // Keep the toggle in the same place after expanding, immediately under
+    // Solo. Additional height reveals details below it, not above it.
+    let head = 22.0f32
     let sound = h >= 58.0
-    let tall = h >= 94.0
-    let lines = if tall { 54.0f32 } else if sound { 36.0f32 } else { 18.0f32 }
-    let bar = h >= 22.0 + lines + 6.0
-    let head = (h - lines - (if bar { 6.0f32 } else { 0.0f32 })).min(44.0)
+    let tall = h >= 82.0
+    let bar = h >= (if sound { 64.0f32 } else { 46.0f32 })
     let peak = if quiet { 0.0f32 } else { t.peak }
     let tint = if quiet { DIM } else { family(track) }
     let gain = s.live.strips[track].db
@@ -77,13 +76,24 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
                 }
             } else { v.rect("indent", ui.Box { w: .Fixed(22.0), h: .Fill }) }
             v.col("readouts", ui.Box { h: .Fill }) { mut v =>
+                v.row("routing", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
+                    let room = inner - 29.0
+                    if !bar {
+                        tl_field(mut v, "route", target, room - 37.0, 12.0, tone, ui.FACE_MEDIUM)
+                        v.canvas_static("peak", ui.Size { w: 32.0, h: 12.0 }) { mut g => tl_meter(mut g, 32.0, 6.0, peak) }
+                    } else if !sound {
+                        tl_header_pair(mut v, "route", target, tone, "level", db(gain), level, room)
+                    } else {
+                        tl_field(mut v, "route", target, room, 12.0, tone, ui.FACE_MEDIUM)
+                    }
+                    tl_row_toggle(mut v, track, t.name, lane.restore > 0.0, desk_body(s, v.height()))
+                }
                 if sound {
                     let end = std.text.find_byte_in(t.instrument, 0, t.instrument.len(), '(')
                     let start = if std.bytes.rfind_byte(t.instrument[0..end], '.') is .Some(k) { k + 1 } else { 0u64 }
                     let kind: view str = if lane.vocal { "Vocal" } else { t.instrument[start..end] }
                     v.row("sound", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
-                        if tall { tl_field(mut v, "instrument", kind, inner, 12.0, DIM, ui.FACE_MEDIUM) }
-                        else { tl_header_pair(mut v, "instrument", kind, DIM, "level", db(gain), level, inner) }
+                        tl_header_pair(mut v, "instrument", kind, DIM, "level", db(gain), level, inner)
                     }
                 }
                 if tall {
@@ -91,17 +101,6 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
                     tl_field(mut v, "count", count, inner, 12.0, DIM, ui.FACE_MEDIUM)
                 }
                 v.space()
-                v.row("routing", ui.Box { h: .Fixed(18.0), gap: 5.0, align: .Center }) { mut v =>
-                    if !bar {
-                        tl_field(mut v, "route", target, inner - 53.0, 12.0, tone, ui.FACE_MEDIUM)
-                        v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
-                    } else if tall || !sound {
-                        tl_header_pair(mut v, "route", target, tone, "level", db(gain), level, inner)
-                    } else {
-                        let count = tl_track_count(t.events.len(), tl_percussive(lane.family))
-                        tl_header_pair(mut v, "route", target, tone, "count", count, DIM, inner)
-                    }
-                }
                 if bar {
                     v.canvas_static("peak", ui.Size { w: inner, h: 6.0 }) { mut g => tl_meter(mut g, inner, 3.0, peak) }
                 }

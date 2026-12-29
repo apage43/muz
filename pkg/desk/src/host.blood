@@ -101,6 +101,8 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
     let events = Vec.filled<ui.engine.HostEvent>(1, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let routes = session.monitor_routes()
     defer session.monitor_retire(move routes)
+    let pointer_target = ui.Id.none()
+    let on_grip = false
     loop {
         if session.monitor_pump(mut app.live, monitors, mut routes, setup) { scene.invalidate() }
         if exchange(mut app, inbox, outbox) { scene.invalidate() }
@@ -160,6 +162,13 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
                 viewport = vp
             }
         }
+        let target = if scene.is_dragging() { scene.drag_id() } else { scene.hovered() }
+        if target != pointer_target {
+            pointer_target = target
+            on_grip = tl_grip_target(app, target, scene.vp().h)
+        }
+        if on_grip { let _ = win.set_cursor(.ResizeNS) }
+        else if win.cursor == .ResizeNS { let _ = win.set_cursor(.Default) }
         let focus = if app.exit != .Running || app.upgrade.is_some() { Option<ui.Id>.None }
             else if app.navigator.is_some() || app.nav_focus.is_some() { app.nav_focus.take() }
             else if app.page == .Patch || app.inspector.focus.is_some() { inspector_focus(mut app) }

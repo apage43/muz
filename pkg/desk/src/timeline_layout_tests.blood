@@ -52,8 +52,8 @@ bus hall = [] -> master
         defer relay.close(mut s.client)
         assert s.live.playable && s.timeline.groups.len() == 3
         session.act(mut s.live, .Select(4))
-        timeline_action(mut s, .Resize { track: 0, height: 400.0 })
-        timeline_action(mut s, .Resize { track: 4, height: 116.0 })
+        tl_size_row(mut s.timeline, 0, 400.0)
+        tl_size_row(mut s.timeline, 4, 116.0)
         let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
         draw_fake(mut scene, s)
         key_in(mut scene, mut s, .End)
@@ -169,6 +169,43 @@ bus room = [] -> master
         let .Some(first) = scene.rect_of(lanes.index(0)) else { assert false; return }
         let .Some(last) = scene.rect_of(lanes.index(3)) else { assert false; return }
         assert first.y >= view.y + TL_FOLDER && last.y + last.h <= view.y + view.h
+        let handle = lanes.index(1).child("resize")
+        let .Some(edge) = scene.rect_of(handle) else { assert false; return }
+        let .Some(second) = scene.rect_of(lanes.index(1)) else { assert false; return }
+        let x0 = edge.x + 80.0
+        let y0 = edge.y + 1.0
+        scene.input_with(mut s, .Move { x: x0, y: y0 }, studio_draw, enqueue)
+        assert tl_grip_target(s, scene.hovered(), 560.0)
+        for input in [ui.Input.Down { x: x0, y: y0 }, .Move { x: x0, y: y0 + 36.0 }, .Up { x: x0, y: y0 + 36.0 }] {
+            scene.input_with(mut s, input, studio_draw, enqueue)
+            dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        }
+        assert s.timeline.lanes[1].height == second.h + 36.0 && s.timeline.lanes[0].height == first.h
+        let cmd = ui.Mods { cmd: true }
+        scene.input_with(mut s, .Key { key: .Up, mods: cmd }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let delta = s.timeline.lanes[0].height - first.h
+        assert delta > 0.0 && s.timeline.lanes[1].height == second.h + 36.0 + delta
+        let size = lanes.index(1).child("main").child("title").child("details").child("readouts").child("routing").child("size")
+        let .Some(toggle) = scene.rect_of(size) else { assert false; return }
+        let tx = toggle.x + toggle.w * 0.5; let ty = toggle.y + toggle.h * 0.5
+        scene.input_with(mut s, .Down { x: tx, y: ty }, studio_draw, enqueue)
+        scene.input_with(mut s, .Up { x: tx, y: ty }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert s.timeline.lanes[1].height == second.h + delta && s.live.selected == 0
+        scene.input_with(mut s, .Key { key: .Down, mods: cmd }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        assert s.timeline.lanes[0].height == first.h && s.timeline.lanes[1].height == second.h
+        let .Some(arrow) = scene.rect_of(size) else { assert false; return }
+        let ax = arrow.x + arrow.w * 0.5; let ay = arrow.y + arrow.h * 0.5
+        for expanded in [true, false] {
+            scene.input_with(mut s, .Down { x: ax, y: ay }, studio_draw, enqueue)
+            scene.input_with(mut s, .Up { x: ax, y: ay }, studio_draw, enqueue)
+            dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+            let h = s.timeline.lanes[1].height
+            assert if expanded { h > second.h * 2.0 } else { h == second.h }
+            assert s.timeline.lanes[0].height == first.h && s.live.selected == 0
+        }
         let shift = ui.Mods { shift: true }
         scene.input_with(mut s, .Key { key: .Up, mods: shift }, studio_draw, enqueue)
         dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)

@@ -221,6 +221,24 @@ test "mute strokes and real notes on the same MIDI key occupy distinct selectabl
     assert tl_pick_ink(lane, all, c, 0, window, 50.0, 21.0) == .Some(0)
 }
 
+priv fn ink_luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+test "the darkest soft note stays distinct on selected, linked and replacement clips across the palette" {
+    for i in 0..6u64 {
+        for quiet in [false, true] {
+            let note = ink_luminance(ink_light(rgb(tl_shade(family(i), 0.0, quiet)), 0.0, quiet))
+            for patch in [false, true] {
+                let tint = ink_luminance(rgb(if patch { AMBER } else { family(i) }))
+                for focus in [false, true] {
+                    let alpha = tl_phrase_alpha(patch, quiet, focus)
+                    let bed = ink_luminance(rgb(PANEL)) * (1.0 - alpha) + tint * alpha
+                    assert (note + 0.05) / (bed + 0.05) >= 3.0
+                }
+            }
+        }
+    }
+}
+
 test "a bright contour on a muted track stays dimmer than ordinary unmuted ink" {
     let m = tl_ink(160.0, 96.0, 58.0, 65.0, MINT, false)
     let c = Camera { span: 400 }

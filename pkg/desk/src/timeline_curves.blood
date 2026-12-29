@@ -75,7 +75,7 @@ priv fn tl_control_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w
     let first = 0u64
     let last = tl_curve_count(s.timeline, track)
     if page.limit > 0.0 {
-        let top = tl_bottom(s.timeline, page, lane.row) - 6.0 - height
+        let top = tl_bottom(s.timeline, page, lane.row) - TL_GRIP - height
         first = std.num.min(last, ((page.offset - top).max(0.0) / page.extra).floor().to_u64())
         last = std.num.min(last, ((page.offset + page.room - top).max(0.0) / page.extra).ceil().to_u64())
     }

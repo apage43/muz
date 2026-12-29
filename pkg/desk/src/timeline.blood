@@ -9,6 +9,7 @@ priv struct TimelineLane {
     top: f32 = 0.0
     slot: u64 = 0
     height: f32 = 0.0
+    restore: f32 = 0.0
     vocal: bool = false
     control: u64 = 0
     channels: u64 = 1
@@ -36,6 +37,7 @@ priv struct Timeline {
     browsing: bool = false
     content: f32 = 0.0
     manual_rows: bool = false
+    fold_height: f32 = TL_ROW
     slots: u64 = 0
     curves: u64 = 0
     layout: TrackLayout = TrackLayout {}
@@ -87,9 +89,11 @@ priv enum TimelineAction {
     Details
     Control { track: u64, index: u64, compact: bool }
     Auxiliary { index: u64, compact: bool }
-    ResizeStart { height: f32, offset: f32 }
-    Resize { track: u64, height: f32 }
+    ResizeStart(f32)
+    Resize { track: u64, height: f32, page: TimelineLayout }
     Nudge { height: f32, grow: bool }
+    Enlarge { track: u64, height: f32 }
+    ZoomRows { height: f32, grow: bool }
     AutoRows
     Trace { track: u64, event: u64 }
 }
@@ -102,6 +106,7 @@ priv fn timeline_bind(mut s: Studio) {
     s.timeline.meter_bars = tl_meter_bars(s.live.clock)
     s.timeline.lanes.clear()
     s.timeline.manual_rows = false
+    s.timeline.fold_height = TL_ROW
     s.timeline.plots.clear()
     s.timeline.auxiliary.clear()
     s.timeline.aux_index = 0
@@ -173,14 +178,6 @@ priv fn tl_pan_to(mut t: Timeline, c: Camera, left: u64) {
     t.camera = Camera { left, ..c }
     t.follow = false
     t.drag = .None
-}
-
-priv fn tl_size_row(mut t: Timeline, track: u64, height: f32) {
-    let h = height.clamp(TL_ROW, 400.0)
-    if t.lanes[track].height == h { return }
-    t.lanes[track].height = h
-    t.manual_rows = true
-    tl_measure_rows(mut t)
 }
 
 priv fn timeline_action(mut s: Studio, action: TimelineAction)
@@ -317,23 +314,36 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             s.timeline.aux_index = index
             s.timeline.aux_compact = compact
         }
-        .ResizeStart { height, offset } => {
-            s.timeline.resize_origin = height
+        .ResizeStart(height) => s.timeline.resize_origin = height
+        .Resize { track, height, page } => {
+            let h = tl_height(s.timeline, page, track) - tl_curve_count(s.timeline, track).to_f32() * page.extra
+            if height.round().clamp(TL_ROW, TL_ROW_MAX) == h { return }
+            tl_lock_rows(mut s.timeline, page)
             s.timeline.browsing = true
-            s.timeline.scroll_y = offset
+            s.timeline.scroll_y = page.offset
+            tl_size_row(mut s.timeline, track, height)
         }
-        .Resize { track, height } => tl_size_row(mut s.timeline, track, height)
+        .Enlarge { track, height } => {
+            let page = tl_pane(s, c, height).layout
+            tl_enlarge(mut s.timeline, track, page)
+        }
+        .ZoomRows { height, grow } => {
+            let page = tl_pane(s, c, height).layout
+            tl_zoom_rows(mut s.timeline, page, grow)
+        }
         .Nudge { height, grow } => {
             let page = tl_pane(s, c, height).layout
             let extra = tl_curve_count(s.timeline, c.track).to_f32() * page.extra
             let h = tl_height(s.timeline, page, c.track) - extra
             s.timeline.browsing = false
-            if (grow && h >= 400.0) || (!grow && h <= TL_ROW) { return }
+            if (grow && h >= TL_ROW_MAX) || (!grow && h <= TL_ROW) { return }
+            tl_lock_rows(mut s.timeline, page)
             tl_size_row(mut s.timeline, c.track, h + (if grow { 16.0f32 } else { -16.0f32 }))
         }
         .AutoRows => {
             s.timeline.menu = .Closed
-            for lane in mut s.timeline.lanes { lane.height = 0.0 }
+            for lane in mut s.timeline.lanes { lane.height = 0.0; lane.restore = 0.0 }
+            s.timeline.fold_height = TL_ROW
             s.timeline.manual_rows = false
             s.timeline.browsing = false
             tl_measure_rows(mut s.timeline)
@@ -391,8 +401,11 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.PageUp, ctrl, .Timeline(.Browse { height, down: false }))
     v.key(.PageDown, ctrl, .Timeline(.Browse { height, down: true }))
     v.key(.Char('z'), m, .Timeline(.Locate))
+    v.key(.Up, ctrl, .Timeline(.ZoomRows { height, grow: true }))
+    v.key(.Down, ctrl, .Timeline(.ZoomRows { height, grow: false }))
     if s.timeline.manual_rows { v.key(.Char('R'), shift, .Timeline(.AutoRows)) }
     if !s.timeline.groups[lane.visible_group].folded {
+        v.key(.Char('Z'), shift, .Timeline(.Enlarge { track: i, height }))
         v.key(.Up, shift, .Timeline(.Nudge { height, grow: true }))
         v.key(.Down, shift, .Timeline(.Nudge { height, grow: false }))
         v.key(.Char('e'), m, .Timeline(.Control { track: i, index: (lane.control + 1) % lane.channels, compact: lane.compact }))

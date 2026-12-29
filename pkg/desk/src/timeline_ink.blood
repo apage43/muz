@@ -9,6 +9,11 @@ priv struct LaneInk {
 priv fn tl_ink(w: f32, h: f32, low: f32, high: f32, color: u32, quiet: bool) -> LaneInk {
     // A single absolute, octave-preserving transform for the entire lane.
     // A narrow melody still has room to bend; a single pitch sits mid-lane.
+    if high == low {
+        // Repeated sampler hits have no neighbouring pitch to obscure.
+        // Let them grow with the row, including on tracks of subpixel hits.
+        return LaneInk { w, h, center: low, rise: 1.0, weight: (h * 0.16).clamp(4.5, 14.0), color, quiet }
+    }
     let weight = std.f32.clamp(h * 0.061, 2.6, 6.5)
     let inset = weight * 0.825 + INK_RIM + std.f32.clamp(h * 0.05, 1.0, 10.0)
     let rise = std.f32.max(1.0, h - 2.0 * inset) / std.f32.max(8.0, high - low)
@@ -36,7 +41,9 @@ priv fn tl_project(c: Camera, w: f32, frame: u64) -> f32 {
 }
 
 priv fn tl_shade(color: u32, velocity: f32, quiet: bool) -> u32 {
-    let gain = (0.48 + velocity * 0.52) * (if quiet { 0.57f32 } else { 1.0f32 })
+    // Velocity also changes stroke width. Don't let a soft attack, a dark
+    // contour and a muted strip multiply down to the region's own colour.
+    let gain = (0.82 + velocity * 0.18) * (if quiet { 0.82f32 } else { 1.0f32 })
     let r = ((color >> 16).to_f32() * gain).to_u32()
     let g = (((color >> 8) & 255).to_f32() * gain).to_u32()
     let b = ((color & 255).to_f32() * gain).to_u32()

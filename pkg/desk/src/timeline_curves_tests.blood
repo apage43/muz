@@ -10,7 +10,7 @@ test "stacked controls reveal the focused lane, disappear under a fold and keep 
     tl_reorder(mut t)
     let page = tl_layout(t, 0, 138.0)
     assert page.offset > 0.0 && page.first == 0
-    assert tl_bottom(t, page, 0) - 6.0 == page.offset + page.room
+    assert tl_bottom(t, page, 0) - TL_GRIP == page.offset + page.room
     assert tl_top(t, page, 1) == tl_bottom(t, page, 0)
     assert tl_top(t, page, 2) == tl_top(t, page, 1) + 94.0 + 3.0 * page.extra
     t.lanes[0].compact = true

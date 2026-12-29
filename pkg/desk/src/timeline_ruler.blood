@@ -357,25 +357,25 @@ priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [Time
         song_map(mut v, s, c, w)
     }
     v.row("ruler", ui.Box { h: .Fixed(TL_SCALE), style: surface(mut v, PANEL) }) { mut v =>
-        v.col("conductor", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)) }) }) { mut v =>
+        let info = if s.live.tracks.is_empty() { LABEL } else { LABEL - 126.0 }
+        v.col("conductor", ui.Box { w: .Fixed(info), h: .Fill, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)) }) }) { mut v =>
             v.on_click(.Read(.Meter))
             v.on_key(.Enter, ui.Mods {}, .Read(.Meter))
             v.describe(0, "Show the meter and tempo in source · Ctrl+R")
             v.row("harmony", ui.Box { h: .Fixed(TL_HARMONY), align: .Center }) { mut v =>
-                label(mut v, "title", "Harmony", 12.5, DIM, ui.FACE_MEDIUM)
-                if key.root >= 0 {
+                if key.root < 0 { label(mut v, "title", "Harmony", 12.0, DIM, ui.FACE_MEDIUM) }
+                else {
                     let roots = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
-                    v.space()
-                    label(mut v, "key", "${roots[key.root.to_u64()]} ${key.mode}", 13.0, INK, ui.FACE_SEMIBOLD)
+                    tl_field(mut v, "key", "${roots[key.root.to_u64()]} ${key.mode}", info - 14.0, 12.5, INK, ui.FACE_SEMIBOLD)
                 }
             }
             v.row("origin", ui.Box { h: .Fill, align: .Center }) { mut v =>
                 let local = b.num != global.num || b.den != global.den
-                label(mut v, "meter", if local { "Part meter  ${b.num}/${b.den}" } else { "Meter source" }, 12.0, DIM, ui.FACE_MEDIUM)
-                v.space()
+                tl_field(mut v, "meter", if local { "${b.num}/${b.den}" } else { "Meter" }, info - 30.0, 12.0, DIM, ui.FACE_MEDIUM)
                 desk_icon(mut v, "source", .Code, DIM)
             }
         }
+        if !s.live.tracks.is_empty() { tl_row_tools(mut v, s.timeline.manual_rows, desk_body(s, v.height())) }
         v.stack("tape", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(BASE)), clip_children: true }) }) { mut v =>
             tl_harmony(mut v, clock, part, c, w, at)
             tl_grid_ticks(mut v, marks, w, TL_SCALE, true)

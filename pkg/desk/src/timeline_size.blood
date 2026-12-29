@@ -1,0 +1,96 @@
+namespace desk
+
+priv const TL_GRIP: f32 = 12.0
+priv const TL_ROW_MAX: f32 = 4096.0
+
+// On the first adjustment, keep each neighbour at its actual on-screen
+// height. Redistributing spare room during a drag moves the very edge being
+// dragged, particularly on the last track. Curves own separate space.
+priv fn tl_lock_rows(mut t: Timeline, page: TimelineLayout) {
+    if t.manual_rows { return }
+    for i in 0..t.lanes.len() {
+        if t.groups[t.lanes[i].visible_group].folded { t.lanes[i].height = TL_ROW; continue }
+        let controls = tl_curve_count(t, i).to_f32() * page.extra
+        let h = tl_height(t, page, i) - controls
+        t.lanes[i].height = h
+    }
+    t.fold_height = page.base
+    t.manual_rows = true
+    tl_measure_rows(mut t)
+}
+
+priv fn tl_size_row(mut t: Timeline, track: u64, height: f32) {
+    let h = height.round().clamp(TL_ROW, TL_ROW_MAX)
+    let old = t.lanes[track].height.max(TL_ROW)
+    if old == h { return }
+    if t.lanes[track].restore == 0.0 { t.lanes[track].restore = old }
+    if t.lanes[track].restore == h { t.lanes[track].restore = 0.0 }
+    t.lanes[track].height = h
+    t.manual_rows = true
+    tl_measure_rows(mut t)
+}
+
+priv fn tl_enlarge(mut t: Timeline, track: u64, page: TimelineLayout) {
+    tl_lock_rows(mut t, page)
+    let h = t.lanes[track].height
+    let original = t.lanes[track].restore
+    let expanded = (h * 2.0).max(192.0).min((page.room * 0.75).max(h + 64.0))
+    tl_size_row(mut t, track, if original > 0.0 { original } else { expanded })
+    // The button can belong to an unselected track, even the bottom one.
+    // Bring its note area into view without selecting it or seeking.
+    let top = tl_top(t, page, t.lanes[track].row)
+    let head = top - tl_header_space(t, track, std.u64.MAX)
+    let end = top + t.lanes[track].height
+    t.scroll_y = page.offset.max(end - page.room).min(head).max(0.0)
+    t.browsing = true
+}
+
+priv fn tl_zoom_rows(mut t: Timeline, page: TimelineLayout, grow: bool) {
+    let first = t.order[page.first]
+    tl_lock_rows(mut t, page)
+    let before = t.lanes[first].top
+    let step = if grow { 24.0f32 } else { -24.0f32 }
+    for lane in mut t.lanes {
+        lane.height = (lane.height + step).clamp(TL_ROW, TL_ROW_MAX)
+        if lane.restore > 0.0 {
+            lane.restore = (lane.restore + step).clamp(TL_ROW, TL_ROW_MAX)
+            if lane.restore == lane.height { lane.restore = 0.0 }
+        }
+    }
+    t.fold_height = (t.fold_height + step).clamp(TL_ROW, TL_ROW_MAX)
+    tl_measure_rows(mut t)
+    t.scroll_y = (page.offset + t.lanes[first].top - before).max(0.0)
+}
+
+priv fn tl_row_tools(mut v: ui.View<Msg>, manual: bool, height: f32) {
+    v.row("rowZoom", ui.Box { w: .Fixed(126.0), h: .Fill, align: .Center, gap: 2.0, style: surface(mut v, PLANE) }) { mut v =>
+        v.space()
+        label(mut v, "title", "Rows", 12.0, DIM, ui.FACE_MEDIUM)
+        tl_icon_tool(mut v, "smaller", .Minus, false, .ZoomRows { height, grow: false }, "Shorter tracks · Ctrl+Down")
+        tl_icon_tool(mut v, "auto", .AutoRows, !manual, .AutoRows, "Fit track heights automatically · Shift+R")
+        tl_icon_tool(mut v, "larger", .Plus, false, .ZoomRows { height, grow: true }, "Taller tracks · Ctrl+Up")
+        v.space()
+    }
+}
+
+priv fn tl_row_toggle(mut v: ui.View<Msg>, track: u64, name: str, restore: bool, height: f32) {
+    let title = if restore { "Restore" } else { "Enlarge" }
+    v.row("size", ui.Box { w: .Fixed(24.0), h: .Fixed(18.0), align: .Center, justify: .Center,
+            style: v.style(ui.Style { bg: .Some(rgb(if restore { ACTIVE } else { RAISED })),
+                hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 3.0 }) }) { mut v =>
+        chrome_action(mut v, .Timeline(.Enlarge { track, height }), 0, "$title $name · Shift+Z on selection · Shift+Up / Down for fine sizing")
+        desk_icon(mut v, "arrows", if restore { .ShrinkRow } else { .GrowRow }, if restore { ACCENT } else { INK })
+    }
+}
+
+// The pinned host exposes cursor shape on Window rather than ui.Style.
+// Resolve only a changed hit target, and only among virtualized rows.
+priv fn tl_grip_target(s: Studio, target: ui.Id, height: f32) -> bool {
+    if target.is_none() || s.page != .Arrange || s.timeline.menu != .Closed || s.live.tracks.is_empty() { return false }
+    let page = tl_pane(s, tl_current(s), desk_body(s, height)).layout
+    let list = ui.key("desk").child("body").child("viewport").child("lanes")
+    for row in page.first..page.last {
+        if list.index(s.timeline.order[row]).child("resize") == target { return true }
+    }
+    false
+}

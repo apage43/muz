@@ -189,7 +189,7 @@ priv fn ink_hit(r: Ribbon, points: [session.ContourPoint], x: f32, y: f32) -> bo
 // Keep the midpoint at the lane's own colour, with room both to dim and shine.
 priv fn ink_light(base: ui.Color, light: f32, quiet: bool) -> ui.Color {
     if light == 0.5 { return base }
-    let gain = std.f32.min(1.0, 0.36 + 1.28 * light)
+    let gain = std.f32.min(1.0, 0.84 + 0.32 * light)
     // A bright contour may lift a muted note, but not back to full white.
     let white = std.f32.max(0.0, light - 0.5) * (if quiet { 0.2f32 } else { 0.88f32 })
     ui.Color { r: base.r * (gain - white) + white, g: base.g * (gain - white) + white,

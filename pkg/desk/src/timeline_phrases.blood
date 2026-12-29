@@ -136,6 +136,12 @@ priv fn tl_phrase_label(mut v: ui.View<Msg>, s: Studio, track: u64, run: u64, p:
     }
 }
 
+// Keep the strong link and selection colours on the cap and rim, outside
+// the note bed. The fill blends in linear light, even on muted tracks.
+priv fn tl_phrase_alpha(patch: bool, quiet: bool, focus: bool) -> f32 {
+    if quiet { 0.012 } else if focus { 0.042 } else if patch { 0.036 } else { 0.025 }
+}
+
 priv fn tl_phrase_region(mut g: ui.canvas.Ctx, size: ui.Size, cap: f32, a: f32, b: f32, tint: u32,
         patch: bool, quiet: bool, hover: bool, picked: bool) {
     let focus = hover || picked
@@ -146,10 +152,10 @@ priv fn tl_phrase_region(mut g: ui.canvas.Ctx, size: ui.Size, cap: f32, a: f32, 
     let right = b - gap
     let h = size.h
     if width > 0.0 {
-        g.set_alpha(gain * (if focus { 0.23f32 } else if patch { 0.18f32 } else { 0.115f32 }))
+        g.set_alpha(tl_phrase_alpha(patch, quiet, focus))
         line(mut g, a, (cap + h) * 0.5, right, (cap + h) * 0.5, h - cap, tint)
         g.set_alpha(if patch { if quiet && !focus { 0.70 } else { 1.0 } }
-            else { gain * (if focus { 0.42f32 } else { 0.24f32 }) })
+            else { gain * (if focus { 0.20f32 } else { 0.11f32 }) })
         line(mut g, a, cap * 0.5, right, cap * 0.5, cap, tint)
         g.set_alpha(gain * (if focus || patch { 1.0f32 } else { 0.67f32 }))
         line(mut g, a, 1.0, right, 1.0, if focus || cap < 14.0 { 2.0 } else { 1.0 }, edge)

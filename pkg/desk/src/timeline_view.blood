@@ -79,13 +79,8 @@ priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, c: Camera, layout: TimelineLayo
         if width >= TL_CONTEXT_WIDTH || count == 0 {
             let w = TRACK_LABEL - 8.0 - gap
             v.row("heading", ui.Box { w: .Fixed(w), h: .Fill, align: .Center }) { mut v =>
-                if t.manual_rows {
-                    tl_field(mut v, "context", tracks, w - 88.0, 13.0, INK, ui.FACE_SEMIBOLD)
-                    tl_tool(mut v, "reset", "Reset rows", 88.0, false, .Timeline(.AutoRows), "Restore automatic track heights · Shift+R")
-                } else {
-                    tl_field(mut v, "context", context, w, 13.0, INK, ui.FACE_SEMIBOLD)
-                    v.describe(ui.READ_ONLY, "$tracks · $bars · Wheel or Ctrl+Page Up / Down to scroll tracks")
-                }
+                tl_field(mut v, "context", context, w, 13.0, INK, ui.FACE_SEMIBOLD)
+                v.describe(ui.READ_ONLY, "$tracks · $bars · Wheel or Ctrl+Page Up / Down to scroll tracks")
             }
         }
         if count > 0 {
@@ -145,7 +140,7 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
     let active = track == c.track
     let quiet = !s.live.strips[track].audible
     let window = tl_window(t.events, c)
-    let h = height - 6.0 - extra
+    let h = height - TL_GRIP - extra
     let bg = if active { PANEL } else { BASE }
     let hidden = tl_top(s.timeline, layout, lane.row) + h <= layout.offset
     v.col_ix(track, ui.Box { h: .Fixed(height), style: surface(mut v, bg) }) { mut v =>
@@ -164,23 +159,23 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
             }
         }
         if extra > 0.0 { tl_control_rows(mut v, s, c, track, window, w, extra, layout, marks) }
-        v.row("resize", ui.Box { h: .Fixed(6.0) }) { mut v =>
-            v.canvas_static("handle", ui.Size { w: LABEL, h: 6.0 }) { mut g =>
-                line(mut g, 0.0, 2.5, LABEL, 2.5, 5.0, if active { ACTIVE } else { PLANE })
-                line(mut g, 0.0, 5.5, LABEL, 5.5, 1.0, EDGE)
-                line(mut g, TRACK_LABEL / 2.0 - 12.0, 2.5, TRACK_LABEL / 2.0 + 12.0, 2.5, 2.0, if active { ACCENT } else { DIM })
-                if tl_branch_continues(s.timeline, track) { line(mut g, 12.5, 0.0, 12.5, 6.0, 1.0, DIM) }
+        v.row("resize", ui.Box { h: .Fixed(TL_GRIP), style: v.style(ui.Style {
+                bg: .Some(rgb(PLANE)), hover_bg: .Some(rgb(ACTIVE)), pressed_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+            v.canvas_static("handle", ui.Size { w: LABEL, h: TL_GRIP }) { mut g =>
+                for y in [4.0f32, 7.0f32] {
+                    line(mut g, TRACK_LABEL / 2.0 - 17.0, y, TRACK_LABEL / 2.0 + 17.0, y, 1.5, if active { ACCENT } else { DIM })
+                }
+                if tl_branch_continues(s.timeline, track) { line(mut g, 12.5, 0.0, 12.5, TL_GRIP, 1.0, DIM) }
             }
-            v.canvas_static("edge", ui.Size { w, h: 6.0 }) { mut g =>
-                line(mut g, 0.0, 5.5, w, 5.5, 1.0, if active { EDGE } else { HAIRLINE })
-                tl_head(mut g, s, c, w, 6.0)
+            v.canvas_static("edge", ui.Size { w, h: TL_GRIP }) { mut g =>
+                tl_head(mut g, s, c, w, TL_GRIP)
             }
         }
         v.describe(0, "Drag to resize ${t.name} · Shift+Up / Down · Shift+R resets rows")
         v.on_drag() { e =>
             match e.kind {
-                .Start => .Some(.Timeline(.ResizeStart { height: height - extra, offset: layout.offset }))
-                .Move | .End => .Some(.Timeline(.Resize { track, height: s.timeline.resize_origin + e.dy }))
+                .Start => .Some(.Timeline(.ResizeStart(height - extra)))
+                .Move | .End => .Some(.Timeline(.Resize { track, height: s.timeline.resize_origin + e.dy, page: layout }))
                 .Cancel => .None
             }
         }

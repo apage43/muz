@@ -18,6 +18,8 @@ In **Arrange**, **[** and **]** follow the playhead, not the selected event. **B
 
 Press **X** or click **Structure** above the tracks to switch to **Performance**. This hides the regions without moving your view, changing your selection or interrupting playback. Repeat to switch back.
 
+Use **Rows − / +** or **Ctrl+Down / Up** to resize all tracks. For one track, drag the double line under its name or click the vertical arrows beside its output to enlarge it and click again to restore. **Shift+Z** toggles the selected track; **Shift+Up / Down** adjusts it in smaller steps. The middle **Rows** button or **Shift+R** restores automatic heights.
+
 In **Mix**, **M** mutes the selected strip and **Alt+S** solos it. Check the strip’s **In mix**, **Muted**, **Solo** or **Out of mix** state separately from the cyan selection.
 
 Desk and the shell share source, notes, requests, answers and pending changes. A loop sets the audition window, not the edit scope. Keep the original recording, review the diff and resolve ownership before applying. `bmz docs skills` gives the corresponding shell workflows and receipt checks. If an anchor no longer fits, keep the draft rather than silently moving the edit to a new note.
