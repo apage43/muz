@@ -186,12 +186,22 @@ priv fn suspend_live(mut s: Desk, release: bool) needs { patch.Jit, host.Worker,
     s.replay = move keep
 }
 
-priv fn replay_covers(s: Desk, q: SeekPass, at: u64) -> bool {
-    if !s.fast_seek || q.mix != s.recorder.mix || q.once != (s.playback == .Once) { return false }
-    // The loop intro is a separate performance from its full traversal.
-    // Only the same cue can reuse both without changing the wrap point.
-    if !q.once { return at == q.cue && q.valid_from == 0 }
-    at >= q.cue + q.valid_from && at - q.cue < q.frames
+// The loop tail and the subsequent full pass have independent DSP histories.
+// Do not rotate the tail into the full pass or move a live producer's frontier.
+priv fn replay_offset(s: Desk, q: SeekPass, at: u64) -> Option<u64> {
+    if !s.fast_seek || q.mix != s.recorder.mix || q.once != (s.playback == .Once) { return .None }
+    if q.once {
+        if at >= q.cue + q.valid_from && at - q.cue < q.frames { return .Some(at - q.cue) }
+    } else if q.valid_from == 0 {
+        if at == q.cue { return .Some(0) }
+        if at == s.loop_start && q.frames == q.total && !q.inflight { return .Some(q.intro) }
+    }
+    .None
+}
+
+// A skip past the intro lands at loop start in score time, not at loop end.
+priv fn replay_cue(q: SeekPass, start: u64) -> u64 {
+    if q.once || q.skip == 0 { q.cue + q.skip } else { start }
 }
 
 priv fn queued_audio(q: SeekPass) -> bool {
@@ -327,6 +337,7 @@ priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bo
     // Fill up to the next mapping boundary. Only the very last packet is
     // allowed to end part-way through a period, even after off-grid resume.
     let refill = refill_target(q)
+    let cue = replay_cue(q, s.loop_start)
     for _ in 0..4 {
         let first = q.skip + q.sent
         let available = frames - first
@@ -334,7 +345,7 @@ priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bo
         if whole == 0 { break }
         let end = first + std.num.min(whole, page - q.sent % page)
         let pcm = seek_packet(q.pages, mut q.packet, first, end, output.frame_width(q.master))
-        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, pcm, mut probe, glide, refill, q.master)?
+        send_seek(mut s, cue, q.total - q.skip, q.sent, pcm, mut probe, glide, refill, q.master)?
         if q.sent == 0 {
             s.meter_offset = q.skip
             if q.valid_from > q.skip { s.switch_frame = q.valid_from - q.skip }

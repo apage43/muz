@@ -129,8 +129,8 @@ priv fn play_saved(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error }
     s.trial = false
     if prepared is .Some(q) {
         let at = s.frame + s.post_roll
-        if replay_covers(s, q, at) {
-            q.skip = at - q.cue
+        if replay_offset(s, q, at) is .Some(skip) {
+            q.skip = skip
             q.sent = 0
             q.reusing = true
             if q.delivery == .Direct { q.delivery = .Draining }

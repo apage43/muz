@@ -235,7 +235,8 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
             for _ in 0..page.meters.len() / page.stride { s.meters.push([]) }
             SeekPass { cue: page.cue, total: page.total, once: s.playback == .Once,
                 master: monitor_master(s.monitors.identity, page.limiter),
-                intro: if page.seam { page.total - (s.loop_end - s.loop_start) } else { 0u64 },
+                // A short intro may have wrapped inside the very first pull.
+                intro: if s.playback == .Loop { page.total - (s.loop_end - s.loop_start) } else { 0u64 },
                 setup_ns: page.setup_ns, planned: page.planned, mix: s.recorder.mix.clone(), engine: .None,
                 load: seek_load(s, page.cue, page.total) }
         }

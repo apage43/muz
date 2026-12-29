@@ -35,6 +35,24 @@ test "fast paired pages preserve wet PCM, input alignment and the last frame acr
                     assert resumed[offset + channel + 2] == s.cuts[0].pcm[(s.loop_start + i) * 2 + channel]
                 }
             }
+            // The retained traversal begins mid-page. Compare every wet and
+            // dry sample, including the limiter's last lookahead frames.
+            s.frame = s.loop_end - 79
+            let late = begin_seek(mut s)?
+            defer close_seek(mut late)
+            let .Some(project) = s.saved else { assert false; return }
+            while late.frames < late.total {
+                fill_seek(mut late, project, s.cuts, mut s.meters, mut s.devices, mut probe)?
+            }
+            let .Some(skip) = replay_offset(s, late, s.loop_start) else { assert false; return }
+            assert skip == 79 && late.total - skip == q.total
+            let at = 0u64
+            while at < q.total {
+                let end = std.num.min(q.total, at + output.PAGE_FRAMES)
+                let head = seek_packet(late.pages, mut late.packet, skip + at, skip + end, width)
+                assert head == seek_packet(q.pages, mut q.packet, at, end, width)
+                at = end
+            }
         }
     }
 }

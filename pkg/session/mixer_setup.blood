@@ -381,8 +381,9 @@ priv fn request_audio(queue: SetupQueue, mut q: SeekPass, mut s: Desk) needs { o
     }
     if queued_audio(q) { return }
     let at = q.skip + q.sent
+    let offset = replay_cue(q, s.loop_start) - s.loop_start
     let tail = seek_packet(q.pages, mut q.packet, at, q.frames, output.frame_width(q.master))
-    let .Some(writer) = output.producer(mut s.player, q.sent, q.cue + q.skip - s.loop_start, tail, q.master) else {
+    let .Some(writer) = output.producer(mut s.player, q.sent, offset, tail, q.master) else {
         refresh(mut s)
         fail conflict(s.status)
     }

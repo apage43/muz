@@ -14,6 +14,18 @@ The [original matrix](SURFACE.md) defines the required journeys. [G7b](#g7b-desk
 
 **Reproduction.** `make test-windows` includes an independently built incompatible listener, pending and busy clients, leases, replacement, matching-build reuse and explicit modes. The one-time path was also exercised against G7a on disposable copies: Esc and Enter cancelled, a late reader blocked confirmation, Retry succeeded after it left, and Play acquired transport without an edit lease. No score source changed. This does not qualify historical DAW sessions or retire the G7a playback gap.
 
+### Fast return to the loop start
+
+`python3 tools/check-engine.py build/bmz` times Play to first consumed audio on the same paused, paced null worker. The two returns use the same loop start without the initial run’s artificial producer stall. Each row is one paired observation, not a latency guarantee.
+
+| Public fixture | Period (frames) | Rebuild | Prepared |
+|---|---:|---:|---:|
+| Mid-loop entry, 4.5 s loop start | 480 | 79.75 ms | 19.78 ms |
+| Same passage | 512 | 85.11 ms | 21.31 ms |
+| Start at zero, no chase | 512 | 21.13 ms | 21.28 ms |
+
+After an 84,001-frame partial pass, both mid-loop runs reused all 144,000 frames without DSP. The submitted samples matched independent renders; the worker’s playhead, meter position and block peaks agreed through the next wrap with no starvation, missing frames or underruns. Native Desk reused audio after two wraps and rebuilt after mute. The zero-start pair showed no speedup. Returning from a mid-loop cue to the start still requires a fresh seek until a complete pass is ready. Moving to a third cue or changing the mix or range also requires fresh audio. **This does not speed up an uncovered whole-piece seek.**
+
 ## G7a Play, seek and freeze
 
 Same Linux x86-64 machine and [G6c sequence](#playback-under-load), fresh user and cache roots, locked Rust release, 48 kHz paced silent output, 480-frame periods. The production engines used private copies pinned to 53 source and preset files. A now has 51 tracks; H adds a 31-track plug-in score. These are single observations, not hardware latency or a listening test.

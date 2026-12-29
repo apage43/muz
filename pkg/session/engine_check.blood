@@ -105,6 +105,8 @@ priv fn engine_summary(r: EngineReport) -> Reply {
         text.push("\nstart=${q.start} cue=${q.cue} end=${q.end} pages=${q.pages} lead_frames=${q.lead_frames} stress_frames=${q.stress_frames} pumps=${q.pumps} cancelled=${q.cancelled} stopped=${q.stopped}")
         text.push("\nstartup_ns=${q.startup_ns} setup_ns=${q.setup_ns} repeat_setup_ns=${q.repeat_setup_ns} first_page_ns=${q.first_page_ns} prepared_ns=${q.prepared_ns} first_consumed_ns=${q.first_consumed_ns} first_signal_ns=${q.first_signal_ns}")
         text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} starved_frames=${q.starved_frames}")
+        text.push("\nreplay_ns=${q.replay_ns} reused_frames=${q.reused_frames}")
+        if r.profile == "seek" { text.push(" head_rebuild_ns=${q.head_rebuild_ns}") }
         if r.profile == "play" {
             text.push("\noutcome=${q.outcome} render_ratio=${q.render_ratio} reference=${q.reference} finished=${q.finished} first_signal_frame=${q.first_signal_frame} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames}")
         }

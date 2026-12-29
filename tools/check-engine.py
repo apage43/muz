@@ -153,12 +153,12 @@ def check(root, env, mode, period, *, interrupt=False):
         if env.get('BMZ_SEEK_HEAD'):
             assert q['start'] == q['cue'] == 0 and q['end'] == r['frames'] == 144000, r
             assert q['pages'] == 6 and q['intro_blocks'] == q['repeat_setup_ns'] == 0, r
-            assert q['chase_frames'] == 0 and r['loop_wraps'] >= 1, r
+            assert q['chase_frames'] == 0 and r['loop_wraps'] >= 2, r
         else:
             assert q['start'] == 9 * 24000 and q['end'] - q['start'] == 144000, r
             assert q['end'] - q['cue'] == 84001 and r['frames'] == 228001, r
             assert q['pages'] == 10 and q['intro_blocks'] > 0 and q['repeat_setup_ns'] > 0, r
-            assert q['chase_frames'] == 8 * 48000 and q['latency_frames'] > 0 and r['loop_wraps'] >= 2, r
+            assert q['chase_frames'] == 8 * 48000 and q['latency_frames'] > 0 and r['loop_wraps'] >= 3, r
         assert 0 < q['setup_ns'] <= q['first_page_ns'] <= q['prepared_ns'] <= r['warm_ns'], r
         assert q['startup_ns'] > 0 and r['warm_ns'] <= q['first_consumed_ns'] <= q['first_signal_ns'], r
         assert 0 < q['required_pages'] <= q['ready_pages'] < q['pages'], r
@@ -172,13 +172,15 @@ def check(root, env, mode, period, *, interrupt=False):
         assert r['max_ns'] == r['slow_blocks'][0]['ns'] and q['starved_frames'] == 0, r
         assert 24000 < q['stress_frames'] < q['lead_frames'] < r['frames'], r
         assert q['cancelled'] and q['stopped'] and r['warm_ns'] > 0, r
-        assert r['seeks'] == 1 and r['paused_periods'] >= 3, r
-        assert r['periods'] * period >= r['paced_frames'] > r['frames'], r
+        assert r['seeks'] == 3 and r['paused_periods'] >= 9, r
+        assert q['replay_ns'] > 0 and q['head_rebuild_ns'] > 0 and q['reused_frames'] == q['end'] - q['start'], r
+        assert r['periods'] * period >= r['paced_frames'] > r['frames'] + q['reused_frames'], r
         assert r['master_peak'] > 0 and r['sink_peak'] > 0, r
         assert r['missing_frames'] == r['sink_underruns'] == 0, r
         assert r['reference_blake3'] == r['pcm_blake3'] and len(r['pcm_blake3']) == 64, r
         print(f"seek {period}: pages={q['pages']} ready={q['ready_pages']} required={q['required_pages']} "
               f"lead={q['lead_frames']} stress={q['stress_frames']} wraps={r['loop_wraps']} "
+              f"head_rebuild={q['head_rebuild_ns']}ns replay={q['replay_ns']}ns reused={q['reused_frames']} "
               f"first_page={q['first_page_ns']}ns signal={q['first_signal_ns']}ns blocks={r['blocks']} "
               f"p99={r['p99_ns']}ns max={r['max_ns']}ns misses={r['missing_frames']}")
         return r['pcm_blake3']

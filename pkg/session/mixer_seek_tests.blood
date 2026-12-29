@@ -29,14 +29,13 @@ test "a deep Desk seek starts four seconds behind the cursor, not behind its con
 }
 
 test "a seek one frame before wrap primes both sides and repeats from the loop head" {
-    provide { std.sys.Host, Rendering, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seam")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("seam.mz")?, "piece seam\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
         s.playback = .Loop
         s.loop_start = 317; s.loop_end = 2413; s.frame = 2412
         let q = begin_seek(mut s)?
-        defer close_seek(mut q)
         let .Some(p) = s.saved else { assert false; return }
         let probe = SeekProbe {}
         while q.engine.is_some() || q.repeat.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
@@ -46,6 +45,18 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         for i in 0..2 { assert pcm[i] == looped.pcm[4190 + i] }
         for i in 0..4192 { assert pcm[i + 2] == looped.pcm[i] }
         assert q.engine.is_none() && s.cached_loop.is_none()
+        assert replay_offset(s, q, s.loop_start + 1).is_none()
+        s.silent = .Some(true)
+        defer stop(mut s)
+        s.replay = .Some(move q)
+        decide(mut s, .Seek(317))?
+        decide(mut s, .Play)?
+        assert s.remix is .Some(job) && job.seek is .Some(head) && head.skip == 1 && head.reusing
+        // Returning to the original cue must put the one-frame tail back.
+        decide(mut s, .Seek(2412))?
+        assert s.remix is .Some(back) && back.seek is .Some(orig) && orig.skip == 0 && orig.reusing
+        decide(mut s, .Range { start: 318, end: 2414 })?
+        assert s.replay.is_none() && s.remix is .Some(fresh) && fresh.seek.is_none()
     }
 }
 

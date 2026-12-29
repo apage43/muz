@@ -15,7 +15,7 @@ priv struct SeekStats {
     cancelled: bool = false, stopped: bool = false
     finished: bool = false, emitted_frames: u64 = 0, reference: str = "loop_chase"
     outcome: str = "live", render_ratio: f64 = 0.0, decision_ns: u64 = 0, bounce_seconds: u64 = 0
-    replay_ns: u64 = 0, reused_frames: u64 = 0
+    replay_ns: u64 = 0, reused_frames: u64 = 0, head_rebuild_ns: u64 = 0
 }
 
 // Empty vectors allocate nothing in the normal UI. Only the probe stores
@@ -132,9 +132,10 @@ priv fn seek_observe(mut q: SeekStats, probe: SeekProbe, progress: u64, consumed
 priv fn seek_presented(st: output.Status, span: EngineLoop, pcm: [f32]) fails { Error } {
     engine_cursor(st, span)?
     let intro = if span.offset == 0 { 0u64 } else { span.frames - span.offset }
-    let source = if st.consumed < intro { st.consumed } else { intro + st.frame }
+    let consumed = st.consumed - span.start
+    let source = if consumed < intro { consumed } else { intro + st.frame }
     if st.meter_frame != source { fail engine_problem("wrong meter window at seek or wrap") }
-    let first = (st.consumed - 1) / ENGINE_PACKET * ENGINE_PACKET
+    let first = (consumed - 1) / ENGINE_PACKET * ENGINE_PACKET
     let left = 0f32
     let right = 0f32
     for frame in first..first + ENGINE_PACKET {
@@ -189,13 +190,64 @@ priv fn seek_pause(mut s: Desk, span: EngineLoop, mut r: EngineReport) needs { o
             fail engine_problem("pause moved the seek, sounded or lost frames")
         }
         if st.periods >= paused.periods + 3 {
-            r.paused_periods = st.periods - paused.periods
+            r.paused_periods += st.periods - paused.periods
             r.paced_frames = st.consumed
             break
         }
     }
     refresh(mut s)
     if s.pending_pause || s.playing || s.frame != s.origin + paused.frame { fail engine_problem("Desk did not freeze on the consumed frame") }
+}
+
+// Compare Play at the same loop head on the same paused worker, first with
+// the traversal just heard and then without it. Neither gets the cold probe's
+// artificial blackout. Only a receipt from the new generation counts.
+priv fn check_loop_head(mut s: Desk, mut q: SeekStats, pcm: [f32], mut r: EngineReport)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
+    let length = q.end - q.start
+    let intro = r.frames - length
+    for reuse in [true, false] {
+        if !reuse { cancel_remix(mut s) }
+        decide(mut s, .Seek(q.start))?
+        let span = EngineLoop { start: r.paced_frames, offset: 0, frames: length }
+        let probe = SeekProbe { active: true, cue: q.start, samples: Vec.with_capacity<f32>(2 * length) }
+        probe.began = std.perf.now_ns()
+        decide(mut s, .Play)?
+        while updating(s) && (reuse || !s.requested) { drive_mix(mut s, mut probe)? }
+        if !s.requested || (probe.work == 0) != reuse || s.meter_offset != (if reuse { intro } else { 0u64 }) {
+            fail engine_problem("loop head used the wrong renderer or meter origin")
+        }
+        let until = std.perf.now_ns() + ENGINE_TIMEOUT
+        let progress = 0u64
+        loop {
+            let _ = engine_wait(mut s.player, r, until)?
+            refresh(mut s)
+            let st = s.telemetry
+            if st.pending || st.consumed == span.start + progress { continue }
+            if !s.playing || s.frame != q.start + st.frame || st.missing != 0 || st.underruns != 0 {
+                fail engine_problem("loop restart lost the playhead or audio")
+            }
+            seek_presented(st, span, probe.samples)?
+            if progress == 0 {
+                let elapsed = std.perf.now_ns() - probe.began
+                if reuse { q.replay_ns = elapsed } else { q.head_rebuild_ns = elapsed }
+            }
+            progress = st.consumed - span.start
+            if !reuse || progress >= length + 2 * ENGINE_PACKET { break }
+            until = std.perf.now_ns() + ENGINE_TIMEOUT
+        }
+        decide(mut s, .Play)?
+        seek_pause(mut s, span, mut r)?
+        r.seeks += 1
+        r.loop_wraps += progress / length
+        if reuse {
+            q.reused_frames = probe.samples.len() / 2
+            if q.reused_frames != length { fail engine_problem("incomplete prepared loop") }
+        }
+        for i in 0..probe.samples.len() {
+            if probe.samples[i].to_bits() != pcm[2 * intro + i].to_bits() { fail engine_problem("loop restart changed sample $i") }
+        }
+    }
 }
 
 priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
@@ -265,6 +317,7 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     r.loop_wraps = (progress + span.offset) / span.frames
     decide(mut s, .Play)?
     seek_pause(mut s, span, mut r)?
+    check_loop_head(mut s, mut q, probe.samples, mut r)?
     engine_tally(mut s.player, mut r)?
     decide(mut s, .Stop)?
     q.stopped = !s.active && !s.requested && !updating(s) && !output.poll(mut s.player).active
