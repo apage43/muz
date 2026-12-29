@@ -65,13 +65,14 @@ The JSON gate report is an **array**, not the saved baseline object. Read `gate_
 bmz render study.mz --receipt -o mix.wav
 bmz measure mix.wav --section 'reply#2' --window first=0:24000 --json
 bmz render study.mz --section 'reply#2' --only lead --profile -o passage.wav
-bmz render study.mz --frames 24000:48000 --preview -o sketch.wav
+bmz render study.mz --frames 96000:120000 --preview -o sketch.wav
 bmz stems study.mz --buses --format wav -o taps --json
 bmz stems study.mz --only lead --format both -o player
 ```
 
 - `render` writes a stereo mix (default `PIECE.wav`); `--only` selects contributing tracks or pads. `stems` captures outputs without removing the other inputs. It defaults to tracks and both formats; request `--buses` for tracks plus buses including master, **or** `--only` for named taps. WAV names are `ID.wav` and `bus_ID.wav`. Do not add wet buses back to their source tracks and call it a null test.
-- WAV defaults to 48,000 Hz, 32-bit float. `--sample-rate` accepts 8,000–384,000 Hz, `--bit-depth` 16 (dithered), 24 (integer) or 32. WavPack is float. `--tail SECONDS` overrides decay. `--frames START:END` is half-open in output frames, instead of `--section`. Exact ranges restore compatible state or replay the necessary history; the last section includes export decay. `--preview` starts cold roughly a second earlier, reattacks held notes and can miss tails. Never use it for approval or checks.
+- WAV defaults to 48,000 Hz, 32-bit float. `--sample-rate` accepts 8,000–384,000 Hz, `--bit-depth` 16 (dithered), 24 (integer) or 32. WavPack is float. `--tail SECONDS` overrides decay. `--frames START:END` is half-open in output frames, instead of `--section`. The last section includes export decay.
+- `render --section` and `render --frames` use exact history by default, like a Desk bounce. They restore compatible state or replay the necessary history. For a rough audition, `--preview` starts cold about a second before the range, reattacks held notes and can miss tails. This differs from a live Desk seek, which starts at the cue itself. Never use a preview for approval or checks.
 - With no explicit tail, the last release runs until the master has stayed below −90 dB for half a second, up to the automatic decay limit. Stems share that boundary so they remain aligned. Set the score's `tail` or use `--tail` for a fixed duration.
 - `--fresh` bypasses stem reads; `--fresh-vocals` separately regenerates external singing. `--interpreted` selects the patch interpreter. `--receipt` writes `FILE.wav.receipt.json`; retain it with the WAV. `--json` returns the report. `reviewable: false` does not mean unplayable: `review_reasons` lists each restriction, such as `only`, `frame_range`, `profile` or an opaque processor. **Exact** describes history, not approval.
 - `--profile` measures processing without checkpoint or stem reuse. A late exact excerpt may replay from frame zero. `cache.history_frames` counts preceding frames, not just the requested window. Parallel timings overlap. Leave profiling off for repeat auditions and approval.

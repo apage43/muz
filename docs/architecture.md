@@ -11,7 +11,11 @@
 
 ## Live versus rendered
 
-Desk uses a playback worker and buffered output. Requested, prepared and actually consumed frames can differ. A missing frame is a playback problem, not silence authored in the score. Seeking with a short pre-roll restores controls and notes but can lose earlier effects. Exact export restores compatible saved state or replays history. An explicit export preview is neither a listening receipt nor gate evidence.
+Desk uses a playback worker and buffered output. Requested, prepared and actually consumed frames can differ. A missing frame is a playback problem, not silence authored in the score.
+
+A fresh live seek starts on the selected frame, including at a loop boundary. Desk restores held notes, controller values and automation there, not the earlier audio in instruments and effects. Loading hosted plug-ins, compensating for latency and filling the output buffer can still delay the first sound.
+
+Bounces, review comparisons and default `bmz render` ranges use exact history: they restore compatible state or replay the necessary audio. Seeking within a recording plays its saved samples. An explicit `--preview` render uses a short pre-roll instead and is neither a listening receipt nor gate evidence.
 
 In **Mix**, press **F** to freeze a strip or release its current freeze; **Shift+F** replaces it. The status bar shows progress while you work. Use **Cancel freeze** from any view or **Esc** in Mix. A replacement leaves the previous recording in use until the new one is ready. Changing an input to the cut invalidates the pending result; its own level, pan, mute and solo stay live.
 

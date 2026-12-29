@@ -1,10 +1,25 @@
 # BMZ · Can it replace Rust mz?
 
-**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Every eligible local score matched Rust’s full and chased events and complete MIDI export. All 12 historical audio differences now match bit-for-bit even with playback from frame zero. These are **stepped** tuning comparisons; smooth remains the default. Fast seek latency, some DAW devices and physical recovery remain open.
+**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Every eligible local score matched Rust’s full and chased events and complete MIDI export. All 12 historical audio differences now match bit-for-bit even with playback from frame zero. These are **stepped** tuning comparisons; smooth remains the default. Some DAW devices and physical recovery remain open.
 
-The [original matrix](SURFACE.md) defines the journeys. The [current 97-row assessment](#current-surface) and [G7d measurements](#g7d-remaining-compatibility) supersede the historical G6a audit. Previous results remain for comparison: [G7c](#g7c-composer-trials-and-audio-retest), [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification).
+The [original matrix](SURFACE.md) defines the journeys. See the [current 97-row assessment](#current-surface), [Instant seek](#instant-seek) for live Desk playback and [G7d measurements](#g7d-remaining-compatibility) for the corpus and DAW results. Previous results remain for comparison: [G7c](#g7c-composer-trials-and-audio-retest), [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification).
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## Instant seek
+
+Desk has one live seek behavior. It reuses matching prepared audio when available. Otherwise it starts at the cue, restoring held notes, pedal, switches, bends, expression and automation without processing the preceding four seconds. A fresh attack can sound different and earlier reverb or delay tails can be absent. Plug-in setup, delay compensation and the first output block still take time. Use a bounce or an ordinary render for full history.
+
+Repeated the [G7d playback sequence](#playback-on-the-two-hosted-scores) with `c4cbcab567`, the same 32 pinned files, 48 kHz, 256-frame render blocks and a paced silent sink. **Milliseconds to consumed audio**, one run per score. The jumps to quarter 64 were outside the prepared audio. The first consumed 480-frame block contained signal on both scores.
+
+| Score | Rust seek, G7d | BMZ seek, G7d | BMZ Instant | Repeat from zero | Mute / restore |
+|---|---:|---:|---:|---:|---:|
+| H, 31 tracks | 1,619 | 3,106 | 978 | 19.0 | 60 / 60 |
+| P, 22 tracks | 1,943 | 2,244 | 258 | 19.3 | 241 / 241 |
+
+Across 36 seconds after the jump on H and four on P, no missing frames, producer starvation or sink underruns were reported. These are not whole-song, hardware latency or waveform comparisons.
+
+In native Desk, a held CLAP note sounded once at frames 768,000, 1,536,000 and 0 with the corresponding beat and bar on the first processing block. Three jumps during a stalled plug-in start delivered only the last cue. `check-engine` exercised off-grid jumps, loop restarts and compensated paths at 480- and 512-frame periods with zero pre-cue audio work. For a separate delay fixture at frame 864,013, live signal began on the first frame; the normal export replayed from zero and explicit `--preview` began at 815,872. All 64 detached Rust event-schedule probes matched.
 
 ## G7d Remaining compatibility
 
@@ -63,7 +78,7 @@ Both mixes produced signal. An isolated single-note VST3 control was silent on *
 
 ## Current surface
 
-One entry per original journey: **40 Scoped, 41 Partial, 7 Changed, 6 Gap, 2 Extra, 1 Open**. Scoped means evidence for the cases named, Partial means a material dimension still needs qualification, Gap means a known missing behavior, Changed is a different contract, Extra goes beyond Rust and Open awaits acceptance. None implies a migration vote. A test or source reference alone identifies a discriminator, not an attended result. Tool names below omit `tools/check-` and `.py`.
+One entry per original journey: **40 Scoped, 41 Partial, 8 Changed, 5 Gap, 2 Extra, 1 Open**. Scoped means evidence for the cases named, Partial means a material dimension still needs qualification, Gap means a known missing behavior, Changed is a different contract, Extra goes beyond Rust and Open awaits acceptance. None implies a migration vote. A test or source reference alone identifies a discriminator, not an attended result. Tool names below omit `tools/check-` and `.py`.
 
 ### Commands
 
@@ -146,12 +161,12 @@ One entry per original journey: **40 Scoped, 41 Partial, 7 Changed, 6 Gap, 2 Ext
 | D2 | Gap | G6b preserved loop/cue. `session/writing.blood` still tears down the sink on compatible different-path switches; gapless consumption is unproved. |
 | D3 | Scoped | G6b pinned three simultaneous tones and navigated both ways. G7c traced gestures; not every source family was compared. |
 | D4 | Scoped | G6b reopened pitch/velocity/held edits. Lab auditions staged pitch; a gate crossing need not trim a ringing voice. |
-| D5 | Scoped | G6b exercised docked Keys, focused typing and simultaneous editing. The shared limiter requires an eligible Fast graph. |
+| D5 | Scoped | G6b exercised docked Keys, focused typing and simultaneous editing. The shared limiter requires an eligible live graph. |
 | D6 | Partial | G6b checked selective capture and undo. A physical capture → edit → replay still needs an attended run. |
 | D7 | Partial | G7b reached strip 32 with Master pinned. G7a measured mute/gain through consumption; nonmaster strips still expose one peak. |
 | D8 | Scoped | G7a froze a 137 s strip during playback, preserved prior bytes on cancellation and tested retry. The source is saved notes plus live mix, not Lab drafts. |
 | D9 | Scoped | G6b kept pinned A through edits and recovery. G7a reused a relocated take. Bounce is capped at 600 s including release. |
-| D10 | Gap | G7d measures Fast through consumption, not exact replay. G6b refused a 600.001 s selection and lost 480 frames on each of two Exact runs. |
+| D10 | Changed | [Instant](#instant-seek) is the only live seek behavior. No historical audio replay on fresh jumps; both hosted scores beat the G7d Rust seek times. Exact history remains separate from live transport. The 600 s selection limit remains. |
 | D11 | Partial | G6d exercised software ALSA and USB stream removal. Physical controller/interface interruption and audible recovery are still required. |
 | D12 | Scoped | G7a separates missing frames, producer starvation and sink underruns. Pulse counters can be unavailable; unknown is not zero. |
 | D13 | Partial | G6c retained a dirty roll through sink/host/task loss in one window. Not whole-process crash containment. |
