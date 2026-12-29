@@ -1,10 +1,191 @@
 # BMZ · Can it replace Rust mz?
 
-**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Physical recovery and historical DAW sessions remain open. G7a keeps playback responsive during freeze, but Fast seek still trails Rust on all four measured scores. Smooth tuning remains the default. All 12 previously divergent stepped-tuning windows now match Rust bit-for-bit in bounded preview.
+**Use BMZ on migrated copies only. Keep Rust and the originals.** The owner approved that scope after an attended blind comparison, not bulk migration, a default switch or Rust retirement. Every eligible local score matched Rust’s full and chased events and complete MIDI export. All 12 historical audio differences now match bit-for-bit even with playback from frame zero. These are **stepped** tuning comparisons; smooth remains the default. Fast seek latency, some DAW devices and physical recovery remain open.
 
-The [original matrix](SURFACE.md) defines the required journeys. [G7c](#g7c-composer-trials-and-audio-retest), [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification) supersede the corresponding findings in the **historical G6a audit**. The reproductions, older counts and 97-row ledger are retained as the pre-repair baseline, not current verdicts.
+The [original matrix](SURFACE.md) defines the journeys. The [current 97-row assessment](#current-surface) and [G7d measurements](#g7d-remaining-compatibility) supersede the historical G6a audit. Previous results remain for comparison: [G7c](#g7c-composer-trials-and-audio-retest), [G7b](#g7b-desk-navigation-and-upgrades), [G7a](#g7a-play-seek-and-freeze), [G6d](#g6d-attended-cutover), [G6c](#g6c-production-rehearsal), [G6b](#g6b-daily-desk) and [G6a.1](#g6a1-repair-qualification).
 
 [Reproduced blockers](#reproduced-blockers) · [Measurements](#compatibility-measurements) · [Inventory](#inventory-and-execution-evidence) · [Installation](#installation-and-isolation) · [Desk](#desk-evidence) · [Repair order](#order-of-work) · [97-row ledger](#reading-the-coverage-ledger)
+
+## G7d Remaining compatibility
+
+### Scores, events and MIDI
+
+Built the Rust reference offline with its locked dependencies (checkout `ae8dd053cf00a928e9c5866eed1e480638947d09`) and rebuilt the matching comparison tools. That reference accepted 12 more targets than the older installed Rust binary. Compared read-only local inputs, with existing assets only. The 3,179 targets are **415 directory entry points and 2,764 files**, not 3,179 independent compositions. A rejection by Rust does not count as a BMZ pass.
+
+| Comparison | Matched | Excluded or untested |
+|---|---:|---|
+| Static outcomes and diagnostics | 2,245 | 155 rejected by Rust, 779 without the required reference assets |
+| Written and performed projections | 3,024 | 155 rejected; not an equality claim about all JSON fields |
+| Complete schedule, 48 kHz / 256 frames | 3,024 | 155 rejected; 29,278,304 events per engine |
+| Chased schedule, 44.1 kHz / 127 frames, `[150001, 250123)` | 3,024 | 155 rejected; 331,864 events per engine, including 42,759 attacks |
+| Complete Standard MIDI Files | 3,024 | 155 rejected; all 343 directory and 2,681 file exports byte-identical |
+
+Eight formerly rejected inputs required fixes to language evaluation, including nested callbacks. Six chased comparisons hit wall-clock limits under load; all matched in isolation, one with the deadline raised from 60 to 300 seconds. No ranges, event ordering or tolerances changed. The MIDI comparison decoded **9,200,473 messages**, including 9,146,033 channel messages and 2,882,582 positive-velocity note-ons. This tests the exchange file, not the DAW mixer or a vendor’s interpretation of MIDI.
+
+Use `tools/check-projects.py`, `tools/check-events.py` (also `--midi`) and `tools/check-schedule.py` with the matching detached reference. Compare `--sample-rate 44100 --block-size 127 --frames 150001:250123` separately from the full schedule. Use `BMZ_PATCH_TUNING=stepped` for historical timing and PCM comparisons. Do not change the normal audition setting to make those comparisons.
+
+### Deterministic audio
+
+`tools/check-corpus-audio.py` with `--frames 24000 --packs VAULT --builtin-vocals`, separately with `--onset`, `--busy` and `--release`, 48 kHz / 256 frames. The onset pass extends a silent prefix through a later attack when possible. Counts are per **comparison**, not whole-piece nulls.
+
+| Window | Bit-identical | Within tolerance only | Outside tolerance | Stereo frames |
+|---|---:|---:|---:|---:|
+| Opening or first audible attack | 1,079 | 161 | 0 | 89,561,439 |
+| Busy passage | 1,068 | 171 | 0 | 29,736,000 |
+| Last release | 1,023 | 217 | 0 | 29,760,000 |
+| Total | 3,170 | 549 | 0 | 149,057,439 |
+
+Omitted 50 single-source directory aliases. Of 3,129 targets per pass, 155 failed reference compilation, 75 lacked assets, 685 used external processors and 973 lacked a renderable part or form. One opening was silent, the busy pass had one missing attack and one silent window, and one target lacked a release. No external singer or opaque plug-in is credited with deterministic PCM parity here. No time shifting or gain matching. Limits include RMS 2e−6, peak 2e−5, correlation ≥0.999999 and at most one frame of edge error.
+
+**From zero, not preview:** `--only-from REPORT --exact` replayed the same absolute windows with their complete preceding history. The [historical 12](#audio-limits-still-open) on ten targets (one onset, nine busy, two releases) and all three windows on each of the eight newly accepted targets matched bit-for-bit: 36 comparisons, 864,000 stereo frames. This does not turn the other bounded windows into full-history tests.
+
+### Bitwig Studio 6.0.11 and older sessions
+
+Imported the archives, saved as native projects, closed and reopened them, then captured the output digitally through JACK2 at 48 kHz / 1,024 frames. These are signal and readback checks, not listening votes.
+
+- **Recall:** the [G6d automated mix](#bitwig-studio-6011) now matches the correct fresh import across 210,000 onset-aligned stereo frames on native reopen and repeat. A lane starting at zero must restore its initial 1,800 Hz value, not the last played 1,200 Hz point. A later-starting lane correctly kept the base value but changed 64 frames late in this host. Bitwig’s re-export still described working instruments as effects.
+- **Routing and switches:** stepped dB and linear return levels were within 0.000063 of the expected normalized gains. The detector instructions survived in project and track notes; **reconnect sidechains manually**. Eleven notes, including short and held switches, round-tripped within 0.000001 beat. With saved BMZ presets the reopened audio matched 210,000 frames. Without presets both instruments disappeared despite the notes surviving. An external class without a preset is reported as approximate and refused in strict mode; a refusal preserves the old destination. Note survival does not prove a particular vendor articulation.
+- **MZDS v1:** [recover into a new file](docs/architecture.md#recovering-an-older-muz2-dawproject). One archive recovered 2/2 devices and 14 controls, retaining 477 notes; the other recovered 15/17 devices and 62 controls, retaining 1,593 notes. All 17 recovered states survived native recall and re-export. The other two custom patches have no verified parameter schema. Recovery refuses them by default; `--keep-patches` preserves their bytes and old identifiers, **not their sound**. Neither archive contained a reference recording.
+- **Sounding recovery:** fresh and reopened captures matched for 220,000 and 288,000 frames respectively, the latter for the recoverable subset only. A fractional negative host position at the first drum hit had changed the noise seed. The second session still differed on stop/start without reopening (peak 0.00007221, RMS 0.00000203). This compares recovered sessions to themselves, not to an unavailable historical print.
+
+### Playback on the two hosted scores
+
+Same [G7a sequence](#g7a-play-seek-and-freeze), fresh roots and 32 pinned source and state files. Release engines, 48 kHz, 256-frame render blocks, paced silent output in 480-frame periods. First includes opening; repeat follows two seconds of playback, pause, return to zero and a 100 ms wait. Seek after another two seconds to quarter 64, with the full four-second pre-roll. **Rust / BMZ, milliseconds to consumed output**, except where noted. One run per engine, not a device latency distribution.
+
+| Score | First | Repeat | Fast seek | BMZ mute / restore | Short frames, Rust / BMZ |
+|---|---:|---:|---:|---:|---:|
+| H, 31 tracks | 4,434 / 3,786 | 20.6 / 19.0 | 1,619 / 3,106 | 60 / 60 | 75,744 / 0 |
+| P, 22 tracks | 1,830 / 1,954 | 18.5 / 19.0 | 1,943 / 2,244 | 239 / 241 | 91,552 / 0 |
+
+**Rust’s seek time is still the target.** H took 4,607 ms in G7a, 3,392 ms with concurrent preparation and audio-only opening here, and 3,106 ms after overlapping unrelated native work with hosted returns. P has a single hosted source in the first wave and showed no material speedup. A held seek still costs wall time. After the seek, observed 36 seconds on H and four on P, not complete songs. BMZ had zero missing frames, producer starvation and sink underruns; the longest gaps between advances were 10.60 and 10.39 ms. Rust reported 158 and 191 underruns during the seeks. Mute and restore are BMZ-only confirmations at consumption, not just command acknowledgments.
+
+Both mixes produced signal. An isolated single-note VST3 control was silent on **both** engines with the factory setting and local presets. It does not establish instrument recall or safe reuse of opaque processors. Uncovered seeks still start clean instances. Serial and parallel Fast controls with a late native branch and a keyed hosted return matched through the sink. Separate delayed attacks on a 4× patch and a studio voice retained their release tails and matched the earlier renderer across 307,200 frames each.
+
+## Current surface
+
+One entry per original journey: **40 Scoped, 41 Partial, 7 Changed, 6 Gap, 2 Extra, 1 Open**. Scoped means evidence for the cases named, Partial means a material dimension still needs qualification, Gap means a known missing behavior, Changed is a different contract, Extra goes beyond Rust and Open awaits acceptance. None implies a migration vote. A test or source reference alone identifies a discriminator, not an attended result. Tool names below omit `tools/check-` and `.py`.
+
+### Commands
+
+| Journey | Status | Evidence and boundary |
+|---|---|---|
+| `tokens` | Scoped | G6a matched 183,321 public tokens. Writing covers byte spans, empty and incomplete buffers, not editor recovery. |
+| `fmt` | Scoped | Shared formatted bytes matched in G6a. Writing checks comment retention, repeated formatting and refusal on unsafe input. |
+| `eval` | Partial | G7d compares written/performed projections, not the entire topology JSON. G7c distinguishes a held interruption from released reuse. |
+| `check` | Partial | G7d compares static outcomes/codes where Rust can check. Skipped resources do not establish acoustic parity. |
+| `render` | Partial | G6c’s complete 186 s print matched the BMZ recording. G7d’s Rust comparisons use stepped tuning, not the smooth default. |
+| `stems` | Partial | G6a.1 exercised warm crop invalidation in both edit orders. Record covers WAV, WavPack, taps and ranges, not every daemon combination. |
+| `devices` | Partial | G6d installed CLAP/VST3 state and explicit rebind reproduced PCM; external descriptor JSON remains BMZ-specific. |
+| `vocals` | Changed | G6c/d reused and exported 96,000 frames of CPU singing without fallback. Cache warming is not adoption; ambiguous or occupied takes are refused. |
+| `desk` | Partial | G7b exercised library-first navigation. See D2, D10 and D11 for transport and physical-device limits. |
+| `daemon` | Changed | G7b exercised same-installation idle replacement and late-client refusal. Project leases and jobs are not the Rust RPC protocol. |
+| `note` | Scoped | Review checks anchored notes, attachments and retries. CLI positions are frames; a media ID does not prove the audio is available. |
+| `request` | Changed | G6d reopened a sealed neutral answer. Blind choices use public ordinals, not private IDs; Rust audio remains labelled unverified. |
+| `stage` | Scoped | G7d decision rejects missing or obsolete approval for equal linked gains, including a third reader. See C2 for control reach. |
+| `apply` | Changed | Review receipts bind publication to ordered edits and scope. G7c’s pan edit reprinted byte-identically; an ID alone is not approval. |
+| `changes` | Scoped | Changes checks conflicts, broken-score applicability and history. G7d exposes the compiled tree digest on the ordinary list too. |
+| `dawproject` | Partial | G7d checks editable exports, strict refusal and complete MIDI independently. X1–X5 identify receiver and state limits. |
+| `import midi` | Partial | Interchange verifies selected track/channel, both readable edges, overlapping unisons and no overwrite. Not an all-track project import. |
+| `docs` | Scoped | G6a matched 24 names and nine reference topics; docs checks aliases, generated signatures and unknown topics, not all prose. |
+
+### Authoring, performance and sound
+
+| Journey | Status | Evidence and boundary |
+|---|---|---|
+| L1 | Scoped | G6a.1 restored multiline lyrics and all 18 rejected opens. Incomplete-input recovery is a different test. |
+| L2 | Partial | G6a.1 restored helper imports and resolver priority; G6d moved closures. Conflicting imported clocks need a paired test. |
+| L3 | Partial | G7d exercises generated collections and bounded expansion; `muse/recursion_tests` separates call depth. Seed and memo eviction parity is unproved. |
+| L4 | Partial | G6b and changes preserve cents, semitones, kHz and percent spellings. Not exhaustive capture or curve-dimension equivalence. |
+| L5 | Partial | G7c exercised mixed grids and G7d compares scheduling. Late inferred harmony and nonlinear tempo inversion need independent controls. |
+| L6 | Scoped | G7d paired a raw degree above 127 over B: both written window and `in_range` fold to MIDI 71 before the bounds check. |
+| L7 | Partial | Notate covers endings, grace and sibling glides. Mixed muted/gliding chords with annotated rests need comparison. |
+| L8 | Scoped | G7d paired local 3/4 overrides inside 4/4, including a clipped final bar, reversed/empty ranges and an invalid 8/4 selection. |
+| L9 | Partial | G6a.1 restored reused and derived parts. Pattern lookup tests cover dependencies; signed starts and clipped easing need cross-engine controls. |
+| L10 | Partial | Writing checks generated releases with syllable ownership. Nested pure modifiers are not exhaustively paired. |
+| L11 | Partial | G6a.1 restored section vocal modes; G7c distinguishes held steals. Shared-part target permutations remain. |
+| L12 | Partial | G7c traced a constructor, pitch, call and placement. Cold/warm relocated tables and gain-only edits need joint coverage. |
+| S1 | Partial | G6a.1 accepted mixed patch arguments. Front-end fixtures cover ports, lists and mapped state, not every unit/expansion refusal. |
+| S2 | Gap | `patch/src/ops.blood` accepts expression indices through 255; direct kernels expose eight slots. Nonzero high slots are not equivalent to Rust’s interpreter. |
+| S3 | Partial | Audio compatibility includes string expression and chase; `voices/string_tests` defines upper-register checks. Physical transition listening remains separate. |
+| S4 | Partial | G7d CLAP controls distinguish wind note-off velocity from pressure and choke. Overlapping slurs and physical controllers remain separate. |
+| S5 | Partial | G7a sampler and G7c stereo probes cover selected PCM. Not a complete spectral slicing or alias-rejection comparison. |
+| S6 | Partial | G6a.1 and G7c covered SFZ, stereo and filters. Numbered sustain, fallback and vendor libraries are not universally qualified. |
+| S7 | Scoped | Routing compatibility distinguishes named output from fader. G6d verified a mixed main/send return; DAW detector routing remains manual. |
+| S8 | Partial | G6b held stutter and G7a consumed mix changes have controls. Compare beat/second delay sweeps and live trim separately. |
+| CAT | Scoped | G6a matched 43 native IDs and 248 slots. Kernel probes are selected audible changes, not every parameter/state combination. |
+
+### Rendering and collaboration
+
+| Journey | Status | Evidence and boundary |
+|---|---|---|
+| R1 | Gap | Startup latency can settle. A mid-print change still stops an exact export rather than performing Rust’s bounded restart. Live playback is separate. |
+| R2 | Partial | G6a.1 fixed stale clipped-ramp prints. A hit restores PCM ranges, not arbitrary DSP state; exact misses can replay from zero. |
+| R3 | Scoped | G7d distinguishes bounded preview from exact history. The preview origin stays on a 256-frame grid and is not gate evidence. |
+| R4 | Changed | G6c’s 8,928,416-frame WAV matched the take. Publication uses exclusive partial files, not a crash-atomic multi-stem transaction. |
+| R5 | Partial | G6a.1 sibling-pad invalidation and G7a relocation/cancelled refreeze worked. Eviction under active playback is not fully qualified. |
+| R6 | Scoped | G6c independently checked file and PCM hashes. Unverified cache history, opaque execution and captured-stem replay do not confer review credit. |
+| R7 | Scoped | G6a.1 closed two false successes; G7d compares eligible static checks. Generic sample checks and routed checks have different inputs. |
+| R8 | Partial | G6c public acoustic checks passed. Output streams, reference WAVs load whole; long-reference memory and meter equality remain open. |
+| R9 | Scoped | G6a.1 mixed, plain and silent baselines crossed both ways. Skipped rows remain in live reports, not stored baselines. |
+| R10 | Scoped | Resources distinguishes access from playback and empty from missing. A readable file proves neither preset identity nor successful hosting. |
+| C1 | Partial | G6c/d retained old decisions and media without rebinding revisions. Attachment IDs alone cannot establish retrievability. |
+| C2 | Gap | G7d guards linked direct gains with the impact ID. Direct `let` and patch-default edit targets still have less reach than Rust’s lens. |
+| C3 | Scoped | G6b reopened degree/velocity/held edits; G7c revised only a second occurrence. Gate-only crossings may ring; they are not trimmed. |
+| C4 | Scoped | Decision requires full review or explicit wider consent. A pinned occurrence mismatch still fails. Reproducing bytes is not a listening vote. |
+| C5 | Scoped | G6d’s 624,303-frame blind ending matched at −21.98 LUFS and reopened offline. Cross-engine alignment remained unverified. |
+| C6 | Partial | G6b exercised paused switching and local X reveal. Played credit on physical outputs still needs qualification. |
+| C7 | Changed | G7b guarded idle upgrades. A pre-handoff supervisor still needs explicit restart; this is not Rust service compatibility. |
+| C8 | Scoped | G7b acquired transport without an edit lease. G6b rejected a changed retry payload; operation IDs are explicit, not automatic retries. |
+| C9 | Partial | G6a.1 guarded loaded membership and providers through recovery. Journal phase stops are not power-loss tests; xattr-bearing edits are refused. |
+
+### Desk and qualification
+
+| Journey | Status | Evidence and boundary |
+|---|---|---|
+| D1 | Partial | G7b library search, return and focus; G6b draft recovery. Capture through save and split needs a continuous session. |
+| D2 | Gap | G6b preserved loop/cue. `session/writing.blood` still tears down the sink on compatible different-path switches; gapless consumption is unproved. |
+| D3 | Scoped | G6b pinned three simultaneous tones and navigated both ways. G7c traced gestures; not every source family was compared. |
+| D4 | Scoped | G6b reopened pitch/velocity/held edits. Lab auditions staged pitch; a gate crossing need not trim a ringing voice. |
+| D5 | Scoped | G6b exercised docked Keys, focused typing and simultaneous editing. The shared limiter requires an eligible Fast graph. |
+| D6 | Partial | G6b checked selective capture and undo. A physical capture → edit → replay still needs an attended run. |
+| D7 | Partial | G7b reached strip 32 with Master pinned. G7a measured mute/gain through consumption; nonmaster strips still expose one peak. |
+| D8 | Scoped | G7a froze a 137 s strip during playback, preserved prior bytes on cancellation and tested retry. The source is saved notes plus live mix, not Lab drafts. |
+| D9 | Scoped | G6b kept pinned A through edits and recovery. G7a reused a relocated take. Bounce is capped at 600 s including release. |
+| D10 | Gap | G7d measures Fast through consumption, not exact replay. G6b refused a 600.001 s selection and lost 480 frames on each of two Exact runs. |
+| D11 | Partial | G6d exercised software ALSA and USB stream removal. Physical controller/interface interruption and audible recovery are still required. |
+| D12 | Scoped | G7a separates missing frames, producer starvation and sink underruns. Pulse counters can be unavailable; unknown is not zero. |
+| D13 | Partial | G6c retained a dirty roll through sink/host/task loss in one window. Not whole-process crash containment. |
+| D14 | Scoped | G6b covered fallback navigation; G6c/d reused a CPU phrase without fallback. Not whole-piece or GPU singing proof. |
+| D15 | Extra | G6b followed native patch ports back to source. Inspector fixtures cover shared tone and sibling focus; uncalled definitions lack independent visual qualification. |
+| D16 | Extra | Inspector feedback tests distinguish stale, historical, frozen and failed readings. Paired backend invariance is not established. |
+| SCENE | Partial | G6b exercised 20 scenes at two sizes; G7b reviewed matched views. Not every adverse state or high-DPI combination. |
+| Q1 | Scoped | G6c moved both Linux profiles, isolated headless and exercised a private display. Not a separate clean GPU machine. |
+| Q2 | Scoped | G6c measured the ring, an injected shortage and a 1,029-event CLAP burst without callback heap/locks. Deadline statistics are diagnostic. |
+| Q3 | Scoped | G6c read back track 48/event 2,048 at 800×560. Journal interruption/retry is not a physical power-loss test. |
+| Q4 | Scoped | Decision exercises local/linked review, stale readers and identical reopen. G6c kept unsaved work; these were separate exercises. |
+
+### Hosts, handoff and stewardship
+
+| Journey | Status | Evidence and boundary |
+|---|---|---|
+| H1 | Scoped | G6c/d installed CLAP/VST3 mixed-rig cold/warm/rebind PCM. G7d distinguishes successful hosting from a particular instrument sounding. No universal vendor claim. |
+| H2 | Scoped | G6c independent 0.25/0.75 captures survived editor restore. Explicit rebind matched and swapped state did not; capture alone is not persistence. |
+| H3 | Partial | G6a.1 restored multiline/section voice cases. G6c verified one CPU phrase, not every profile and articulation. |
+| H4 | Scoped | G6c tested interrupted batches, legacy/v3 and CPU reuse. No GPU worker qualification. |
+| H5 | Scoped | G6c/d exercised corruption, mixed fallback and no-fallback reuse. Opt-in recovery is limited to failed voice groups, not setup errors. |
+| X1 | Partial | G7d verified switch notes, stepped sends and native project recall. Sidechains need reconnection; missing external presets can leave editable notes silent. |
+| X2 | Scoped | G7d compares complete SMFs and guards authored bend-sensitivity edits. Channel sharing and timing losses remain explicit. |
+| X3 | Gap | Selected notes and both readable edges are checked. Rust also exposes all named tracks, numeric controllers and RPN-scaled bends; BMZ counts rather than imports those gestures. |
+| X4 | Scoped | Interchange compares refusal reports and prior bytes, including a reserved RPN and unrecoverable external presets. Receiver behavior is a separate question. |
+| X5 | Partial | G7d qualified two-rate CLAP chains and recovered 17 v1 built-ins. No support inferred for Rust’s optional MZSB continuation or schema-less patches. |
+| O1 | Scoped | G6d installed and embedded revisions agreed across two roots and three executables. Writing checks shadows and overrides, not every binding. |
+| O2 | Partial | Resources covers six wrappers and G6c/d used installed devices. Unavailable calibrated banks remain unverified. |
+| O3 | Scoped | G6c/d retained media and decisions and verified rollback. Old settings and approvals remain inactive; this is not adoption consent. |
+| O4 | Scoped | G6c’s 11 public pieces and decision passed acoustic checks. Current static checks alone do not renew listening evidence. |
+| O5 | Partial | Skills distinguish tick/frame timing; G7c exercised real edits, not every published recipe. |
+| O6 | Partial | G6c/d relocated Linux profiles and tested installed devices and a singer. Not a foreign runtime or comprehensive vendor helper test. |
+| O7 | Changed | Affected-consumer selection, measurement smoke and private gates supplement release checks. Paced timing is not an equivalent profiler API. |
+| CUT | Open | G6d included blind listening, rollback and installed hosts. Retain Rust until historical sessions, physical controller/interface recovery and the owner’s cutover decision are addressed. |
 
 ## G7c Composer trials and audio retest
 
