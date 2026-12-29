@@ -214,13 +214,18 @@ priv struct Window { start: u64, end: u64, section: u64, block: u64 }
 
 priv fn replacement(clock: conductor.Clock, b: Block, i: u64, section: u64) -> Window fails { roll.Error } {
     let s = clock.sections[section]
-    let past = if b.past == 0 { s.bars + 1 } else { b.past }
-    if past <= b.first || past > s.bars + 1 {
-        fail issue(b.site, "E0363", "${s.id} has ${s.bars} bars, not [${b.first}..$past)")
+    if b.past == 0 { return Window { start: s.start, end: s.end, section, block: i } }
+    let bars = clock.bars.view_of()[s.first..s.first + s.bars]
+    for scope in clock.locals {
+        if scope.section == section && scope.part == b.name && !scope.bars.is_empty() {
+            bars = scope.bars.view_of()
+            break
+        }
     }
-    let start = clock.bars[s.first + b.first - 1].start
-    let end = if past == s.bars + 1 { s.end } else { clock.bars[s.first + past - 1].start }
-    Window { start, end, section, block: i }
+    if b.past <= b.first || b.past > bars.len() + 1 {
+        fail issue(b.site, "E0363", "${s.id} has ${bars.len()} bars, not [${b.first}..${b.past})")
+    }
+    Window { start: bars[b.first - 1].start, end: bars[b.past - 2].end, section, block: i }
 }
 
 priv fn windows(clock: conductor.Clock, blocks: [Block], open_end: bool, mut warnings: Vec<roll.Error>) -> Vec<Window> fails { roll.Error } {

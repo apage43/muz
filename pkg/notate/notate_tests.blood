@@ -206,6 +206,38 @@ test "degree resolves at its own onset after a transpose; local NC masks global 
     assert folded.notes[0].pitch == 48 && folded.notes[2].pitch == 55 && folded.notes[3].pitch == 55
 }
 
+test "voicing folds the transposed chord degree before checking MIDI range" {
+    let clock = meters()
+    clock.harmony[0].root = 11
+    clock.harmony[0].symbol = "B"
+    let p = read_block("score { | ^1_9:h ^1_-2:h | }")?
+    p.notes[1].pitch += 2
+    let window = "voicing window(C4, B4)"
+    voicing(mut p, window, whole(window))?
+    resolve(mut p, clock, "lead", 0)?
+    assert p.notes[0].pitch == 71 && p.notes[1].pitch == 61
+
+    let q = read_block("score { | ^1_-2:w | }")?
+    q.notes[0].pitch += 7
+    q.notes[0].detune = 0.25
+    let closest = "closest(C4)"
+    voicing(mut q, closest, whole(closest))?
+    resolve(mut q, clock, "lead", 0)?
+    assert q.notes[0].pitch == 54 && q.notes[0].detune == 0.25
+}
+
+test "unvoiced and unplayable folded degrees report the written pitch" {
+    let clock = meters()
+    let p = read_block("score { | ^1_10:w | }")?
+    let bad = try resolve(mut p, clock, "lead", 0)
+    assert bad is .Err(e) && e.code == "E0143" && e.site == p.notes[0].pitch_site
+    let q = read_block("score { | ^1:w | }")?
+    let window = "window(127, 127)"
+    voicing(mut q, window, whole(window))?
+    let folded = try resolve(mut q, clock, "lead", 0)
+    assert folded is .Err(e) && e.code == "E0143" && e.site == q.notes[0].pitch_site
+}
+
 test "local meters reflow padded notes and redivide drums from exact cells" {
     let clock = meters()
     let warnings = Vec.new<roll.Error>()

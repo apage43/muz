@@ -234,6 +234,89 @@ test "muse nested filters borrow local inputs and callback arguments" {
     }
 }
 
+test "nested search borrows its inline captures and calls a shared indexed reader" {
+    provide { dsp.Math } {
+        let env = core_env(r#"
+fn scan() {
+    let rows = map(range(40), fn(i) => { bin: i % 4, data: range(50) })
+    let bins = map(rows, fn(row) => row.bin)
+    let read = fn(i) => get(bins, i) + rows[i].data[0]
+    map(range(40), fn(i) => len(filter(range(i, 40), fn(j) =>
+        any(range(i, j+1), fn(k) => read(k) == rows[j].bin))))
+}
+"#)?
+        env.limit = 65000
+        let result = probe(mut env, 0, "scan()")?
+        assert result.items.len() == 40 && result.items[0].n == 40.0 && result.items[39].n == 1.0
+    }
+}
+
+test "traversal loans end at return, not when a returned closure is invoked" {
+    provide { dsp.Math } {
+        let env = core_env(r#"
+fn readers(xs) = map(xs, fn(x) => map(xs, fn(y) => fn(z) => x + y + z))
+fn use_reader(read, x) = read(x)
+fn run() {
+    let x = 90
+    let fs = readers([1, 2])
+    let read = fs[0][1]
+    [use_reader(read, 4), read(7), x, has(fs, 9), get(fs, 9, -1)]
+}
+"#)?
+        let result = probe(mut env, 0, "run()")?
+        assert json(env, result) == "[7,10,90,false,-1]"
+        env.limit = 6000
+        assert expression_error(mut env, "map(range(100), fn(i) => range(100))").code == "E0357"
+    }
+}
+
+test "fold reuses only its own final spread, after reading the suffix" {
+    provide { dsp.Math } {
+        let env = core_env(r#"
+fn grow(seed, n) = fold(range(n), seed, fn(acc, i) =>
+    if i % 2 == 0 { [...acc, [acc[-1][0]+1, i]] } else { [...acc, [i, acc[-1][1]]] })
+fn observe(xs) = [[...xs, 9], [...xs, ...xs], xs]
+fn hold(xs) = fold([1,2], xs, fn(acc, i) => { let next = [...acc, i]; [next, acc] })
+"#)?
+        env.limit = 8000
+        let result = probe(mut env, 0, "grow([[5, 0]], 400)")?
+        assert result.items.len() == 401 && result.items[1].items[0].n == 6.0
+        assert json(env, result.items[400]) == "[399,398]"
+        let observed = probe(mut env, 0, "observe([1,2])")?
+        assert json(env, observed) == "[[1,2,9],[1,2,1,2],[1,2]]"
+        let nested = probe(mut env, 0, "hold([0])")?
+        assert json(env, nested) == "[[[0,1],[0],2],[[0,1],[0]]]"
+        assert expression_error(mut env, "fold(range(20), [1], fn(a,i) => [...a, ...a])").code == "E0357"
+    }
+}
+
+test "record folds overlay their previous result without changing borrowed records" {
+    provide { dsp.Math } {
+        let env = core_env(r#"
+fn collect(seed) = fold(range(80), seed, fn(acc, i) =>
+    merge(acc, index_by([range(20)], fn(v) => str(i)), { count: acc.count + 1 }))
+fn run(seed) = [collect(seed), seed, merge(seed, { count: 11 }), seed]
+"#)?
+        env.limit = 12000
+        let rows = probe(mut env, 0, "run({count: 3})")?
+        assert field(rows.items[0], "count").n == 83.0
+        assert field(rows.items[0], "79").items[19].n == 19.0
+        assert field(rows.items[1], "count").n == 3.0 && field(rows.items[2], "count").n == 11.0
+        assert rows.items[3].keys.len() == 1 && field(rows.items[3], "count").n == 3.0
+        assert expression_error(mut env, "fold([1], {}, fn(r,x) => merge(r,x))").code == "E0327"
+    }
+}
+
+test "discarded reads use bounded work while escaping copies stay fully charged" {
+    provide { dsp.Math } {
+        let env = core_env("let rows = map(range(20), fn(i) => range(100))\nfn width(i) { let row = rows[i % 20]; len(row) }\n")?
+        env.limit = 5000
+        assert probe(mut env, 0, "sum(map(range(100), fn(i) => width(i)))")?.n == 10000.0
+        assert expression_error(mut env, "sum(map(range(1000), fn(i) => width(i)))").code == "E0357"
+        assert expression_error(mut env, "map(range(60), fn(i) => rows[i % 20])").code == "E0357"
+    }
+}
+
 test "muse nested counts scan a shared global without copying rows" {
     provide { dsp.Math } {
         let env = core_env("let rows = map(range(40), fn(i) => { bin: i % 4, data: range(60) })\nlet total = fold(rows, 0, fn(n, row) => n + len(filter(rows, fn(other) => other.bin == row.bin)))\n")?

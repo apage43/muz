@@ -28,7 +28,7 @@ priv fn loan_value(env: Env, loan: Loan) -> view Value from { env, loan } {
 priv fn own_loan(mut env: Env, loan: Loan, site: roll.Site) -> Value fails { roll.Error } {
     if loan.value.kind != "global_list" { return own_value(mut env, loan.value, site)? }
     let cost = copy_cost(loan_value(env, loan), env.limit - env.steps)
-    check_cost(mut env, cost, site)?
+    charge_copy(mut env, cost, site)?
     loan_value(env, loan).to_owned()
 }
 
@@ -102,6 +102,7 @@ priv struct Activation {
     boundary: u64
     values: u64
     depth: u64
+    copies: u64
 }
 
 priv struct Parameters {
@@ -212,7 +213,7 @@ priv fn enter_call(mut env: Env, id: u64, site: roll.Site, local: Local, mut run
     check_cost(mut env, 1, site)?
     env.calls += 1
     run.frames.push(Activation { id, site, first: env.patterns.len(), warnings: env.warnings.len(),
-        boundary: local.bindings.len(), values: local.values.len(), depth: env.depth })
+        boundary: local.bindings.len(), values: local.values.len(), depth: env.depth, copies: env.copies })
     run.todo.push(.Return)
     env.depth = run.base
 }
@@ -245,10 +246,18 @@ priv fn return_step(mut env: Env, mut local: Local, mut run: Run) fails { roll.E
     if node.kind != "patch" && node.ty != "" { annotation("${node.text}(...)", node.ty, run.value, frame.site)? }
     // A recursive wrapper can nest results without reading or copying them.
     // Keep such values within the same depth bound as materialized inputs.
-    if !run.checked && !run.value.items.is_empty() && copy_cost(run.value, env.limit) > env.limit {
-        fail problem(frame.site, "E0357", "evaluation expansion limit exceeded; split large generated values")
+    let retained = match run.checked {
+        .Some(cost) => cost,
+        .None => copy_cost(run.value, env.limit),
     }
-    run.checked = !run.value.items.is_empty()
+    if retained > env.limit { fail problem(frame.site, "E0357", "evaluation expansion limit exceeded; split large generated values") }
+    run.checked = .Some(retained)
+    // Charge escaped slots in full. Discarded deep copies are traversal
+    // work, not live expansion: like reads they cost at least 1 per 16
+    // slots. Neither calls nor fresh allocations receive this discount.
+    let discarded = (env.copies - frame.copies).saturating_sub(retained)
+    env.copies -= discarded
+    env.steps -= discarded - (discarded + 15) / 16
     pattern_origin(mut env, mut run.value, frame.first, frame.site)?
     local.bindings.truncate(frame.boundary)
     local.values.truncate(frame.values)
@@ -292,20 +301,45 @@ priv fn store_argument(mut local: Local, move value: Value) -> Address {
     store(mut local, move value)
 }
 
+priv fn bind_captures(mut env: Env, mut local: Local, source: Address, site: roll.Site) fails { roll.Error } {
+    let f = source
+    let captures = loan_at(local, f).value.keys.len()
+    if captures == 0 { return }
+    // An address has room for a member followed by an index, not a
+    // second member or a member after an index.
+    if f.member != std.u64.MAX || f.index != std.u64.MAX {
+        let owned = own_loan(mut env, loan_at(local, f), site)?
+        f = store(mut local, move owned)
+    }
+    for i in 0..captures {
+        let key = loan_at(local, f).value.keys[i].clone()
+        let address = f
+        address.member = i
+        local.bindings.push(Binding { name: move key, address })
+    }
+}
+
 priv fn user_call(mut env: Env, move f: Value, move args: Vec<Arg>, site: roll.Site, mut local: Local, mut run: Run) fails { roll.Error } {
-    if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
-    enter_call(mut env, f.id, site, local, mut run)?
-    let p = Parameters { slots: arg_slots(env.nodes[f.id], args, site)?, positional: false, args: Vec.with_capacity<CallArg>(args.len()) }
+    let borrowed = f.kind == "local"
+    if !borrowed && f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
+    let id = if borrowed { local_loan(local, f.text).value.id } else { f.id }
+    enter_call(mut env, id, site, local, mut run)?
+    let p = Parameters { slots: arg_slots(env.nodes[id], args, site)?, positional: false, args: Vec.with_capacity<CallArg>(args.len()) }
     // Resolve every alias in the caller before installing any capture or
     // parameter that might shadow it.
     for a in move args {
         let address = store_argument(mut local, move a.value)
         p.args.push(CallArg { address, site: a.site })
     }
-    let i = 0u64
-    for v in move f.items {
-        bind_value(mut local, f.keys[i], move v)
-        i += 1
+    if borrowed {
+        let address = address_of(local, f.text)
+        bind_captures(mut env, mut local, address, site)?
+    } else {
+        let i = 0u64
+        for v in move f.items {
+            bind_value(mut local, f.keys[i], move v)
+            i += 1
+        }
     }
     run.todo.push(.Parameters(move p))
 }
@@ -382,7 +416,23 @@ priv fn call_step(mut env: Env, move c: Calling, mut local: Local, mut run: Run)
         // A list loan addresses one item level. Materialize that item if it
         // becomes the input to another traversal, not the enclosing list.
         let arg = Arg { name: env.nodes[id].labels[i].clone(), value: Value {}, site: env.nodes[child].site, start: env.nodes[child].arg_start }
-        if can_lend && env.nodes[child].kind == "global" {
+        if higher && c.name != "len" && (i == 0 || i + 1 == count) && env.nodes[child].kind == "fn" {
+            // An inline traversal callback never escapes this lexical frame.
+            // Its free names already resolve here. Returned functions still
+            // take ownership of captures through normal expression evaluation.
+            if env.depth >= 256 { fail problem(arg.site, "E0357", "expression expansion is too deep") }
+            visit(mut env, arg.site)?
+            arg.value = Value { kind: "fn", id: child, site: arg.site }
+        } else if c.builtin && i == 0 && c.name == "merge" && env.depth < 256 && run.depth < 80000
+                && prefix_slot(env, child, local, run, "record") != std.u64.MAX {
+            visit(mut env, arg.site)?
+            arg.value = Value { kind: "local", text: env.nodes[child].text.clone() }
+        } else if c.builtin && i == 0 && (c.name is "get" | "has") && env.nodes[child].kind == "local"
+                && local_loan(local, env.nodes[child].text).value.kind != "global_list" {
+            if env.depth >= 256 { fail problem(arg.site, "E0357", "expression expansion is too deep") }
+            visit(mut env, arg.site)?
+            arg.value = Value { kind: "local", text: env.nodes[child].text.clone() }
+        } else if can_lend && env.nodes[child].kind == "global" {
             arg.value = global_argument(mut env, child)?
         } else if can_lend && env.nodes[child].kind == "local" && (!higher || c.name == "len" || address_of(local, env.nodes[child].text).index == std.u64.MAX) {
             if env.depth >= 256 { fail problem(env.nodes[child].site, "E0357", "expression expansion is too deep") }
@@ -411,6 +461,22 @@ priv fn call_step(mut env: Env, move c: Calling, mut local: Local, mut run: Run)
             c.args = move args
         }
         start_traversal(mut env, move c.name, move c.args, site, c.count_only, mut local, mut run)?
+        return
+    }
+    if c.builtin && (c.name is "get" | "has" | "merge") && !c.args.is_empty() && c.args[0].value.kind == "local" {
+        let spec = builtin_signature(c.name) ?? fail problem(site, "E0321", "Unknown function `${c.name}`")
+        let _ = check_args(c.name, spec, c.args, site, .Some(CallFrame { env, local }))?
+        if c.name == "merge" {
+            // All arguments have finished reading the old record. Retain
+            // its key order and materialize only the overriding fields.
+            let slot = address_of(local, c.args[0].value.text).slot
+            let result = std.mem.replace(mut local.values[slot], Value {})
+            result.site = site
+            merge_into(mut env, mut result, c.args[1..], site)?
+            run.value = move result
+            return
+        }
+        run.value = collection_lookup(mut env, c.name, call_operand(c.args[0], local).value, c.args, site)?
         return
     }
     if higher {

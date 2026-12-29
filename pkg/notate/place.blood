@@ -158,15 +158,24 @@ pub fn resolve(mut pat: roll.Pattern, clock: conductor.Clock, part: str, start: 
             count = 0
             onset = n.at
         }
-        let p = conductor.degree(clock, part, start + n.at, n.degree, n.accidental, n.degree_octave, n.pitch_site)?
-        let raw = p.to_f64() + n.pitch.to_f64() - n.key_pitch.to_f64()
-        let result = if n.voicing == "closest" {
-            let pitch = fold(raw, previous ?? n.center, n.low, n.high)
-            sum += pitch
-            count += 1
-            pitch
-        } else if n.voicing == "window" { fold(raw, raw, n.low, n.high) } else { raw }
-        n.pitch = result.to_i32()
+        let shift = n.pitch.to_f64() - n.key_pitch.to_f64()
+        if n.voicing.is_empty() {
+            let p = conductor.degree(clock, part, start + n.at, n.degree, n.accidental, n.degree_octave, n.pitch_site)?
+            n.pitch = (p.to_f64() + shift).to_i32()
+        } else {
+            let p = conductor.raw_degree(clock, part, start + n.at, n.degree, n.accidental, n.degree_octave, n.pitch_site)?
+            let raw = p.to_f64() + shift + n.detune
+            let result = if n.voicing == "closest" {
+                let pitch = fold(raw, previous ?? n.center, n.low, n.high)
+                sum += pitch
+                count += 1
+                pitch
+            } else { fold(raw, raw, n.low, n.high) }
+            // A narrow window may exclude the pitch class, even at a MIDI limit.
+            if result < 0.0 || result > 127.0 { fail issue(n.pitch_site, "E0143", "degree ^${n.degree} resolves outside c-1..g9") }
+            n.pitch = result.round().to_i32()
+            n.detune = result - n.pitch.to_f64()
+        }
         n.is_degree = false
     }
 }

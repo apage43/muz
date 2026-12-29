@@ -43,6 +43,7 @@ pub struct Env {
     routes: Map<str, roll.Site> = Map.new<str, roll.Site>()
     depth: u64 = 0
     steps: u64 = 0
+    copies: u64 = 0
     visits: u64 = 0
     calls: u64 = 0
     native_callbacks: u64 = 0

@@ -120,6 +120,23 @@ priv fn extend_flat(mut env: Env, mut out: Vec<Value>, value: Value, site: roll.
     }
 }
 
+priv fn collection_lookup(mut env: Env, name: str, x: Value, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
+    let maybe = lookup(mut env, x, args[1].value, site)?
+    if name == "has" { return boolean(maybe.is_some()) }
+    if maybe is .Some(value) { return value }
+    if args.len() == 3 { return args[2].value.clone() }
+    Value {}
+}
+
+priv fn merge_into(mut env: Env, mut result: Value, args: [Arg], site: roll.Site) fails { roll.Error } {
+    for a in args {
+        for i in 0..a.value.keys.len() {
+            check_cost(mut env, 1, site)?
+            put(mut result, a.value.keys[i], own_value(mut env, a.value.items[i], site)?)
+        }
+    }
+}
+
 priv fn collection(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Value needs { dsp.Math } fails {roll.Error} {
     let out = Vec.new<Value>()
     if name == "concat" {
@@ -128,25 +145,14 @@ priv fn collection(mut env: Env, name: str, args: [Arg], site: roll.Site) -> Val
     }
     if name == "merge" {
         let result = record()
-        for a in args {
-            for i in 0..a.value.keys.len() {
-                check_cost(mut env, 1, site)?
-                put(mut result, a.value.keys[i], own_value(mut env, a.value.items[i], site)?)
-            }
-        }
+        merge_into(mut env, mut result, args, site)?
         return result
     }
     let x: view Value = args[0].value
     let n = x.items.len()
     match name {
         "len" => return collection_length(env, x),
-        "has" | "get" => {
-            let maybe = lookup(mut env, x, args[1].value, site)?
-            if name == "has" { return boolean(maybe.is_some()) }
-            if maybe is .Some(value) { return value }
-            if args.len() == 3 { return args[2].value.clone() }
-            return Value {}
-        },
+        "has" | "get" => return collection_lookup(mut env, name, x, args, site)?,
         "keys" | "values" => {
             let keys = x.keys.clone()
             keys.sort()
@@ -287,20 +293,7 @@ priv fn start_traversal(mut env: Env, move name: str, move args: Vec<Arg>, site:
     let id = loan_at(local, f).value.id
     let acc = Value {}
     if name == "fold" || name == "reduce" { acc = own_loan(mut env, call_operand(args[1], local), site)? }
-    if size > 0 {
-        // Reuse captures across callbacks, including a large captured list.
-        if f.member != std.u64.MAX && !loan_at(local, f).value.items.is_empty() {
-            let owned = own_loan(mut env, loan_at(local, f), site)?
-            f = store(mut local, move owned)
-        }
-        let captures = loan_at(local, f).value.keys.len()
-        for i in 0..captures {
-            let key = loan_at(local, f).value.keys[i].clone()
-            let address = f
-            address.member = i
-            local.bindings.push(Binding { name: move key, address })
-        }
-    }
+    if size > 0 { bind_captures(mut env, mut local, f, site)? }
     let t = Traversal { name: move name, site, count_only, first: env.patterns.len(), values, boundary, xs, id, size, acc: move acc }
     traversal_step(mut env, move t, mut local, mut run)?
 }

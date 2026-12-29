@@ -206,6 +206,35 @@ test "a narrow override can clip an incoming sustain but cannot double-own a wri
     }
 }
 
+test "override ranges count each occurrence's local bars including a shortened final bar" {
+    provide { dsp.Math } {
+        let src = r#"piece local_grid
+meter 4/4
+form a:2 a:2 b:1
+part x in a#1 : Poly {
+  meter 8/4
+  score { | c4:w d4:w | }
+}
+part x in a#2 : Poly {
+  meter 3/4
+  score { | e4:h. | f4:h. | g4:h | }
+}
+part x in b : Poly { score { | b4:w | } }
+override a#2 / x [bars 3..4] { score { | a4:h | } }
+"#
+        let s = reading(src, .None)?
+        let notes = pattern(s, "x")?.notes
+        assert notes.len() == 6 && notes[0].pitch == 60 && notes[1].pitch == 62
+        assert notes[3].pitch == 65 && notes[3].at == 11 * roll.PPQ
+        assert notes[4].occurrence == 1 && notes[4].pitch == 69 && notes[4].at == 14 * roll.PPQ
+        assert notes[5].pitch == 71 && notes[5].at == 16 * roll.PPQ
+        for bad in ["a#1 / x [bars 2..3]", "a#2 / x [bars 3..5]", "a#2 / x [bars 3..3]", "a#2 / x [bars 3..2]"] {
+            let result = try reading(src.replace("a#2 / x [bars 3..4]", bad), .None)
+            assert result is .Err(e) && e.code == "E0363"
+        }
+    }
+}
+
 test "replacing a tied successor does not relink a local chain into the new placement" {
     provide { dsp.Math } {
         let src = "piece tied\nform a:2\npart x in a : Poly { score { | c4~:h c4~:h | c4:w | } }\noverride a#1 / x [bars 2..3, incoming = clip] { score { | c4:w | } }\ntrack lead = x -> synth.studio() -> master\n"

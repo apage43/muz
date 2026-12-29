@@ -120,6 +120,14 @@ priv fn chordless(clock: Clock, part: str, at: u64, n: i64, site: roll.Site) -> 
 }
 
 pub fn degree(clock: Clock, part: str, at: u64, n: i64, accidental: i64, octave: i64, site: roll.Site) -> i64 fails { roll.Error } {
+    let midi = raw_degree(clock, part, at, n, accidental, octave, site)?
+    if midi < 0 || midi > 127 { fail issue(site, "E0143", "degree ^$n resolves outside c-1..g9") }
+    midi
+}
+
+/// A voicing can fold a chord-relative pitch into MIDI range by whole octaves.
+/// Its caller must check the result after transposition and folding.
+pub fn raw_degree(clock: Clock, part: str, at: u64, n: i64, accidental: i64, octave: i64, site: roll.Site) -> i64 fails { roll.Error } {
     let .Some(chord) = chord_at(clock, part, at) else {
         fail chordless(clock, part, at, n, site)
     }
@@ -131,7 +139,5 @@ pub fn degree(clock: Clock, part: str, at: u64, n: i64, accidental: i64, octave:
     let step = ((n - 1) % 7 + 7) % 7
     let interval = member(chord.intervals, step)
     if interval < 0 { interval = fallback(clock.sections[chord.section].key, chord.root, step) }
-    let midi = (octave + 1 + (n - 1 - step) / 7) * 12 + chord.root + interval + accidental
-    if midi < 0 || midi > 127 { fail issue(site, "E0143", "degree ^$n resolves outside c-1..g9") }
-    midi
+    (octave + 1 + (n - 1 - step) / 7) * 12 + chord.root + interval + accidental
 }

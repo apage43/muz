@@ -150,6 +150,19 @@ part alt in a { harmony | NC % G7 - |
     }
 }
 
+test "a degree outside MIDI range is only usable before voicing" {
+    provide { dsp.Math } {
+        let c = read_clock("key C major\nform a:1\nharmony a = | B |\n")?
+        let site = roll.Site { file: 2, start: 10, end: 14 }
+        assert raw_degree(c, "", 0, 1, 0, 9, site)? == 131
+        assert raw_degree(c, "", 0, 1, 0, -2, site)? == -1
+        for octave in [-2i64, 9] {
+            let bad = try degree(c, "", 0, 1, 0, octave, site)
+            assert bad is .Err(e) && e.code == "E0143" && e.site == site
+        }
+    }
+}
+
 test "expression sites preserve bytes, curve origins and interpolation multiplicity" {
     provide { dsp.Math } {
         let text = r#"// élan
