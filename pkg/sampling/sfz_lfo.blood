@@ -21,15 +21,15 @@ priv struct SfzLfo {
 }
 
 @derive(Copy)
-priv struct SfzLfoState { phase: f64 = 0.0, value: f64 = 0.0 }
+priv struct SfzLfoState { phase: f64 = 0.0, value: f32 = 0.0 }
 
 @derive(Copy)
 priv struct SfzModulation {
-    volume: f64 = 0.0
-    pitch: f64 = 0.0
-    cutoff: f64 = 0.0
-    eq_freq: [f64; 3] = [0.0; 3]
-    eq_gain: [f64; 3] = [0.0; 3]
+    volume: f32 = 0.0
+    pitch: f32 = 0.0
+    cutoff: f32 = 0.0
+    eq_freq: [f32; 3] = [0.0; 3]
+    eq_gain: [f32; 3] = [0.0; 3]
 }
 
 priv fn sfz_wave_id(s: samples.SfzRegion, name: str, initial: f64) -> u64 fails { roll.Error } {
@@ -94,33 +94,34 @@ priv fn sfz_lfos(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzLfo
     sorted
 }
 
-priv fn sfz_wave(wave: u64, phase: f64) -> f64 {
-    let t = phase - phase.floor()
+priv fn sfz_wave(wave: u64, phase: f64) -> f32 needs { dsp.Math } {
+    let t = (phase - phase.floor()).to_f32()
     match wave {
         0 => if t < 0.25 { 4.0 * t } else if t < 0.75 { 2.0 - 4.0 * t } else { 4.0 * t - 4.0 },
-        1 => (std.f64.TAU * t).sin(), 2 => if t < 0.75 { 1.0 } else { -1.0 },
+        1 => dsp.Math.sin(std.f32.TAU * t), 2 => if t < 0.75 { 1.0 } else { -1.0 },
         3 => if t < 0.5 { 1.0 } else { -1.0 }, 4 => if t < 0.25 { 1.0 } else { -1.0 },
         5 => if t < 0.125 { 1.0 } else { -1.0 }, 6 => 2.0 * t - 1.0, _ => 1.0 - 2.0 * t,
     }
 }
 
-priv fn sfz_lfo_step(mut state: [SfzLfoState; 6], l: SfzLfo, cc: [f64], v: SfzSources, age: f64, dt: f64, mut sum: SfzModulation) {
-    sum.pitch += state[l.slot].value * sfz_get(l.pitch, cc, v)
+priv fn sfz_lfo_step(mut state: [SfzLfoState; 6], l: SfzLfo, cc: [f64], v: SfzSources, age: f64, rate: f64,
+        mut sum: SfzModulation) needs { dsp.Math } {
+    sum.pitch += state[l.slot].value * sfz_get(l.pitch, cc, v).to_f32()
     let elapsed = age - std.num.max(0.0, sfz_get(l.delay, cc, v))
     if elapsed < 0.0 { state[l.slot].value = 0.0; return }
     let phase = state[l.slot].phase
     let value = sfz_wave(l.wave, phase)
-    if l.scale != 0.0 { value += l.scale * sfz_wave(l.second, phase * l.ratio + l.offset) }
+    if l.scale != 0.0 { value += l.scale.to_f32() * sfz_wave(l.second, phase * l.ratio + l.offset) }
     let fade = sfz_get(l.fade, cc, v)
-    if fade > elapsed { value *= elapsed / fade }
+    if fade > elapsed { value *= (elapsed / fade).to_f32() }
     state[l.slot].value = value
-    let freq = sfz_get(l.freq, cc, v)
-    for edge in l.cross { freq += state[edge.source].value * sfz_get(edge.depth, cc, v) }
-    state[l.slot].phase += std.num.max(0.0, freq) * dt
-    sum.volume += value * sfz_get(l.volume, cc, v)
-    sum.cutoff += value * sfz_get(l.cutoff, cc, v)
+    let cross = 0.0f32
+    for edge in l.cross { cross += state[edge.source].value * sfz_get(edge.depth, cc, v).to_f32() }
+    state[l.slot].phase += (sfz_get(l.freq, cc, v).to_f32() + cross).max(0.0).to_f64() / rate
+    sum.volume += value * sfz_get(l.volume, cc, v).to_f32()
+    sum.cutoff += value * sfz_get(l.cutoff, cc, v).to_f32()
     for i in 0..l.eq_freq.len() {
-        sum.eq_freq[i] += value * sfz_get(l.eq_freq[i], cc, v)
-        sum.eq_gain[i] += value * sfz_get(l.eq_gain[i], cc, v)
+        sum.eq_freq[i] += value * sfz_get(l.eq_freq[i], cc, v).to_f32()
+        sum.eq_gain[i] += value * sfz_get(l.eq_gain[i], cc, v).to_f32()
     }
 }

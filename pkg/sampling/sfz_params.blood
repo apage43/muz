@@ -5,7 +5,7 @@ namespace sampling
 priv struct SfzCurve { id: u64 = 0, points: Vec<f64> = [] }
 priv struct SfzRoute { cc: u64, amount: f64, curve: SfzCurve }
 priv struct SfzParam { base: f64 = 0.0, routes: Vec<SfzRoute> = [] }
-priv struct SfzFade { source: u64, low: f64, high: f64, power: bool, out: bool }
+priv struct SfzFade { source: u64, low: f32, high: f32, power: bool, out: bool }
 priv struct SfzVar { values: SfzParam, mult: bool, cutoff: f64 }
 
 @derive(Copy)
@@ -50,9 +50,11 @@ priv fn sfz_source(r: SfzRoute, cc: [f64], v: SfzSources) -> f64 {
 }
 
 priv fn sfz_get(p: SfzParam, cc: [f64], v: SfzSources) -> f64 {
-    let n = p.base
-    for r in p.routes { n += r.amount * sfz_source(r, cc, v) }
-    n
+    // Sum the routes independently before adding the base. Cutoff routes
+    // subtract that base again, and a one-ULP change moves the filter.
+    let n = 0.0f32
+    for r in p.routes { n += r.amount.to_f32() * sfz_source(r, cc, v).to_f32() }
+    (p.base.to_f32() + n).to_f64()
 }
 
 priv fn sfz_param(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str, fallback: f64) -> SfzParam fails { roll.Error } {
@@ -101,17 +103,17 @@ priv fn sfz_fades(s: samples.SfzRegion) -> Vec<SfzFade> fails { roll.Error } {
         let a = if source == 144 { sfz_anchor(s, low, 0.0)? } else { sfz_num(s, low, 0.0)? }
         let b = if source == 144 { sfz_anchor(s, high, 127.0)? } else { sfz_num(s, high, 127.0)? }
         if a < 0.0 || b > 127.0 || a > b { fail sfz_error(s, "$low/$high: invalid fade range") }
-        fades.push(SfzFade { source, low: a, high: b, out, power: (s.ops.get(curve) ?? "power") == "power" })
+        fades.push(SfzFade { source, low: a.to_f32(), high: b.to_f32(), out, power: (s.ops.get(curve) ?? "power") == "power" })
     }
     fades
 }
 
-priv fn sfz_fade(f: SfzFade, cc: [f64], v: SfzSources) -> f64 {
+priv fn sfz_fade(f: SfzFade, cc: [f64], v: SfzSources) -> f32 {
     let x = match f.source {
-        144 => v.key, 145 => v.velocity * 127.0, 74 if v.brightness >= 0.0 => v.brightness * 127.0,
-        _ => cc[f.source] * 127.0,
+        144 => v.key.to_f32(), 145 => v.velocity.to_f32() * 127.0,
+        74 if v.brightness >= 0.0 => v.brightness.to_f32() * 127.0, _ => cc[f.source].to_f32() * 127.0,
     }
-    let t = if f.high == f.low { if x >= f.high { 1.0f64 } else { 0.0f64 } } else { ((x - f.low) / (f.high - f.low)).clamp(0.0, 1.0) }
+    let t = if f.high == f.low { if x >= f.high { 1.0f32 } else { 0.0f32 } } else { ((x - f.low) / (f.high - f.low)).clamp(0.0, 1.0) }
     if f.out { t = 1.0 - t }
     if f.power { t.sqrt() } else { t }
 }
@@ -126,13 +128,13 @@ priv fn sfz_variable(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str
     SfzVar { values: move values, mult: method == "mult", cutoff: sfz_num(s, "${name}_cutoff", 0.0)? }
 }
 
-priv fn sfz_variable_value(var: SfzVar, cc: [f64], v: SfzSources) -> f64 {
-    let n = if var.mult { 1.0f64 } else { 0.0f64 }
+priv fn sfz_variable_value(var: SfzVar, cc: [f64], v: SfzSources) -> f32 {
+    let n = if var.mult { 1.0f32 } else { 0.0f32 }
     for r in var.values.routes {
-        let value = r.amount * sfz_source(r, cc, v)
+        let value = r.amount.to_f32() * sfz_source(r, cc, v).to_f32()
         if var.mult { n *= value } else { n += value }
     }
-    n * var.cutoff
+    n * var.cutoff.to_f32()
 }
 
 priv fn sfz_prefix(s: samples.SfzRegion, prefix: str) -> bool {

@@ -87,10 +87,19 @@ def workflow(cli):
     cli.data('request', '.', '--answer', req, '--pick', pick, '--json')
     reopened, = block(cli, 'request', 1)
     assert any(row['request_ulid'] == req and row['chosen_candidate_id'] == pick for row in reopened['answers'])
-    applied, _, checks = block(cli, 'request', 2, CHANGE=change)
+    applied, history, checks = block(cli, 'request', 2, CHANGE=change)
     assert applied['reviewed'] == b and all(r['status'] != 'Failed' for r in checks)
     assert cli.evaluate('.')['revision'] == b['revision']
     assert spine.read_bytes() == original.replace(b'@ winds', b'@ -9dB', 1)
+
+    # Feedback moves the project counter even when there are no pending edits.
+    add = ('note', '.', '--add', 'Fixture only', '--expected-revision', str(history['revision']), '--json')
+    error = cli.data(*add, '--target', 'reed', status=2)['error']['message']
+    assert '--target' in error and spine.name in error, error
+    response = cli.data(*add)
+    assert response['target_file'] == spine.name
+    listing = cli.run('changes', 'list', '.').stdout.decode()
+    assert 'changes: (none)' in listing and f"Project revision: {response['sequence']}" in listing, listing
 
 
 VISUAL = '''piece anonymous_probe

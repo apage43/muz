@@ -327,6 +327,7 @@ def main():
             error = json.loads(cli.command('inspect', name, reject=True))['error']
             assert error['code'] == 2 and 'bmz devices list' in error['message'], error
             assert all(f'`{example}`' in error['message'] for example in examples), error
+            assert 'external plugin' not in error['message'] and 'plugins.json' not in error['message'], error
         for request in [('inspect', 'fx.filter', '--class', 'external'), ('inspect', 'fx.filter/path'),
                         ('list', '--scan', 'fx.filter')]:
             error = cli.command(*request, reject=True)

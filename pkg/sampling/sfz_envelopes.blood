@@ -108,8 +108,8 @@ priv struct SfzMulti { points: Vec<SfzPoint> = [], sustain: u64, pitch: SfzParam
 priv struct SfzMultiState {
     point: u64 = 0
     elapsed: f64 = 0.0
-    value: f64 = 0.0
-    origin: f64 = 0.0
+    value: f32 = 0.0
+    origin: f32 = 0.0
     released: bool = false
 }
 
@@ -147,11 +147,11 @@ priv fn sfz_multi_step(mut state: SfzMultiState, e: SfzMulti, cc: [f64], v: SfzS
     }
     while state.point < e.points.len() {
         let p: view SfzPoint = e.points[state.point]
-        let time = sfz_get(p.time, cc, v)
+        let time = sfz_get(p.time, cc, v).max(0.0)
         // Hold the value already reached, including the preceding level
         // when the sustain segment has zero duration.
         if state.point == e.sustain && !state.released && state.elapsed >= time { break }
-        let target = sfz_get(p.level, cc, v).clamp(-1.0, 1.0)
+        let target = sfz_get(p.level, cc, v).to_f32().clamp(-1.0, 1.0)
         if state.elapsed + 1.0e-9 >= time {
             state.value = target
             if state.point == e.sustain && !state.released { break }
@@ -161,7 +161,7 @@ priv fn sfz_multi_step(mut state: SfzMultiState, e: SfzMulti, cc: [f64], v: SfzS
             continue
         }
         state.elapsed = std.num.min(time, state.elapsed + dt)
-        state.value = state.origin + (target - state.origin) * sfz_lookup(p.curve, state.elapsed / time)
+        state.value = state.origin + (target - state.origin) * sfz_lookup(p.curve, state.elapsed / time).to_f32()
         break
     }
 }

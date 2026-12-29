@@ -218,6 +218,7 @@ priv fn history_reply(root: str, generation: u64, history: bool, revision: Optio
         out.push("${row.id} ${row.status} · legacy, read-only · ${row.path} · ${row.review}")
     }
     if out.is_empty() { out = "changes: (none)" }
+    out.push("\nProject revision: $generation")
     if !known { out.push("\nApplicability unknown until the score compiles · $problem") }
     Reply { text: move out, json: w.finish() }
 }

@@ -180,8 +180,9 @@ priv fn sfz_region(s: samples.SfzRegion, sample: u64, clip: waves.Clip, legacy: 
     let center = s.ops.get("pitch_keycenter") ?? ""
     if center is "sample" | "-1" { r.root = if clip.root >= 0.0 { clip.root } else { 60.0 } }
     else { r.root = sfz_pitch(s, "pitch_keycenter", sfz_pitch(s, "key", 60)?)?.to_f64() }
-    r.track = sfz_num(s, "pitch_keytrack", 100.0)? / 100.0
-    r.transpose = sfz_num(s, "transpose", 0.0)? + sfz_num(s, "tune", 0.0)? / 100.0
+    // The pitch opcodes are floats; the resampling cursor is a double.
+    r.track = sfz_num(s, "pitch_keytrack", 100.0)?.to_f32().to_f64() / 100.0
+    r.transpose = sfz_num(s, "transpose", 0.0)?.to_f32().to_f64() + sfz_num(s, "tune", 0.0)?.to_f32().to_f64() / 100.0
     r.offset = sfz_uint(s, "offset", 0)?
     r.end = if (s.ops.get("end") ?? "") == "-1" { 0 } else { std.num.min(clip.frames, sfz_uint(s, "end", 4294967295)? + 1) }
     let embedded = clip.loop_end > clip.loop_start

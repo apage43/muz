@@ -13,8 +13,10 @@ priv struct SfzDsp {
     veltrack: SfzParam = SfzParam {}
     pitch_veltrack: SfzParam = SfzParam {}
     position: f32 = 0.0
-    keytrack: f64 = 0.0
-    keycenter: f64 = 60.0
+    keytrack: f32 = 0.0
+    keycenter: f32 = 60.0
+    scope_volume: f32 = 0.0
+    scope_tune: f32 = 0.0
     implicit_volume: bool = true
     implicit_expression: bool = true
     velocity_curve: SfzCurve = SfzCurve { id: 4 }
@@ -43,14 +45,14 @@ pub struct Mod {
     priv attack_velocity: f64 = 0.0
     priv timed: f64 = -1.0
     priv timed_step: f64 = 0.0
-    priv velocity_gain: f64 = 1.0
-    priv pitch_velocity: f64 = 0.0
+    priv velocity_gain: f32 = 1.0
+    priv pitch_velocity: f32 = 0.0
     priv env: [SfzEnvState; 3] = [SfzEnvState {}; 3]
     priv multi: [SfzMultiState; 32] = [SfzMultiState {}; 32]
     priv lfo: [SfzLfoState; 6] = [SfzLfoState {}; 6]
     priv filters: [SfzBiquad; 9] = [SfzBiquad {}; 9]
-    priv db: f64 = 0.0
-    priv gain: f64 = 1.0
+    priv db: f32 = 0.0
+    priv gain: f32 = 1.0
 }
 
 priv fn sfz_compile(mut s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, legacy: bool) -> SfzDsp fails { roll.Error } {
@@ -61,13 +63,13 @@ priv fn sfz_compile(mut s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, legacy
         pitch: sfz_param(s, curves, "pitch", 0.0)?, pan: sfz_param(s, curves, "pan", 0.0)?, width: sfz_param(s, curves, "width", 100.0)?,
         veltrack: sfz_param(s, curves, "amp_veltrack", 100.0)?, pitch_veltrack: sfz_param(s, curves, "pitch_veltrack", 0.0)?,
         position: sfz_num(s, "position", 0.0)?.to_f32().clamp(-100.0, 100.0) / 100.0,
-        keytrack: sfz_num(s, "amp_keytrack", 0.0)?, keycenter: sfz_anchor(s, "amp_keycenter", 60.0)?,
+        keytrack: sfz_num(s, "amp_keytrack", 0.0)?.to_f32(), keycenter: sfz_anchor(s, "amp_keycenter", 60.0)?.to_f32(),
         fades: sfz_fades(s)?, filters: sfz_filters(s, curves)?, lfos: sfz_lfos(s, curves)? }
     // The sample reader applies tune with transpose; pitch is a separate
     // DSP offset. Only tune_* controller routes are aliases of pitch_*.
     for scope in ["global", "master", "group"] {
-        d.volume.base += sfz_num(s, "${scope}_volume", 0.0)?
-        d.pitch.base += sfz_num(s, "${scope}_tune", 0.0)?
+        d.scope_volume += sfz_num(s, "${scope}_volume", 0.0)?.to_f32()
+        d.scope_tune += sfz_num(s, "${scope}_tune", 0.0)?.to_f32()
     }
     for route in d.amplitude.routes {
         if route.cc == 7 { d.implicit_volume = false }
@@ -130,24 +132,26 @@ pub fn sfz_latch(mut m: Mod, r: Region, cc: [f64], pitch: f64, velocity: f64) {
     let curve = sfz_lookup(d.velocity_curve, v.velocity).to_f32()
     let velocity_gain: f32 = if !r.on.is_empty() { 1.0 } else if d.linear_velocity { v.velocity.to_f32() }
         else if tracking < 0.0 { -tracking * (1.0 - curve) } else { 1.0 - tracking * (1.0 - curve) }
-    m.velocity_gain = velocity_gain.to_f64()
-    m.pitch_velocity = v.velocity * sfz_get(d.pitch_veltrack, cc, v)
-    let cents = sfz_get(d.pitch, cc, v) + m.pitch_velocity
+    m.velocity_gain = velocity_gain
+    m.pitch_velocity = v.velocity.to_f32() * sfz_get(d.pitch_veltrack, cc, v).to_f32()
+    let pitch_env = 0.0f32
     for e in d.envelopes {
         sfz_env_times(mut m.env[e.target], e, cc, v)
         let value = (sfz_get(e.start, cc, v).to_f32().clamp(0.0, 100.0) / 100.0).to_f64()
         m.env[e.target].value = value
         m.env[e.target].origin = value
-        if e.target == 1 { cents += value * sfz_get(e.depth, cc, v) }
+        if e.target == 1 { pitch_env = value.to_f32() * sfz_get(e.depth, cc, v).to_f32() }
     }
     for l in d.lfos { m.lfo[l.slot].phase = sfz_get(l.phase, cc, v) }
+    let multi = 0.0f32
     for i in 0..d.multi.len() {
-        let value = sfz_get(d.multi[i].points[0].level, cc, v).clamp(-1.0, 1.0)
+        let value = sfz_get(d.multi[i].points[0].level, cc, v).to_f32().clamp(-1.0, 1.0)
         m.multi[i].value = value
         m.multi[i].origin = value
-        cents += value * sfz_get(d.multi[i].pitch, cc, v)
+        multi += value * sfz_get(d.multi[i].pitch, cc, v).to_f32()
     }
-    m.pitch = cents * 0.01
+    let cents = d.scope_tune + sfz_get(d.pitch, cc, v).to_f32() + m.pitch_velocity + multi + pitch_env
+    m.pitch = cents.to_f64() / 100.0
     m.latched = true
 }
 
@@ -155,17 +159,17 @@ priv fn sfz_amplitude(d: SfzDsp, m: Mod, v: SfzSources, cc: [f64], expression: f
     let factor = 1.0f32
     for route in d.amplitude.routes { factor *= route.amount.to_f32() / 100.0 * sfz_source(route, cc, v).to_f32() }
     let amplitude = d.amplitude.base.to_f32() * factor
-    let gain = m.gain.to_f32() * amplitude / 100.0 * m.velocity_gain.to_f32() * m.env[0].value.to_f32() * expression
+    let gain = m.gain * amplitude / 100.0 * m.velocity_gain * m.env[0].value.to_f32() * expression
     if d.implicit_volume { gain *= cc[7].to_f32() * cc[7].to_f32() }
     if d.implicit_expression { gain *= cc[11].to_f32() * cc[11].to_f32() }
     let fades = 1.0f32
-    for fade in d.fades { fades *= sfz_fade(fade, cc, v).to_f32() }
+    for fade in d.fades { fades *= sfz_fade(fade, cc, v) }
     gain * fades
 }
 
 // Preserve the stereo rounding boundaries even at full width. Reordering
 // these products can change the state of a downstream low-frequency EQ.
-priv fn sfz_pan(d: SfzDsp, v: SfzSources, cc: [f64], input: (f64, f64), gain: f32) -> (f64, f64) {
+priv fn sfz_pan(d: SfzDsp, v: SfzSources, cc: [f64], input: (f64, f64), gain: f32) -> (f32, f32) {
     let (x, y) = input
     let left = x.to_f32()
     let right = y.to_f32()
@@ -178,7 +182,7 @@ priv fn sfz_pan(d: SfzDsp, v: SfzSources, cc: [f64], input: (f64, f64), gain: f3
     let pan = sfz_get(d.pan, cc, v).to_f32().clamp(-100.0, 100.0) / 100.0
     let a = if d.legacy { 1.0 - pan.max(0.0) } else { (1.0 - pan).sqrt() }
     let b = if d.legacy { 1.0 + pan.min(0.0) } else { (1.0 + pan).sqrt() }
-    ((l * (a * gain)).to_f64(), (r * (b * gain)).to_f64())
+    (l * (a * gain), r * (b * gain))
 }
 
 // off_mode=time takes over the amplitude envelope at its current value.
@@ -204,39 +208,46 @@ pub fn sfz_tick(mut m: Mod, r: Region, cc: [f64], rate: f64, pitch: f64, velocit
     if !m.latched { sfz_latch(mut m, r, cc, pitch, velocity) }
     let v = sfz_sources(m, r, pitch, velocity)
     let dt = 1.0 / rate
-    let sum = SfzModulation { pitch: sfz_get(d.pitch, cc, v) + m.pitch_velocity,
-        volume: sfz_get(d.volume, cc, v) + (v.key - d.keycenter) * d.keytrack }
+    let pitch_env = 0.0f32
+    let filter_env = 0.0f32
     for e in d.envelopes {
         if e.target == 0 && m.timed >= 0.0 { sfz_timed_release(mut m, rate); continue }
         // Cursor motion sees current controller depths and the preceding
         // envelope/LFO sample. Audio gain and filtering use this frame's step.
-        if e.target == 1 { sum.pitch += m.env[1].value * sfz_get(e.depth, cc, v) }
+        if e.target == 1 { pitch_env = m.env[1].value.to_f32() * sfz_get(e.depth, cc, v).to_f32() }
         let value = sfz_env_step(mut m.env[e.target], e, cc, v, dt, released)
-        if e.target == 2 { sum.cutoff += value * sfz_get(e.depth, cc, v) }
+        if e.target == 2 { filter_env = value.to_f32() * sfz_get(e.depth, cc, v).to_f32() }
     }
     m.done = m.env[0].stage == 6
+    let multi = 0.0f32
     for i in 0..d.multi.len() {
-        sum.pitch += m.multi[i].value * sfz_get(d.multi[i].pitch, cc, v)
+        multi += m.multi[i].value * sfz_get(d.multi[i].pitch, cc, v).to_f32()
         sfz_multi_step(mut m.multi[i], d.multi[i], cc, v, dt, released)
     }
-    for l in d.lfos { sfz_lfo_step(mut m.lfo, l, cc, v, age, dt, mut sum) }
-    for variable in d.variables { sum.cutoff += sfz_variable_value(variable, cc, v) }
-    m.pitch = sum.pitch * 0.01
-    if sum.volume != m.db { m.db = sum.volume; m.gain = dsp.Math.pow(10.0, m.db.to_f32() / 20.0).to_f64() }
+    let sum = SfzModulation {}
+    for l in d.lfos { sfz_lfo_step(mut m.lfo, l, cc, v, age, rate, mut sum) }
+    let variable_cutoff = 0.0f32
+    for variable in d.variables { variable_cutoff += sfz_variable_value(variable, cc, v) }
+    let cents = d.scope_tune + sfz_get(d.pitch, cc, v).to_f32() + m.pitch_velocity + multi + pitch_env + sum.pitch
+    m.pitch = cents.to_f64() / 100.0
+    let volume = d.scope_volume + sfz_get(d.volume, cc, v).to_f32() + (v.key.to_f32() - d.keycenter) * d.keytrack + sum.volume
+    if volume != m.db { m.db = volume; m.gain = dsp.Math.pow(10.0, volume / 20.0) }
     let gain = sfz_amplitude(d, m, v, cc, expression)
     let x = sfz_pan(d, v, cc, input, gain)
     for f in d.filters {
-        let cents = (v.key - f.keycenter) * f.keytrack + v.velocity * f.veltrack + (sfz_get(f.cutoff, cc, v) - f.cutoff.base)
-        if f.slot == 0 { cents += sum.cutoff }
-        let resonance = sfz_get(f.resonance, cc, v)
-        for i in 0..f.stages { x = sfz_filter(mut m.filters[f.slot + i * 2], f, cents, resonance, rate, x) }
+        let tracking = (v.key.to_f32() - f.keycenter) * f.keytrack + v.velocity.to_f32() * f.veltrack
+        let route = sfz_get(f.cutoff, cc, v).to_f32() - f.cutoff.base.to_f32()
+        let shift = if f.slot == 0 { tracking + (filter_env + sum.cutoff) + (route + variable_cutoff) } else { tracking + route }
+        let resonance = sfz_get(f.resonance, cc, v).to_f32()
+        for i in 0..f.stages { x = sfz_filter(mut m.filters[f.slot + i * 2], f, shift, resonance, rate.to_f32(), x) }
     }
     for e in d.eqs {
-        let freq = sfz_get(e.freq, cc, v) + sum.eq_freq[e.slot]
-        let amount = sfz_get(e.gain, cc, v) + sum.eq_gain[e.slot]
-        x = sfz_eq(mut m.filters[6 + e.slot], freq, amount, sfz_get(e.bw, cc, v), rate, x)
+        let freq = sfz_get(e.freq, cc, v).to_f32() + sum.eq_freq[e.slot]
+        let amount = sfz_get(e.gain, cc, v).to_f32() + sum.eq_gain[e.slot]
+        x = sfz_eq(mut m.filters[6 + e.slot], freq, amount, sfz_get(e.bw, cc, v).to_f32(), rate.to_f32(), x)
     }
-    x
+    let (left, right) = x
+    (left.to_f64(), right.to_f64())
 }
 
 /// A slur may join a sample after its attack. A free-running envelope

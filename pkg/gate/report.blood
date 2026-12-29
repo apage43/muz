@@ -359,7 +359,8 @@ priv fn rows_human(report: Report, failures: bool) -> str {
                 if report.compared {
                     if r.baseline_delta is .Some(delta) {
                         if delta >= 0.0 { out.push("+") }
-                        out.push("${show_value(r.gate_id, delta)} | ")
+                        let change = if r.gate_id == "range" { "${decimal(delta)} st" } else { show_value(r.gate_id, delta) }
+                        out.push("$change | ")
                     } else { out.push("- | ") }
                 }
                 out.push("${limit_text(report, r)} |\n")

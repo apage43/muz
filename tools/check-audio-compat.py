@@ -34,7 +34,7 @@ WINDOW = RATE // 200  # 5 ms; the final partial window counts, too.
 EXACT_PROBES = {'drums.choke', 'graph.fader_lead', 'graph.send_lead', 'graph.send', 'graph.mix',
                 'stress.modal_shelf', 'stress.granular', 'stress.freq_shift', 'stress.sympathetic',
                 'fx.allpass', 'fx.freq_shift', 'fx.sympathetic', 'stress.rack_shelf', 'stress.rack_detector',
-                'stress.sfz_stereo', 'stress.studio_sine', 'stress.studio_vibrato',
+                'stress.sfz_stereo', 'stress.sfz_filter', 'stress.sfz_cascade', 'stress.studio_sine', 'stress.studio_vibrato',
                 'stress.rack_align', 'rack.chase', 'sampler.mono_release', 'sampler.mono_one_shot'}
 HEADER = 'piece compat\n' + kernels['HEADER']
 # Explicit parts are common to both parsers. The quarter-second multitone
@@ -240,8 +240,9 @@ track feed = strike -> sampler.zones([{path: "probe.wav", root: C4}],
 track feed = tones -> synth.studio(waveform = "sine", vibrato_semitones = {depth}) -> wet
 bus wet = [{shelf}] -> master
 ''', ['feed', 'bus_wet']
-    yield 'stress.sfz_stereo', f'''part strike : Poly {{ score {{ | c4:s r:e. | }} }}
-track feed = strike -> sampler.sfz("stereo.sfz", gain_db = -2.7dB) -> wet
+    for bank in ('stereo', 'filter', 'cascade'):
+        yield f'stress.sfz_{bank}', f'''part strike : Poly {{ score {{ | c4:s r:e. | }} }}
+track feed = strike -> sampler.sfz("{bank}.sfz", gain_db = -2.7dB) -> wet
 bus wet = [{shelf}] -> master
 ''', ['feed', 'bus_wet']
 
@@ -607,7 +608,7 @@ def main():
         with wave.open(str(assets / 'probe.wav'), 'rb') as wav:
             mono = np.frombuffer(wav.readframes(wav.getnframes()), '<i2')
             dry[:len(mono)] = mono / 32768.0
-        if any(name == 'stress.sfz_stereo' for name, _, _ in selected):
+        if any(name.startswith('stress.sfz_') for name, _, _ in selected):
             with wave.open(str(assets / 'stereo.wav'), 'wb') as wav:
                 wav.setparams((2, 2, RATE, 0, 'NONE', 'not compressed'))
                 wav.writeframes(np.column_stack((mono, np.roll(mono, 37))).astype('<i2', copy=False).tobytes())
@@ -615,6 +616,14 @@ def main():
                 '<region> sample=stereo.wav pitch_keycenter=60 transpose=3 width=58.73 position=9.6 '
                 'pan=-19.3 amp_random=1.6 ampeg_attack=0.0173 ampeg_decay=0.071 '
                 'ampeg_sustain=69.3 ampeg_release=0.046\n', encoding='utf-8')
+            (assets / 'filter.sfz').write_text(
+                '<region> sample=stereo.wav pitch_keycenter=60 tune=7.64 pitch_veltrack=-17.3 '
+                'cutoff=617.25 fil_veltrack=1596.3 resonance=4.22 '
+                'fil2_type=hpf_1p cutoff2=112.4\n', encoding='utf-8')
+            (assets / 'cascade.sfz').write_text(
+                '<region> sample=stereo.wav pitch_keycenter=60 cutoff=3543.2 fil_type=lpf_4p '
+                'fil_keycenter=56 fil_keytrack=32.3 resonance=4.7 eq1_freq=730.3 eq1_bw=1.4 eq1_gain=5.7 '
+                'lfo01_freq=4.7 lfo01_wave=1 lfo01_cutoff=176.3\n', encoding='utf-8')
         for name, score, taps in selected:
             row = results[name] = trial(name, score, taps, engines, assets, dry)
             if any('residual' in m['L'] or 'residual' in m['R'] for m in row['outputs'].values()):

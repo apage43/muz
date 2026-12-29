@@ -35,6 +35,27 @@ test "deltas follow exact settings across reordering and changed limits, not dis
     assert row.field("analysis")?.field("settings")?.field("SubMono")?.field("cutoff_hz")?.as_f64()? == 150.0
 }
 
+test "range baseline changes are signed semitones, not absolute MIDI pitches" {
+    let current = Report { readings: [Reading { gate_id: "range", target: "violin", site: roll.Site {},
+        value: 60.0, comparator: "<=", threshold: .Some(72.0) }] }
+    let saved = snapshot(current)
+    let cases: [(f64, str); 5] = [
+        (60.0, "C4 (MIDI 60) | +0 st"),
+        (62.0, "D4 (MIDI 62) | +2 st"),
+        (57.0, "A3 (MIDI 57) | -3 st"),
+        (60.5, "MIDI 60.5 | +0.5 st"),
+        (59.75, "MIDI 59.75 | -0.25 st"),
+    ]
+    for (value, expected) in cases {
+        current.readings[0].value = value
+        assert compare(mut current, "duet", saved)?.is_empty()
+        assert human(current).contains("| range | $expected | <= C5 (MIDI 72) |")
+        let bytes = std.bytes.of_str(json(current))
+        let row = std.json.Cursor.new(bytes).index(0)?
+        assert row.field("baseline_delta")?.as_f64()? == value - 60.0
+    }
+}
+
 test "a changed rate, frame interval, occurrence or target suppresses only noncomparable deltas" {
     let old = Report { readings: [observation(35.0, 0.5), observation(150.0, 0.875)] }
     let text = snapshot(old)

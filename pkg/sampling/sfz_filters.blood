@@ -6,28 +6,30 @@ priv struct SfzFilter {
     stages: u64
     cutoff: SfzParam
     resonance: SfzParam
-    keytrack: f64
-    keycenter: f64
-    veltrack: f64
+    keytrack: f32
+    keycenter: f32
+    veltrack: f32
 }
 
 priv struct SfzEq { slot: u64, freq: SfzParam, bw: SfzParam, gain: SfzParam }
 
+// Filter state and coefficients are single precision in the instrument.
+// Widening just the recurrence also changes the input to downstream EQ.
 @derive(Copy)
 priv struct SfzBiquad {
     valid: bool = false
-    freq: f64 = 0.0
-    amount: f64 = 0.0
-    bw: f64 = 0.0
-    b0: f64 = 0.0
-    b1: f64 = 0.0
-    b2: f64 = 0.0
-    a1: f64 = 0.0
-    a2: f64 = 0.0
-    l1: f64 = 0.0
-    l2: f64 = 0.0
-    r1: f64 = 0.0
-    r2: f64 = 0.0
+    freq: f32 = 0.0
+    amount: f32 = 0.0
+    bw: f32 = 0.0
+    b0: f32 = 0.0
+    b1: f32 = 0.0
+    b2: f32 = 0.0
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    l1: f32 = 0.0
+    l2: f32 = 0.0
+    r1: f32 = 0.0
+    r2: f32 = 0.0
 }
 
 priv fn sfz_filters(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<SfzFilter> fails { roll.Error } {
@@ -45,8 +47,8 @@ priv fn sfz_filters(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>) -> Vec<Sfz
         }
         filters.push(SfzFilter { slot: i, kind: if kind >= 6 { 2 } else { kind }, stages: if kind >= 6 { kind - 4 } else { 1 },
             cutoff: sfz_param(s, curves, cutoff, 20000.0)?, resonance: sfz_param(s, curves, "resonance$suffix", 0.0)?,
-            keytrack: sfz_num(s, "${prefix}_keytrack", 0.0)?, keycenter: sfz_anchor(s, "${prefix}_keycenter", 60.0)?,
-            veltrack: sfz_num(s, "${prefix}_veltrack", 0.0)? })
+            keytrack: sfz_num(s, "${prefix}_keytrack", 0.0)?.to_f32(), keycenter: sfz_anchor(s, "${prefix}_keycenter", 60.0)?.to_f32(),
+            veltrack: sfz_num(s, "${prefix}_veltrack", 0.0)?.to_f32() })
     }
     filters
 }
@@ -65,7 +67,7 @@ priv fn sfz_eqs(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, lfos: [SfzLfo]
     eqs
 }
 
-priv fn sfz_process(mut b: SfzBiquad, x: (f64, f64)) -> (f64, f64) {
+priv fn sfz_process(mut b: SfzBiquad, x: (f32, f32)) -> (f32, f32) {
     let (left, right) = x
     let l = b.b0 * left + b.l1
     let r = b.b0 * right + b.r1
@@ -78,21 +80,22 @@ priv fn sfz_process(mut b: SfzBiquad, x: (f64, f64)) -> (f64, f64) {
 
 // Coefficients are immutable between control changes for a static cutoff.
 // Cache cents, not hertz, so that case also avoids the exponential.
-priv fn sfz_filter(mut b: SfzBiquad, f: SfzFilter, cents: f64, resonance: f64, rate: f64, x: (f64, f64)) -> (f64, f64) {
+priv fn sfz_filter(mut b: SfzBiquad, f: SfzFilter, cents: f32, resonance: f32, rate: f32, x: (f32, f32))
+        -> (f32, f32) needs { dsp.Math } {
     if b.valid && b.freq == cents && b.amount == resonance { return sfz_process(mut b, x) }
     b.valid = true
     b.freq = cents
     b.amount = resonance
-    let freq = (f.cutoff.base * (cents / 1200.0).exp2()).clamp(1.0, rate * 0.49)
-    let w = std.f64.TAU * freq / rate
+    let freq = (f.cutoff.base.to_f32() * dsp.Math.pow(2.0, cents / 1200.0)).clamp(1.0, (rate * 0.49).max(1.0))
+    let w = std.f32.TAU * freq / rate
     if f.kind < 2 {
-        let a = (-w).exp()
+        let a = dsp.Math.exp(-w)
         b.b0 = if f.kind == 0 { 1.0 - a } else { 0.5 * (1.0 + a) }
         b.b1 = if f.kind == 0 { 0.0 } else { -b.b0 }
         b.a1 = -a
     } else {
-        let cs = w.cos()
-        let alpha = w.sin() / (2.0 * 10.0f64.pow(resonance.clamp(0.0, 40.0) / 20.0))
+        let cs = dsp.Math.cos(w)
+        let alpha = dsp.Math.sin(w) / (2.0 * dsp.Math.pow(10.0, resonance.clamp(0.0, 40.0) / 20.0))
         let inv = 1.0 / (1.0 + alpha)
         b.a1 = -2.0 * cs * inv
         b.a2 = (1.0 - alpha) * inv
@@ -106,21 +109,21 @@ priv fn sfz_filter(mut b: SfzBiquad, f: SfzFilter, cents: f64, resonance: f64, r
     sfz_process(mut b, x)
 }
 
-priv fn sfz_eq(mut b: SfzBiquad, freq: f64, gain: f64, bw: f64, rate: f64, x: (f64, f64)) -> (f64, f64) {
+priv fn sfz_eq(mut b: SfzBiquad, freq: f32, gain: f32, bw: f32, rate: f32, x: (f32, f32))
+        -> (f32, f32) needs { dsp.Math } {
     if gain.abs() < 1.0e-6 { return x }
     if b.valid && b.freq == freq && b.amount == gain && b.bw == bw { return sfz_process(mut b, x) }
     b.valid = true
     b.freq = freq
     b.amount = gain
     b.bw = bw
-    let w = std.f64.TAU * freq.clamp(1.0, rate * 0.49) / rate
-    let sn = w.sin()
-    let a = 10.0f64.pow(gain / 40.0)
-    let e = (0.34657359027997265 * bw.clamp(0.01, 16.0) * w / sn).exp()
-    let alpha = sn * (e - 1.0 / e) * 0.5
+    let w = std.f32.TAU * freq.clamp(1.0, (rate * 0.49).max(1.0)) / rate
+    let sn = dsp.Math.sin(w)
+    let a = dsp.Math.pow(10.0, gain / 40.0)
+    let alpha = sn * dsp.Math.sinh(0.34657359027997265f32 * bw.clamp(0.01, 16.0) * w / sn)
     let inv = 1.0 / (1.0 + alpha / a)
     b.b0 = (1.0 + alpha * a) * inv
-    b.b1 = -2.0 * w.cos() * inv
+    b.b1 = -2.0 * dsp.Math.cos(w) * inv
     b.b2 = (1.0 - alpha * a) * inv
     b.a1 = b.b1
     b.a2 = (1.0 - alpha / a) * inv

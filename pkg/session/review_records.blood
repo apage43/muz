@@ -175,7 +175,7 @@ priv fn feedback(root: str, notes: bool, requests: bool) -> Feedback needs { std
 priv fn anchor(p: Project, req: Request) -> NoteRecord needs { dsp.Math } fails { Error } {
     let target = if req.target.is_empty() { p.file.clone() } else { req.target.clone() }
     if target != p.file && !p.music.env.sources.any({ src => relative(p.root, src.path) == target }) {
-        fail review_error("target is not a source of this score: $target")
+        fail review_error("'$target' is not a source of this score. Use a project-relative source file path for --target, not a track or node ID, or omit it for '${p.file}'.")
     }
     let n = NoteRecord { base_revision: p.revision.clone(), target_file: target, sequence: p.generation + 1,
         body: req.body.clone(), part_id: present(req.part), attached_changes: req.attached.clone() }

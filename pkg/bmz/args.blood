@@ -19,7 +19,7 @@ priv enum ImportArgs {
 
 @derive(cli.Command)
 priv enum ChangeArgs {
-    /// List pending edits and stale bases. Include closed decisions with --all.
+    /// Show the project revision, pending edits and stale bases. Include closed decisions with --all.
     List {
         @cli.Command(positional: true) path: Option<str>
         all: bool
@@ -40,7 +40,7 @@ priv enum ChangeArgs {
         @cli.Command(positional: true) path: Option<str>
         @cli.Command(long: "change", alias: "changes", delimiter: ",") changes: Vec<str>
         op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         json: bool
@@ -50,7 +50,7 @@ priv enum ChangeArgs {
         @cli.Command(positional: true) id: str
         @cli.Command(default: ".") path: str
         op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         json: bool
@@ -89,7 +89,7 @@ priv enum Args {
         @cli.Command(help: "Acknowledge this target bus") ack_bus: bool
         @cli.Command(value_name: "FILE") target: Option<str>
         @cli.Command(help: "Retry this exact command using a durable identifier") op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         summary: str
@@ -197,7 +197,7 @@ priv enum Args {
         @cli.Command(value_name: "RECEIPT") as_reviewed: str
         @cli.Command(long: "acknowledge-whole-piece", help: "Approve a whole-piece edit after reviewing only a section") ack_whole_piece: bool
         op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         json: bool
@@ -210,11 +210,11 @@ priv enum Args {
         @cli.Command(value_name: "TEXT") add: Option<str>
         section: Option<str>
         part: Option<str>
-        target: Option<str>
+        @cli.Command(value_name: "FILE", help: "Project-relative .mz score source file, not a track or node ID (default: score entry file)") target: Option<str>
         @cli.Command(value_name: "START:END", help: "Half-open 48 kHz frame interval; copy from bmz trace") span: Option<str>
         @cli.Command(long: "attach", delimiter: ",", value_name: "ID") attached: Vec<str>
         op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         json: bool
@@ -231,7 +231,7 @@ priv enum Args {
         @cli.Command(help: "Candidate ID or one-based file number for a blind request") pick: Option<str>
         comment: Option<str>
         op_id: Option<str>
-        expected_revision: Option<str>
+        @cli.Command(help: "Numeric project counter from 'bmz changes list --json' or score digest") expected_revision: Option<str>
         daemon: bool
         no_daemon: bool
         json: bool
@@ -248,7 +248,7 @@ priv enum Args {
         @cli.Command(positional: true) path: str
         @cli.Command(positional: true, value_name: "EXPR") expr: Option<str>
         @cli.Command(alias: "changes", value_name: "ID[,ID...]") change: Option<str>
-        @cli.Command(require: "json", help: "Inspect the scheduled pre-plugin gestures without starting audio") events: bool
+        @cli.Command(require: "json", help: "Inspect the scheduled pre-plugin gestures without starting audio (requires --json)") events: bool
         @cli.Command(require: "events", long: "sample-rate", value_name: "8000..384000") rate: Option<u64>
         @cli.Command(require: "events", long: "block-size", value_name: "1..8192") block: Option<u64>
         @cli.Command(require: "events", value_name: "START:END", help: "Chase at START and stop before END (absolute frames)") frames: Option<str>

@@ -222,12 +222,11 @@ priv fn external(id: str, class_id: Option<str>, scan: bool, load: str, dest: st
     if supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
     try {
         let .Some(r) = plugs.lookup_reference(".", id)? else {
-            let error = plugs.unknown_alias(id)
             if !scan && dest.is_empty() && class_id.is_none() {
                 let hint = device.name_hint(id)
-                if !hint.is_empty() { fail cli.refuse("unknown built-in device '$id'$hint; ${error.message}") }
+                if !hint.is_empty() { fail cli.refuse("unknown built-in device '$id'$hint") }
             }
-            fail move error
+            fail plugs.unknown_alias(id)
         }
         if class_id is .Some(key) {
             if key.is_empty() { fail cli.refuse("--class requires a plugin ID") }
