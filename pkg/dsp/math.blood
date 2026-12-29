@@ -21,6 +21,7 @@ pub shareable extern service Math {
     fn cos64(x: f64) -> f64 = "cos"
     fn tan64(x: f64) -> f64 = "tan"
     fn tanh64(x: f64) -> f64 = "tanh"
+    fn asin64(x: f64) -> f64 = "asin"
     fn atan64(x: f64) -> f64 = "atan"
     fn exp64(x: f64) -> f64 = "exp"
     fn exp2_64(x: f64) -> f64 = "exp2"

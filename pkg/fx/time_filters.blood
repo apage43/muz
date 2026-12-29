@@ -108,7 +108,8 @@ priv fn time_quadrature(mut stages: [TimeStage], rate: f64) needs { dsp.Math } {
         let k = n
         while k > 0 {
             let r = (c[k] / a[k] * dsp.Math.sin64(phi)).clamp(-1.0, 1.0)
-            phi = 0.5 * (phi + r.asin())
+            // A one-ULP difference here moves the poles for the entire render.
+            phi = 0.5 * (phi + dsp.Math.asin64(r))
             k -= 1
         }
         let g = high * (dsp.Math.cos64(phi) / dsp.Math.sin64(phi))

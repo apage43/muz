@@ -32,7 +32,7 @@ WINDOW = RATE // 200  # 5 ms; the final partial window counts, too.
 # These probes isolate rounding and pre-origin state. Even when an error is
 # quiet here it can cross a threshold or feed back through the next effect.
 EXACT_PROBES = {'drums.choke', 'graph.fader_lead', 'graph.send_lead', 'graph.send', 'graph.mix',
-                'stress.modal_shelf', 'stress.granular', 'stress.freq_shift', 'stress.sympathetic',
+                'stress.modal_shelf', 'stress.granular', 'stress.freq_shift', 'stress.shift_impulse', 'stress.sympathetic',
                 'fx.allpass', 'fx.freq_shift', 'fx.sympathetic', 'stress.rack_shelf', 'stress.rack_detector',
                 'stress.sfz_stereo', 'stress.sfz_filter', 'stress.sfz_cascade', 'stress.studio_sine', 'stress.studio_vibrato',
                 'stress.rack_align', 'rack.chase', 'sampler.mono_release', 'sampler.mono_one_shot'}
@@ -217,6 +217,11 @@ track feed = strike -> sampler.zones([{path: "probe.wav", root: C4}],
     }
     for name, effect in effects.items():
         yield 'stress.' + name, feed + f'wet\nbus wet = [{effect}] -> master\n', ['feed', 'bus_wet']
+    # Slow rotation exposes a pole mismatch in the decaying Hilbert response.
+    # Inspect the quiet tail directly, before any recursive EQ magnifies it.
+    shift = 'fx.freq_shift(shift_hz = -1.125Hz, stereo_offset_hz = 0.25Hz, feedback = 0, mix = 1)'
+    yield 'stress.shift_impulse', (FEED.replace('probe.wav', 'impulse.wav') + 'wet\n'
+                                   f'bus wet = [{shift}] -> master\n'), ['feed', 'bus_wet']
     # Expose the reverb return separately so tail divergence can be traced
     # before and after the compressor, even if it is masked in the mix.
     room = 'fx.reverb(size = 0.87, feedback = 0.73, damping = 0.41, pre_delay_ms = 7.3ms, mix = 63%)'
