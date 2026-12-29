@@ -34,6 +34,7 @@ WINDOW = RATE // 200  # 5 ms; the final partial window counts, too.
 EXACT_PROBES = {'drums.choke', 'graph.fader_lead', 'graph.send_lead', 'graph.send', 'graph.mix',
                 'stress.modal_shelf', 'stress.granular', 'stress.freq_shift', 'stress.sympathetic',
                 'fx.allpass', 'fx.freq_shift', 'fx.sympathetic', 'stress.rack_shelf', 'stress.rack_detector',
+                'stress.sfz_stereo', 'stress.studio_sine', 'stress.studio_vibrato',
                 'stress.rack_align', 'rack.chase', 'sampler.mono_release', 'sampler.mono_one_shot'}
 HEADER = 'piece compat\n' + kernels['HEADER']
 # Explicit parts are common to both parsers. The quarter-second multitone
@@ -231,9 +232,21 @@ track feed = strike -> sampler.zones([{path: "probe.wav", root: C4}],
     yield 'graph.stage_lead', (FEED + '[fx.limiter(lookahead_ms = 2ms)] -> wet\n' + hall +
                                'bus master = [fx.limiter(lookahead_ms = 3ms)]\n'), ['feed', 'bus_wet']
 
+    # A single ULP in the dry attack can be amplified by the recursive shelf.
+    # Capture the source and the bus separately to locate the first difference.
+    shelf = 'fx.eq(mode = "low_shelf", frequency_hz = 35Hz, gain_db = 6dB, q = 0.9)'
+    for name, depth in [('sine', '0st'), ('vibrato', '0.18st')]:
+        yield f'stress.studio_{name}', f'''part tones : Poly {{ score {{ | a1:q | }} with gate(100%) }}
+track feed = tones -> synth.studio(waveform = "sine", vibrato_semitones = {depth}) -> wet
+bus wet = [{shelf}] -> master
+''', ['feed', 'bus_wet']
+    yield 'stress.sfz_stereo', f'''part strike : Poly {{ score {{ | c4:s r:e. | }} }}
+track feed = strike -> sampler.sfz("stereo.sfz", gain_db = -2.7dB) -> wet
+bus wet = [{shelf}] -> master
+''', ['feed', 'bus_wet']
+
     # An oversampled insert emits pre-ringing before its reported latency.
     # The receiving filter remembers the levels used during that interval.
-    shelf = 'fx.eq(mode = "low_shelf", frequency_hz = 35Hz, gain_db = 6dB, q = 0.9)'
     # Repeated allpasses invert the instantaneous dry/wet relation. Preserve
     # the rack output separately: the shelf amplifies a one-ULP mix difference.
     unit = 'fx.allpass(frequency_hz = 127Hz, stages = 12, feedback = 0.21, mix = 100%)'
@@ -592,7 +605,16 @@ def main():
         kernels['assets'](assets)
         dry = np.zeros(FRAMES)
         with wave.open(str(assets / 'probe.wav'), 'rb') as wav:
-            dry[:wav.getnframes()] = np.frombuffer(wav.readframes(wav.getnframes()), '<i2') / 32768.0
+            mono = np.frombuffer(wav.readframes(wav.getnframes()), '<i2')
+            dry[:len(mono)] = mono / 32768.0
+        if any(name == 'stress.sfz_stereo' for name, _, _ in selected):
+            with wave.open(str(assets / 'stereo.wav'), 'wb') as wav:
+                wav.setparams((2, 2, RATE, 0, 'NONE', 'not compressed'))
+                wav.writeframes(np.column_stack((mono, np.roll(mono, 37))).astype('<i2', copy=False).tobytes())
+            (assets / 'stereo.sfz').write_text(
+                '<region> sample=stereo.wav pitch_keycenter=60 transpose=3 width=58.73 position=9.6 '
+                'pan=-19.3 amp_random=1.6 ampeg_attack=0.0173 ampeg_decay=0.071 '
+                'ampeg_sustain=69.3 ampeg_release=0.046\n', encoding='utf-8')
         for name, score, taps in selected:
             row = results[name] = trial(name, score, taps, engines, assets, dry)
             if any('residual' in m['L'] or 'residual' in m['R'] for m in row['outputs'].values()):

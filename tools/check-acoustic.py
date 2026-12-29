@@ -311,6 +311,12 @@ check heard: true_peak(< 0dBTP), stem_null(< -90dB)
     silent = SHORT.replace('c4:h', 'r:h')
     cli.write(SOURCE, silent)
     rows, _ = check(cli, '--save-baseline', 'quiet.json')
+    cli.run('render', SOURCE, '--receipt', '-o', 'silent.wav')
+    quiet_print = cli.data('measure', 'silent.wav', '--json')
+    silence = metric(quiet_print['metrics'], 'telemetry.lufs')
+    assert silence['value'] == '-inf' and silence['detail'] is None, silence
+    short = cli.data('measure', 'silent.wav', '--window', 'hit=0:13200', '--json')
+    assert metric(short['metrics'], 'telemetry.lufs')['detail']['WindowTooShort']['rms'] == 0
     assert metric(rows, 'telemetry.lufs')['value'] == '-inf'
     assert metric(rows, 'telemetry.mid_side_db')['value'] == 'NaN'
     quiet = saved_baseline(cli, 'quiet.json', rows)
@@ -351,6 +357,8 @@ def print_windows(cli):
         assert data['bit_depth'] == depth and data['sample_rate'] == 44100
         assert data['windows'] == [{'name': 'gap#1', 'start': 44100, 'end': 88200}]
         assert -80 < metric(data['metrics'], 'telemetry.lufs')['value'] < 0
+        boundary = cli.data('measure', name, '--window', 'block=100:17740', '--json')
+        assert isfinite(metric(boundary['metrics'], 'telemetry.lufs')['value'])
         cli.error('measure', name, '--window', 'early=0:1000', status=4)
         cli.error('measure', name, '--section', 'a#1', status=4)
 
@@ -372,7 +380,23 @@ def print_windows(cli):
         if name == 'a#2':
             for r in rows:
                 assert r['value'] == metric(second, r['gate_id'])['value'], r
-    assert b'| cross | 95999 | 54002 | telemetry.lufs' in cli.run(*args, *subset).stdout
+    excerpt = ('--window', 'answer=96000:109200', '--window', 'block=96000:115200')
+    data = cli.data(*args, *excerpt, '--json')
+    hit = [r for r in data['metrics'] if r['section'] == 'answer']
+    block = [r for r in data['metrics'] if r['section'] == 'block']
+    pcm = struct.unpack_from('<26400f', original, 56 + 96000 * 8)
+    rms = (sum(x * x for x in pcm) / len(pcm)) ** 0.5
+    assert rms > 0 and isfinite(metric(hit, 'telemetry.true_peak_dbtp')['value'])
+    for name in ('telemetry.lufs', 'telemetry.lra'):
+        row = metric(hit, name)
+        info = row['detail']['WindowTooShort']
+        assert row['value'] == 'NaN' and info['block_frames'] == 19200
+        assert isclose(info['rms'], rms, rel_tol=1e-9)
+    assert isfinite(metric(block, 'telemetry.lufs')['value'])
+    text = cli.run(*args, *subset, *excerpt).stdout
+    assert b'| cross | 95999 | 54002 | telemetry.lufs' in text
+    line = next(row for row in text.splitlines() if b'| answer |' in row and b'telemetry.lufs' in row)
+    assert b'400 ms' in line and f'RMS {20 * log10(rms):.2f} dBFS'.encode() in line and b'NaN' not in line
     assert sidecar.read_bytes() == record and wav.read_bytes() == original
     for bad in ['0:5', '=0:5', 'bad=-1:4', 'bad=1:1', 'bad=5:2']:
         cli.error(*args, '--window', bad, status=2)

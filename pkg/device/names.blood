@@ -18,9 +18,40 @@ pub fn canonical(id: str) -> str {
     id.clone()
 }
 
+/// Suggest canonical IDs only for a qualified name in a catalogue namespace.
+pub fn name_hint(id: str) -> str {
+    let pair = id.split_once(".") ?? return ""
+    if pair.after.is_empty() { return "" }
+    for i in 0..pair.after.len() {
+        let c = pair.after.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { return "" }
+    }
+    let family = "${pair.before}."
+    let group = "${pair.after}."
+    // Prefer completions and alias groups (e.g. filter.*), then examples.
+    for related in [true, false] {
+        let choices = Vec.new<str>()
+        for d in CATALOGUE {
+            let same = d.id.starts_with(family)
+            let close = d.id.starts_with(id) || id.starts_with(d.id)
+            for alias in d.aliases {
+                if alias.starts_with(family) { same = true }
+                if alias.starts_with(group) { close = true }
+            }
+            if !same || (related && !close) { continue }
+            choices.push(d.id.clone())
+            if choices.len() == 3 { break }
+        }
+        if !choices.is_empty() {
+            return "; built-in examples: `${std.text.join(choices, "`, `")}`. Run `bmz devices list` for all IDs"
+        }
+    }
+    ""
+}
+
 priv fn require(id: str, site: roll.Site) -> u64 fails { roll.Error } {
     if index(id) is .Some(i) { return i }
-    fail issue(site, "E0340", "Unknown built-in device `$id`.")
+    fail issue(site, "E0340", "Unknown built-in device `$id`${name_hint(id)}.")
 }
 
 pub fn instrument(id: str) -> bool {

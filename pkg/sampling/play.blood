@@ -155,7 +155,7 @@ priv fn sample_trigger(r: Region, p: Player, kind: Trigger, legato: bool, veloci
         .ReleaseKey => r.trigger is .ReleaseKey,
         _ => false,
     }
-    matches && velocity_match(r, velocity) && random >= r.lorand && (random < r.hirand || r.hirand == 1.0) &&
+    matches && velocity_match(r, velocity) && random.to_f32() >= r.lorand.to_f32() && (random.to_f32() < r.hirand.to_f32() || r.hirand.to_f32() == 1.0) &&
         (r.switch < 0 || p.switch == r.switch) && (r.previous < 0 || p.previous == r.previous) &&
         (r.down < 0 || p.down[r.down.to_u64()] != 0) && (r.up < 0 || p.down[r.up.to_u64()] == 0) && sample_gates(r.gates, p.cc)
 }
@@ -283,9 +283,14 @@ priv fn launch_sample(mut p: Player, b: Bank, index: u64, h: HeldSample, random:
         v.delay = ((delay + random * r.delay_random).max(0.0) * p.rate).round().to_u64()
         v.pos = (offset + random * r.offset_random).max(0.0)
         v.pitch_random = random * r.pitch_random * 0.01
-        let elapsed = (p.frame - h.frame).to_f64() / p.rate
-        let loss = if r.trigger is .Release | .ReleaseKey { r.rt_decay * elapsed } else { 0.0 }
-        v.gain = sample_db(random * r.amp_random - loss)
+        // The release decay and random offset are independent linear gains.
+        let loss = if r.trigger is .Release | .ReleaseKey {
+            -r.rt_decay.to_f32() * (p.frame - h.frame).to_f32() / p.rate.to_f32()
+        } else { 0.0f32 }
+        let offset_db = random.to_f32() * r.amp_random.to_f32()
+        let gain = if loss == 0.0 { 1.0f32 } else { dsp.studio_gain(loss.to_f64()) }
+        if offset_db != 0.0 { gain *= dsp.studio_gain(offset_db.to_f64()) }
+        v.gain = gain.to_f64()
     }
     if !(r.trigger is .Legato) && join is .Cross(seconds) {
         if !b.zones { sfz_skip_attack(mut v.modulation) }
@@ -347,7 +352,7 @@ priv fn dispatch_sample(mut p: Player, b: Bank, h: HeldSample, kind: Trigger, le
     p.event += 1
     let identity = if cc >= 0 { sample_mix(p.frame) ^ cc.to_u64() } else { h.tone }
     let salt = if kind is .Attack { 1u64 } else { 2u64 }
-    let random = (sample_mix(sample_mix(sample_mix(0) ^ identity) ^ salt) >> 11).to_f64() / 9007199254740992.0
+    let random = ((sample_mix(sample_mix(sample_mix(0) ^ identity) ^ salt) >> 11).to_f64() / 9007199254740992.0).to_f32().to_f64()
     let candidates: [u64] = if cc < 0 { b.keys[h.key][..] } else { b.controllers[cc.to_u64()][..] }
     let answered = cc >= 0 || !(kind is .Attack) || b.program.switch_keys[h.key]
     for index in candidates {

@@ -20,6 +20,9 @@ priv struct SfzEnvState {
     value: f64 = 0.0
     origin: f64 = 0.0
     times: [f64; 6] = [0.0; 6]
+    shape: f32 = 0.0
+    base: f32 = 0.0
+    denominator: f32 = 0.0
 }
 
 priv fn sfz_envelope(s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, name: str, target: u64) -> SfzEnvelope fails { roll.Error } {
@@ -44,14 +47,18 @@ priv fn sfz_env_times(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzS
     }
 }
 
-priv fn sfz_shape(shape: f64, t: f64) -> f64 {
+priv fn sfz_shape(mut state: SfzEnvState, shape: f32, t: f32) -> f32 needs { dsp.Math } {
     if shape.abs() < 0.00001 { return t }
-    if shape < 0.0 { return ((shape * t).exp() - 1.0) / (shape.exp() - 1.0) }
-    let a = (-shape).exp()
-    ((shape * (t - 1.0)).exp() - a) / (1.0 - a)
+    if shape != state.shape {
+        state.shape = shape
+        state.base = if shape > 0.0 { dsp.Math.exp(-shape) } else { 0.0f32 }
+        state.denominator = if shape > 0.0 { -dsp.Math.expm1(-shape) } else { dsp.Math.expm1(shape) }
+    }
+    if shape < 0.0 { dsp.Math.expm1(shape * t) / state.denominator }
+    else { (dsp.Math.exp(shape * (t - 1.0)) - state.base) / state.denominator }
 }
 
-priv fn sfz_env_step(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzSources, dt: f64, released: bool) -> f64 {
+priv fn sfz_env_step(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzSources, dt: f64, released: bool) -> f64 needs { dsp.Math } {
     if e.dynamic { sfz_env_times(mut state, e, cc, v) }
     if released && state.stage < 5 {
         state.stage = 5
@@ -78,15 +85,17 @@ priv fn sfz_env_step(mut state: SfzEnvState, e: SfzEnvelope, cc: [f64], v: SfzSo
             continue
         }
         state.elapsed = std.num.min(duration, state.elapsed + dt)
-        let t = (state.elapsed / duration).to_f32().to_f64()
-        state.value = match state.stage {
-            0 => state.origin,
-            1 => state.origin + (1.0 - state.origin) * sfz_shape(e.attack_shape, t),
+        let t = (state.elapsed / duration).to_f32()
+        let origin = state.origin.to_f32()
+        let value: f32 = match state.stage {
+            0 => origin,
+            1 => origin + (1.0 - origin) * sfz_shape(mut state, e.attack_shape.to_f32(), t),
             2 => 1.0,
-            3 if e.legacy_decay => std.num.max(sustain, (-9.0 * t).exp()),
-            3 => 1.0 + (sustain - 1.0) * sfz_shape(e.decay_shape, t),
-            _ => state.origin * (1.0 - sfz_shape(e.release_shape, t)),
+            3 if e.legacy_decay => dsp.Math.exp(-9.0 * t).max(sustain.to_f32()),
+            3 => 1.0 + (sustain.to_f32() - 1.0) * sfz_shape(mut state, e.decay_shape.to_f32(), t),
+            _ => origin * (1.0 - sfz_shape(mut state, e.release_shape.to_f32(), t)),
         }
+        state.value = value.to_f64()
         if state.stage == 3 && e.legacy_decay && state.value <= sustain { state.stage = 4 }
         return state.value
     }

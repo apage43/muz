@@ -69,7 +69,7 @@ priv fn silence(mut voices: [LiveVoice]) {
     for v in mut voices { v.gate = .Idle }
 }
 
-priv fn voice_period(mut v: LiveVoice, mut l: [f32], mut r: [f32]) {
+priv fn voice_period(mut v: LiveVoice, mut l: [f32], mut r: [f32]) needs { dsp.Math } {
     let start: u64 = 0
     if v.gate is .Tap {
         start = 120
@@ -84,7 +84,7 @@ priv fn voice_period(mut v: LiveVoice, mut l: [f32], mut r: [f32]) {
 
 // No active voices means no arithmetic on the original PCM, including signed
 // zero and out-of-range float samples. Mapped transport data is read-only.
-priv fn mix_keys(mut voices: [LiveVoice], mut block: [f32]) -> bool {
+priv fn mix_keys(mut voices: [LiveVoice], mut block: [f32]) -> bool needs { dsp.Math } {
     let first: u64 = 0
     while first < voices.len() && (voices[first].gate is .Idle || voices[first].strike != 0) { first += 1 }
     if first == voices.len() { return false }

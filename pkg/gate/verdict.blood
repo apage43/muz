@@ -102,6 +102,11 @@ pub fn finish(mut a: Acoustics, mut report: Report, sources: [roll.Source]) {
             site: rule.site, section: a.section.clone(), severity: "Info", skipped: .Some(move skipped) })
     }
     let master = a.inputs[0]
+    // The first complete loudness block is distinct from a complete block
+    // below the absolute gate. Preserve the raw readings in both cases.
+    let short: Option<ShortWindow> = if !master.invalid && master.loud[0].hops < 4 {
+        .Some(ShortWindow { block_frames: 4 * master.loud[0].hop, rms: ((master.mid + master.side) / master.frames.to_f64()).sqrt() })
+    } else { .None }
     for (name, value) in [
         ("lufs", master.lufs), ("lra", master.lra), ("true_peak_dbtp", master.dbtp), ("crest_db", master.crest),
         ("ltas_2k_4k_db", band_db(master.spectrum, a.rate, 2000.0, 4000.0)),
@@ -110,6 +115,7 @@ pub fn finish(mut a: Acoustics, mut report: Report, sources: [roll.Source]) {
         ("mid_side_db", master.ratio), ("sub_150hz_corr", correlation(master.filters, 150.0)),
     ] {
         add(mut report, [], Reading { gate_id: "telemetry.$name", target: "master", severity: "Info", site: roll.Site {},
+            short_window: if name is "lufs" | "lra" { short.clone() } else { .None },
             section: a.section.clone(), analysis: .Some(analysis(a, master)), value: if master.invalid { std.f64.NAN } else { value } })
     }
 }

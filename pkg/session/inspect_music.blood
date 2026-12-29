@@ -352,9 +352,11 @@ priv fn playing_json(mut w: std.json.Writer, m: score.Score, plan: perform.Plan,
         w.end_array()
     }
     w.end_array()
+    let held = 0u64
     w.key("stolen")
     w.begin_array()
     for steal in plan.stolen {
+        if steal.held { held += 1 }
         w.begin_object()
         w.field_u64("slot", steal.voice)
         w.field_u64("tone_id", steal.tone)
@@ -364,6 +366,8 @@ priv fn playing_json(mut w: std.json.Writer, m: score.Score, plan: perform.Plan,
         w.end_object()
     }
     w.end_array()
+    w.field_u64("held_steals", held)
+    w.field_u64("released_reuses", plan.stolen.len() - held)
     w.field("strings", plan.strings)
     w.field("winds", plan.winds)
     w.field("syllables", plan.syllables)

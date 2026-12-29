@@ -71,7 +71,7 @@ test "SFZ dependencies track nested sources, overlays, and decoded audio indepen
 }
 
 test "SFZ per-note modulation and cascaded filter state survive mid-note restoration" {
-    provide { std.sys.MemFs, waves.Codec } {
+    provide { dsp.Math, std.sys.MemFs, waves.Codec } {
         let path = "/v.sfz"
         std.sys.write_text(path, "<control> set_cc7=127\n<curve> curve_index=20 v0=0 v64=0.25 v127=1\n<region> sample=*silence key=60 amp_veltrack=0 pitch_oncc129=1200 pitch_curvecc129=20 pitch_oncc140=5 offset_oncc1=15 delay_cc1=0.25 amplitude_oncc11=100 xfin_locc1=0 xfin_hicc1=127 xf_cccurve=gain ampeg_attack=0.002 ampeg_release=0.004 ampeg_release_shape=0 cutoff=2000 fil_type=lpf_4p cutoff_oncc74=1200 lfo01_freq=7 lfo1_pitch=15 lfo2_freq=2 lfo2_freq_lfo01=0.5 eq1_gain=3 eq1_freq=1000 eg01_time1=0.03 eg1_level1=1 eg1_pitch=100")?
         let b = sfz(path, muse.Value {})?
@@ -83,14 +83,14 @@ test "SFZ per-note modulation and cascaded filter state survive mid-note restora
         assert offset == 7.5 && delay == 0.125
         sfz_latch(mut m, r, cc, 60.0, 1.0)
         assert (m.pitch - 3.1).abs() < 0.000001
-        for i in 0..125 { let _ = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, i.to_f64() / 48000.0, false, (1.0, -1.0)) }
+        for i in 0..125 { let _ = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, i.to_f64() / 48000.0, false, (1.0, -1.0), 1.0) }
         let saved = m
         assert m.pitch > 3.15 && !m.done
         let energy = 0.0f64
         for i in 125..360 {
             let age = i.to_f64() / 48000.0
-            let (l, right) = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5))
-            let (a, z) = sfz_tick(mut saved, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5))
+            let (l, right) = sfz_tick(mut m, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5), 1.0)
+            let (a, z) = sfz_tick(mut saved, r, cc, 48000.0, 60.0, 1.0, age, true, (0.5, -0.5), 1.0)
             assert l == a && right == z && l == -right && m.pitch == saved.pitch
             energy += l * l
         }
@@ -99,7 +99,7 @@ test "SFZ per-note modulation and cascaded filter state survive mid-note restora
 }
 
 test "SFZ latches, fades and switches separate note-on controls from live controllers" {
-    provide { std.sys.MemFs, waves.Codec } {
+    provide { dsp.Math, std.sys.MemFs, waves.Codec } {
         std.sys.write_text("/p.sfz", "<control> set_cc7=127\n<group> sample=*silence sw_last=19 sw_default=19\n<region> key=48 ampeg_attack_oncc1=0.01 xfin_locc2=0 xfin_hicc2=100 xf_cccurve=gain\n<region> sw_last=20 on_locc4=80 on_hicc4=100 key=-1")?
         let dev = muse.Value { text: "sampler.sfz" }
         let a = muse.record()
@@ -116,16 +116,16 @@ test "SFZ latches, fades and switches separate note-on controls from live contro
         let m = Mod {}
         sfz_latch(mut m, b.regions[0], cc, 48.0, 1.0)
         cc[1] = 0.0
-        let (first, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.0, false, (1.0, 1.0))
+        let (first, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.0, false, (1.0, 1.0), 1.0)
         assert (first - 0.05).abs() < 1.0e-8
         cc[2] = 1.0
-        let (second, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.001, false, (1.0, 1.0))
+        let (second, _) = sfz_tick(mut m, b.regions[0], cc, 1000.0, 48.0, 1.0, 0.001, false, (1.0, 1.0), 1.0)
         assert (second - 0.2).abs() < 1.0e-8
     }
 }
 
 test "legacy SFZ LFOs drive numbered LFO rates with padded base and controller depths" {
-    provide { std.sys.MemFs, waves.Codec } {
+    provide { dsp.Math, std.sys.MemFs, waves.Codec } {
         sfz_test_wave("/dc.wav", 2048)?
         for name in ["pitchlfo", "amplfo", "fillfo"] {
             std.sys.write_text("/rate.sfz", "<control> set_cc7=127\n<group> sample=dc.wav ${name}_wave=3 lfo01_volume=20\n<region> ${name}_freq_lfo01=250\n<region> ${name}_freq_lfo01_oncc1=250\n<region> ${name}_freq_lfo01=0 ${name}_freq_lfo01cc1=250\n<region> lfo01_freq_lfo10=250")?
@@ -137,8 +137,8 @@ test "legacy SFZ LFOs drive numbered LFO rates with padded base and controller d
                 for i in 0..4 {
                     let m = Mod {}
                     let r: view Region = bank.regions[i]
-                    let (first, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.0, false, (dc, dc))
-                    let (second, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.001, false, (dc, dc))
+                    let (first, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.0, false, (dc, dc), 1.0)
+                    let (second, _) = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, 0.001, false, (dc, dc), 1.0)
                     // A constant +1 source advances the triangle by a quarter cycle.
                     assert first == 0.0625
                     assert second == (if i == 0 || (i < 3 && depth == 1.0) { 0.625 } else { 0.0625 })
@@ -149,7 +149,7 @@ test "legacy SFZ LFOs drive numbered LFO rates with padded base and controller d
 }
 
 test "SFZ numbered envelopes hold the arrived pitch through zero-time sustain and release from it" {
-    provide { std.sys.MemFs, waves.Codec } {
+    provide { dsp.Math, std.sys.MemFs, waves.Codec } {
         std.sys.write_text("/eg.sfz", r#"<group> sample=*silence ampeg_release=1 eg1_pitch=1200 eg1_level0=0.25 eg1_level1=1 eg1_sustain=1 eg1_level2=-0.25
 <region> eg1_time1cc1=0.002
 <region> eg01_time1_oncc1=0.002
@@ -163,7 +163,7 @@ test "SFZ numbered envelopes hold the arrived pitch through zero-time sustain an
                 for frame in 0..6 {
                     // Removing the route at arrival must not rewrite a held level.
                     cc[1] = if frame < 2 { depth } else { 0.0 }
-                    let _ = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, frame.to_f64() / 1000.0, frame >= 4, (1.0, 1.0))
+                    let _ = sfz_tick(mut m, r, cc, 1000.0, 60.0, 1.0, frame.to_f64() / 1000.0, frame >= 4, (1.0, 1.0), 1.0)
                     let expected: f64 = match frame {
                         5 => -3.0, 0 => 3.0, _ if depth == 0.0 => 3.0, 1 => 7.5, _ => 12.0,
                     }
@@ -204,7 +204,7 @@ test "SFZ directory groups equal roots into deterministic independent rotations"
 }
 
 test "SFZ sample roots preserve fractional pitch and embedded loops; legato skips only the attack" {
-    provide { std.sys.MemFs, waves.Codec } {
+    provide { dsp.Math, std.sys.MemFs, waves.Codec } {
         sfz_test_wave("/tone.wav", 1000)?
         let data = std.sys.Fs.read("/tone.wav")?
         data.push_str("smpl")
@@ -226,7 +226,7 @@ test "SFZ sample roots preserve fractional pitch and embedded loops; legato skip
         let m = Mod {}
         sfz_latch(mut m, r, bank.cc, 57.0, 1.0)
         sfz_skip_attack(mut m)
-        let (a, _) = sfz_tick(mut m, r, bank.cc, 44100.0, 57.0, 1.0, 0.2, false, (1.0, 1.0))
+        let (a, _) = sfz_tick(mut m, r, bank.cc, 44100.0, 57.0, 1.0, 0.2, false, (1.0, 1.0), 1.0)
         assert a == 0.75
     }
 }

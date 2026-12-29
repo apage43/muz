@@ -133,19 +133,19 @@ priv fn blep(phase: f32, step: f32) -> f32 {
 
 priv fn cycle(x: f32) -> f32 { if x >= 1.0 { x - 1.0 } else { x } }
 
-priv fn sample(wave: u64, x: f32, width: f32) -> f32 {
+priv fn sample(wave: u64, x: f32, width: f32) -> f32 needs { Math } {
     match wave {
         1 => {
             let sign = if x < 0.5 { 1.0f32 } else { -1.0f32 }
             sign + blep(x, width) - blep(cycle(x + 0.5), width)
         }
-        2 => (std.f32.TAU * x).sin()
+        2 => Math.sin(std.f32.TAU * x)
         3 => 1.0 - 4.0 * (x - 0.5).abs()
         _ => 2.0 * x - 1.0 - blep(x, width)
     }
 }
 
-priv fn studio_frame(mut v: StudioVoice) -> f32 {
+priv fn studio_frame(mut v: StudioVoice) -> f32 needs { Math } {
     // Integrate the envelope itself in single precision. A duration is not
     // an integer countdown, and release starts at the actual current level.
     match v.stage {
@@ -167,7 +167,7 @@ priv fn studio_frame(mut v: StudioVoice) -> f32 {
         v.pitch += (v.target - v.pitch) / v.glide.to_f64()
         v.glide -= 1
     }
-    let pitch = v.pitch.to_f32() + v.depth * (std.f32.TAU * v.lfo).sin()
+    let pitch = v.pitch.to_f32() + v.depth * Math.sin(std.f32.TAU * v.lfo)
     let step = (440.0 * 2.0f32.pow((pitch - 69.0) / 12.0) / v.rate).clamp(1e-8, 0.48)
     let x = sample(v.wave, v.phase, step)
     v.phase = cycle(v.phase + step)
@@ -177,7 +177,7 @@ priv fn studio_frame(mut v: StudioVoice) -> f32 {
     (y * v.drive).tanh() * v.level * v.velocity.clamp(0.0, 1.0)
 }
 
-pub fn studio_tick(mut v: StudioVoice, p: [f64]) -> f32 {
+pub fn studio_tick(mut v: StudioVoice, p: [f64]) -> f32 needs { Math } {
     if !v.active { return 0.0 }
     controls(mut v, p)
     studio_frame(mut v)
@@ -185,7 +185,7 @@ pub fn studio_tick(mut v: StudioVoice, p: [f64]) -> f32 {
 
 /// The same voice is used for live attacks, Sketch preview and score playback.
 /// No block-local phase or envelope restart, and no heap state on the worker.
-pub fn studio_block(mut v: StudioVoice, mut left: [f32], mut right: [f32], gain_l: f32, gain_r: f32) {
+pub fn studio_block(mut v: StudioVoice, mut left: [f32], mut right: [f32], gain_l: f32, gain_r: f32) needs { Math } {
     assert left.len() == right.len()
     if !v.active { return }
     for i in 0..left.len() {

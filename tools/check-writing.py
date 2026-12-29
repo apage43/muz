@@ -298,6 +298,27 @@ track line = lead -> synth.studio() -> master
         cli.error('eval', path, expr)
 
 
+def spelling(cli):
+    path = cli.write('spelling.mz', 'piece spelling\nform a:1\n')
+    typo = cli.write('pitches.mz', 'piece accidentals\nform a:1\nlet pitches = [Fs3, C4]\n')
+    d = cli.data('check', typo, '--no-daemon', '--json', status=3)['error']['diagnostic']
+    start = typo.read_bytes().index(b'Fs3')
+    assert (Path(d['file']), d['line'], d['code'], d['token']) == (typo, 3, 'E0320', 'Fs3'), d
+    assert (d['site']['start'], d['site']['end']) == (start, start + 3) and 'F#3' in d['message'], d
+    for name, pitch in [('Fs3', 'F#3'), ('Cs4', 'C#4'), ('gs5', 'G#5')]:
+        d = cli.evaluate(path, name, status=3)['error']['diagnostic']
+        assert (d['file'], d['code'], d['token']) == ('<eval>', 'E0320', name), d
+        assert (d['site']['start'], d['site']['end']) == (0, len(name)) and pitch in d['message'], d
+    for expr, code in [('Fs3()', 'E0321'), ('Fs30', 'E0320'), ('Xs3', 'E0320'), ('Gs9', 'E0320')]:
+        d = cli.evaluate(path, expr, status=3)['error']['diagnostic']
+        assert d['code'] == code and '#' not in d['message'], d
+    assert cli.evaluate(path, '[F#3, Gb3, C#4, Db4]') == [54, 54, 61, 61]
+    bound = cli.write('bound.mz', 'let Fs3 = 7\nfn local(Fs3) = Fs3\n')
+    assert cli.evaluate(bound, '[Fs3, local(9), F#3]') == [7, 9, 54]
+    d = cli.evaluate(path, 'fx.filter()', status=3)['error']['diagnostic']
+    assert d['code'] == 'E0340' and 'fx.lp' in d['message'] and 'bmz devices list' in d['message'], d
+
+
 def snippet(location, path):
     assert Path(location['file']).name == path.name, location
     site = location['span']
@@ -711,6 +732,7 @@ if __name__ == '__main__':
         syntax(cli)
         library(cli)
         expressions(cli)
+        spelling(cli)
         projects(cli)
         performances(cli)
         gates(cli)

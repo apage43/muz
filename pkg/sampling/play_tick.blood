@@ -63,7 +63,7 @@ priv fn sample_speed(mut v: SampleVoice, b: Bank, r: Region, s: Span, rate: f64,
     if v.step == 0.0 || pitch != v.cached_pitch {
         v.cached_pitch = pitch
         let octaves = (pitch / 12.0).clamp(-16.0, 16.0)
-        v.step = s.rate / rate * if b.zones { dsp.Math.pow64(2.0, octaves) } else { octaves.exp2() }
+        v.step = s.rate / rate * dsp.Math.pow64(2.0, octaves)
     }
 }
 
@@ -114,10 +114,9 @@ priv fn sample_voice_tick(mut v: SampleVoice, b: Bank, cc: [f64], rate: f64, ben
         sample_advance(mut v, true)
         return (gain * (1.0 - pan).sqrt() * l, gain * (1.0 + pan).sqrt() * y)
     }
-    let gain = v.gain * v.fade * v.lanes.volume.now * v.lanes.expression.now * v.lanes.level.now
     if pad {
         if v.released && v.fade_step == 0.0 { v.active = false; return (0.0, 0.0) }
-        gain *= v.note.velocity
+        let gain = v.gain * v.fade * v.lanes.volume.now * v.lanes.expression.now * v.lanes.level.now * v.note.velocity
         left *= gain
         right *= gain
         if b.kit {
@@ -127,8 +126,10 @@ priv fn sample_voice_tick(mut v: SampleVoice, b: Bank, cc: [f64], rate: f64, ben
     } else {
         v.modulation.brightness = v.lanes.brightness.now
         v.modulation.pressure = v.lanes.pressure.now
+        let expression = v.lanes.expression.now.to_f32() * v.lanes.volume.now.to_f32() * v.lanes.level.now.to_f32()
+            * v.gain.to_f32() * v.fade.to_f32()
         let (l, y) = sfz_tick(mut v.modulation, r, cc, rate, v.pitch.now, v.note.velocity, v.age.to_f64() / rate,
-            v.release_env, (left * gain, right * gain))
+            v.release_env, (left, right), expression)
         left = l
         right = y
         if v.modulation.done { v.active = false }
@@ -151,7 +152,7 @@ priv fn sample_voice_tick(mut v: SampleVoice, b: Bank, cc: [f64], rate: f64, ben
 priv struct SampleGain { gain: f32, left: f32, right: f32 }
 
 priv fn sample_gain(b: Bank, params: [f64]) -> SampleGain needs { dsp.Math } {
-    let gain = if b.zones { zone_gain(params[0]) } else { sample_db(params[0]).to_f32() }
+    let gain = zone_gain(params[0])
     let pan = if b.studio || params.len() < 2 { 0.0f32 } else { params[1].to_f32().clamp(-1.0, 1.0) }
     if b.kit { return SampleGain { gain, left: 1.0 - pan.max(0.0), right: 1.0 + pan.min(0.0) } }
     SampleGain { gain, left: (1.0 - pan).sqrt(), right: (1.0 + pan).sqrt() }

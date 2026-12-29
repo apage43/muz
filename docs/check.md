@@ -21,11 +21,15 @@ bmz check study.mz --json
 
 `trace --node TRACK` indexes events from zero. `start` and `written_end_frame` (`end`) describe the notation at 48 kHz. `release_frame` is the performed note-off, not the end of the effect tail. Four beats at 120 BPM from zero with half gate end on paper at 96000 but release at 48000.
 
+For a helper-generated note, compare the pitch source and call site with the shared constructor before editing. Copy the printed `--span START:END` to `bmz note PATH --add "..." --section 'reply#2'` to anchor the **written** event. A displaced or overlapping performance can sound outside that interval.
+
+`eval` separates held notes interrupted at the voice limit (`held_steals`) from reuse after note-off (`released_reuses`). A released voice may still have a tail. The `stolen` array retains both kinds of slot replacement for compatibility: filter on `held` before counting interrupted notes. Compare the track's actual realization, not just the generic part.
+
 `eval --events` shows absolute frames, block offsets and gestures before device translation. `--frames START:END` is half-open at the requested rate. Without a limit, `unbounded` is true and `end_frame` is one frame past the last event or ramp endpoint, or zero if none. `has_events` is false for a valid window that emitted nothing. Starting mid-note chases controls, not audio history. Inspect `unsupported` before treating a report as complete.
 
 `--inventory` is a separate non-executing resource report. `--resources FILE` writes an inventory alongside a normal check. Read missing, substituted, silent, unpinned and uncached inputs separately. Redaction of paths is not anonymity: names or phonemes may identify the work. Do not publish private reports.
 
-`eval PATH 'plugin(\"keys\", p7 = 50%)' --json` describes the **request**, not the host. `alias`, `instance_id` and `params` show explicit settings (`p7` is `0.5`); stepped choices need not be fractions. This does not read a preset, resolve parameter labels or run the processor. Paths and private state are omitted. Use `devices inspect ALIAS` and inventory for the installed resources, and the render receipt for what actually ran.
+`eval PATH 'plugin("keys", p7 = 50%)' --json` describes the **request**, not the host. `alias`, `instance_id` and `params` show explicit settings (`p7` is `0.5`); stepped choices need not be fractions. This does not read a preset, resolve parameter labels or run the processor. Paths and private state are omitted. Use `devices list` for built-ins, `devices inspect fx.lp` for a low-pass filter, and `devices inspect ALIAS` and inventory for installed resources. Check the render receipt for what actually ran.
 
 ## Gates
 
@@ -79,11 +83,13 @@ bmz stems study.mz --only lead --format both -o player
 
 `metrics` contains the nine master observations per window, with the label in `section`. Compare both `file_sha256` and `receipt_sha256` when sharing results. Integer WAVs are measured **after** clipping and dither, not from the pre-quantization PCM hash. This checks the file against the supplied receipt, not the source, authenticity of its labels or review eligibility. It does not run score rules or substitute for `--as-reviewed`.
 
+Integrated loudness needs a complete 400 ms block (19,200 frames at 48 kHz). For a shorter attack, compare **RMS and true peak**, not LUFS. The table gives stereo RMS in dBFS; the loudness rows keep `"NaN"` and supply `detail.WindowTooShort.block_frames` and linear `rms` in JSON. A complete window below the loudness gate reads `"-inf"` LUFS instead. Use a longer passage to judge loudness range.
+
 ## Sessions and sound providers
 
 `bmz desk PATH` starts the full graphical application. `bmz daemon status PATH --json` inspects a project session. Use `bmz daemon PATH` to serve, `bmz daemon stop PATH` or `bmz daemon restart PATH` when idle. Forcing a busy session can interrupt others. Where offered, `--daemon` requires a compatible session and `--no-daemon` requests standalone operation; neither takes a lease from its current owner. See `bmz docs desk` for controls, ownership and recovery.
 
-`bmz note`, `request`, `stage`, `changes` and `apply` work with durable project records. Without `--change`, normal reads use saved source. Use `changes preview PATH --change ID` to inspect a draft. `eval`, `check`, `render` and `stems` accept `--change ID[,ID...]` in review order. `apply ID --path PATH --as-reviewed FILE.wav.receipt.json` is a publication, not a listening vote. For retries use the original `--op-id` with unchanged arguments. See `bmz docs skills` before editing.
+Start a handoff with `bmz note PATH` (list notes) and `bmz changes list PATH`. Without `--change`, reads use saved source. Run `bmz changes preview PATH --change ID`, then compare `bmz render PATH --receipt -o saved.wav` with `bmz render PATH --change ID --receipt -o trial.wav`. Use `bmz check PATH --change ID --audio` for score rules and `bmz measure trial.wav` for the print. `bmz apply ID --path PATH --as-reviewed trial.wav.receipt.json` publishes that change; it is not a listening vote. For retries use the original `--op-id` with unchanged arguments. See `bmz docs skills` for listening requests and A/B review.
 
 **Review range and edit scope are different.** A section receipt certifies just that occurrence. A level, device or whole-part edit can affect the whole piece. A pinned Sketch change can also affect other sections when another part reuses the passage. Review a full `render --change ID --receipt` without `--section`, or explicitly approve the wider effect with `--acknowledge-whole-piece` alongside the section receipt. That flag never authorizes a pinned edit in a different occurrence. Include the same flag and `BMZ_PATCH_TUNING` setting on retries.
 

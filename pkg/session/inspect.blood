@@ -120,7 +120,9 @@ priv fn overview(p: Project, frames: u64, bpm: f64, versions: Map<str, Vec<str>>
         let target = m.tracks[i]
         text.push_str("  - ${t.id} -> ${t.output} @ ${t.db}dB (${t.effects.len()} inserts)  ${t.instrument.text}")
         if !t.part.is_empty() && !t.assumed {
-            text.push_str("  ${perform.realization_name(target)}: ${target.tones.len()} tones, ${target.stolen.len()} stolen voices")
+            let held = 0u64
+            for steal in target.stolen { if steal.held { held += 1 } }
+            text.push_str("  ${perform.realization_name(target)}: ${target.tones.len()} tones, held steals: $held, released slots reused: ${target.stolen.len() - held}")
         }
         text.push_str("\n")
     }

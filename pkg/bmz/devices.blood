@@ -221,7 +221,14 @@ priv fn external(id: str, class_id: Option<str>, scan: bool, load: str, dest: st
         needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Worker, relay.Os } fails { cli.Usage } {
     if supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
     try {
-        let r = plugs.resolve(".", id)?
+        let .Some(r) = plugs.lookup_reference(".", id)? else {
+            let error = plugs.unknown_alias(id)
+            if !scan && dest.is_empty() && class_id.is_none() {
+                let hint = device.name_hint(id)
+                if !hint.is_empty() { fail cli.refuse("unknown built-in device '$id'$hint; ${error.message}") }
+            }
+            fail move error
+        }
         if class_id is .Some(key) {
             if key.is_empty() { fail cli.refuse("--class requires a plugin ID") }
             r.plugin_id = key.clone()

@@ -67,6 +67,54 @@ priv fn trace_route(mut w: std.json.Writer, m: score.Score, t: wire.Track, at: u
     patch
 }
 
+priv fn trace_contains(outer: roll.Site, inner: roll.Site) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end && inner.start < inner.end
+}
+
+// Calls unwind from the constructor out. Prefer the innermost call that
+// actually supplies this pitch over a wrapper forwarding a parameter. A
+// computed pitch or list element may have no enclosing call in this chain.
+priv fn trace_caller(n: roll.Note) -> roll.Site {
+    let nearest = roll.Site {}
+    for i in 0..=n.inner_calls.len() {
+        let s = if i == n.inner_calls.len() { n.call } else { n.inner_calls[i] }
+        if s.start == s.end || s == n.written || s == n.pitch_site { continue }
+        if trace_contains(s, n.pitch_site) { return s }
+        if nearest.end == 0 { nearest = s }
+    }
+    nearest
+}
+
+// Keep even multiline calls on one terminal line. Limit the input, not
+// just the result: the span can contain an entire generated pattern.
+priv fn trace_position(source: str, site: roll.Site) -> roll.Position {
+    let (line, column) = roll.line_column(source, site.start)
+    let end = source.floor_char_boundary(std.num.min(site.end, site.start + 96))
+    let token = ""
+    let space = false
+    for ch in source[site.start..end].chars() {
+        if ch <= 32 || ch == 127 { space = true; continue }
+        if space && !token.is_empty() { token.push(" ") }
+        space = false
+        std.text.push_scalar(mut token, ch)
+    }
+    if end < site.end { token.push("…") }
+    roll.Position { line, column, token: move token }
+}
+
+// Only enrich selected edit locations. The full calls array remains the
+// same byte provenance table as eval, without a source scan per frame.
+priv fn trace_origin(mut w: std.json.Writer, name: str, file: str, site: roll.Site, pos: roll.Position) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("file", file)
+    w.field("span", gate.Span { start: site.start, end: site.end })
+    w.field_u64("line", pos.line)
+    w.field_u64("column", pos.column)
+    w.field_str("snippet", pos.token)
+    w.end_object()
+}
+
 priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.Tone) -> Reply needs { dsp.Math } fails { Error } {
     let m = p.music
     let c = m.env.clock
@@ -77,7 +125,7 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     let site = n.written
     let file = m.env.sources[site.file]
     let path = if site.file == m.entry { p.file.clone() } else { file.path.clone() }
-    let line = line_at(file.text, site.start)
+    let written = trace_position(file.text, site)
     let token = file.text[site.start..site.end]
     let w = std.json.Writer.new()
     w.begin_object()
@@ -88,14 +136,17 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     w.field("key", n.pitch)
     // G1 start/end identify the written interval, not a gated, arpeggiated
     // or displaced release. The target realization is carried separately.
+    let written_start = conductor.frame(c, n.at, RATE)
     let written_end = conductor.frame(c, n.at + n.dur, RATE)
     let release = std.num.max(audio_frame(tone.onset) + 1, audio_frame(tone.release))
-    w.field_u64("start", conductor.frame(c, n.at, RATE))
+    w.field_u64("sample_rate", RATE)
+    w.field_u64("start", written_start)
     w.field_u64("end", written_end)
     w.field_u64("written_end_frame", written_end)
     w.field_u64("release_frame", release)
     w.field_str("source", path)
-    w.field_u64("line", line)
+    w.field_u64("line", written.line)
+    w.field_u64("column", written.column)
     w.field_u64("byte_start", site.start)
     w.field_u64("byte_end", site.end)
     w.field_str("written", token)
@@ -113,9 +164,25 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     tone_json(mut w, m, plan, tone, n, gate.phones(plan))
     w.key("origins")
     w.begin_object()
-    trace_site(mut w, m, "written", site)
-    trace_site(mut w, m, "pitch", n.pitch_site)
-    trace_site(mut w, m, "placement", if n.placement.end == 0 { t.source_site } else { n.placement })
+    trace_origin(mut w, "written", file.path, site, written)
+    let caller = trace_caller(n)
+    let placement = if n.placement.end == 0 { t.source_site } else { n.placement }
+    let details = ""
+    for (name, caption, origin, show) in [
+        ("pitch", "Pitch source", n.pitch_site, n.pitch_site.file != site.file || n.pitch_site.start != site.start),
+        ("caller", "Caller", caller, true),
+        ("placement", "Placement", placement, !trace_contains(placement, site) && !trace_contains(placement, caller))
+    ] {
+        if origin.start == origin.end { w.field_null(name); continue }
+        if origin == site { trace_origin(mut w, name, file.path, site, written); continue }
+        let src = m.env.sources[origin.file]
+        let pos = trace_position(src.text, origin)
+        trace_origin(mut w, name, src.path, origin, pos)
+        if show {
+            let display = if origin.file == m.entry { p.file } else { src.path }
+            details.push("\n$caption: $display:${pos.line}:${pos.column}  ${pos.token}")
+        }
+    }
     trace_site(mut w, m, "section", c.sections[which].site)
     trace_site(mut w, m, "meter", conductor.bar(c, t.part, n.at).site)
     if conductor.chord_at(c, t.part, n.at) is .Some(chord) { trace_site(mut w, m, "harmony", chord.site) }
@@ -137,7 +204,7 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
     for f in m.env.sources { w.str(f.path) }
     w.end_array()
     let patched = trace_route(mut w, m, t, n.at)
-    let label = "$path:$line  $token  ·  ${t.part} -> ${t.id} -> ${t.output}"
+    let label = "Written: $path:${written.line}:${written.column}  ${written.token}  ·  ${t.part} -> ${t.id} -> ${t.output}"
     if patched {
         w.field_str("patch_path", m.patch_path)
         w.field_str("patch_name", m.patch_name)
@@ -147,8 +214,19 @@ priv fn trace_note(p: Project, lane: u64, which: u64, event: u64, tone: perform.
         w.field_str("patch_name", "")
     }
     w.end_object()
-    label.push("\n${c.sections[which].id} · ${perform.realization_name(plan)} · voice ${tone.voice} · ${tone.onset}s..${tone.release}s · MIDI ${tone.pitch}")
-    label.push("\nFrames at $RATE Hz · written end $written_end · performed release $release")
+    label.push(details)
+    label.push("\n${c.sections[which].id} · event $event · ${perform.realization_name(plan)} · voice ${tone.voice}")
+    if !tone.extra.is_empty() { label.push(" · generated ${tone.extra}") }
+    label.push(" · ${tone.onset}s..${tone.release}s · performed MIDI ${tone.pitch}")
+    label.push("\nFrames at $RATE Hz · written ")
+    if written_end == written_start {
+        label.push("$written_start:$written_end (less than one frame)")
+    } else if n.at + n.dur > c.end && written_end > conductor.frame(c, c.end, RATE) {
+        label.push("$written_start:$written_end (extends beyond the score)")
+    } else {
+        label.push("--span $written_start:$written_end")
+    }
+    label.push(" · performed release $release")
     Reply { text: move label, json: w.finish() }
 }
 

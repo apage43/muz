@@ -25,7 +25,7 @@ check lead: range(C4..A4)
 - A standalone score can hold everything. For a piece directory, put the shared header and definitions in `spine.mz`; put the players in neighbouring `.mz` files. The directory loads its immediate members. Keep experiments in a subdirectory. Check a part alone to exclude unrelated broken siblings; inspect `membership.files` and `assumed_buses` before judging a mix without the other routes.
 - `use "std/patterns.mz" as rhythm` exposes `rhythm.euclidean`; `use "./tools.mz"` brings that module's own declarations into scope. Import dependencies explicitly: parts inherit spine definitions, not its imports. There is no `pub`. Alias overlapping names; avoid cycles. See `bmz docs std` for lookup and overriding. `asset hit = "samples/hit.wav"` binds a path, not the audio bytes.
 - Use `//` line or `/* … */` block comments. At statement level, finish an expression on its line, continue after an operator or start the next line with `.` or `->`. Parentheses help with long expressions; separate statements sharing a line with `;`. Normal strings stay on one line. `lyrics` allows a multiline string.
-- In expressions, `C4` denotes pitch 60 unless bound as a name. In notation write `c4:q`. Avoid pitch-shaped binding names and reserve `let`, `fn`, `if`, `else`, `node`, `in`, `as` and `with` for syntax. Declarations like `part` and `track` are contextual.
+- In expressions, `C4` denotes pitch 60 unless bound as a name. Write `F#3` or `Gb3` for pitch 54; `Fs3` is an ordinary name. In notation write `f#3:q`. Avoid pitch-shaped binding names and reserve `let`, `fn`, `if`, `else`, `node`, `in`, `as` and `with` for syntax. Declarations like `part` and `track` are contextual.
 
 ## Values, time and units
 
@@ -33,12 +33,12 @@ check lead: range(C4..A4)
 
 Lists support `xs[-1]`, `[...xs, y]`, and half-open `xs[1..3]`. Map, filter, fold and sort before constructing a pattern. Read `r.key`, copy with `{ ...r, key: value }`, or use `has` and `get(r, "key", fallback)` for optional members. `null` is not zero. Do not depend on indexing past either end.
 
-For fixed columns, `map(\"07x3\".chars(), fn(c) => c.parse_num())` gives `[0, 7, null, 3]`. Check for `null` **before** filtering or indexing by column. `chars()` returns Unicode scalars; `split(\"\")` also adds empty strings at both ends. `parse_num()` accepts finite numbers, not units. `num` and `int` convert numbers, not strings. Write `0.25`, not `.25`.
+For fixed columns, `map("07x3".chars(), fn(c) => c.parse_num())` gives `[0, 7, null, 3]`. Check for `null` **before** filtering or indexing by column. `chars()` returns Unicode scalars; `split("")` also adds empty strings at both ends. `parse_num()` accepts finite numbers, not units. `num` and `int` convert numbers, not strings. Write `0.25`, not `.25`.
 
 - A quarter note is `1beats` = 960,000 ticks. Write `1beats / 4` for a sixteenth; `1 / 4beats` divides by a duration. Seconds (`ms`, `s`), frequency (`Hz`, `kHz`), tempo (`bpm`), pitch intervals (`st`, `c`) and gain (`dB`) are different dimensions. `1s + 500ms` is `1.5s`. Use `0s`, not `0`, when adding seconds. `1 / 2Hz` is `500ms`.
 - `50%` is a ratio; `10 % 3` is a remainder. Multiply a quantity by a ratio. `20c` and `0.2st` describe the same change in pitch. `gain_of(-6dB)` gives a linear gain. Converting via `float` or `int` removes a unit. Prefer explicit units, especially for control parameters.
 - `curve([[0, 0], [1, 1]], interp = "smooth")` builds a curve. `.points` and `.map(fn(y, x) => ...)` retain units. `.at(x)` (also `.value(x)`) and `.integral(a, b)` return scalars in base units. On a beat axis, plain positions in the point list are beats, but plain query arguments are ticks. For example, `curve([[0beats, 1], [1beats, 1]]).integral(0beats, 1beats)` is `960000`. Consult `bmz devices inspect ID` for storage units, percentage handling and automatable controls.
-- Scalar step queries hold the previous value **through** an interior knot. For `c = curve([[0, 0], [1, 2], [2, 8]], interp = \"step\")`, `curve_value(c, x)` at `0.999`, `1`, `1.001` reads `0`, `0`, `2`. To land exactly on a value, use a short linear transition ending there. Scheduled automation has its own event boundaries; inspect those rather than inferring a playback delay.
+- Scalar step queries hold the previous value **through** an interior knot. For `c = curve([[0, 0], [1, 2], [2, 8]], interp = "step")`, `curve_value(c, x)` at `0.999`, `1`, `1.001` reads `0`, `0`, `2`. To land exactly on a value, use a short linear transition ending there. Scheduled automation has its own event boundaries; inspect those rather than inferring a playback delay.
 
 ## Form, harmony and placement
 
@@ -79,6 +79,7 @@ part kit in answer : Drums {
 
 - `|` delimits bars. Write scientific pitches (`f#4`, `eb3`), `[d4 f4 a4]:h` for simultaneous tones, `r:q` for a rest, `x:q` for a mute. Durations inherit: `:w :h :q :e :s :t` are 4, 2, 1, ½, ¼ and ⅛ beats. Dots extend; fractions such as `:1/3` divide a beat. `:g` is a grace attack leading into the next note, not a full beat.
 - Repeat a segment with `| * 2`; use `|1` and `|2` for alternate endings. Tie a matching tone with `~`, glide with `~>`, slur with parentheses. Use `@p`, `@mf`, `@vel(80%)`, `@<` or `@>` ending at another dynamic, `@accent`, `@staccato`, `@tenuto`, `@pizz`, `@glide(40ms)`, `@cc(1, 60%)`, `@bend(1st)` and `@ks(C1)` for expression. A tie, a slur and a longer gate are not interchangeable.
+- `@tenuto` multiplies the current gate by 0.98 and velocity by 1.02. On a plain 92% gate that gives 90.16%, **not** a full beat. For a full written duration use `note(C4, 1beats, gate = 100%)`; inspect `release_frame` in `bmz trace --json` to check the performed result.
 - Put the tie **before** the duration (`c4~:h c4:h`) and dynamics **after** it (`e4:q@mp`). Tie only matching pitches.
 - Drum lanes divide each bar into steps: `x` hit, `X` accent, `o` open, `g` ghost, `.` or `-` rest; attach e.g. `x@flam`. Give lanes the same number of bars. `Drums` is a playing mode; route to `synth.drums()` or an appropriate kit.
 - A named fill after a repeat starts a new segment: `drums { | snare: ..x. | * 3 | snare: xxxx | }` gives four bars. Two rows named `snare` in the same segment play simultaneously and warn.

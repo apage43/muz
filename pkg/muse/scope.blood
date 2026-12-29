@@ -99,6 +99,13 @@ priv fn distance(a: str, b: str) -> u64 {
 priv fn undefined(env: Env, name: str, site: roll.Site, called: bool, locals: [str]) -> roll.Error {
     let word = if called { "function" } else { "name" }
     let message = "undefined $word `$name`"
+    if !called && name.len() == 3 && name.byte(1) == 's' {
+        let sharp = std.text.ascii_upper_str(name.replace("s", "#"))
+        if pitch_word(sharp) && (try conductor.pitch(sharp, site)).is_ok() {
+            message.push("; if you meant a pitch, write `$sharp` (`#` for sharp, `b` for flat)")
+            return problem(site, "E0320", message)
+        }
+    }
     let names = Vec.new<str>()
     for local in locals { names.push(local.clone()) }
     for global in env.globals { names.push(global.name.clone()) }
@@ -251,7 +258,7 @@ priv fn link(mut env: Env, id: u64, mut scope: Lexical, called: bool) fails { ro
                 return
             }
             if !bound && (ns is "fx" | "synth" | "sampler" | "vocal" | "amp" | "bus") && !env.routes.contains(ns) {
-                if !link_member(mut env, base, scope, ns)? { fail problem(site, "E0340", "unknown device `$name`") }
+                if !link_member(mut env, base, scope, ns)? { fail problem(site, "E0340", "unknown device `$name`${device.name_hint(name)}") }
             }
         }
     }

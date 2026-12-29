@@ -101,7 +101,8 @@ def qualify(cli, plugin, kind, synth, effect):
     (config.parent / 'default.state').write_bytes(initial)
     alias = dict(path=os.path.relpath(plugin, config.parent), **{'class': effect},
                  state='default.state', params={'Gain': 0.375, 'p8': False})
-    config.write_text(json.dumps({'probe': alias}))
+    config.write_text(json.dumps({'probe': alias, 'fx.filter': alias}))
+    assert cli.command('inspect', 'fx.filter')['plugin_id'] == effect
     d = cli.command('inspect', 'probe')
     assert (d['kind'], d['reference'], d['format'], d['plugin_id']) == (
         'external_plugin', 'probe', kind, effect), d
@@ -159,8 +160,10 @@ def qualify(cli, plugin, kind, synth, effect):
     config.write_text(json.dumps({'probe': {**alias, 'params': {'unknown parameter': 1}}}))
     cli.command('state', 'probe', '-o', dest, reject=True)
     assert dest.read_bytes() == loaded
-    config.write_text(json.dumps({'probe': {**alias, 'params': {'Gain': 'wrong type'}}}))
+    config.write_text(json.dumps({'probe': {**alias, 'params': {'Gain': 'wrong type'}}, 'fx.filter': {}}))
     assert 'configuration' in cli.command('inspect', 'probe', reject=True)
+    broken = cli.command('inspect', 'fx.filter', reject=True)
+    assert 'missing plugin path' in broken and 'devices list' not in broken, broken
     with config.open('wb') as f:
         f.truncate((8 << 20) + 1)
     assert 'exceeds' in cli.command('inspect', 'probe', reject=True)
@@ -319,9 +322,19 @@ def main():
         native = cli.command('list')
         assert any(d['type_id'] == 'fx.comp' and d['kind'] == 'builtin' for d in native)
         assert cli.command('inspect', 'comp')['sidechain_in_channels'] == 2
+        assert cli.command('inspect', 'filter.lp')['type_id'] == 'fx.lp'
+        for name, examples in [('fx.filter', ('fx.lp', 'fx.hp')), ('synth.drum', ('synth.drums',))]:
+            error = json.loads(cli.command('inspect', name, reject=True))['error']
+            assert error['code'] == 2 and 'bmz devices list' in error['message'], error
+            assert all(f'`{example}`' in error['message'] for example in examples), error
+        for request in [('inspect', 'fx.filter', '--class', 'external'), ('inspect', 'fx.filter/path'),
+                        ('list', '--scan', 'fx.filter')]:
+            error = cli.command(*request, reject=True)
+            assert 'unknown external plugin alias' in error and 'devices list' not in error, error
         # Unknown IDs resolve as plugin aliases in the isolated scan worker.
         unknown = json.loads(cli.command('inspect', 'not.a.device', reject=True))['error']
         assert unknown['code'] == 2 and "unknown external plugin alias 'not.a.device'" in unknown['message'], unknown
+        assert 'devices list' not in unknown['message'], unknown
         if args.desk:
             argv = sys.argv
             try:

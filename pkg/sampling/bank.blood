@@ -59,8 +59,6 @@ priv fn setting(v: muse.Value, names: [str], fallback: f64) -> f64 {
 
 priv fn sample_error(site: roll.Site, why: str) -> roll.Error { muse.problem(site, "E0352", why) }
 
-priv fn sample_db(db: f64) -> f64 { (db * 0.16609640474436812).exp2() }
-
 priv fn zone_gain(db: f64) -> f32 needs { dsp.Math } {
     if db == 0.0 { 1.0 } else { dsp.Math.pow(10.0, db.to_f32().clamp(-160.0, 60.0) * 0.05) }
 }

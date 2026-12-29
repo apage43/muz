@@ -55,6 +55,9 @@ pub struct Note { tick: u64, pitch_midi: f64, velocity: f64 }
 @derive(std.Json)
 pub struct SkippedScope { scope: str, section: Option<str> }
 
+@derive(std.Json)
+pub struct ShortWindow { block_frames: u64, rms: f64 }
+
 pub struct Reading {
     gate_id: str
     target: str
@@ -77,6 +80,7 @@ pub struct Reading {
     section: Option<str> = .None
     analysis: Option<Analysis> = .None
     baseline_delta: Option<f64> = .None
+    short_window: Option<ShortWindow> = .None
     rendered_frames: u64 = 0
     reference_frames: u64 = 0
 }
@@ -148,6 +152,7 @@ pub fn assertions_json(report: Report) -> str { std.json.encode(report.assertion
 
 priv fn detail_json(report: Report, r: Reading) -> str {
     if r.skipped.is_some() { return "{\"Skipped\":${std.json.encode(r.skipped)}}" }
+    if r.short_window is .Some(info) { return "{\"WindowTooShort\":${std.json.encode(info)}}" }
     if r.gate_id == "assert" {
         let a = report.assertions[r.assertion]
         let detail = "{\"message\":${std.json.encode(a.message)},\"comparison\":${std.json.encode(a.comparison)}"
@@ -313,12 +318,22 @@ priv fn explanation(report: Report, r: Reading) -> str {
     msg
 }
 
+priv fn reading_value(r: Reading) -> str {
+    let .Some(info) = r.short_window else { return show_value(r.gate_id, r.value) }
+    let text = "unavailable (needs a 400 ms block: ${info.block_frames} frames)"
+    if r.gate_id == "telemetry.lufs" {
+        if info.rms == 0.0 { text.push(" · RMS silent") }
+        else { text.push(" · RMS ${fixed_two(20.0 * info.rms.log10())} dBFS") }
+    }
+    text
+}
+
 /// Master-only windows have neither thresholds nor a score gate verdict.
 pub fn measurement_table(report: Report) -> str {
     let out = "| Window | Start | Frames | Measurement | Value |\n| --- | --- | --- | --- | --- |\n"
     for r in report.readings {
         if r.analysis is .Some(a) && r.section is .Some(name) {
-            out.push("| $name | ${a.start_frame} | ${a.frames} | ${r.gate_id} | ${show_value(r.gate_id, r.value)} |\n")
+            out.push("| $name | ${a.start_frame} | ${a.frames} | ${r.gate_id} | ${reading_value(r)} |\n")
         }
     }
     out
@@ -339,7 +354,7 @@ priv fn rows_human(report: Report, failures: bool) -> str {
                 "Passed" => "PASS", "Skipped" => "SKIPPED", _ => "MEASURED" }
             for r in report.readings {
                 if r.status != status { continue }
-                let value = if r.skipped.is_none() && r.reason.is_empty() && !r.gate_id.starts_with("compile.") { show_value(r.gate_id, r.value) } else { "-" }
+                let value = if r.skipped.is_none() && r.reason.is_empty() && !r.gate_id.starts_with("compile.") { reading_value(r) } else { "-" }
                 out.push("| $badge | ${r.target} | ${label(r)} | $value | ")
                 if report.compared {
                     if r.baseline_delta is .Some(delta) {

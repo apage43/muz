@@ -117,7 +117,8 @@ priv fn lookup(data: [u8], file: str, name: str) -> Option<Resolved> fails { Err
 
 /// Explicit path references bypass alias files. A bare filename can also be
 /// an alias; look it up first, then interpret it relative to the project.
-pub fn resolve(root: str, reference: str) -> Resolved needs { std.sys.Fs, std.sys.Env } fails { Error } {
+/// Only an unregistered alias returns None; broken configuration still fails.
+pub fn lookup_reference(root: str, reference: str) -> Option<Resolved> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     if reference.is_empty() || reference.contains("\0") { fail Error { message: "invalid plugin reference" } }
     let format = canonical(extension(reference))
     if format == "" || !reference.contains("/") {
@@ -131,11 +132,20 @@ pub fn resolve(root: str, reference: str) -> Resolved needs { std.sys.Fs, std.sy
                 std.json.Bad { at, expected, .. } => fail Error { message: "invalid plugin configuration $file for '$reference' at byte $at: expected $expected" },
                 Error { message } => fail Error { message: "invalid plugin configuration $file for '$reference': $message" }
             }
-            if found is .Some(r) { return r }
+            if found.is_some() { return move found }
         }
     }
-    if format == "" { fail Error { message: "unknown external plugin alias '$reference'; check plugins.json or BMZ_PLUGIN_CONFIG" } }
-    Resolved { reference: reference.clone(), path: rooted(root, reference), format }
+    if format == "" { return .None }
+    .Some(Resolved { reference: reference.clone(), path: rooted(root, reference), format })
+}
+
+pub fn unknown_alias(reference: str) -> Error {
+    Error { message: "unknown external plugin alias '$reference'; check plugins.json or BMZ_PLUGIN_CONFIG" }
+}
+
+pub fn resolve(root: str, reference: str) -> Resolved needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let .Some(r) = lookup_reference(root, reference)? else { fail unknown_alias(reference) }
+    move r
 }
 
 /// Locate without loading, preserving filesystem errors for the inventory.

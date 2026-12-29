@@ -27,9 +27,11 @@ test "hardware held and pedaled notes never release other channels or Keys" {
     for base in [0u64, 128, MIDI_BASE] {
         assert key_event(mut voices, key_packet(1, base + 60, 100, false, mix))
     }
-    assert mix_keys(mut voices, mut block)
-    assert key_event(mut voices, packet(1, (MIDI_BASE + 60) * 128, KEY))
-    assert mix_keys(mut voices, mut block)
+    provide { dsp.Math } {
+        assert mix_keys(mut voices, mut block)
+        assert key_event(mut voices, packet(1, (MIDI_BASE + 60) * 128, KEY))
+        assert mix_keys(mut voices, mut block)
+    }
     assert voices[MIDI_BASE + 60].gate is .Idle
     assert voices[60].gate is .Held && voices[188].gate is .Held
     assert key_event(mut voices, packet(1, 60 * 128, KEY))

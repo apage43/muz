@@ -6,53 +6,55 @@ priv fn monitor_example(pan: f32) -> Monitor {
 }
 
 test "a held key survives starting, pausing and changing loop size without advancing the paused clock" {
-    let p = Player { requested: 1 }
-    let t = Timeline {}
-    let voices = [LiveVoice {}; 256]
-    let block = [0f32; 960]
-    assert initial(mut t, [WIRE, 1, 0, KEYS_SILENT], CONTROL)
-    assert update(mut t, mut voices, key_packet(1, 69, 96, false, monitor_example(0.1)), CONTROL)
-    assert mix_keys(mut voices, mut block)
-    assert mark(mut t, block)
-    accepted(mut t, 0)
-    assert acknowledge(mut p, report(t)) == 0
-    assert !p.state.playing && !p.state.pending && p.state.consumed == 0 && p.state.frame == 0
-    assert p.state.right > p.state.left && p.state.left > 0.05
+    provide { dsp.Math } {
+        let p = Player { requested: 1 }
+        let t = Timeline {}
+        let voices = [LiveVoice {}; 256]
+        let block = [0f32; 960]
+        assert initial(mut t, [WIRE, 1, 0, KEYS_SILENT], CONTROL)
+        assert update(mut t, mut voices, key_packet(1, 69, 96, false, monitor_example(0.1)), CONTROL)
+        assert mix_keys(mut voices, mut block)
+        assert mark(mut t, block)
+        accepted(mut t, 0)
+        assert acknowledge(mut p, report(t)) == 0
+        assert !p.state.playing && !p.state.pending && p.state.consumed == 0 && p.state.frame == 0
+        assert p.state.right > p.state.left && p.state.left > 0.05
 
-    p.requested = 2
-    assert update(mut t, mut voices, [WIRE, 2, 750, PLAY], 1000)
-    std.slice.fill(mut block, 0.25f32)
-    assert mix_keys(mut voices, mut block)
-    assert mark(mut t, block)
-    accepted(mut t, 10000)
-    assert acknowledge(mut p, report(t)) == 0
-    assert p.state.pending && !p.state.playing && p.state.frame == 0 && p.state.left < 0.1
-    assert mark(mut t, block)
-    accepted(mut t, 0)
-    assert acknowledge(mut p, report(t)) == 0
-    assert !p.state.pending && p.state.playing && p.state.frame == 710
-    assert p.state.consumed == 960 && p.state.left > 0.3
+        p.requested = 2
+        assert update(mut t, mut voices, [WIRE, 2, 750, PLAY], 1000)
+        std.slice.fill(mut block, 0.25f32)
+        assert mix_keys(mut voices, mut block)
+        assert mark(mut t, block)
+        accepted(mut t, 10000)
+        assert acknowledge(mut p, report(t)) == 0
+        assert p.state.pending && !p.state.playing && p.state.frame == 0 && p.state.left < 0.1
+        assert mark(mut t, block)
+        accepted(mut t, 0)
+        assert acknowledge(mut p, report(t)) == 0
+        assert !p.state.pending && p.state.playing && p.state.frame == 710
+        assert p.state.consumed == 960 && p.state.left > 0.3
 
-    p.requested = 3
-    assert update(mut t, mut voices, [WIRE, 3, 0, PAUSE], CONTROL)
-    std.slice.fill(mut block, 0f32)
-    assert mix_keys(mut voices, mut block)
-    assert mark(mut t, block)
-    accepted(mut t, 5000)
-    assert acknowledge(mut p, report(t)) == 0
-    assert !p.state.playing && !p.state.pending && p.state.frame == 710
-    assert p.state.consumed == 960 && p.state.left > 0.05 && p.state.left < 0.1
-    assert update(mut t, mut voices, key_packet(3, 69, 0, false, monitor_example(-1.0)), CONTROL)
-    assert mix_keys(mut voices, mut block)
-    assert !mix_keys(mut voices, mut block)
-    p.requested = 4
-    assert update(mut t, mut voices, [WIRE, 4, 2, PLAY], 7)
-    std.slice.fill(mut block, 0f32)
-    assert mark(mut t, block)
-    accepted(mut t, 0)
-    assert acknowledge(mut p, report(t)) == 0
-    assert p.state.playing && p.state.frame == 6 && p.state.consumed == 1440
-    assert p.state.left == 0.0 && p.state.right == 0.0
+        p.requested = 3
+        assert update(mut t, mut voices, [WIRE, 3, 0, PAUSE], CONTROL)
+        std.slice.fill(mut block, 0f32)
+        assert mix_keys(mut voices, mut block)
+        assert mark(mut t, block)
+        accepted(mut t, 5000)
+        assert acknowledge(mut p, report(t)) == 0
+        assert !p.state.playing && !p.state.pending && p.state.frame == 710
+        assert p.state.consumed == 960 && p.state.left > 0.05 && p.state.left < 0.1
+        assert update(mut t, mut voices, key_packet(3, 69, 0, false, monitor_example(-1.0)), CONTROL)
+        assert mix_keys(mut voices, mut block)
+        assert !mix_keys(mut voices, mut block)
+        p.requested = 4
+        assert update(mut t, mut voices, [WIRE, 4, 2, PLAY], 7)
+        std.slice.fill(mut block, 0f32)
+        assert mark(mut t, block)
+        accepted(mut t, 0)
+        assert acknowledge(mut p, report(t)) == 0
+        assert p.state.playing && p.state.frame == 6 && p.state.consumed == 1440
+        assert p.state.left == 0.0 && p.state.right == 0.0
+    }
 }
 
 priv fn key_peak(samples: [f32]) -> f32 {
@@ -62,61 +64,65 @@ priv fn key_peak(samples: [f32]) -> f32 {
 }
 
 test "a stereo chord adds both keys to dry PCM and releasing one leaves the other intact" {
-    let chord = [LiveVoice {}; 128]
-    let bass = [LiveVoice {}; 128]
-    let high = [LiveVoice {}; 128]
-    let a = [0f32; 960]
-    let b = [0f32; 960]
-    let dry = [0.25f32; 960]
-    let low = key_packet(1, 48, 127, false, monitor_example(-0.15))
-    let upper = key_packet(1, 76, 63, false, monitor_example(0.15))
-    assert key_event(mut chord, low)
-    assert key_event(mut chord, upper)
-    assert key_event(mut bass, low)
-    assert key_event(mut high, upper)
-    assert mix_keys(mut chord, mut dry)
-    assert mix_keys(mut bass, mut a)
-    assert mix_keys(mut high, mut b)
-    for i in 0..dry.len() { assert dry[i] == 0.25 + (a[i] + b[i]) }
-    assert a[220] > a[221] && key_peak(a) > 0.09
-    assert b[221].abs() > b[220].abs() && key_peak(b) > 0.04 && key_peak(b) < 0.05
-    assert key_event(mut chord, key_packet(1, 48, 0, false, monitor_example(0.0)))
-    std.slice.fill(mut dry, 0f32)
-    std.slice.fill(mut b, 0f32)
-    assert mix_keys(mut chord, mut dry)
-    assert mix_keys(mut high, mut b)
-    assert dry[0] != b[0]
-    for i in 500..dry.len() { assert dry[i] == b[i] }
-    assert key_peak(dry[500..]) > 0.04
+    provide { dsp.Math } {
+        let chord = [LiveVoice {}; 128]
+        let bass = [LiveVoice {}; 128]
+        let high = [LiveVoice {}; 128]
+        let a = [0f32; 960]
+        let b = [0f32; 960]
+        let dry = [0.25f32; 960]
+        let low = key_packet(1, 48, 127, false, monitor_example(-0.15))
+        let upper = key_packet(1, 76, 63, false, monitor_example(0.15))
+        assert key_event(mut chord, low)
+        assert key_event(mut chord, upper)
+        assert key_event(mut bass, low)
+        assert key_event(mut high, upper)
+        assert mix_keys(mut chord, mut dry)
+        assert mix_keys(mut bass, mut a)
+        assert mix_keys(mut high, mut b)
+        for i in 0..dry.len() { assert dry[i] == 0.25 + (a[i] + b[i]) }
+        assert a[220] > a[221] && key_peak(a) > 0.09
+        assert b[221].abs() > b[220].abs() && key_peak(b) > 0.04 && key_peak(b) < 0.05
+        assert key_event(mut chord, key_packet(1, 48, 0, false, monitor_example(0.0)))
+        std.slice.fill(mut dry, 0f32)
+        std.slice.fill(mut b, 0f32)
+        assert mix_keys(mut chord, mut dry)
+        assert mix_keys(mut high, mut b)
+        assert dry[0] != b[0]
+        for i in 500..dry.len() { assert dry[i] == b[i] }
+        assert key_peak(dry[500..]) > 0.04
+    }
 }
 
 test "tap and preview velocity, overlapping owners and panic preserve the dry signal" {
-    let t = Timeline {}
-    let voices = [LiveVoice {}; 256]
-    let tap = [0f32; 960]
-    let half = [0f32; 960]
-    let mix = monitor_example(0.0)
-    assert update(mut t, mut voices, key_packet(1, 60, 120, false, mix), CONTROL)
-    assert update(mut t, mut voices, key_packet(1, 60, 0, false, mix), CONTROL)
-    assert mix_keys(mut voices, mut tap)
-    assert key_peak(tap[..240]) > 0.04 && key_peak(tap[730..]) == 0.0
-    assert !mix_keys(mut voices, mut tap)
-    assert update(mut t, mut voices, key_packet(1, 60, 60, true, mix), CONTROL)
-    assert mix_keys(mut voices, mut half)
-    for i in 0..240 { assert half[i] * 2.0 == tap[i] }
-    assert update(mut t, mut voices, key_packet(1, 60, 90, false, mix), CONTROL)
-    assert mix_keys(mut voices, mut half)
-    assert update(mut t, mut voices, key_packet(1, 60, 0, true, mix), CONTROL)
-    assert mix_keys(mut voices, mut half)
-    std.slice.fill(mut half, 0f32)
-    assert mix_keys(mut voices, mut half)
-    assert key_peak(half) > 0.05 && key_peak(half) < 0.07
-    assert update(mut t, mut voices, key_packet(1, 60, 100, true, mix), CONTROL)
-    assert update(mut t, mut voices, [WIRE, 1, 0, PANIC], CONTROL)
-    let dry = [-0.0f32; 960]
-    dry[42] = 1.5
-    assert !mix_keys(mut voices, mut dry)
-    assert dry[42] == 1.5 && dry[43].to_bits() == 0x80000000
+    provide { dsp.Math } {
+        let t = Timeline {}
+        let voices = [LiveVoice {}; 256]
+        let tap = [0f32; 960]
+        let half = [0f32; 960]
+        let mix = monitor_example(0.0)
+        assert update(mut t, mut voices, key_packet(1, 60, 120, false, mix), CONTROL)
+        assert update(mut t, mut voices, key_packet(1, 60, 0, false, mix), CONTROL)
+        assert mix_keys(mut voices, mut tap)
+        assert key_peak(tap[..240]) > 0.04 && key_peak(tap[730..]) == 0.0
+        assert !mix_keys(mut voices, mut tap)
+        assert update(mut t, mut voices, key_packet(1, 60, 60, true, mix), CONTROL)
+        assert mix_keys(mut voices, mut half)
+        for i in 0..240 { assert half[i] * 2.0 == tap[i] }
+        assert update(mut t, mut voices, key_packet(1, 60, 90, false, mix), CONTROL)
+        assert mix_keys(mut voices, mut half)
+        assert update(mut t, mut voices, key_packet(1, 60, 0, true, mix), CONTROL)
+        assert mix_keys(mut voices, mut half)
+        std.slice.fill(mut half, 0f32)
+        assert mix_keys(mut voices, mut half)
+        assert key_peak(half) > 0.05 && key_peak(half) < 0.07
+        assert update(mut t, mut voices, key_packet(1, 60, 100, true, mix), CONTROL)
+        assert update(mut t, mut voices, [WIRE, 1, 0, PANIC], CONTROL)
+        let dry = [-0.0f32; 960]
+        dry[42] = 1.5
+        assert !mix_keys(mut voices, mut dry)
+        assert dry[42] == 1.5 && dry[43].to_bits() == 0x80000000
+    }
 }
 
 test "refuse mismatched launch, stale controls, malformed packets and invalid pitches" {
@@ -146,26 +152,28 @@ test "refuse mismatched launch, stale controls, malformed packets and invalid pi
 }
 
 test "live and preview use the selected instrument exactly and copy its routing at attack" {
-    let mix = monitor_example(1.0)
-    mix.sound.values[3] = 1.0
-    let voices = [LiveVoice {}; 256]
-    let expected = dsp.studio_voice()
-    dsp.attack(mut expected, mix.sound, 48000.0, 64.0, 1.0)
-    let left = [0f32; 480]
-    let right = [0f32; 480]
-    dsp.studio_block(mut expected, mut left, mut right, mix.left, mix.right)
-    assert key_peak(left) == 0.0 && key_peak(right) > 0.1
-    for preview in [false, true] {
-        silence(mut voices)
-        assert key_event(mut voices, key_packet(1, 64, 127, preview, mix))
-        let block = [0f32; 960]
-        assert mix_keys(mut voices, mut block)
-        for i in 0..480 { assert block[i * 2] == left[i] && block[i * 2 + 1] == right[i] }
+    provide { dsp.Math } {
+        let mix = monitor_example(1.0)
+        mix.sound.values[3] = 1.0
+        let voices = [LiveVoice {}; 256]
+        let expected = dsp.studio_voice()
+        dsp.attack(mut expected, mix.sound, 48000.0, 64.0, 1.0)
+        let left = [0f32; 480]
+        let right = [0f32; 480]
+        dsp.studio_block(mut expected, mut left, mut right, mix.left, mix.right)
+        assert key_peak(left) == 0.0 && key_peak(right) > 0.1
+        for preview in [false, true] {
+            silence(mut voices)
+            assert key_event(mut voices, key_packet(1, 64, 127, preview, mix))
+            let block = [0f32; 960]
+            assert mix_keys(mut voices, mut block)
+            for i in 0..480 { assert block[i * 2] == left[i] && block[i * 2 + 1] == right[i] }
+        }
+        let softer = mix
+        softer.sound.values[0] = -12.0
+        assert key_event(mut voices, key_packet(1, 64, 127, true, softer))
+        let quiet = [0f32; 960]
+        assert mix_keys(mut voices, mut quiet)
+        assert key_peak(quiet) < 0.3 * key_peak(right) && key_peak(quiet) > 0.2 * key_peak(right)
     }
-    let softer = mix
-    softer.sound.values[0] = -12.0
-    assert key_event(mut voices, key_packet(1, 64, 127, true, softer))
-    let quiet = [0f32; 960]
-    assert mix_keys(mut voices, mut quiet)
-    assert key_peak(quiet) < 0.3 * key_peak(right) && key_peak(quiet) > 0.2 * key_peak(right)
 }

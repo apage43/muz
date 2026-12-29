@@ -12,7 +12,7 @@ priv struct SfzDsp {
     pitch: SfzParam = SfzParam {}
     veltrack: SfzParam = SfzParam {}
     pitch_veltrack: SfzParam = SfzParam {}
-    position: f64 = 0.0
+    position: f32 = 0.0
     keytrack: f64 = 0.0
     keycenter: f64 = 60.0
     implicit_volume: bool = true
@@ -60,7 +60,7 @@ priv fn sfz_compile(mut s: samples.SfzRegion, curves: Map<u64, Vec<f64>>, legacy
         volume: sfz_param(s, curves, "volume", 0.0)?, amplitude: sfz_param(s, curves, "amplitude", 100.0)?,
         pitch: sfz_param(s, curves, "pitch", 0.0)?, pan: sfz_param(s, curves, "pan", 0.0)?, width: sfz_param(s, curves, "width", 100.0)?,
         veltrack: sfz_param(s, curves, "amp_veltrack", 100.0)?, pitch_veltrack: sfz_param(s, curves, "pitch_veltrack", 0.0)?,
-        position: sfz_num(s, "position", 0.0)?.clamp(-100.0, 100.0) * 0.01,
+        position: sfz_num(s, "position", 0.0)?.to_f32().clamp(-100.0, 100.0) / 100.0,
         keytrack: sfz_num(s, "amp_keytrack", 0.0)?, keycenter: sfz_anchor(s, "amp_keycenter", 60.0)?,
         fades: sfz_fades(s)?, filters: sfz_filters(s, curves)?, lfos: sfz_lfos(s, curves)? }
     // The sample reader applies tune with transpose; pitch is a separate
@@ -135,7 +135,7 @@ pub fn sfz_latch(mut m: Mod, r: Region, cc: [f64], pitch: f64, velocity: f64) {
     let cents = sfz_get(d.pitch, cc, v) + m.pitch_velocity
     for e in d.envelopes {
         sfz_env_times(mut m.env[e.target], e, cc, v)
-        let value = sfz_get(e.start, cc, v).clamp(0.0, 100.0) * 0.01
+        let value = (sfz_get(e.start, cc, v).to_f32().clamp(0.0, 100.0) / 100.0).to_f64()
         m.env[e.target].value = value
         m.env[e.target].origin = value
         if e.target == 1 { cents += value * sfz_get(e.depth, cc, v) }
@@ -151,28 +151,34 @@ pub fn sfz_latch(mut m: Mod, r: Region, cc: [f64], pitch: f64, velocity: f64) {
     m.latched = true
 }
 
-priv fn sfz_amplitude(d: SfzDsp, m: Mod, v: SfzSources, cc: [f64]) -> f64 {
+priv fn sfz_amplitude(d: SfzDsp, m: Mod, v: SfzSources, cc: [f64], expression: f32) -> f32 {
     let factor = 1.0f32
     for route in d.amplitude.routes { factor *= route.amount.to_f32() / 100.0 * sfz_source(route, cc, v).to_f32() }
     let amplitude = d.amplitude.base.to_f32() * factor
-    let gain = m.gain.to_f32() * amplitude / 100.0 * m.velocity_gain.to_f32() * m.env[0].value.to_f32()
+    let gain = m.gain.to_f32() * amplitude / 100.0 * m.velocity_gain.to_f32() * m.env[0].value.to_f32() * expression
     if d.implicit_volume { gain *= cc[7].to_f32() * cc[7].to_f32() }
     if d.implicit_expression { gain *= cc[11].to_f32() * cc[11].to_f32() }
-    for fade in d.fades { gain *= sfz_fade(fade, cc, v).to_f32() }
-    gain.to_f64()
+    let fades = 1.0f32
+    for fade in d.fades { fades *= sfz_fade(fade, cc, v).to_f32() }
+    gain * fades
 }
 
-priv fn sfz_pan(d: SfzDsp, v: SfzSources, cc: [f64], input: (f64, f64), gain: f64) -> (f64, f64) {
-    let (left, right) = input
+// Preserve the stereo rounding boundaries even at full width. Reordering
+// these products can change the state of a downstream low-frequency EQ.
+priv fn sfz_pan(d: SfzDsp, v: SfzSources, cc: [f64], input: (f64, f64), gain: f32) -> (f64, f64) {
+    let (x, y) = input
+    let left = x.to_f32()
+    let right = y.to_f32()
     let mid = (left + right) * 0.5
-    let side = (left - right) * 0.005 * sfz_get(d.width, cc, v).clamp(-100.0, 100.0)
+    let side = (left - right) * 0.5 * sfz_get(d.width, cc, v).to_f32().clamp(-100.0, 100.0) / 100.0
     let l = mid + side
     let r = mid - side
     if d.position > 0.0 { r += l * d.position; l *= 1.0 - d.position }
     if d.position < 0.0 { l -= r * d.position; r *= 1.0 + d.position }
-    let pan = sfz_get(d.pan, cc, v).clamp(-100.0, 100.0) * 0.01
-    if d.legacy { return (l * gain * (1.0 - std.num.max(pan, 0.0)), r * gain * (1.0 + std.num.min(pan, 0.0))) }
-    (l * gain * (1.0 - pan).sqrt(), r * gain * (1.0 + pan).sqrt())
+    let pan = sfz_get(d.pan, cc, v).to_f32().clamp(-100.0, 100.0) / 100.0
+    let a = if d.legacy { 1.0 - pan.max(0.0) } else { (1.0 - pan).sqrt() }
+    let b = if d.legacy { 1.0 + pan.min(0.0) } else { (1.0 + pan).sqrt() }
+    ((l * (a * gain)).to_f64(), (r * (b * gain)).to_f64())
 }
 
 // off_mode=time takes over the amplitude envelope at its current value.
@@ -188,9 +194,13 @@ priv fn sfz_timed_release(mut m: Mod, rate: f64) {
     if m.env[0].value == 0.0 { m.env[0].stage = 6 }
 }
 
-pub fn sfz_tick(mut m: Mod, r: Region, cc: [f64], rate: f64, pitch: f64, velocity: f64, age: f64, released: bool, input: (f64, f64)) -> (f64, f64) {
+pub fn sfz_tick(mut m: Mod, r: Region, cc: [f64], rate: f64, pitch: f64, velocity: f64, age: f64,
+                released: bool, input: (f64, f64), expression: f32) -> (f64, f64) needs { dsp.Math } {
     let d: view SfzDsp = r.dsp
-    if d.envelopes.is_empty() { return input }
+    if d.envelopes.is_empty() {
+        let (l, y) = input
+        return (l * expression.to_f64(), y * expression.to_f64())
+    }
     if !m.latched { sfz_latch(mut m, r, cc, pitch, velocity) }
     let v = sfz_sources(m, r, pitch, velocity)
     let dt = 1.0 / rate
@@ -212,8 +222,8 @@ pub fn sfz_tick(mut m: Mod, r: Region, cc: [f64], rate: f64, pitch: f64, velocit
     for l in d.lfos { sfz_lfo_step(mut m.lfo, l, cc, v, age, dt, mut sum) }
     for variable in d.variables { sum.cutoff += sfz_variable_value(variable, cc, v) }
     m.pitch = sum.pitch * 0.01
-    if sum.volume != m.db { m.db = sum.volume; m.gain = 10.0f32.pow(m.db.to_f32() / 20.0).to_f64() }
-    let gain = sfz_amplitude(d, m, v, cc)
+    if sum.volume != m.db { m.db = sum.volume; m.gain = dsp.Math.pow(10.0, m.db.to_f32() / 20.0).to_f64() }
+    let gain = sfz_amplitude(d, m, v, cc, expression)
     let x = sfz_pan(d, v, cc, input, gain)
     for f in d.filters {
         let cents = (v.key - f.keycenter) * f.keytrack + v.velocity * f.veltrack + (sfz_get(f.cutoff, cc, v) - f.cutoff.base)

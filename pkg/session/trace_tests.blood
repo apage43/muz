@@ -1,0 +1,81 @@
+namespace session
+
+test "trace selects the repeated argument and multiline invocation across a spine helper" {
+    provide { dsp.Math } {
+        let spine = r#"piece origins
+meter 4/4
+tempo 120bpm
+form a:1 a:1
+fn pulse(p, mark) = note(p, 1beats, gate = 50%, tag = mark)
+fn relay(p, mark) = pulse(p, mark)
+"#
+        let row = r#"let row = seq([relay(D4, "é"), relay(
+    D4, "é"
+)])
+part line in a : Poly = row
+track solo = line -> synth.studio() -> master
+"#
+        let player = row.replace("\n", "\r\n")
+        let main = roll.Source { path: "spine.mz", role: "spine", text: spine.clone(), decls: syntax.declarations(spine, 0)? }
+        let member = roll.Source { path: "player.mz", role: "directory_member", spine: 0, text: player.clone(),
+                                   decls: syntax.declarations(player, 1)? }
+        let music = score.compile([move main, move member], 0, false, [], .None)?
+        let p = Project { root: ".", file: "spine.mz", generation: 0, source: move spine, revision: "origins",
+                          music: move music, checks: gate.Report {} }
+        let first = trace(p, "solo", "a#1", 0)?
+        assert first.text.contains("Pitch source: player.mz:1:22  D4") && first.text.contains("--span 0:24000")
+        let second = trace(p, "solo", "a#2", 1)?
+        assert second.text.contains("Written: spine.mz:5:21  note(p, 1beats, gate = 50%, tag = mark)")
+        assert second.text.contains("Pitch source: player.mz:2:5  D4")
+        assert second.text.contains("Caller: player.mz:1:32  relay( D4, \"é\" )")
+        assert second.text.contains("Placement: player.mz:4:1  part line in a : Poly = row")
+        assert !second.text.contains("pulse(p, mark)") && !second.text.contains("seq([") && !second.text.contains("\r")
+        assert second.text.contains("a#2 · event 1")
+        assert second.text.contains("48000 Hz · written --span 120000:144000 · performed release 132000")
+        let event = std.json.Cursor.new(second.json)
+        assert event.field("sample_rate")?.as_u64()? == 48000 && event.field("column")?.as_u64()? == 21
+        let origins = event.field("origins")?
+        let pitch = origins.field("pitch")?
+        assert pitch.field("line")?.as_u64()? == 2 && pitch.field("column")?.as_u64()? == 5
+        let caller = origins.field("caller")?
+        assert caller.field("file")?.as_str()? == "player.mz" && caller.field("column")?.as_u64()? == 32
+        let span = caller.field("span")?
+        let start = span.field("start")?.as_u64()?
+        let end = span.field("end")?.as_u64()?
+        assert player[start..end] == "relay(\r\n    D4, \"é\"\r\n)"
+        assert origins.field("calls")?.index(1)?.field("file")?.as_str()? == "spine.mz"
+    }
+}
+
+test "trace separates generated pitch from its input and bounds previews without changing written bytes" {
+    provide { dsp.Math } {
+        let song = r#"piece generated
+meter 4/4
+tempo 120bpm
+form a:1
+fn lean(p) = note(p, 1beats)
+part line in a : Poly {
+    score { | #{lean(C4).transpose(12st)} r:h. | }
+    with displace(10ms), roll(2)
+}
+track solo = line -> synth.studio() -> master
+"#
+        let token = "note(E4, 1ticks, tag = \"x"
+        for _ in 0..48 { token.push("é") }
+        token.push("ending\")")
+        song.push("part tiny in a : Poly = $token\ntrack brief = tiny -> synth.studio() -> master\n")
+        let src = roll.Source { path: "main.mz", text: song.clone(), decls: syntax.declarations(song, 0)? }
+        let music = score.compile([move src], 0, false, [], .None)?
+        let p = Project { root: ".", file: "main.mz", generation: 0, source: move song, revision: "generated",
+                          music: move music, checks: gate.Report {} }
+        let hit = trace(p, "solo", "a#1", 1)?
+        assert hit.text.contains("Caller: main.mz:7:17  lean(C4)") && hit.text.contains("Pitch source: main.mz:7:22  C4")
+        assert hit.text.contains("generated roll") && hit.text.contains("performed MIDI 72") && hit.text.contains("--span 0:24000")
+        let tiny = trace(p, "brief", "a#1", 0)?
+        assert !tiny.text.contains("Caller:") && !tiny.text.contains("Placement:")
+        assert tiny.text.contains("é…") && !tiny.text.contains("ending") && !tiny.text.contains("--span")
+        let written = std.json.Cursor.new(tiny.json)
+        assert written.field("written")?.as_str()? == token
+        assert written.field("start")?.as_u64()? == 0 && written.field("end")?.as_u64()? == 0
+    }
+}

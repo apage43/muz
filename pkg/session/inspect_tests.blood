@@ -46,6 +46,27 @@ track solo = line -> synth.studio() -> master
     }
 }
 
+test "eval distinguishes a released slot from an interrupted held chord tone" {
+    provide { dsp.Math } {
+        let song = r#"piece allocation
+form a:1
+part line : Poly { score { | a2:q [c3 d3 e3 f3 g3 a3 b3 c4 d4 e4 f4 g4 a4 b4 c5 d5 e5]:q r:h | } }
+track keys = line -> synth.studio() -> master
+"#
+        let source = roll.Source { path: "allocation.mz", text: song.clone(), decls: syntax.declarations(song, 0)? }
+        let music = score.compile([move source], 0, false, [], .None)?
+        music.imported_by = [[]]
+        let p = Project { root: ".", file: "allocation.mz", generation: 0, revision: digest(song), source: move song,
+                          music: move music, checks: gate.Report {} }
+        let result = describe(p, "")?
+        assert result.text.contains("held steals: 1, released slots reused: 1")
+        let line = std.json.Cursor.new(result.json).field("performed")?.field("line")?
+        assert line.field("held_steals")?.as_u64()? == 1 && line.field("released_reuses")?.as_u64()? == 1
+        let records = line.field("stolen")?
+        assert !records.index(0)?.field("held")?.as_bool()? && records.index(1)?.field("held")?.as_bool()?
+    }
+}
+
 test "nested project probes and playback share the ancestor recording" {
     provide { std.sys.Host, Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-ancestor-audio")?

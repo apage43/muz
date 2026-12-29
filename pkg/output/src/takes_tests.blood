@@ -34,9 +34,11 @@ test "native bank steals releasing notes before held notes and never crosses own
     assert voices[0].gate is .Idle && voices[128].gate is .Attack
     assert update(mut t, mut voices, key_packet(1, 101, 125, false, monitor_example(0.0)), CONTROL)
     let dry = [0f32; 960]
-    assert mix_keys(mut voices, mut dry) && key_peak(dry) > 0.05
-    assert update(mut t, mut voices, strike_packet(1, 101), PIPE)
-    assert !mix_keys(mut voices, mut dry)
+    provide { dsp.Math } {
+        assert mix_keys(mut voices, mut dry) && key_peak(dry) > 0.05
+        assert update(mut t, mut voices, strike_packet(1, 101), PIPE)
+        assert !mix_keys(mut voices, mut dry)
+    }
     assert update(mut t, mut voices, [WIRE, 1, 0, PANIC], CONTROL)
     for v in voices { assert v.gate is .Idle }
 }

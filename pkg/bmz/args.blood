@@ -59,7 +59,7 @@ priv enum ChangeArgs {
 
 /// BMZ · Write, inspect, audition and publish .mz scores.
 @derive(cli.Command)
-@cli.Command(name: "bmz", version: "bmz 0.1.0", after_help: "PATH is a .mz file or project directory. Without --change, commands read saved source.\nUse 'bmz daemon [status|stop|restart] --help' for project sessions.\nUse 'bmz COMMAND --help' for options, 'bmz docs' for the offline manual.")
+@cli.Command(name: "bmz", version: "bmz 0.1.0", after_help: "PATH is a .mz file or project directory. Without --change, commands read saved source.\nReview: 'bmz note PATH', 'bmz changes preview PATH --change ID', then compare renders.\nAudio: 'bmz check PATH --audio' or 'bmz measure FILE.wav' for a receipted print.\nUse 'bmz daemon [status|stop|restart] --help' for project sessions.\nUse 'bmz COMMAND --help' for options, 'bmz docs skills' for complete workflows.")
 priv enum Args {
     /// Read the offline manual, generated signatures or composer workflows.
     Docs {
@@ -156,7 +156,7 @@ priv enum Args {
     Measure {
         @cli.Command(positional: true, value_name: "WAV") path: str
         @cli.Command(long: "section", value_name: "NAME#N", help: "Complete occurrence in the print (repeatable)") sections: Vec<str>
-        @cli.Command(long: "window", value_name: "LABEL=START:END", help: "Half-open absolute score frames at the print rate (repeatable)") windows: Vec<str>
+        @cli.Command(long: "window", value_name: "LABEL=START:END", help: "Half-open absolute score frames at the print rate (repeatable); under 400 ms use RMS, not LUFS") windows: Vec<str>
         json: bool
     }
     /// Check the score, optionally rendering audio as well.
@@ -204,14 +204,14 @@ priv enum Args {
     }
     /// List, preview, rebase or discard pending changes.
     Changes(ChangeArgs)
-    /// List notes or append one to this revision.
+    /// List notes with `bmz note PATH`, or append one with --add.
     Note {
         @cli.Command(positional: true) path: Option<str>
         @cli.Command(value_name: "TEXT") add: Option<str>
         section: Option<str>
         part: Option<str>
         target: Option<str>
-        @cli.Command(value_name: "START:END", help: "Half-open frame interval") span: Option<str>
+        @cli.Command(value_name: "START:END", help: "Half-open 48 kHz frame interval; copy from bmz trace") span: Option<str>
         @cli.Command(long: "attach", delimiter: ",", value_name: "ID") attached: Vec<str>
         op_id: Option<str>
         expected_revision: Option<str>
