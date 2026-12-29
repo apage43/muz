@@ -31,6 +31,18 @@ Desk keeps the `bmz` executable it opened with for Bounce, comparisons and other
 
 `bmz` locates its Desk and host companions in the installation. Device inspection, playback and rendering can execute third-party code. Worker boundaries reduce the effect of crashes, not the authority of untrusted code. Inspect unfamiliar projects with `check --inventory` before allowing external execution. Keep credentials, prompts, plugin state, library paths, identifiable event reports and unredacted recordings private.
 
-DAWProject describes editable performance and routing with per-item fidelity. A bus receiving a post-fader send is an effect return, even if another track routes directly to it. Other buses stay submixes. Some hosts ignore sends to the master. Check the destination instrument’s pitch-wheel range against the score: a normal bend uses two semitones in each direction unless the external instrument specifies another range. MIDI does not describe the mixer.
+DAWProject describes editable performance and routing with per-item fidelity. A bus receiving a send is an effect return, even if another track routes directly to it. Other buses stay submixes. Some hosts ignore sends to the master. A sidechain is not a mix send: use the receiving track’s comment and project notes to reconnect each detector input and set its level. Check pre-fader taps and send automation in your host.
+
+For in-range automation, the exported BMZ device and its knob start at the value at beat zero. If the lane starts later, the original setting stays in effect until then. When a CLAP host indicates a playing lane, the plug-in keeps that starting value for rewind to zero and project recall instead of saving the last point played. Overriding the lane returns control to the knob. Hosts without this indication can recall the last value until the first automation event arrives. Check timing and smoothing in the destination DAW.
+
+Check the destination instrument’s pitch-wheel range: a normal bend uses two semitones in each direction unless the external instrument specifies another range. MIDI does not describe the mixer. A score that writes pitch sensitivity with RPN 0 can change how the exported bends sound. For a hosted instrument with an identified class, DAWProject can approximate keyswitches with short notes or holds. Verify the selected articulation, especially at simultaneous attacks. Missing state or a collision with played notes can prevent this conversion.
+
+Include a saved preset for external devices. A class ID alone can leave the notes editable but silent: Bitwig 6.0.11 omitted both CLAP instruments in a test without presets. `device.external_state_absent` warns about this, and `--strict` refuses the handoff. A missing or invalid file that the score explicitly requests is reported as dropped instead.
 
 Check the receiving DAW after opening and after saving/reopening. Compare the optional muted stems **instead of** their source tracks, one at a time. Neither an export report nor a successful plugin scan is an attended listening test.
+
+### Recovering an older Muz2 DAWProject
+
+Prefer a fresh export from the score. For an archive containing raw MZDS v1 built-ins, run `python3 tools/recover_dawproject.py old.dawproject -o new.dawproject --bmz build/bmz --plugin build/BMZ.clap` from the checkout. The destination must not exist. This runs the supplied BMZ plug-in to validate and re-save the old states. Install the matching BMZ plug-in in the DAW before opening the copy.
+
+The v1 format did not store a patch’s complete parameter definitions. Recovery stops on such a patch unless you use `--keep-patches`. That makes a **partial copy**: unresolved patches still reference Muz2 and may be silent. Retain the original archive and host environment. Check automation and listen again after saving and reopening, especially if the mix uses compression. Restoring the controls does not restore an earlier DSP implementation.

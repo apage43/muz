@@ -102,19 +102,38 @@ priv fn migration_state(name: str) -> bool {
 }
 
 priv fn migration_state_detail(path: str, move data: Vec<u8>) -> str {
-    let info = try { plugs.inspect_state(std.bytes.Bytes.from_vec(move data), path)? } catch {
-        e => return "${e.message}; retained for manual review"
+    // Before Rust wrapped DAWProject presets, plugins/nodeN.clap-preset
+    // held the raw v1 stream. Recognize it for inventory only: never relax
+    // the host's CLAP envelope or plugin-ID checks.
+    let raw = data.len() >= 6 && std.bytes.cmp(data[..4], "MZDS") == .Equal &&
+        std.bytes.load_u16_le(data, 4) == 1 && std.text.ascii_lower_str(path).ends_with(".clap-preset")
+    let info = if raw {
+        plugs.StateEnvelope { kind: "raw, no CLAP envelope", native: std.bytes.Bytes.from_vec(move data) }
+    } else {
+        try { plugs.inspect_state(std.bytes.Bytes.from_vec(move data), path)? } catch {
+            e => return "${e.message}; retained for manual review"
+        }
     }
     let instrument = info.id == DAW_INSTRUMENT || info.id == "com.plausiblyreliable.muz2.instrument"
     let effect = info.id == DAW_EFFECT || info.id == "com.plausiblyreliable.muz2.fx"
     let prefix = if info.kind.is_empty() { "" } else { "${info.kind} · " }
     if instrument || effect || !info.native.is_empty() {
+        if !info.id.is_empty() && !instrument && !effect {
+            return "${prefix}unrelated plugin ID; native-looking payload not interpreted"
+        }
+        let legacy = info.native.len() >= 6 && std.bytes.load_u16_le(info.native, 4) == 1
         for role in [true, false] {
             if (instrument && !role) || (effect && role) { continue }
             let id = try { sound.inspect_preset(info.native, role)? } catch { _ => continue }
             let device = if id.starts_with("patch.") { "patch" } else { id.clone() }
             let kind = if role { "instrument" } else { "FX" }
+            if legacy {
+                return "${prefix}MZDS v1 $kind · $device metadata; preserved unchanged, audition a separate v2 save (sound may differ)"
+            }
             return "${prefix}MZDS v2 $kind · $device metadata; re-export from source and audition"
+        }
+        if legacy {
+            return "${prefix}MZDS v1 invalid or unsupported native state; requires a complete self-contained built-in, patches lack parameter schemas; retained for manual review"
         }
         return "${prefix}invalid or unsupported native state; retained for manual review"
     }

@@ -47,6 +47,19 @@ def states(root):
         name = b'com.plausiblyreliable.muz2.' + kind
         return b'clap' + struct.pack('>I', len(name)) + name + value
 
+    # Rust 83b2a9d..1fc1f47: raw DeviceState (even for .clap-preset),
+    # including every named slot and no param_specs member.
+    def legacy(kind, params, patch=None):
+        tail = json.dumps(dict(voice_mode='Poly', patch=patch, asset_path=None), separators=(',', ':')).encode()
+        slots = b''.join(struct.pack('<H', i) + field(name) + struct.pack('<f', value)
+                         for i, (name, value) in enumerate(params))
+        return b'MZDS' + struct.pack('<HH', 1, 0) + field(kind) + struct.pack('<I', len(params)) + slots + field(tail)
+
+    drums = legacy(b'synth.drums', [(b'gain_db', -12)])
+    comp = legacy(b'fx.comp', [(b'threshold_db', -24), (b'ratio', 2), (b'attack_ms', 15),
+                               (b'release_ms', 70), (b'makeup_db', 3)])
+    patch = legacy(b'patch.USER-SECRET', [(b'level', 0.25)], dict(name='USER-SECRET', state_f32_slots=0,
+                   delay_line_slots=0, ops=[{'Param': 0}], out_left=0, out_right=0))
     chunk = (b'MZDS\x02\x00\x00\x00' + field(b'synth.studio') + struct.pack('<I', 0)
              + field(b'{"voice_mode":"Poly","param_specs":[]}'))
     uid = b'112233445566778899AABBCCDDEEFF01'
@@ -54,6 +67,14 @@ def states(root):
            + struct.pack('<I4sQQ', 1, b'Comp', 48, 4))
     files = {
         'keys.clap-preset': preset(b'instrument', chunk),
+        'node1.clap-preset': drums,
+        'comp.state': comp,
+        'wrapped-v1.clap-preset': preset(b'fx', comp),
+        'wrong-role-v1.clap-preset': preset(b'fx', drums),
+        'foreign.clap-preset': preset(b'unrelated', drums),
+        'patch-v1.clap-preset': patch,
+        'forged-v1.state': comp.replace(b'attack_ms', b'attacK_ms'),
+        'partial-v1.clap-preset': comp[:-1],
         'incorrect.clap-preset': preset(b'fx', chunk),
         'broken.clap-preset': b'clap\xff\xff\xff\xff',
         'broken.state': chunk[:-1],
@@ -129,6 +150,16 @@ def check_evidence(report, old, new=None):
 
 def check_archive(report, old, new=None):
     files = {row['path']: row for row in report['files']}
+    for name, role, kind in (('node1.clap-preset', 'instrument', 'synth.drums'),
+                             ('comp.state', 'FX', 'fx.comp'), ('wrapped-v1.clap-preset', 'FX', 'fx.comp')):
+        row = files[name]
+        assert row['kind'] == 'plugin state' and row['status'] == 'review'
+        assert f'MZDS v1 {role}' in row['detail'] and kind in row['detail'] and 'audition' in row['detail']
+    assert 'no CLAP envelope' in files['node1.clap-preset']['detail']
+    assert 'unrelated plugin ID' in files['foreign.clap-preset']['detail']
+    for name in ('wrong-role-v1.clap-preset', 'patch-v1.clap-preset', 'forged-v1.state', 'partial-v1.clap-preset'):
+        detail = files[name]['detail']
+        assert 'MZDS v1 invalid or unsupported' in detail and 'audition' not in detail
     paths = {str(p.relative_to(old)) for p in old.rglob('*') if p.is_file()}
     # A private subtree is one explicit exclusion. Caches, including Rust
     # freezes and a custom phrase-cache directory, are inventoried per file.

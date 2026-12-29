@@ -1,7 +1,7 @@
 namespace sound
 
-// Raw DeviceState v2, without the CLAP preset envelope. The instance owns the
-// validated chunk, so a save changes only the four bytes at each slot offset.
+// Raw DeviceState, without the CLAP preset envelope. A writable instance owns
+// a v2 chunk, so a save changes only the four bytes at each slot offset.
 priv const PRESET_BYTES: u64 = 16 << 20
 priv const PRESET_PARAMS: u64 = 128
 priv const PRESET_TAIL: str = r#"{"voice_mode":"Poly","patch":null,"asset_path":null,"param_specs":[]}"#
@@ -15,24 +15,64 @@ priv fn preset_bytes(mut r: std.bytes.Reader) -> Option<[u8]> {
     r.take(size.to_u64())
 }
 
-priv fn preset_layout(data: [u8], mut offsets: [u64]) -> Option<(str, u64, u64)> {
-    let r = std.bytes.Reader.new(data)
-    if data.len() > PRESET_BYTES || std.bytes.cmp(r.take(4)?, "MZDS") != .Equal ||
-        r.u16_le()? != 2 || r.u16_le()? != 0 { return .None }
+priv fn preset_header(mut r: std.bytes.Reader) -> Option<(str, bool)> {
+    if r.remaining() > PRESET_BYTES || std.bytes.cmp(r.take(4)?, "MZDS") != .Equal { return .None }
+    let version = r.u16_le()?
+    if (version != 1 && version != 2) || r.u16_le()? != 0 { return .None }
     let id = std.bytes.to_str(preset_bytes(mut r)?) ?? return .None
     if id.is_empty() || id.contains("\0") { return .None }
+    .Some((move id, version == 1))
+}
+
+// Rust 83b2a9d and 1fc1f47: from_instance wrote the whole catalogue in
+// index order. No patch schemas, beat bindings, rack branches, kits or zones
+// were encoded. Admit only complete, self-contained historical layouts.
+priv fn preset_v1_slots(s: PlugPreset, count: u64) -> bool {
+    // The first compressor predated upward compression, knee and wet/dry.
+    // Those additions are inactive at the current defaults. Its detector
+    // changed, so recovering the controls does not imply identical audio.
+    if s.id == "fx.comp" {
+        return (count == 5 || count == 11) && s.params.len() == 11 &&
+            s.params[5].value == 0.0 && s.params[8].value == 0.0 && s.params[9].value == 1.0
+    }
+    if s.id == "fx.gain" {
+        return (count == 1 || count == 2) && s.params.len() == 3 &&
+            s.params[1].value == 0.0 && s.params[2].value == 1.0
+    }
+    if count != s.params.len() { return false }
+    match s.id {
+        "synth.drums" => count == 1,
+        "fx.hp" | "fx.lp" | "fx.bp" | "bus.stereo" => count == 2,
+        "fx.amp_crunch" | "fx.bitcrusher" => count == 3,
+        "synth.waveguide" | "fx.eq" | "fx.limiter" | "fx.pitch_shift" | "fx.sympathetic" |
+            "fx.stereo" | "fx.spring" | "fx.freq_shift" => count == 4,
+        "fx.delay" | "fx.allpass" | "fx.rotary" | "fx.transient" => count == 5,
+        "fx.granular" | "fx.gate" => count == 6,
+        "fx.reverb" | "fx.chorus" | "fx.drive" | "fx.morph_filter" | "fx.stutter" => count == 7,
+        "fx.tape" | "fx.envelope_filter" => count == 8,
+        "synth.studio" | "sampler.clean_strat" | "vocal.synth" | "fx.stage" => count == 12,
+        _ => false,
+    }
+}
+
+priv fn preset_layout(mut r: std.bytes.Reader, mut offsets: [u64], s: PlugPreset, legacy: bool) -> Option<(u64, u64)> {
     let count = r.u32_le()?.to_u64()
-    if count > offsets.len() { return .None }
-    for _ in 0..count {
+    if count > offsets.len() || (legacy && !preset_v1_slots(s, count)) { return .None }
+    for slot in 0..count {
         let i = r.u16_le()?.to_u64()
-        // The binary name is descriptive. Only the index identifies a slot.
-        if i >= offsets.len() || offsets[i] != 0 || !std.bytes.is_valid_utf8(preset_bytes(mut r)?) { return .None }
+        if i >= offsets.len() || offsets[i] != 0 { return .None }
+        let name = preset_bytes(mut r)?
+        // v2 identifies a slot by index alone. For v1 the name must also
+        // corroborate the layout; never use it to remap a changed device.
+        if legacy {
+            if i != slot || std.bytes.cmp(name, s.params[i].name) != .Equal { return .None }
+        } else if !std.bytes.is_valid_utf8(name) { return .None }
         offsets[i] = r.pos()
         r.skip(4)?
     }
     let size = r.u32_le()?.to_u64()
     if size != r.remaining() { return .None }
-    .Some((move id, count, r.pos()))
+    .Some((count, r.pos()))
 }
 
 priv fn preset_builtin(mut s: PlugPreset) fails { roll.Error } {
@@ -59,8 +99,9 @@ priv fn preset_string(mut out: std.bytes.Bytes, bytes: [u8]) {
 
 // New devices and sparse states need a writable value for every host slot.
 // Keep the original JSON verbatim, including graph tables and asset metadata.
-priv fn preset_pack(mut s: PlugPreset, tail: [u8]) fails { roll.Error } {
-    let size = 20 + s.id.len() + tail.len()
+priv fn preset_pack(mut s: PlugPreset, tail: [u8], legacy: bool = false) fails { roll.Error } {
+    let specs = if legacy { r#","param_specs":[]"# } else { "" }
+    let size = 20 + s.id.len() + tail.len() + specs.len()
     for p in s.params { size += 10 + p.name.len() }
     if size > PRESET_BYTES { fail preset_error("expanded state exceeds size limit") }
     let out = std.bytes.Bytes.with_capacity(size)
@@ -75,7 +116,16 @@ priv fn preset_pack(mut s: PlugPreset, tail: [u8]) fails { roll.Error } {
         s.params[i].offset = out.len()
         out.push_u32_le(s.params[i].value.to_f32().to_bits())
     }
-    preset_string(mut out, tail)
+    if legacy {
+        // Insert just before the validated object's closing brace. Preserve
+        // even escaped vocal names and whitespace without re-encoding them.
+        let end = tail.len() - 1
+        while tail[end] != 0x7d { end -= 1 }
+        out.push_u32_le((tail.len() + specs.len()).to_u32())
+        out.push_bytes(tail[..end])
+        out.push_str(specs)
+        out.push_bytes(tail[end..])
+    } else { preset_string(mut out, tail) }
     s.raw = out.into_vec()
 }
 
@@ -93,16 +143,18 @@ priv fn preset_voice(mut s: PlugPreset, v: std.json.Cursor) fails { std.json.Bad
     if !(s.mode is "Melody" | "Rap" | "Spoken" | "Choir") || s.voice.contains("\0") { fail preset_error("invalid vocal mode") }
 }
 
-priv fn preset_tail(mut s: PlugPreset, tail: [u8], patch_device: bool) fails { std.json.Bad, roll.Error } {
+priv fn preset_tail(mut s: PlugPreset, tail: [u8], patch_device: bool, legacy: bool) fails { std.json.Bad, roll.Error } {
     let r = std.json.Pull.with_surrogates(tail, .Reject)
     r.enter_object()?
     let seen = 0u64
     while r.next_field_key()? is .Some(raw) {
         let key = std.json.key_str(raw)?
-        preset_mark(mut seen, key, ["voice_mode", "param_specs", "patch", "asset_path"])?
+        if legacy { preset_mark(mut seen, key, ["voice_mode", "patch", "asset_path"])? }
+        else { preset_mark(mut seen, key, ["voice_mode", "param_specs", "patch", "asset_path"])? }
         if key == "voice_mode" { preset_voice(mut s, std.json.Cursor.new(r.read_raw()?))? }
         else if key == "param_specs" { preset_specs(mut s, mut r, patch_device)? }
         else if r.peek_kind()? == .Null { r.read_null()? }
+        else if legacy { fail preset_error("v1 recovery requires a self-contained built-in") }
         else if key == "asset_path" {
             s.asset = r.read_str()?
             if s.asset.is_empty() || s.asset.contains("\0") { fail preset_error("invalid asset path") }
@@ -116,7 +168,8 @@ priv fn preset_tail(mut s: PlugPreset, tail: [u8], patch_device: bool) fails { s
             s.patch_json = std.bytes.to_str(program) ?? fail preset_error("invalid patch text")
         }
     }
-    if !r.at_end() || (seen & 3) != 3 || (patch_device && s.patch_json.is_empty()) {
+    let complete = if legacy { seen == 7 } else { (seen & 3) == 3 }
+    if !r.at_end() || !complete || (patch_device && s.patch_json.is_empty()) {
         fail preset_error("incomplete or trailing JSON")
     }
 }
@@ -139,13 +192,16 @@ priv fn decode_preset(data: [u8], instrument: bool, writable: bool) -> PlugPrese
         preset_pack(mut s, PRESET_TAIL)?
         return s
     }
-    let offsets = [0u64; 128]
-    let .Some((id, count, start)) = preset_layout(data, mut offsets) else { fail preset_error("invalid binary layout") }
+    let r = std.bytes.Reader.new(data)
+    let .Some((id, legacy)) = preset_header(mut r) else { fail preset_error("invalid binary header") }
     let s = PlugPreset { id, instrument }
     let patch_device = s.id.starts_with("patch.")
+    if legacy && patch_device { fail preset_error("v1 patches have no parameter schema") }
     if !patch_device { preset_builtin(mut s)? }
+    let offsets = [0u64; 128]
+    let .Some((count, start)) = preset_layout(mut r, mut offsets, s, legacy) else { fail preset_error("invalid binary layout") }
     let tail = data[start..]
-    try { preset_tail(mut s, tail, patch_device)? } catch {
+    try { preset_tail(mut s, tail, patch_device, legacy)? } catch {
         std.json.Bad { .. } => fail preset_error("invalid JSON metadata"),
         _ => ?
     }
@@ -166,7 +222,7 @@ priv fn decode_preset(data: [u8], instrument: bool, writable: bool) -> PlugPrese
         s.params[i].low = s.params[i].low.min(low)
         s.params[i].high = s.params[i].high.max(high)
     }
-    if count == s.params.len() { s.raw = std.slice.to_vec(data) }
-    else { preset_pack(mut s, tail)? }
+    if !legacy && count == s.params.len() { s.raw = std.slice.to_vec(data) }
+    else { preset_pack(mut s, tail, legacy)? }
     s
 }

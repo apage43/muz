@@ -4,6 +4,91 @@ priv fn preset_rejected(data: [u8], instrument: bool) -> bool {
     try { let _ = plug_preset(data, instrument)?; false } catch { roll.Error { .. } => true }
 }
 
+priv const PRESET_V1_TAIL: str = r#"{"voice_mode":"Poly","patch":null,"asset_path":null}"#
+
+priv fn preset_v1(id: str, names: [str], values: [f32], tail: str = PRESET_V1_TAIL) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MZDS")
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    preset_string(mut b, id)
+    b.push_u32_le(names.len().to_u32())
+    for i in 0..names.len() {
+        b.push_u16_le(i.to_u16())
+        preset_string(mut b, names[i])
+        b.push_u32_le(values[i].to_bits())
+    }
+    preset_string(mut b, tail)
+    b
+}
+
+test "Rust v1 built-in plays the same notes as an independently prepared v2 and saves only v2" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, std.tasks.Tasks.Deterministic } {
+        let controls = ["gain_db", "cutoff_hz", "resonance", "waveform", "attack_s", "decay_s", "sustain",
+                        "release_s", "drive", "filter_mode", "vibrato_hz", "vibrato_semitones"]
+        let values: [f32; 12] = [-21.0, 1800.0, 0.707, 2.0, 0.005, 0.12, 0.7, 0.2, 1.0, 0.0, 5.0, 0.0]
+        let old = preset_v1("synth.studio", controls, values)
+        let base = plug_preset([], true)?
+        let v2 = std.bytes.Bytes.from_vec(move base.raw)
+        for i in 0..values.len() { v2.put_u32_le(base.params[i].offset, values[i].to_bits()) }
+        let (saved, a) = plug_prepare(old, true, 48000)?
+        defer plug_finish(mut a)
+        let (_, b) = plug_prepare(v2, true, 48000)?
+        defer plug_finish(mut b)
+        assert std.bytes.load_u16_le(old, 4) == 1 && std.bytes.cmp(saved.raw, v2) == .Equal
+        let on = PlugEvent { kind: 1, channel: 0, key: 60, note_id: 7, index: 0, value: 0.8 }
+        plug_apply(mut a, on)
+        plug_apply(mut b, on)
+        let peak = 0.0f32
+        for i in 0..1024 {
+            let x = plug_tick(mut a, Pair {}, .None)
+            let y = plug_tick(mut b, Pair {}, .None)
+            assert x.l == y.l && x.r == y.r
+            peak = peak.max(x.l.abs())
+        }
+        assert peak > 0.001
+    }
+}
+
+test "v1 compressor controls expand only the documented layout and all v2 offsets are writable" {
+    let names = ["threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db"]
+    let values: [f32; 5] = [-24.0, 2.0, 15.0, 70.0, 3.0]
+    let old = preset_v1("fx.comp", names, values)
+    let upgraded = plug_preset(old, false)?
+    assert upgraded.params.len() == 11 && upgraded.params[5].value == 0.0 &&
+        upgraded.params[8].value == 0.0 && upgraded.params[9].value == 1.0
+    let saved = std.bytes.Bytes.from_vec(move upgraded.raw)
+    saved.put_u32_le(upgraded.params[9].offset, 0.375f32.to_bits())
+    let again = plug_preset(saved, false)?
+    for i in 0..names.len() { assert again.params[i].value == values[i].to_f64() }
+    assert again.params[9].value == 0.375 && std.bytes.cmp(again.raw, saved) == .Equal
+    assert preset_rejected(preset_v1("fx.comp", names[..4], values[..4]), false)
+    assert preset_rejected(preset_v1("fx.comp", ["threshold_db", "ratio", "release_ms", "attack_ms", "makeup_db"], values), false)
+}
+
+test "v1 requires the exact historical tail, device, role and named slot layout" {
+    let old = preset_v1("bus.stereo", ["gain_db", "pan"], [-8.0, 0.25])
+    for i in 1..old.len() { assert preset_rejected(old.view_of()[..i], false) }
+    assert preset_rejected(old, true)
+    assert preset_rejected(preset_v1("bus.stereo", ["gain_db"], [-8.0]), false)
+    assert preset_rejected(preset_v1("synth.drums", ["gain_db"], [std.f32.from_bits(0x7f800000)]), true)
+    for tail in [PRESET_TAIL, r#"{"voice_mode":"Poly","patch":null}"#,
+                 r#"{"patch":null,"asset_path":null,"voice_mode":"Poly","voice_\u006dode":"Mono"}"#,
+                 PRESET_V1_TAIL.replace("Poly", "Unknown"), PRESET_V1_TAIL.replace("null", "{}"),
+                 r#"{"voice_mode":"Poly","patch":null,"asset_path":"old.sfz"}"#] {
+        assert preset_rejected(preset_v1("synth.drums", ["gain_db"], [-5.0], tail), true)
+    }
+    let patch = r#"{"voice_mode":"Poly","asset_path":null,"patch":{"name":"pulse","state_f32_slots":0,"delay_line_slots":0,"ops":[{"Param":0}],"out_left":0,"out_right":0}}"#
+    assert preset_rejected(preset_v1("patch.pulse", ["level"], [0.25], patch), true)
+    old.put_u16_le(4, 2)
+    assert preset_rejected(old, false)
+    old.put_u16_le(4, 3)
+    assert preset_rejected(old, false)
+    old.put_u16_le(4, 1)
+    old.put_u16_le(6, 1)
+    assert preset_rejected(old, false)
+}
+
 test "DeviceState refuses truncation, forged lengths, non-finite values and duplicate indices" {
     let s = plug_preset([], false)?
     for n in 1..s.raw.len() { assert preset_rejected(s.raw[..n], false) }

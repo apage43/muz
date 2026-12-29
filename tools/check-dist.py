@@ -2,6 +2,7 @@
 """Exercise both extracted distributions without a checkout, display, device or ambient registry."""
 
 import argparse
+from base64 import b64decode, b64encode
 import hashlib
 import importlib.util
 import json
@@ -15,6 +16,8 @@ import sys
 import tarfile
 import tempfile
 import wave
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path('share/bmz')
@@ -304,6 +307,65 @@ def portable_revision(run, data, work):
     assert b'E0370' in run('bmz', 'eval', moved, '--json', reject=True)
 
 
+def recover_project(run, root, work):
+    source, dest = work / 'old.dawproject', work / 'copy.dawproject'
+    tool = (sys.executable, root / DATA / 'tools/recover_dawproject.py', source, '-o', dest,
+            '--bmz', root / 'bin/bmz', '--plugin', root / 'lib/BMZ.clap')
+    old = 'com.plausiblyreliable.muz2.instrument'
+
+    def string(text):
+        return struct.pack('<I', len(text)) + text
+
+    def preset(kind):
+        tail = b'{"voice_mode":"Poly","patch":null,"asset_path":null}'
+        return (b'MZDS\x01\0\0\0' + string(kind) + struct.pack('<IH', 1, 0) +
+                string(b'gain_db') + struct.pack('<f', -21) + string(tail))
+
+    raw, patch = preset(b'synth.drums'), preset(b'patch.unresolved')
+    def write(*, unresolved=False, mirror=-21, state=raw, comment=raw, role='instrument'):
+        project = ET.Element('Project', version='1.0')
+        device = ET.SubElement(project, 'ClapPlugin', deviceID=old, deviceRole=role,
+                               comment='muz2-state:' + b64encode(comment).decode())
+        ET.SubElement(device, 'State', path='plugins/old.clap-preset')
+        ET.SubElement(ET.SubElement(device, 'Parameters'), 'RealParameter', parameterID='0', id='gain',
+                      name='gain_db', unit='decibel', min='-96', max='24', value=str(mirror))
+        lane = ET.SubElement(project, 'Points', unit='decibel')
+        ET.SubElement(lane, 'Target', parameter='gain')
+        ET.SubElement(lane, 'RealPoint', time='1', value='-36', interpolation='linear')
+        with ZipFile(source, 'w') as z:
+            if unresolved:
+                other = ET.SubElement(project, 'ClapPlugin', deviceID=old, deviceRole='instrument',
+                                      comment='muz2-state:' + b64encode(patch).decode())
+                ET.SubElement(other, 'State', path='plugins/other.clap-preset')
+                z.writestr('plugins/other.clap-preset', patch)
+            z.writestr('plugins/old.clap-preset', state)
+            z.writestr('project.xml', ET.tostring(project))
+            z.writestr('audio/stem.wav', b'unrelated data')
+
+    for options in (dict(mirror=-12), dict(state=raw[:-1], comment=raw[:-1]), dict(role='audioFX'),
+                    dict(comment=patch), dict(unresolved=True)):
+        write(**options)
+        run(*tool, reject=True)
+        assert not dest.exists()
+    original = source.read_bytes()
+    assert b'PARTIAL' in run(*tool, '--keep-patches')
+    with ZipFile(dest) as z:
+        project = ET.fromstring(z.read('project.xml'))
+        device, other = project.findall('ClapPlugin')
+        assert other.get('deviceID') == old and z.read(other.find('State').get('path')) == patch
+        assert z.read('audio/stem.wav') == b'unrelated data' and 'plugins/old.clap-preset' not in z.namelist()
+        new = 'com.plausiblyreliable.bmz.instrument'
+        state = b64decode(device.attrib['comment'].split(':', 1)[1], validate=True)
+        assert device.get('deviceID') == new and state.startswith(b'MZDS\x02' + raw[5:41])
+        assert z.read(device.find('State').get('path')) == b'clap' + struct.pack('>I', len(new)) + new.encode() + state
+        assert float(device.find('Parameters/RealParameter').get('value')) == .625
+        assert project.find('Points').get('unit') == 'normalized'
+        assert float(project.find('Points/RealPoint').get('value')) == .5
+    saved = dest.read_bytes()
+    run(*tool, '--keep-patches', reject=True)
+    assert source.read_bytes() == original and dest.read_bytes() == saved
+
+
 def qualify(archive, profile, work, *, headless_only, isolated):
     unpacked = work / 'unpacked'
     manifest = extract(archive, unpacked, profile)
@@ -375,6 +437,7 @@ def qualify(archive, profile, work, *, headless_only, isolated):
     instrument = json.loads(run('bmz', 'devices', 'inspect', root / 'lib/BMZ.clap', '--class',
                                 'com.plausiblyreliable.bmz.instrument', '--no-daemon', '--json'))
     assert instrument['instrument'] and instrument['outputs'] and not instrument['editor']
+    recover_project(run, root, work)
     probe = None
     if not headless_only:
         # Only these third-party test modules themselves need X11. Neither

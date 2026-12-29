@@ -18,7 +18,7 @@ RELEASE = ['check', 'test-examples', 'test-physical', 'test-dsp', 'test-cutover'
 FORMAT = ['build/bmz', 'fmt', '--check', 'std', 'packs', 'examples']
 ORACLES = ('projects', 'events', 'schedule', 'corpus-audio')
 PACKAGING = ('tools/dist.py', 'tools/release/', 'tools/juce_state.py',
-             'tools/pianoteq_state.py', 'tools/package_bmz_clap.py')
+             'tools/pianoteq_state.py', 'tools/package_bmz_clap.py', 'tools/recover_dawproject.py')
 
 
 def environment(root):

@@ -76,6 +76,12 @@ paths are relative to that file. Capture uses a private copy of activation
 preferences and re-saves through bmz devices state. Factory capture also
 requires the matching standalone. Use --inspect to check a component offline.
 
+For old Muz2 DAWProject archives with raw MZDS v1 states, run:
+  python3 share/bmz/tools/recover_dawproject.py old.dawproject -o new.dawproject --bmz bin/bmz --plugin lib/BMZ.clap
+The destination must be new. This runs the supplied plug-in. Use
+--keep-patches only for a partial recovery: the old patch devices keep their
+Muz2 IDs and may not play. Keep the originals and compare the new mix.
+
 package_bmz_clap.py --platform linux --cdylib lib/BMZ.clap --out bundle
 lays out a supplied library without running it. Supply a Windows DLL for
 --platform windows or a macOS dylib for --platform macos. Layout is not a

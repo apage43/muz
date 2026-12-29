@@ -17,7 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build'
 SHARE = 'share/bmz'
-TOOLS = ('juce_state.py', 'pianoteq_state.py', 'package_bmz_clap.py')
+TOOLS = ('juce_state.py', 'pianoteq_state.py', 'package_bmz_clap.py', 'recover_dawproject.py')
 SKILLS = ('bmz-ab', 'bmz-note', 'bmz-request', 'bmz-visualizer')
 # Publish only public inputs, never a personal score, sample, state or cache
 # that happens to sit alongside the examples or library.
