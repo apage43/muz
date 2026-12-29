@@ -1,6 +1,6 @@
 namespace session
 
-test "fast paired pages preserve wet PCM, input alignment and the last frame across an off-grid resume" {
+test "live paired pages preserve wet PCM, input alignment and the last frame across an off-grid resume" {
     provide { std.sys.Host, Rendering, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-monitor-pages")?
         defer tmp.close_quiet()

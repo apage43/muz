@@ -81,10 +81,6 @@ priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -
     let reporting = !opts.live
     let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
     if reporting { sound.report_unanswered(mut engine, p.music, p.rig) }
-    collect_engine(move engine)?
-}
-
-priv fn collect_engine(move engine: sound.Engine) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
     let start = engine.first
     if resident_limit(start, engine.end) is .Some(err) {
         sound.close(mut engine)

@@ -155,9 +155,8 @@ priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move op
         fail move err
     }
     let total = engine.end - cue + (if repeat.is_some() { length } else { 0u64 })
-    let planned = total + (engine.first - engine.at) + engine.latency
-    if repeat.is_some() { planned += std.num.min(s.loop_start, 4 * RATE) + engine.latency }
-    s.cached_loop = .None
+    let planned = total + engine.latency
+    if repeat.is_some() { planned += engine.latency }
     s.meters.clear()
     for _ in 1..engine.signals.len() { s.meters.push([]) }
     SeekPass { cue, total, master, once: s.playback == .Once, setup_ns, planned,
@@ -189,7 +188,7 @@ priv fn suspend_live(mut s: Desk, release: bool) needs { patch.Jit, host.Worker,
 // The loop tail and the subsequent full pass have independent DSP histories.
 // Do not rotate the tail into the full pass or move a live producer's frontier.
 priv fn replay_offset(s: Desk, q: SeekPass, at: u64) -> Option<u64> {
-    if !s.fast_seek || q.mix != s.recorder.mix || q.once != (s.playback == .Once) { return .None }
+    if q.mix != s.recorder.mix || q.once != (s.playback == .Once) { return .None }
     if q.once {
         if at >= q.cue + q.valid_from && at - q.cue < q.frames { return .Some(at - q.cue) }
     } else if q.valid_from == 0 {
@@ -280,11 +279,10 @@ priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut pr
         s.history_playing = ""
         s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
         s.trial = false; s.preview = adjusted(s); s.comparing = false
-        let chased = cue > 4 * RATE
-        submitted(mut s, if s.preview { "Live mix" } else if chased { "Live · chase" } else { "Live" })
+        submitted(mut s, if s.preview { "Live mix" } else { "Live" })
         let action = if s.playback == .Loop { "Looping" } else { "Playing once" }
         s.status = if s.post_roll != 0 { "Playing release · Space to pause" }
-            else if chased { "$action · four-second pre-roll · Space to pause" } else { "$action · Space to pause" }
+            else { "$action · Space to pause" }
     } else if !output.feed(mut s.player, pcm, at, frames, refill, master) {
         refresh(mut s)
         fail conflict(s.status)

@@ -84,7 +84,7 @@ pub fn close(mut e: Engine) needs { patch.Jit, host.Worker } {
     for c in mut e.channels { close_channel(mut c) }
 }
 
-/// A replacement Fast pass waits for the previous renderer to retire.
+/// A replacement live pass waits for the previous renderer to retire.
 /// Close independent process groups concurrently, still joining every
 /// close before the next graph may launch. Inline callers need no pool.
 pub fn retire_playback(mut e: Engine) needs { patch.Jit, host.Worker, std.tasks.Tasks } {
@@ -312,7 +312,9 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
     if !seconds.is_finite() || seconds < 0.0 || seconds > 86400.0 { fail issue(clock.tail_site, "E0381", "Invalid export tail") }
     let end = if opts.end == 0 { form + sample_at(seconds, opts.rate) } else { opts.end }
     if opts.first >= end { fail issue(roll.Site {}, "E0381", "The render range is empty") }
-    let at = if note.is_some() { opts.first } else if opts.live_seek { behind(opts.first, 4 * opts.rate) }
+    // Desk chases events at the cue. Only an explicit preview or an exact
+    // render runs earlier audio. Route latency is still primed below.
+    let at = if note.is_some() || opts.live_seek { opts.first }
         else if opts.preview { preview_origin(opts.first, opts.rate) } else { 0u64 }
     let auto_tail = until_silent(p, opts)
     let e = Engine { at, first: opts.first, end, rate: opts.rate, block: opts.block, auto_tail,

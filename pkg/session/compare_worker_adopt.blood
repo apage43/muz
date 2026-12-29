@@ -6,8 +6,8 @@ priv fn play_comparison(mut s: Desk, move pair: Pair, generation: u64)
         needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
     require_live_comparison(s)?
     let next_trial = !s.comparing || !s.trial
-    if next_trial { submit(mut s, pair.staged, .StagedB, true, false)? }
-    else { submit(mut s, pair.saved, .SavedA, true, false)? }
+    if next_trial { submit(mut s, pair.staged, .StagedB, true)? }
+    else { submit(mut s, pair.saved, .SavedA, true)? }
     s.meters.clear()
     s.comparison = .Some(move pair)
     s.review_generation = generation

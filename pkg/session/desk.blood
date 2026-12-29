@@ -41,8 +41,6 @@ pub struct Desk {
     review: Review = Review {}
     plugin_preview: PluginPreview = PluginPreview {}
     telemetry: output.Status = output.Status {}
-    skipped_checkpoints: u64 = 0
-    fast_seek: bool = true
     daemon: str = "auto"
     sink: str = ""
     midi_source: str = ""
@@ -54,9 +52,7 @@ pub struct Desk {
     reconciling: bool = false
     priv sequence: u64 = 0
     priv confirmed_revision: str = ""
-    priv cached_loop: Option<Audio> = .None
     priv replay: Option<SeekPass> = .None
-    priv touched: bool = false
     project: str
     piece: str = ""
     revision: str = ""
@@ -395,7 +391,7 @@ pub fn quiet(mut s: Desk) needs { output.Linux } {
 @derive(Copy, Eq)
 priv enum MixSource { Live, Preview, SavedA, StagedB }
 
-priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool, glide: bool) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
     cancel_remix(mut s)
     review_leave(mut s)
     if s.worker_failed { fail conflict("Restart playback first · draft retained") }
@@ -411,7 +407,7 @@ priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool
         return
     }
     let ok = if keep_position && s.requested && s.playback == mode && s.origin == audio.start && (mode == .Once || s.loop_end == audio.end) {
-        output.replace(mut s.player, audio.pcm, glide)
+        output.replace(mut s.player, audio.pcm, false)
     } else { output.play(mut s.player, audio.pcm, offset, silent, mode) }
     s.origin = audio.start
     s.meter_offset = 0
@@ -424,7 +420,7 @@ priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool
     if !ok { refresh(mut s); fail conflict(s.status) }
     submitted(mut s, match source {
         .SavedA => "Saved A", .StagedB => "Staged B", .Preview => "Live mix"
-        .Live => if s.fast_seek { "Live · chase" } else { "Live · exact" }
+        .Live => "Live"
     })
 }
 
@@ -455,7 +451,6 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     let same = mode == s.playback && start == s.loop_start && end == s.loop_end
     if same { suspend_live(mut s, s.requested || !s.history_playing.is_empty()) }
     else { stop(mut s) }
-    if s.playback != mode { s.cached_loop = .None }
     s.post_roll = 0
     s.loop_start = start; s.loop_end = end; s.frame = frame; s.pending_pause = false
     s.playback = mode

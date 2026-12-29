@@ -26,7 +26,6 @@ priv enum Msg {
     Plugin { action: PluginAction }
     Choir { action: ChoirAction }
     Approve { action: ApprovalAction }
-    SeekMode
     Reconnect
     Release { transport: bool }
     RestartDaemon
@@ -209,7 +208,6 @@ priv fn handle_message(mut s: Studio, move msg: Msg) needs { std.sys.Fs, std.sys
             else if connect_project(mut s) { s.live.status = "Supervisor restarted · playback stopped · press Play" }
         }
         .Release(transport) => relinquish(mut s, transport)
-        .SeekMode => session.seek_mode(mut s.live)
         .Health(action) => health_action(mut s, move action)
         .Discuss(action) => discuss(mut s, move action)
         .Choir(action) => choir_action(mut s, move action)

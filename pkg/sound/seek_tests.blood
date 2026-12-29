@@ -1,6 +1,6 @@
 namespace sound
 
-test "the first live quantum chases only held bends, controller state and absolute mix automation" {
+test "the first live quantum chases the current note, channel bends, controllers and absolute mix automation" {
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece chase
 tempo 120bpm
@@ -10,22 +10,22 @@ track lead = line -> synth.studio() -> master @ 0dB
 automate lead.gain_db = curve([[0, 0dB], [4beats, -6dB]])
 "#)?
         let p = prepare(mut m, "test")?
-        let opts = Options { first: 56000, end: 56001, block: 16, live_seek: true, rate: 8000 }
+        let opts = Options { first: 56003, end: 56004, block: 16, live_seek: true, rate: 8000 }
         load(mut m, mut p, ".", "test", opts)?
         let prior = m.tracks[0].tones[0].id
-        let id = m.tracks[0].tones[1].id
+        let id = m.tracks[0].tones[3].id
         m.tracks[0].controls = [
             perform.Control { kind: "cc", number: 11, at: 0.0, value: 0.25, site: roll.Site {} },
             perform.Control { kind: "bend", tone: prior, at: 1.0, value: 2.0, site: roll.Site {} },
-            perform.Control { kind: "bend", tone: id, at: 2.0, value: -1.0, site: roll.Site {} },
-            perform.Control { kind: "bend", tone: id, at: 2.1, value: -0.25, site: roll.Site {} },
-            perform.Control { kind: "bend", at: 2.2, value: 0.75, site: roll.Site {} },
-            perform.Control { kind: "cc", number: 11, at: 2.3, value: 0.5, site: roll.Site {} }]
+            perform.Control { kind: "bend", tone: id, at: 6.0, value: -1.0, site: roll.Site {} },
+            perform.Control { kind: "bend", tone: id, at: 6.1, value: -0.25, site: roll.Site {} },
+            perform.Control { kind: "bend", at: 6.2, value: 0.75, site: roll.Site {} },
+            perform.Control { kind: "cc", number: 11, at: 6.3, value: 0.5, site: roll.Site {} }]
         let e = begin(m, p, move opts, [])?
         defer close(mut e)
-        assert e.at == 24000 && step(m, p, mut e, [])? == 0
+        assert e.at == 56003 && step(m, p, mut e, [])? == 1 && e.done
         let channel = e.channels[0]
-        let v = channel.player.voices[m.tracks[0].tones[1].voice]
+        let v = channel.player.voices[m.tracks[0].tones[3].voice]
         assert v.gate && v.id == id
         assert channel.player.bend.value == 0.75 && channel.player.cc == 0.5
         assert channel.player.cursor == 3
@@ -45,29 +45,43 @@ track lead = note(C4, 4beats) -> plugin("test") -> master
         let plan = m.tracks[0]
         plan.controls = [
             perform.Control { kind: "ks", at: 0.25, number: 30, value: 1.0, site: roll.Site {} },
-            perform.Control { kind: "cc", at: 4064.0 / 8000.0, number: 1, value: 0.5, site: roll.Site {} },
+            perform.Control { kind: "ks", at: 3977.0 / 8000.0, number: 29, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "ks", at: 3991.0 / 8000.0, number: 32, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 4041.0 / 8000.0, number: 1, value: 0.5, site: roll.Site {} },
             perform.Control { kind: "ks", at: 4073.0 / 8000.0, number: 31, value: 1.0, site: roll.Site {} },
             perform.Control { kind: "expression", tone: plan.tones[0].id, lane: "pan", at: 4080.0 / 8000.0,
                 duration: 0.002, endpoint: 4096.0 / 8000.0, previous: 0.0, target: 1.0, value: 1.0, site: roll.Site {} }]
         let s = Player { rate: 8000, kind: .Hosted }
-        schedule(mut s, plan, m.routing, p.routes[0], 4000)
+        schedule(mut s, plan, m.routing, p.routes[0], 4000, .Some(d))
         let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
-        assert instrument_events(mut h, mut s, d, plan, 4000, 64) == 64
-        assert h.events.len() == 2 && h.events[0].key == 30 && h.events[1].key == 60
-        let chased = h.events[0].note
-        let held = h.events[1].note
+        assert instrument_events(mut h, mut s, d, plan, 4000, 41) == 41
+        assert h.events.len() == 3 && h.events[0].key == 29 && h.events[1].key == 32 && h.events[2].key == 60
+        let first = h.events[0].note
+        let second = h.events[1].note
+        let held = h.events[2].note
         h.events.clear()
-        assert instrument_events(mut h, mut s, d, plan, 4064, 89) == 89
+        assert instrument_events(mut h, mut s, d, plan, 4041, 112) == 112
         let ev = h.events
-        assert ev.len() == 5 && ev[0].kind == 4 && ev[0].offset == 0
-        assert ev[1].kind == 2 && ev[1].note == chased && ev[1].offset == 0
-        assert ev[2].kind == 1 && ev[2].key == 31 && ev[2].offset == 9
-        assert ev[3].kind == 8 && ev[3].note == held && ev[3].offset == 32 && ev[3].value == 1.0
-        assert ev[4].kind == 2 && ev[4].note == ev[2].note && ev[4].offset == 73
+        assert ev.len() == 6 && ev[0].kind == 4 && ev[0].offset == 0
+        assert ev[1].kind == 2 && ev[1].note == first && ev[1].offset == 0
+        assert ev[2].kind == 2 && ev[2].note == second && ev[2].offset == 14
+        assert ev[3].kind == 1 && ev[3].key == 31 && ev[3].offset == 32
+        assert ev[4].kind == 8 && ev[4].note == held && ev[4].offset == 55 && ev[4].value == 1.0
+        assert ev[5].kind == 2 && ev[5].note == ev[3].note && ev[5].offset == 96
+
+        d.plugin.keyswitch_mode = "latched"
+        let latched = Player { rate: 8000, kind: .Hosted }
+        schedule(mut latched, plan, m.routing, p.routes[0], 4000, .Some(d))
+        let host = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
+        assert instrument_events(mut host, mut latched, d, plan, 4000, 153) == 153
+        assert host.events.len() == 6 && host.events[0].key == 32 && host.events[1].key == 60
+        assert host.events[3].kind == 2 && host.events[3].note == host.events[0].note && host.events[3].offset == 73
+        assert host.events[4].kind == 1 && host.events[4].key == 31 && host.events[4].offset == 73
+        assert host.switches.len() == 1 && host.switches[0].key == 31
     }
 }
 
-test "a chased strip meter and paired master keep the same limiter history as continuous playback" {
+test "paired master and strip taps trim real lookahead from either a cold cue or full-history render" {
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece aligned
 tempo 120bpm
@@ -77,28 +91,33 @@ track lead = note(C4, 4beats) -> ringing() -> master @ 0dB
 bus master = [fx.limiter(lookahead_ms = 3ms)]
 "#)?
         let p = prepare(mut m, "aligned")?
-        let cue = 128u64
-        let options = Options { rate: 8000, block: 64, live: true, live_seek: true, end: 215, meters: ["lead"] }
+        let cue = 129u64
+        let options = Options { rate: 8000, block: 64, live: true, end: 215, meters: ["lead"] }
         load(mut m, mut p, ".", "aligned", options)?
-        // Straddle a block boundary and land exactly on one, with blocks
-        // shorter and longer than the 24-frame lookahead.
-        for block in [17u64, 64] {
+        // A cold oscillator at the cue has the same phase as one starting
+        // at zero, not one that has already played 129 samples.
+        for (block, instant) in [(17u64, false), (64, false), (17, true), (64, true)] {
             let opts = options.clone()
             opts.block = block
-            let reference = begin(m, p, opts.clone(), [])?
+            let origin = if instant { cue } else { 0u64 }
+            let control = opts.clone()
+            control.end -= origin
+            let reference = begin(m, p, move control, [])?
             defer close(mut reference)
             opts.first = cue
+            opts.live_seek = instant
             let chased = begin(m, p, move opts, [])?
             defer close(mut chased)
             pair_master(p, mut reference)
             pair_master(p, mut chased)
-            assert chased.latency > 0
-            let at = 0u64
+            assert chased.at == origin && chased.latency == 24 && chased.prime_end == origin + 24
+            let at = origin
             while !reference.done {
                 let frames = step(m, p, mut reference, [])?
                 let skip = std.num.min(frames, cue.saturating_sub(at))
                 let n = step(m, p, mut chased, [])?
-                assert n == frames - skip && chased.at == reference.at
+                assert n == frames - skip && chased.at == reference.at + origin
+                if n != 0 && at == cue { assert chased.at == cue + 24 + n }
                 for j in 0..2u64 {
                     let width = if j == 0 { 4u64 } else { 2u64 }
                     assert chased.signals[j].pcm.len() == width * n
@@ -169,7 +188,7 @@ bus master = [fx.limiter(lookahead_ms = 3ms)]
     }
 }
 
-test "Fast sampler spans match a continuous scalar pass through a rest, bend, sustain and release" {
+test "sampler spans retain exact slices and reconstruct pedal-held voices for an Instant cue" {
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bmz-sample-seek")?
         defer dir.close_quiet()
@@ -204,12 +223,83 @@ bus master = [fx.limiter(lookahead_ms = 3ms)]
         let scalar = opts.clone()
         let d = p.devices[p.routes[0].source]
         scalar.changes.push(Change { path: "${d.path}.${d.knobs[0].id}", value: d.values[0] })
-        let full = listen_to(m, p, move scalar)?
-        opts.live_seek = true
+        let full = listen_to(m, p, scalar.clone())?
         opts.first = 137
+        let exact = listen_to(m, p, opts.clone())?
+        assert exact.len() == 2 * (352 - 137)
+        for i in 0..exact.len() { assert exact[i].to_bits() == full[2 * 137 + i].to_bits() }
+        opts.live_seek = true
+        scalar.live_seek = true
+        scalar.first = opts.first
+        let cold = listen_to(m, p, move scalar)?
         let result = listen_to(m, p, move opts)?
         assert result.len() == 2 * (352 - 137) && result[..80].any({ x => x.abs() > 0.01 })
         assert !result[2 * (300 - 137)..].any({ x => x != 0.0 })
-        for i in 0..result.len() { assert result[i].to_bits() == full[2 * 137 + i].to_bits() }
+        assert result == cold
+
+        // A timeline clip uses absolute transport, whereas a one-shot
+        // zone triggered before the cue must not strike a second time.
+        let zones = input_score(r#"form a:1
+track clip = note(C4) -> sampler.zones([{path: "tone.wav", song_seconds: 10ms}]) -> master @ 0dB
+track hit = note(C4) -> sampler.zones([{path: "tone.wav", one_shot: true}]) -> master @ 0dB
+"#)?
+        let rig = prepare(mut zones, "timeline")?
+        let span = Options { rate: 8000, first: 137, end: 179, outputs: ["clip", "hit"] }
+        load(mut zones, mut rig, dir.path(), "timeline", span)?
+        let from_zero = listen_to(zones, rig, span.clone())?
+        span.live_seek = true
+        let live = begin(zones, rig, move span, [])?
+        defer close(mut live)
+        assert step(zones, rig, mut live, [])? == 42
+        assert live.signals[0].pcm == from_zero && from_zero.any({ x => x.abs() > 0.01 })
+        assert !live.signals[1].pcm.any({ x => x != 0.0 })
+    }
+}
+
+test "a cold patch continues the interrupted pitch and original note age until release" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+part line in a : Poly { score { | a4:h a5:h | } }
+patch probe() { out stereo(note.freq / audio.sample_rate, note.age * 1Hz) }
+track lead = line -> probe() -> master @ 0dB
+"#)?
+        let p = prepare(mut m, "glide")?
+        let opts = Options { rate: 8000, block: 31, end: 349 }
+        load(mut m, mut p, ".", "glide", opts)?
+        m.tracks[0].tones[0].sustained = true
+        m.tracks[0].tones[1].voice = m.tracks[0].tones[0].voice
+        m.tracks[0].tones[1].legato = true
+        m.tracks[0].tones[1].tie_from = m.tracks[0].tones[0].id
+        m.tracks[0].tones[1].onset = 101.0 / 8000.0
+        m.tracks[0].tones[1].glide_s = 192.0 / 8000.0
+        m.tracks[0].tones[1].release = 337.0 / 8000.0
+        let full = listen_to(m, p, opts.clone())?
+        assert full[394] > full[202] && full[394] < full[586] && full[395] > 0.0
+        opts.live_seek = true
+        for first in [101u64, 197, 293, 337] {
+            opts.first = first
+            let pcm = listen_to(m, p, opts.clone())?
+            assert pcm.len() == 2 * (opts.end - first)
+            for i in 0..pcm.len() { assert pcm[i] == full[2 * first + i] }
+        }
+    }
+}
+
+test "Instant skips the old drum strike even inside its gate and plays the next strike exactly once" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+track kit = stack(note(36, 4beats), note(38, 1beats).at(1beats)) -> synth.drums() -> master
+"#)?
+        let p = prepare(mut m, "hits")?
+        let opts = Options { rate: 8000, block: 47, first: 3907, end: 4181, live_seek: true }
+        load(mut m, mut p, ".", "hits", opts)?
+        let before = listen_to(m, p, opts.clone())?
+        assert !before[..186].any({ x => x != 0.0 }) && before[186..].any({ x => x.abs() > 0.001 })
+        opts.first = 4000
+        let on = listen_to(m, p, move opts)?
+        assert on.len() == before.len() - 186
+        for i in 0..on.len() { assert on[i] == before[186 + i] }
     }
 }

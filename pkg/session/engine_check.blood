@@ -30,10 +30,6 @@ priv struct EngineReport {
     blocks_with_node_sum_over_budget: u64 = 0
     slow_blocks: Vec<EngineBlock> = []
     nodes: Vec<sound.Profile> = []
-    // This pass starts from frame zero with no checkpoint/cache request.
-    live_checkpoints_held: u64 = 0
-    live_checkpoints_skipped: u64 = 0
-    cached_blocks: u64 = 0
     master_peak: f64 = 0.0
     strip_peak: f64 = 0.0
     noodle_peak: f64 = 0.0
@@ -99,16 +95,16 @@ priv fn engine_summary(r: EngineReport) -> Reply {
         text.push("\nalong_frames=${r.along_frames} along_left=${r.along_left} along_right=${r.along_right} along_released=${r.along_released}")
     }
     text.push("\nblocks=${r.blocks} mean_ns=${r.mean_ns} p50_ns=${r.p50_ns} p95_ns=${r.p95_ns} p99_ns=${r.p99_ns} max_ns=${r.max_ns} overruns=${r.overruns} blocks_with_node_sum_over_budget=${r.blocks_with_node_sum_over_budget}")
-    text.push("\ncpu_ns=${r.cpu_ns} peak_ns=${r.peak_ns} sink_underruns=${r.sink_underruns} missing_frames=${r.missing_frames} live_checkpoints_held=${r.live_checkpoints_held} live_checkpoints_skipped=${r.live_checkpoints_skipped} warm_s=${r.warm_ns.to_f64() / 1000000000.0} cached_blocks=${r.cached_blocks} pcm_blake3=${r.pcm_blake3}")
+    text.push("\ncpu_ns=${r.cpu_ns} peak_ns=${r.peak_ns} sink_underruns=${r.sink_underruns} missing_frames=${r.missing_frames} warm_s=${r.warm_ns.to_f64() / 1000000000.0} pcm_blake3=${r.pcm_blake3}")
     if !r.reference_blake3.is_empty() { text.push(" reference_blake3=${r.reference_blake3}") }
     if r.seek is .Some(q) {
         text.push("\nstart=${q.start} cue=${q.cue} end=${q.end} pages=${q.pages} lead_frames=${q.lead_frames} stress_frames=${q.stress_frames} pumps=${q.pumps} cancelled=${q.cancelled} stopped=${q.stopped}")
         text.push("\nstartup_ns=${q.startup_ns} setup_ns=${q.setup_ns} repeat_setup_ns=${q.repeat_setup_ns} first_page_ns=${q.first_page_ns} prepared_ns=${q.prepared_ns} first_consumed_ns=${q.first_consumed_ns} first_signal_ns=${q.first_signal_ns}")
-        text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} starved_frames=${q.starved_frames}")
+        text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames} starved_frames=${q.starved_frames} reference=${q.reference}")
         text.push("\nreplay_ns=${q.replay_ns} reused_frames=${q.reused_frames}")
         if r.profile == "seek" { text.push(" head_rebuild_ns=${q.head_rebuild_ns}") }
         if r.profile == "play" {
-            text.push("\noutcome=${q.outcome} render_ratio=${q.render_ratio} reference=${q.reference} finished=${q.finished} first_signal_frame=${q.first_signal_frame} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames}")
+            text.push("\noutcome=${q.outcome} render_ratio=${q.render_ratio} finished=${q.finished} first_signal_frame=${q.first_signal_frame}")
         }
     }
     for i in 0..std.num.min(20u64, r.nodes.len()) {

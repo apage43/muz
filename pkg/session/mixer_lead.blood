@@ -13,7 +13,7 @@ priv const VOICE_RISK: f64 = 0.25
 
 priv fn periods(frames: u64) -> u64 { (frames + output.LIVE_FRAMES - 1) / output.LIVE_FRAMES }
 
-// Time actual batches of DSP, including those hidden in a long first chase.
+// Include the work needed to prime delay compensation in the first batch.
 // Keep the peak over the current and preceding pricing windows. A slow run
 // straddling two batches owes the next batch the time it couldn't recover.
 priv struct BatchCost {
@@ -46,7 +46,7 @@ priv fn batch_peak(c: BatchCost) -> u64 {
 
 priv struct SeekBudget {
     buffered: u64, total: u64, ratio: f64
-    replay: u64 = 0, setup_ns: u64 = 0, intro: u64 = 0
+    latency: u64 = 0, setup_ns: u64 = 0, intro: u64 = 0
     batch_ns: u64 = 0
 }
 
@@ -62,7 +62,7 @@ priv fn seek_margin(ratio: f64) -> u64 {
 priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
     let margin = seek_margin(b.ratio)
     let cost = b.ratio * COST_MARGIN
-    let restart = b.setup_ns.to_f64() * RATE.to_f64() / 1_000_000_000.0 + cost * b.replay.to_f64()
+    let restart = b.setup_ns.to_f64() * RATE.to_f64() / 1_000_000_000.0 + cost * b.latency.to_f64()
     if restart == 0.0 && cost * (1.0 + VOICE_RISK) <= 1.0 {
         if b.batch_ns == 0 || margin == MIN_LEAD { return margin }
         // Even the busiest forecast fits in real time. Budget the measured
@@ -108,12 +108,12 @@ priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64, batch_ns: u64 = 0) {
     let cost = ns.to_f64() * RATE.to_f64() / 1_000_000_000.0
     q.ratio += (cost - q.ratio * frames.to_f64()) / window.to_f64()
     let at = q.frames
-    // A decaying tail is a poor proxy for four seconds of held voices
-    // at the loop head. Include the cost of the whole passage here.
+    // A decaying tail is a poor proxy for the voices at the loop head.
+    // Include the cost of the whole passage here.
     let seam = q.repeat.is_some() || q.seam
     let cost = if seam { q.ratio.max(q.run_ns.to_f64() * RATE.to_f64() / (q.work.to_f64() * 1_000_000_000.0)) } else { q.ratio }
     let b = SeekBudget { buffered: at, total: q.total, ratio: cost, batch_ns,
-        replay: if seam { q.planned.saturating_sub(q.work + q.total - at) } else { 0u64 },
+        latency: if seam { q.planned.saturating_sub(q.work + q.total - at) } else { 0u64 },
         setup_ns: if seam { q.setup_ns } else { 0u64 }, intro: q.intro }
     q.required = seek_required(b, q.load)
 }

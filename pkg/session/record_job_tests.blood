@@ -154,7 +154,7 @@ test "producer refill silence never counts as a live sink dropout" {
     assert !r.dropout
 }
 
-test "Desk audition and bounce match exact prefix replay across a live fader and patch chain" {
+test "Desk reattacks a held patch at the cue while bounce retains the earlier oscillator and delay history" {
     provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-parity")?
         defer tmp.close_quiet()
@@ -194,9 +194,12 @@ track voice = line -> pair(amount = 18%) -> memory() -> master @ -6dB
         while s.recorder.busy { record_pump(mut s)? }
         let take = s.recorder.history[0]
         assert take.peak > 0.0 && take.samples.len() == live.pcm.len()
+        assert live.peak > 0.0 && live.pcm != take.samples
         for i in 0..live.pcm.len() {
-            assert live.pcm[i].to_bits() == reference.pcm[634 + i].to_bits()
-            assert take.samples[i].to_bits() == live.pcm[i].to_bits()
+            // The first attack has no prior delay state. The recording,
+            // unlike this audition, must null against the through-render.
+            assert live.pcm[i].to_bits() == reference.pcm[i].to_bits()
+            assert take.samples[i].to_bits() == reference.pcm[634 + i].to_bits()
         }
         stop(mut s)
         assert s.preview && s.strips[0].db == -12.0

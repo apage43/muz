@@ -80,22 +80,13 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
     // Mixer edits are absolute; their current values are the single source
     // for the next Play. Never reapply a delta or resume a held key or trial.
     s.worker_failed = false; s.reconciling = false; s.submitted_mix = ""
-    s.telemetry = output.Status {}; s.cached_loop = .None
+    s.telemetry = output.Status {}
     listen_midi(mut s)
     if !s.worker_failed {
         s.status = if pinned { "Engine reset · recording and cue retained · press Play" }
             else if interrupted { "Engine reset · interrupted controls retained once · press Play" }
             else { "Engine reset · buffers and mix retained · press Play" }
     }
-}
-
-pub fn seek_mode(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
-    let fast = !s.fast_seek
-    if s.requested || updating(s) || auto_preparing(s) { stop(mut s) }
-    else { cancel_remix(mut s) }
-    s.fast_seek = fast; s.cached_loop = .None; s.skipped_checkpoints = 0
-    s.status = if fast { "Fast seek · four-second pre-roll with chased notes and controls" }
-        else { "Exact seek · replay from the start for opaque processors; untouched loops can be reused" }
 }
 
 // A metering scene uses one actual, bounded native excerpt, never a hardware

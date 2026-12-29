@@ -118,6 +118,8 @@ pub struct Options {
     meters: Vec<str> = []
     pre: bool = false
     preview: bool = false
+    // Start DSP at the cue with chased events. Independent of live quality:
+    // an offline reference can use the live plug-in mode with full history.
     live_seek: bool = false
     live: bool = false
     plugins: Vec<PluginOverride> = []

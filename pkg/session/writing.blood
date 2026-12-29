@@ -101,7 +101,6 @@ priv fn carry_mix(s: Desk, mut next: Desk) fails { Error } {
     if !next.staged { next.candidate_db = next.strips[next.selected].db }
     project_switches(mut next)?
     next.preview = adjusted(next)
-    next.touched = next.preview
 }
 
 // The window snapshots only the inputs to a replacement. Its worker owns
@@ -128,7 +127,6 @@ priv fn switch_playing(s: Desk) -> bool {
 priv fn plan_switch(s: Desk, move next: Desk, compatible: bool, published: str) -> SwitchPlan needs { dsp.Math } fails { Error } {
     if next.saved.is_none() { fail conflict(next.status) }
     next.supervised = s.supervised
-    next.fast_seek = s.fast_seek
     if !configure(mut next, s.sink, s.midi_source, s.daemon) && published.is_empty() { fail conflict(next.status) }
     if !published.is_empty() { next.status = published.clone() }
     let preserve = compatible && s.playable && next.playable
@@ -160,7 +158,7 @@ pub fn prepare_install(s: Desk, move next: Desk, compatible: bool) -> SwitchPlan
 
 pub fn install_current(s: Desk, plan: SwitchPlan) -> bool {
     s.recorder.mix == plan.mix && plan.start == s.loop_start && plan.end == s.loop_end &&
-        plan.playback == s.playback && plan.next.fast_seek == s.fast_seek
+        plan.playback == s.playback
 }
 
 pub fn resumes_install(s: Desk, plan: SwitchPlan) -> bool { plan.audio.is_some() && switch_playing(s) }
@@ -255,7 +253,7 @@ pub fn commit_install(mut s: Desk, move plan: SwitchPlan) needs { std.sys.Fs, ou
     s = move next
     if resume && plan.audio.take() is .Some(a) {
         let installed = s.status.clone()
-        try { install_mix(mut s, move a, keep, false)? } catch { e => {
+        try { install_mix(mut s, move a, keep)? } catch { e => {
             let code = s.telemetry.code
             stop(mut s)
             s.worker_failed = true

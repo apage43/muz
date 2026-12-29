@@ -1,5 +1,42 @@
 namespace sound
 
+priv const SWITCH_FRAMES: u64 = 64
+
+@derive(Copy)
+priv struct Cue {
+    instant: bool = false
+    drums: bool = false
+    transient: bool = false
+    sample_bend: bool = false
+    pedal: u64 = std.u64.MAX
+    cut: u64 = 0
+    reset: u64 = 0
+}
+
+// Pedal ownership starts on the up-to-down edge, not on the last repeat
+// of a held controller. A lift at the cue has already silenced those keys.
+priv fn instant_state(plan: perform.Plan, start: u64, rate: u64, kind: Source, d: Device, r: Route) -> Cue {
+    let cue = Cue { instant: true, drums: plan.mode == "Drums" || d.id == "synth.drums" || r.note != std.u64.MAX,
+        transient: kind == .Hosted && d.plugin.keyswitch_mode != "latched",
+        sample_bend: kind == .Sample && d.id != "sampler.zones" }
+    if cue.drums || !(kind is .Program | .Sample | .Hosted | .Wind) { return cue }
+    if d.bank is .Some(bank) && bank.program.cc[64] >= 0.5 { cue.pedal = 0 }
+    for c in plan.controls {
+        if c.kind != "cc" { continue }
+        let at = sample_at(c.at, rate)
+        if at > start { break }
+        if c.number == 64 && kind != .Wind {
+            let down = if kind == .Hosted { midi_cc(c.value) >= 64.0 } else { c.value.to_f32() >= 0.5 }
+            if !down { cue.pedal = std.u64.MAX }
+            else if cue.pedal == std.u64.MAX { cue.pedal = at }
+        } else if c.number == 120 || c.number == 123 {
+            cue.cut = at
+            if c.number == 120 && d.id == "synth.woodwind" { cue.reset = at }
+        }
+    }
+    cue
+}
+
 @derive(Copy)
 priv struct Chase { event: Event, from: f32 }
 
@@ -15,9 +52,12 @@ priv fn chase_value(c: Chase, frame: u64) -> f32 {
     ramp_position(c.from, e.value.to_f32(), frame.saturating_sub(e.frame), e.duration)
 }
 
-priv fn schedule_controls(mut out: Player, plan: perform.Plan, start: u64, held: Map<u64, u64>) {
-    let channel = [std.u64.MAX; 130]
-    let active = Map.new<str, Chase>()
+priv fn schedule_controls(mut out: Player, plan: perform.Plan, start: u64, held: Map<u64, u64>, cue: Cue) {
+    // CC 0..127, one latched switch and the channel wheel. A transient
+    // instrument can have a separate unexpired press for each key.
+    let channel = [std.u64.MAX; 258]
+    let active = Map.new<u64, Chase>()
+    let bend: Option<Chase> = .None
     for i in 0..plan.controls.len() {
         let c = plan.controls[i]
         if c.kind is "string" | "lane" { continue }
@@ -32,25 +72,48 @@ priv fn schedule_controls(mut out: Player, plan: perform.Plan, start: u64, held:
             e.value = value
             e.duration = duration
         }
-        if at >= start { out.events.push(e); continue }
-        if c.kind == "cc" { channel[c.number.to_u64()] = i }
-        else if c.kind == "ks" { channel[128] = i }
-        else if c.kind == "bend" { channel[129] = i }
-        else if held.lookup(c.tone) is .Some(owner) {
-            let key = "${c.tone}:${c.lane}"
+        if at > start || (at == start && !cue.instant) { out.events.push(e); continue }
+        let slot = if c.kind == "cc" { c.number.to_u64() }
+            else if c.kind == "ks" { if cue.transient { 130 + c.number.to_u64() } else { 128u64 } }
+            else if c.kind == "bend" { 129u64 } else { std.u64.MAX }
+        if at == start {
+            if slot != std.u64.MAX { channel[slot] = std.u64.MAX }
+            else if e.duration == 0 && held.lookup(c.tone) is .Some(owner) { let _ = active.remove(owner * 16 + lane) }
+            if slot == 129 && c.duration == 0.0 { bend = .None }
+            out.events.push(e)
+            continue
+        }
+        if slot != std.u64.MAX {
+            if cue.instant && (slot == 120 || slot == 123 || (at < cue.reset && slot != 128)) { continue }
+            if slot >= 130 && start - at >= SWITCH_FRAMES { continue }
+            let old = channel[slot]
+            if cue.instant && old != std.u64.MAX && c.sequence < plan.controls[old].sequence &&
+                sample_at(plan.controls[old].at, out.rate) == at { continue }
+            channel[slot] = i
+            if slot == 129 && cue.sample_bend {
+                e.duration = sample_at(c.duration, out.rate)
+                e.resume = true
+                let from = if bend is .Some(p) { chase_value(p, at) } else { 0.0f32 }
+                bend = .Some(Chase { event: e, from })
+            }
+        } else if held.lookup(c.tone) is .Some(owner) {
+            let key = owner * 16 + lane
             let prior = if active.lookup(key) is .Some(p) { chase_value(p, at) }
                         else if lane == 0 || lane == 2 || lane == 4 { 1.0f32 } else { 0.0f32 }
-            e.sequence = owner * 16 + std.num.min(lane, 15u64)
-            active.insert(move key, Chase { event: e, from: prior })
+            e.sequence = key
+            active.insert(key, Chase { event: e, from: prior })
         }
     }
     if start == 0 { return }
-    for j in 0..130u64 {
+    if bend is .Some(p) { append_chase(mut out.events, p, start) }
+    let count = if cue.transient { 258u64 } else { 130u64 }
+    for j in 0..count {
         let i = channel[j]
-        if i == std.u64.MAX { continue }
+        if i == std.u64.MAX || (j == 129 && cue.sample_bend) { continue }
+        let remaining = if j >= 130 { SWITCH_FRAMES - (start - sample_at(plan.controls[i].at, out.rate)) } else { 0u64 }
         out.events.push(Event { frame: start, order: if j == 129 { 4u64 } else { 1u64 }, index: i,
             lane: if j == 129 { 8u64 } else { 0u64 }, value: plan.controls[i].value.to_f32().to_f64(),
-            sequence: j, chased: true })
+            sequence: if j >= 130 { plan.controls[i].sequence } else { j }, chased: true, duration: remaining })
     }
     for prior in active.values_view() { append_chase(mut out.events, prior, start) }
 }

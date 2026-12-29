@@ -16,7 +16,7 @@ priv enum CutUpdate { Retain(u64), Load(sound.Cut) }
 pub struct SetupRequest {
     priv ticket: u64
     priv cuts: Option<Vec<CutUpdate>>
-    priv opts: sound.Options, priv seek: bool, priv start: u64
+    priv opts: sound.Options, priv start: u64
 }
 
 priv struct MixControls { ticket: u64, opts: sound.Options }
@@ -29,7 +29,6 @@ pub struct SetupResult {
     priv rewire: bool = false
     priv parked: bool = false
     priv page: Option<MixPage> = .None
-    priv audio: Option<Audio> = .None
     priv error: Option<roll.Error> = .None
     priv failure: Option<Error> = .None
 }
@@ -170,7 +169,7 @@ priv fn render_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, 
                 try { render_mix(queue, outbox, graph, request)? } catch { e => SetupResult { error: .Some(move e) } }
             })
         } else { return }
-        if !reply.cancelled && !reply.parked && !reply.rewire && reply.audio.is_none() && reply.page.is_none() {
+        if !reply.cancelled && !reply.parked && !reply.rewire && reply.page.is_none() {
             // A renderer that exits without completing its request cannot
             // vouch for its cache. A late Stop cannot retroactively make an
             // unreported exit a cancellation. Typed errors keep their detail.
@@ -273,7 +272,6 @@ pub fn window_mix_ready(s: Desk, busy: bool) -> bool {
 priv fn graph_lost(mut s: Desk) -> Error needs { output.Linux, patch.Jit, host.Worker } {
     cancel_remix(mut s)
     s.setup = .None
-    s.cached_loop = .None
     output.graph_lost(mut s.player)
     refresh(mut s)
     conflict(s.status)
@@ -293,15 +291,8 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
         return
     }
     if busy { s.remix = .Some(move job); return }
-    let seek = s.fast_seek
-    if !seek && s.cached_loop.take() is .Some(audio) && reuse_exact(s, audio) {
-        audio.meters = std.mem.take(mut s.meters)
-        install_mix(mut s, move audio, false, false)?
-        s.status = "Exact seek · reused verified audio"
-        return
-    }
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
-    let opts = if seek { seek_options(s)? } else { listen_options(s) }
+    let opts = seek_options(s)?
     // Only a worker that has acknowledged this Desk's generation may
     // receive a delta. A replacement queue starts with no valid tickets.
     let ticket = queue.ticket.load(.Relaxed)
@@ -313,14 +304,14 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
         release_snapshot(move pending)
         SetupGraph { ticket: identity }
     }
-    let request = SetupRequest { ticket: graph.ticket, opts, seek, start: s.loop_start,
+    let request = SetupRequest { ticket: graph.ticket, opts, start: s.loop_start,
         cuts: cut_updates(mut graph, s.cuts, std.mem.take(mut s.pending_cuts)) }
     sound.reset_setup(queue.meter)
     queue.gate.store(0, .Release)
     std.sync.Mutex.with(queue.controls, { mut slot => slot = .None })
     // No previous worker is running. Cancelled starts can leave permits.
     queue.demand.acquire(queue.demand.available_permits())
-    if seek { queue.demand.release(periods(FIRST_PULL)) }
+    queue.demand.release(periods(FIRST_PULL))
     queue.loop_base.store(0, .Relaxed)
     queue.end.store(0, .Release)
     queue.faulted.store(false, .Relaxed)
@@ -441,7 +432,7 @@ priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, cu
         if s.requested { stop(mut s) } else { cancel_remix(mut s) }
         fail move err
     }
-    if reply.last && !reply.parked && !reply.rewire && reply.page.is_none() && reply.audio.is_none() {
+    if reply.last && !reply.parked && !reply.rewire && reply.page.is_none() {
         fail graph_lost(mut s)
     }
     let .Some(job) = s.remix.take() else { return }
@@ -467,17 +458,11 @@ priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, cu
         restart_mix(mut s, change)?
         return
     }
-    if reply.page.take() is .Some(page) {
-        job.wiring = false
-        let changed = job.gate != 0 && page.gate == job.gate
-        let from = page.switched_at
-        let q = accept_page(mut s, job.seek.take(), move page, busy)
-        if changed { accept_switch(mut s, mut job, mut q, from) }
-        deliver_page(mut s, queue, move job, move q)?
-        return
-    }
-    let .Some(audio) = reply.audio.take() else { fail conflict("Playback cancelled") }
-    let keep = s.requested
-    install_mix(mut s, move audio, keep, job.glide)?
-    if !keep { s.status = "Playback ready · ${s.sections[s.section].name}" }
+    let .Some(page) = reply.page.take() else { fail graph_lost(mut s) }
+    job.wiring = false
+    let changed = job.gate != 0 && page.gate == job.gate
+    let from = page.switched_at
+    let q = accept_page(mut s, job.seek.take(), move page, busy)
+    if changed { accept_switch(mut s, mut job, mut q, from) }
+    deliver_page(mut s, queue, move job, move q)?
 }

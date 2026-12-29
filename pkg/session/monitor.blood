@@ -46,10 +46,6 @@ priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi:
     let .Some(p) = s.saved else { return }
     if s.selected >= p.music.routing.tracks.len() { s.status = "Select a track to play Keys"; return }
     if pitch > 127 || velocity > 127 { s.status = "Expected a MIDI pitch and velocity in 0..127"; return }
-    // Both hardware MIDI and Keys change the performance. Neither may
-    // reuse an untouched loop checkpoint after an attack.
-    s.touched = true
-    s.cached_loop = .None
     let slot = if midi { 256 + pitch } else if preview { 128 + pitch } else { pitch }
     s.monitors.latest[slot] = 0
     let changes = s.moves

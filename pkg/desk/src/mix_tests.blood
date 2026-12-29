@@ -58,10 +58,10 @@ test "mix cost order follows measured instance IDs and never passes frozen or hi
     ]
     let devs: Vec<session.DeviceView> = [mix_test_device(0, 350, 50), mix_test_device(0, 0, 0),
         mix_test_device(1, 900, 300), mix_test_device(2, 350, 770), mix_test_device(std.u64.MAX, 10000, 10000)]
-    devs[3].replay = "cannot save exact state"
+    devs[3].unavailable = "Plug-in file not found"
     devs[4].definition = true
     let now = mix_devices(strips, devs, false)
-    assert now.len() == 4 && now[0].index == 3 && now[0].replay && now[1].index == 0 && now[1].cost.live
+    assert now.len() == 4 && now[0].index == 3 && now[0].unavailable && now[1].index == 0 && now[1].cost.live
     assert now[2].index == 2 && !now[2].cost.live && now[2].cost.ns == 300
     assert now[3].index == 1 && flow_cost(now[3].cost) == "Unmeasured"
     let history = mix_devices(strips, devs, true)

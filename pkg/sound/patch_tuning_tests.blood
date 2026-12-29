@@ -59,6 +59,9 @@ track lead = note(A4, 4beats, gate = 1.0).express(pitch = [[0, 0.125], [0.731, 0
         let chased = listen_to(m, rig, opts.clone())?
         assert chased.len() == 2 * (opts.end - opts.first)
         for i in 0..chased.len() { assert chased[i] == pcm[2 * opts.first + i] }
+        opts.preview = false
+        opts.live_seek = true
+        assert listen_to(m, rig, move opts)? == chased
     }
 }
 
@@ -75,10 +78,15 @@ track lead = line -> probe(voice_mode = MonoLegato) -> master @ 0dB
         let rig = prepare(mut m, "held")?
         let opts = Options { rate: 8000, block: 59, end: 400 }
         load(mut m, mut rig, ".", "held", opts)?
-        let pcm = listen_to(m, rig, move opts)?
+        let pcm = listen_to(m, rig, opts.clone())?
         assert (pcm[2 * 99] - 0.37125).abs() < 0.000001
         for f in 100..300u64 { assert pcm[2 * f] == 0.125 }
         assert pcm[2 * 300] == 0.25 && (pcm[2 * 301] - 0.245).abs() < 0.000001
+        opts.first = 201
+        opts.live_seek = true
+        let resumed = listen_to(m, rig, move opts)?
+        assert resumed.len() == 398
+        for i in 0..resumed.len() { assert resumed[i] == pcm[402 + i] }
     }
 }
 

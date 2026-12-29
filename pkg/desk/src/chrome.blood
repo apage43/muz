@@ -242,8 +242,8 @@ priv fn transport_output(mut v: ui.View<Msg>, live: session.Desk, pending: bool,
     }
 }
 
-// The comparison deck has its own clock and always loops. The saved cue,
-// section and seek policy do not describe the stream reaching the listener.
+// The comparison deck has its own clock and always loops. The saved score
+// cue and section do not describe the stream reaching the listener.
 priv fn review_transport(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let r = s.live.review
     v.row("transport", ui.Box { h: .Fixed(DESK_TRANSPORT), gap: 12.0, pad: ui.Insets.xy(11.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
@@ -296,12 +296,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
             if wide { chrome_rule(mut v, "rule") }
             label(mut v, "elapsed", if wide { "$elapsed / ${desk_minutes(total)}" } else { elapsed }, 12.5, DIM, ui.FACE_MONO)
         }
-        let section = live.sections[bar.section]
         let name = section_title(live.clock, bar.section)
-        let range = if !looped { if wide { "Whole piece · once" } else { "Play once" } }
-            else if live.loop_start == section.start && live.loop_end == section.end { "Section loop" } else { "Range loop" }
-        let seek = if wide { if live.fast_seek { "Fast seek" } else { "Exact seek" } }
-            else if live.fast_seek { "Fast" } else { "Exact" }
         let refill = session.refill_progress(live)
         transport_step(mut v, live, bar.section, false)
         v.col("location", ui.Box { h: .Fill, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
@@ -309,9 +304,13 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
             if !refill.is_empty() { inspect_line(mut v, "refill", refill, 12.0, AMBER, ui.FACE_MEDIUM) }
             else if looped {
                 let bounds = "${desk_minutes(live.loop_start)}–${desk_minutes(live.loop_end)}"
-                let scope = if width >= 1150.0 { "$range  ·  $bounds  ·  $seek" } else { "$bounds · $seek" }
+                let scope = if wide {
+                    let section = live.sections[bar.section]
+                    let range = if live.loop_start == section.start && live.loop_end == section.end { "Section loop" } else { "Range loop" }
+                    "$range  ·  $bounds"
+                } else { move bounds }
                 inspect_line(mut v, "range", scope, 12.0, MINT, ui.FACE_MEDIUM)
-            } else { inspect_line(mut v, "range", "$range   ·   $seek", 12.0, DIM, ui.FACE_MEDIUM) }
+            } else { inspect_line(mut v, "range", if wide { "Whole piece · once" } else { "Play once" }, 12.0, DIM, ui.FACE_MEDIUM) }
         }
         transport_step(mut v, live, bar.section, true)
         chrome_rule(mut v, "meterRule")

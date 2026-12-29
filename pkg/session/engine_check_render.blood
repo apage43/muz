@@ -29,44 +29,54 @@ priv fn engine_reference(p: Project) -> str needs { Rendering } fails { Error } 
     std.enc.hex_32(hash.finish())
 }
 
-// Compare unpaged audio after the paced observation. Hosted devices can
-// deliberately select different oversampling and latency for offline export.
-priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { Rendering } fails { Error } {
+// Compare submitted PCM to fresh, unpaged graphs after paced observation.
+// A loop entered partway gets a second graph at its head. Only native Play
+// from zero uses offline mode: hosts can change latency or quality on export.
+priv fn playback_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("no score at playback verification") }
-    let opts = live_options(s)
-    plugin_options(s, mut opts)
-    opts.first = q.cue
-    opts.live = q.reference != "offline"
-    opts.live_seek = q.cue != 0
-    let e = seek_engine(p, move opts, s.cuts)?
-    defer sound.close(mut e)
-    let origin = e.at
-    if e.first - origin != q.chase_frames { fail engine_problem("playback and reference have different origins") }
+    let looped = r.profile == "seek"
+    let intro = if looped && q.cue != q.start { q.end - q.cue } else { 0u64 }
     let reference = std.hash.Blake3.new()
     let accepted = std.hash.Blake3.new()
     let bytes = std.bytes.Bytes.with_capacity(ENGINE_BLOCK * 8)
     let at = 0u64
-    while at < r.frames && !e.done {
-        let n = try { sound.step(p.music, p.rig, mut e, s.cuts)? } catch { err => fail export_error(p, err) }
-        if n == 0 { continue }
-        let count = std.num.min(n, r.frames - at)
-        take_pack(mut bytes, e.signals[0].pcm[0..2 * count])
-        reference.update(bytes)
-        let samples = pcm[2 * at..2 * (at + count)]
-        for x in samples { r.master_peak = r.master_peak.max(x.abs().to_f64()) }
-        take_pack(mut bytes, samples)
-        accepted.update(bytes)
-        at += count
+    let latency = 0u64
+    while at < r.frames {
+        let first = if at == 0 { q.cue } else { q.start }
+        let through = if at == 0 && intro != 0 { intro } else { r.frames }
+        let opts = live_options(s)
+        plugin_options(s, mut opts)
+        opts.first = first
+        if looped { opts.end = q.end }
+        opts.live = q.reference != "offline"
+        opts.live_seek = first != 0
+        let e = seek_engine(p, move opts, s.cuts)?
+        defer sound.close(mut e)
+        if e.at != first || e.first != first { fail engine_problem("reference did not start at frame $first") }
+        while at < through && !e.done {
+            let n = try { sound.step(p.music, p.rig, mut e, s.cuts)? } catch { err => fail export_error(p, err) }
+            if n == 0 { continue }
+            let count = std.num.min(n, through - at)
+            take_pack(mut bytes, e.signals[0].pcm[0..2 * count])
+            reference.update(bytes)
+            let samples = pcm[2 * at..2 * (at + count)]
+            for x in samples { r.master_peak = r.master_peak.max(x.abs().to_f64()) }
+            take_pack(mut bytes, samples)
+            accepted.update(bytes)
+            at += count
+        }
+        let end = if looped { q.end } else { q.cue + at }
+        if at != through || (e.done && e.end == end) != (looped || q.finished) {
+            fail engine_problem("playback ended at a different frame from the reference")
+        }
+        // Play can see a latency change in its lookahead page beyond the
+        // comparison window. Compare at the same input boundary.
+        while !looped && e.latency < q.latency_frames && e.at - first < q.rendered_frames && !e.done {
+            let _ = try { sound.step(p.music, p.rig, mut e, s.cuts)? } catch { err => fail export_error(p, err) }
+        }
+        latency += e.latency
     }
-    if at != r.frames || (e.done && e.end == q.cue + at) != q.finished {
-        fail engine_problem("playback ended at a different frame from the reference")
-    }
-    // The producer may already have seen a latency change in the lookahead
-    // page beyond the comparison window. Compare at the same input boundary.
-    while e.latency < q.latency_frames && e.at - origin < q.rendered_frames && !e.done {
-        let _ = try { sound.step(p.music, p.rig, mut e, s.cuts)? } catch { err => fail export_error(p, err) }
-    }
-    if e.latency != q.latency_frames { fail engine_problem("playback and reference have different latency") }
+    if latency != q.latency_frames { fail engine_problem("playback and reference have different latency") }
     r.reference_blake3 = std.enc.hex_32(reference.finish())
     r.pcm_blake3 = std.enc.hex_32(accepted.finish())
     if r.pcm_blake3 != r.reference_blake3 { fail engine_problem("playback differs from the unpaged ${q.reference} reference") }

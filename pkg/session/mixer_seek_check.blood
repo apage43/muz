@@ -34,8 +34,8 @@ priv struct SeekProbe {
 // Do not charge engine construction, transport submission, telemetry scans,
 // paced waits or the independent comparison render to the producer.
 priv fn seek_step(mut probe: SeekProbe, e: sound.Engine, before: u64, emitted: u64, elapsed: u64) {
-    // Automatic decay can finish inside the last DSP quantum. Count only
-    // the valid span, and only its portion before the cue as chase.
+    // Count real input before the requested frame separately from latency,
+    // even when automatic decay ends partway through the last DSP quantum.
     let frames = std.num.min(e.at, e.end + e.latency) - before
     let ns = 0u64
     probe.chase += std.num.min(frames, e.first.saturating_sub(before))
@@ -54,7 +54,8 @@ priv fn seek_step(mut probe: SeekProbe, e: sound.Engine, before: u64, emitted: u
 }
 
 priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport) fails { Error } {
-    if probe.emitted < r.frames || ((r.profile == "seek" || q.finished) && probe.emitted != r.frames) {
+    if probe.emitted < r.frames || ((r.profile == "seek" || q.finished) &&
+        (probe.emitted != r.frames || probe.samples.len() != 2 * r.frames)) {
         fail engine_problem("producer did not render the expected playback span")
     }
     q.setup_ns = probe.setup_ns
@@ -68,10 +69,16 @@ priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport
     q.render_ratio = probe.total_ns.to_f64() * RATE.to_f64() / (probe.work.to_f64() * 1_000_000_000.0)
     q.emitted_frames = probe.emitted
     q.chase_frames = probe.chase
+    if q.chase_frames != 0 || probe.times[0].start != q.cue {
+        fail engine_problem("playback processed audio outside the requested start at ${q.cue}")
+    }
     q.latency_frames = probe.work - probe.emitted - probe.chase
     if r.profile == "seek" {
         q.intro_blocks = if q.start == q.cue { 0u64 } else { probe.intro_blocks }
         q.loop_blocks = probe.times.len() - q.intro_blocks
+        if q.loop_blocks == 0 || probe.times[q.intro_blocks].start != q.start {
+            fail engine_problem("loop renderer did not start at frame ${q.start}")
+        }
     }
     q.streamed_blocks = probe.streamed_blocks
     r.overruns = probe.overruns
@@ -147,34 +154,6 @@ priv fn seek_presented(st: output.Status, span: EngineLoop, pcm: [f32]) fails { 
     if left != st.left || right != st.right { fail engine_problem("seek block at sink differs from submitted PCM") }
 }
 
-// Independent, unpaged renders of the partial traversal and the loop. Hash
-// the concatenated little-endian stereo float samples, without packet padding.
-priv fn seek_reference(s: Desk, cue: u64, pcm: [f32], mut r: EngineReport) needs { Rendering } fails { Error } {
-    let .Some(p) = s.saved else { fail engine_problem("no score at seek verification") }
-    let intro: Option<Audio> = if cue == s.loop_start { .None } else {
-        let opts = listen_options(s)
-        opts.first = cue
-        .Some(collect(p, move opts, s.cuts)?)
-    }
-    let full = audition(s)?
-    let hash = std.hash.Blake3.new()
-    let bytes = std.bytes.Bytes.with_capacity(pcm.len() * 4)
-    r.master_peak = full.peak
-    if intro is .Some(audio) {
-        take_pack(mut bytes, audio.pcm)
-        hash.update(bytes)
-        r.master_peak = r.master_peak.max(audio.peak)
-    }
-    take_pack(mut bytes, full.pcm)
-    hash.update(bytes)
-    r.reference_blake3 = std.enc.hex_32(hash.finish())
-    take_pack(mut bytes, pcm)
-    r.pcm_blake3 = digest(bytes)
-    if pcm.len() != r.frames * 2 || r.pcm_blake3 != r.reference_blake3 {
-        fail engine_problem("seek pages differ from the two independent chase renders")
-    }
-}
-
 priv fn seek_pause(mut s: Desk, span: EngineLoop, mut r: EngineReport) needs { output.Linux } fails { Error } {
     let until = std.perf.now_ns() + ENGINE_TIMEOUT
     let paused = loop {
@@ -216,6 +195,9 @@ priv fn check_loop_head(mut s: Desk, mut q: SeekStats, pcm: [f32], mut r: Engine
         while updating(s) && (reuse || !s.requested) { drive_mix(mut s, mut probe)? }
         if !s.requested || (probe.work == 0) != reuse || s.meter_offset != (if reuse { intro } else { 0u64 }) {
             fail engine_problem("loop head used the wrong renderer or meter origin")
+        }
+        if !reuse && (probe.chase != 0 || probe.times[0].start != q.start) {
+            fail engine_problem("cold loop restart did not begin at frame ${q.start}")
         }
         let until = std.perf.now_ns() + ENGINE_TIMEOUT
         let progress = 0u64
@@ -267,7 +249,7 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     q.startup_ns = std.perf.now_ns() - launched
 
     let probe = SeekProbe { active: true, cue: q.cue, samples: Vec.with_capacity<f32>(2 * r.frames),
-        times: Vec.with_capacity<EngineBlock>((r.frames + 8 * RATE) / ENGINE_BLOCK + 2) }
+        times: Vec.with_capacity<EngineBlock>(r.frames / ENGINE_BLOCK + 4) }
     probe.began = std.perf.now_ns()
     decide(mut s, .Play)?
     let percent = 0u64
@@ -324,7 +306,7 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     if !q.stopped { fail engine_problem("seek worker remained active after stop") }
     q.pages = (probe.samples.len() / 2 + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
     seek_profile(mut probe, mut q, mut r)?
-    seek_reference(s, q.cue, probe.samples, mut r)?
+    playback_reference(s, q, probe.samples, mut r)?
 
     // An edit invalidates the retained traversal. Exercise a cancellable
     // cold miss, not an intentional replay of the just-heard loop.

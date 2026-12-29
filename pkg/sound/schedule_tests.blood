@@ -17,6 +17,20 @@ track t = line -> key() -> master @ 0dB
             perform.Control { kind: "cc", at: 299.0 / 8000.0, number: 64, value: 0.0, site: roll.Site {} }]
         let held = listen_to(m, p, opts.clone())?
         assert held[2 * 127] == 0.25 && held[2 * 298] == 0.25 && held[2 * 299] == 0.0
+        for first in [127u64, 189, 298, 299] {
+            let cue = opts.clone()
+            cue.first = first
+            cue.live_seek = true
+            let pcm = listen_to(m, p, move cue)?
+            assert pcm.len() == 2 * (400 - first)
+            for i in 0..pcm.len() { assert pcm[i] == held[2 * first + i] }
+        }
+        // Re-pressing the pedal does not catch a note lifted in the gap.
+        m.tracks[0].controls[0].at = 128.0 / 8000.0
+        let gap = opts.clone()
+        gap.first = 189
+        gap.live_seek = true
+        assert !listen_to(m, p, move gap)?.any({ x => x != 0.0 })
         m.tracks[0].controls.clear()
         m.tracks[0].tones[0].release = 0.0
         let pulse = listen_to(m, p, opts)?

@@ -25,6 +25,31 @@ test "a direct feed lost before the next receipt enters recovery and retains the
     }
 }
 
+// Consume the same bounded pages as the window, without opening a sink.
+// These fixtures are loops with at most one partial traversal up front.
+priv fn worker_stream(mut s: Desk, queue: SetupQueue, results: std.sync.Channel<SetupResult>) -> SeekPass fails { Error } {
+    queue.demand.release(periods(2 * (s.loop_end - s.loop_start)))
+    let stream: Option<SeekPass> = .None
+    loop {
+        let .Ok(reply) = results.recv_timeout(2_000_000_000) else { fail conflict("Missing live page") }
+        queue.space.release(1)
+        let .Some(page) = reply.page.take() else { fail conflict("Incomplete live stream") }
+        let q = accept_page(mut s, stream.take(), move page, !reply.last)
+        if reply.last { return move q }
+        stream = .Some(move q)
+    }
+}
+
+priv fn compare_stream(q: SeekPass, expected: Audio) {
+    assert q.frames == q.total && q.frames * 2 == expected.pcm.len()
+    let at = 0u64
+    for page in q.pages {
+        assert page[0..] == expected.pcm[at..at + page.len()]
+        at += page.len()
+    }
+    assert at == expected.pcm.len()
+}
+
 test "a replacement renderer without the warm graph fails closed and rebuilds the unsaved mix on explicit replay" {
     provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let dir = std.r#test.TempDir.with_prefix("bmz-graph-loss")?
@@ -35,12 +60,11 @@ test "a replacement renderer without the warm graph fails closed and rebuilds th
         act(mut s, .Range { start: 317, end: 12317 })
         act(mut s, .Seek(777))
         level(mut s, 0, -18.0)?
-        s.fast_seek = false
         let mailbox = setup_mailbox()
         let queue = setup_queue(mailbox)
         let results = std.sync.Channel.new<SetupResult>(1)
         defer setup_release(move mailbox, move results)
-        let expected = Vec.new<f32>()
+        let expected = Vec.new<Vec<f32>>()
         {
             let requests = std.sync.Channel.new<SetupRequest>(1)
             defer std.sync.Channel.release(move requests)
@@ -51,11 +75,10 @@ test "a replacement renderer without the warm graph fails closed and rebuilds th
                 let busy = false
                 play_saved(mut s)?
                 window_mix(mut s, queue, requests, mut busy)?
-                let reply = results.recv()?
-                queue.space.release(1)
-                let .Some(audio) = reply.audio.take() else { assert false; return }
-                assert audio.peak > 0.0
-                expected = std.mem.take(mut audio.pcm)
+                let pass = worker_stream(mut s, queue, results)?
+                assert pass.cue == 777 && pass.frames == 12000 + 12317 - 777
+                assert pass.pages[0].any({ sample => sample != 0.0 })
+                expected = std.mem.take(mut pass.pages)
                 cancel_remix(mut s)
             }
         }
@@ -82,9 +105,8 @@ test "a replacement renderer without the warm graph fails closed and rebuilds th
             assert s.unsaved && s.files[s.entry].text == source && s.strips[0].db == -18.0
             play_saved(mut s)?
             window_mix(mut s, queue, requests, mut busy)?
-            let again = results.recv()?
-            let .Some(audio) = again.audio.take() else { assert false; return }
-            assert audio.pcm == expected
+            let again = worker_stream(mut s, queue, results)?
+            assert again.pages == expected
             cancel_remix(mut s)
         }
     }
@@ -103,7 +125,7 @@ track b = note(D4) -> synth.studio() -> master pan = 100%
 bus master = [fx.gain(-3dB)]
 "#
         let old = untitled(path, source)?
-        old.silent = .Some(true); old.fast_seek = false; old.playback = .Loop; old.loop_end = 2731
+        old.silent = .Some(true); old.playback = .Loop; old.loop_end = 2731
         let expected = audition(old)?
         let mailbox = setup_mailbox()
         let queue = setup_queue(mailbox)
@@ -117,7 +139,7 @@ bus master = [fx.gain(-3dB)]
         // Another consumer publishes the replacement before the original
         // request is dequeued. Neither source is identified by its filename.
         let s = untitled(path, source.replace("C4", "G5"))?
-        s.silent = .Some(true); s.fast_seek = false; s.playback = .Loop; s.loop_end = old.loop_end
+        s.silent = .Some(true); s.playback = .Loop; s.loop_end = old.loop_end
         let .Some(p) = s.saved else { assert false; return }
         let fresh = playback_snapshot(mut s.monitors, p, queue)
         std.sync.Shared.release(move fresh)
@@ -125,10 +147,8 @@ bus master = [fx.gain(-3dB)]
             let worker = fork { setup_worker(queue, requests, results) }
             defer std.tasks.Task.join_ok(move worker)
             defer setup_shutdown(queue, requests)
-            let first = results.recv()?
-            queue.space.release(1)
-            let .Some(original) = first.audio.take() else { assert false; return }
-            assert original.pcm == expected.pcm
+            let original = worker_stream(mut old, queue, results)?
+            compare_stream(original, expected)
             cancel_remix(mut old)
             for step in 0..6u64 {
                 if step >= 1 && step <= 3 {
@@ -141,22 +161,21 @@ bus master = [fx.gain(-3dB)]
                     s.pending_cuts.push(move cut)
                 } else if step == 4 { s.cuts.retain { c => c.id != "a" } }
                 else if step == 5 { s.cuts.clear() }
-                let exact = audition(s)?
-                if step == 0 { assert exact.pcm != original.pcm }
+                let reference = audition(s)?
+                if step == 0 { assert reference.pcm != expected.pcm }
                 busy = false
                 play_saved(mut s)?
                 window_mix(mut s, queue, requests, mut busy)?
-                let reply = results.recv()?
-                queue.space.release(1)
-                let .Some(audio) = reply.audio.take() else { assert false; return }
-                assert audio.pcm == exact.pcm && audio.meters == exact.meters
+                let pass = worker_stream(mut s, queue, results)?
+                compare_stream(pass, reference)
+                assert s.meters == reference.meters
                 cancel_remix(mut s)
             }
         }
     }
 }
 
-test "window worker preserves the off-grid loop seam, meter overlaps and exact replacement" {
+test "window worker preserves the off-grid loop seam, meter overlaps and live replacement" {
     provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-window-mix")?
         defer tmp.close_quiet()
@@ -220,20 +239,18 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
                 head.reusing && replay_cue(head, s.loop_start) == s.loop_start
             cancel_remix(mut s)
             busy = false
-            s.fast_seek = false
             level(mut s, 0, -16.0)?
             for frozen in [false, true] {
                 if frozen {
                     let pcm = Vec.filled<f32>(s.loop_end * 2, 0.25f32)
                     s.cuts.push(sound.Cut { id: "lead", digest: "captured", pcm })
                 }
-                let exact = audition(s)?
+                let expected_mix = audition(s)?
                 play_saved(mut s)?
                 window_mix(mut s, queue, requests, mut busy)?
-                let result = results.recv()?
-                queue.space.release(1)
-                let .Some(a) = result.audio.take() else { assert false; return }
-                assert a.pcm == exact.pcm && a.meters == exact.meters && a.peak == exact.peak && a.rms == exact.rms
+                let pass = worker_stream(mut s, queue, results)?
+                compare_stream(pass, expected_mix)
+                assert s.meters == expected_mix.meters
                 cancel_remix(mut s)
                 busy = false
             }
@@ -364,11 +381,12 @@ test "window cancellation retires queued pages without submitting them to a succ
 
 test "a costly graph can switch across startup lead without queuing behind a distant render" {
     let lead = 4 * RATE
-    // Four seconds of pre-roll, then four seconds to the old frontier.
-    assert switch_in_place(lead, 10 * RATE, 800_000_000, lead, 2_000_000_000)
+    // The absolute cue cannot inflate cold cost. Actual device latency can.
     assert !switch_in_place(lead, 0, 800_000_000, lead, 2_000_000_000)
+    assert switch_in_place(lead, RATE / 4, 800_000_000, lead, 3_100_000_000)
+    assert !switch_in_place(lead, 0, 800_000_000, lead, 3_100_000_000)
     assert switch_in_place(lead, 0, 100_000_000, lead, 4_000_000_000)
-    assert !switch_in_place(30 * RATE, 10 * RATE, 100_000_000, lead, 6_000_000_000)
+    assert !switch_in_place(30 * RATE, 0, 100_000_000, lead, 6_000_000_000)
 }
 
 test "a running renderer hears the latest mute and solo without replaying its old prefix" {

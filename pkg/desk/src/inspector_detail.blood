@@ -135,7 +135,7 @@ priv fn inspect_context(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView) {
     }
     let revision = if d.graph.revision.is_empty() { s.live.revision } else { d.graph.revision }
     text_block(mut v, "revision", "Revision   $revision", 12.0, DIM, ui.FACE_MONO)
-    if d.replay != "" { text_block(mut v, "replay", d.replay, 12.5, AMBER, ui.FACE_MEDIUM) }
+    if !d.unavailable.is_empty() { text_block(mut v, "unavailable", d.unavailable, 12.5, AMBER, ui.FACE_MEDIUM) }
 }
 
 priv fn inspect_interface(mut v: ui.View<Msg>, s: Studio, d: session.DeviceView) needs { dsp.Math } {

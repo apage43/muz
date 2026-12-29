@@ -121,7 +121,8 @@ priv fn plugin_source_view(mut v: ui.View<Msg>, s: Studio, wide: bool) {
     let d = s.live.devices[s.device]
     let e = s.plugin.editor
     v.scroll("source", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0), style: surface(mut v, PLANE) }) { mut v =>
-        if !d.replay.is_empty() { text_block(mut v, "diagnostic", d.replay, 13.0, ROSE, ui.FACE_MEDIUM) }
+        if !d.unavailable.is_empty() { text_block(mut v, "diagnostic", d.unavailable, 13.0, ROSE, ui.FACE_MEDIUM) }
+        else { text_block(mut v, "history", "On a fresh live seek, plug-in history starts at the cue.", 12.5, DIM, ui.FACE_MEDIUM) }
         if e.descriptor is .Some(info) {
             text_block(mut v, "identity", "${info.name}   ${info.version}   /   ${info.vendor}", 15.0, INK, ui.FACE_SEMIBOLD)
             text_block(mut v, "class", info.id, 12.5, BLUE, ui.FACE_MONO)

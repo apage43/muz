@@ -124,6 +124,7 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
     out.kind = if d.hosted { Source.Hosted } else if !keys && sung_frames(d) != 0 { Source.Sung }
         else { native_source(d)? }
     if out.kind == .Kit || out.kind == .Sung { return out }
+    let instant = opts.live_seek && start != 0 && !keys
     if keys && plan.tones.is_empty() {
         // The live keyboard can address any pad after setup. Wire every
         // source once; reserve its first voice and grow on actual attacks.
@@ -134,11 +135,15 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
             out.kind = .None
             return out
         }
-        schedule(mut out, plan, m.routing, r, start)
+        if instant { schedule(mut out, plan, m.routing, r, start, .Some(d)) }
+        else { schedule(mut out, plan, m.routing, r, start) }
     }
     if out.kind == .Hosted { return out }
     if d.bank is .Some(bank) {
         let sampler = sampling.start(bank, opts.rate)
+        // Timeline regions address the song clock, not the age of the
+        // first note reconstructed in this fresh sampler.
+        if instant { sampler.frame = start }
         sampler.poly_legato = !out.kit_pad && route_mode(m.routing, r) == "PolyLegato"
         if out.kit_pad {
             for pad in m.routing.tracks[r.track].pads {
@@ -271,7 +276,18 @@ priv fn acoustic(mut s: Player, i: u64, values: [f64], t: Time) -> Pair needs { 
         let g = voices.Gesture { pitch: s.voices[i].pitch.to + (tuning.value + s.bend.value),
             velocity: s.voices[i].velocity, gate: s.voices[i].gate, brightness: s.color, expression }
         if g.gate {
-            voices.string_input(mut s.strings[0], s.voices[i].id, g, tuning.to + s.bend.value, tuning.left)
+            // A cold string has no predecessor in the bridge. While the
+            // interrupted slide lasts, combine it with the tuning lane up
+            // to the next endpoint of either line, not the later of both.
+            let pitch = s.voices[i].pitch
+            let left = tuning.left
+            let goal = tuning.to + s.bend.value
+            if pitch.left > 0 {
+                g.pitch = next_value(mut s.voices[i].pitch) + (tuning.value + s.bend.value)
+                left = if left == 0 { pitch.left } else { std.num.min(left, pitch.left) }
+                goal -= pitch.step * (pitch.left - left).to_f64() + tuning.step * tuning.left.saturating_sub(left).to_f64()
+            }
+            voices.string_input(mut s.strings[0], s.voices[i].id, g, goal, left)
             if tuning.left > 0 {
                 s.voices[i].lanes[3].left -= 1
                 s.voices[i].lanes[3].value = (tuning.to.to_f32() - tuning.step.to_f32() * (tuning.left - 1).to_f32()).to_f64()
@@ -374,8 +390,13 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
         while s.cursor < s.events.len() && s.events[s.cursor].frame <= t.frame {
             let event = s.events[s.cursor]
             s.cursor += 1
-            if d.bank is .Some(bank) { sample_event(mut s, bank, plan, event) }
-            else { voice_event(mut s, d, plan, event, event.frame, s.bank.values, mut kernels) }
+            if d.bank is .Some(bank) {
+                if event.resume && event.order == 4 && event.lane == 8 {
+                    // Unlike a channel wheel, an SFZ bend can have a duration.
+                    sampling.control(mut s.samples[0], bank, perform.Control { kind: "bend", at: t.seconds,
+                        value: event.value, duration: event.duration.to_f64() / s.rate.to_f64(), site: plan.controls[event.index].site })
+                } else { sample_event(mut s, bank, plan, event) }
+            } else { voice_event(mut s, d, plan, event, event.frame, s.bank.values, mut kernels) }
         }
         // All events at this frame, including a chased attack and its
         // expression, have landed. Never batch across the next one or a

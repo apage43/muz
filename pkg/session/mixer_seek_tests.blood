@@ -1,6 +1,6 @@
 namespace session
 
-test "a deep Desk seek starts four seconds behind the cursor, not behind its containing loop" {
+test "a deep off-grid Desk seek renders its first packet from the cue with no earlier audio" {
     provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seek")?
         defer tmp.close_quiet()
@@ -14,17 +14,13 @@ test "a deep Desk seek starts four seconds behind the cursor, not behind its con
         let .Some(job) = s.remix else { assert false; return }
         let .Some(q) = job.seek else { assert false; return }
         let .Some(e) = q.engine else { assert false; return }
-        assert e.first == cue && e.at > cue - 4 * RATE && e.at <= cue - 4 * RATE + 128 * 256
+        assert e.first == cue && e.at == cue + q.frames && q.work == q.frames
+        assert q.frames > 0 && q.frames < MIN_LEAD && q.planned == q.total
         assert s.frame == cue && s.loop_start == 0 && s.loop_end == 128 * RATE
         assert s.playback == .Once && q.total == s.loop_end - cue && q.repeat.is_none()
-        assert !s.active && s.cached_loop.is_none()
+        assert !s.active
         act(mut s, .Play)
-        seek_mode(mut s)
-        act(mut s, .Play)
-        mix_pump(mut s)?
-        let .Some(exact) = s.remix else { assert false; return }
-        let .Some(work) = exact.pass else { assert false; return }
-        assert work.engine.first == 0 && work.engine.at <= 128 * 256 && s.frame == cue
+        assert !s.requested && !updating(s) && s.frame == cue
     }
 }
 
@@ -37,14 +33,17 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         s.loop_start = 317; s.loop_end = 2413; s.frame = 2412
         let q = begin_seek(mut s)?
         let .Some(p) = s.saved else { assert false; return }
-        let probe = SeekProbe {}
+        let opts = seek_options(s)?
+        let intro = collect(p, move opts, s.cuts)?
+        let probe = SeekProbe { active: true }
         while q.engine.is_some() || q.repeat.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         let looped = audition(s)?
         assert looped.peak > 0.0 && q.total == 2097 && q.frames == q.total
         let pcm = seek_packet(q.pages, mut q.packet, 0, q.frames, output.frame_width(q.master))
-        for i in 0..2 { assert pcm[i] == looped.pcm[4190 + i] }
+        assert intro.pcm.len() == 2 && probe.chase == 0 && probe.work == q.total
+        for i in 0..2 { assert pcm[i] == intro.pcm[i] }
         for i in 0..4192 { assert pcm[i + 2] == looped.pcm[i] }
-        assert q.engine.is_none() && s.cached_loop.is_none()
+        assert q.engine.is_none()
         assert replay_offset(s, q, s.loop_start + 1).is_none()
         s.silent = .Some(true)
         defer stop(mut s)
@@ -94,18 +93,21 @@ test "Play drains the release, a pause resumes inside it and a whole-form loop c
         assert s.loop_end == 12000 && reference.end == 18000
         assert reference.pcm[24000..].any({ x => x != 0.0 })
         let q = begin_seek(mut s)?
-        defer close_seek(mut q)
         let probe = SeekProbe {}
         while q.engine.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         assert q.total == 18000 && q.frames == q.total && q.pages[0] == reference.pcm
         position_playhead(mut s, 13031, false)
         assert s.frame == 11999 && s.post_roll == 1032
-        let resumed = begin_seek(mut s)?
-        defer close_seek(mut resumed)
-        while resumed.engine.is_some() { fill_seek(mut resumed, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
-        assert resumed.cue == 13031 && resumed.total == 4969
-        assert resumed.frames == resumed.total
-        for i in 0..resumed.frames * 2 { assert resumed.pages[0][i] == reference.pcm[26062 + i] }
+        // Pause retains the actual release. A cold note chase cannot
+        // reconstruct a voice that has already received its note-off.
+        q.sent = q.frames
+        s.replay = .Some(move q)
+        s.silent = .Some(true)
+        play_saved(mut s)?
+        let .Some(job) = s.remix else { assert false; return }
+        let .Some(resumed) = job.seek else { assert false; return }
+        assert resumed.reusing && resumed.skip == 13031 && resumed.total - resumed.skip == 4969
+        assert resumed.pages[0][2 * resumed.skip..] == reference.pcm[26062..]
         set_range(mut s, 0, 12000, 0, .Loop)?
         assert s.post_roll == 0 && audition(s)?.end == 12000
     }
@@ -123,18 +125,17 @@ test "audition lead covers nearby pressure but never withholds more than four se
     let load = Vec.filled<u64>(40, 12)
     for i in 0..3 { load[i] = 1 }
     assert seek_required(b, load) > steady
-    // At the seam another chase is due; further into the loop there is
-    // still time to do the same work without delaying playback.
+    // Loading the loop graph and priming latency are due at the seam.
     b.ratio = 0.1
-    b.replay = 4 * RATE; b.setup_ns = 150_000_000
-    assert seek_required(b, []) > RATE / 2
+    b.latency = RATE / 5; b.setup_ns = 150_000_000
+    assert seek_required(b, []) > RATE / 5
     b.intro = 12 * page
     assert seek_required(b, []) == light
     let slow = SeekBudget { buffered: 6 * page, total, ratio: 2.0 }
     assert seek_required(slow, []) == 4 * RATE
     // The length of the piece and a dense passage minutes away must not
     // turn an ordinary deep seek into a render of the remaining song.
-    b.replay = 0; b.setup_ns = 0
+    b.latency = 0; b.setup_ns = 0
     b.total = 500 * page
     let later = Vec.filled<u64>(500, 1)
     for i in 200..500 { later[i] = 100 }
@@ -176,7 +177,7 @@ test "live lead responds to burst cost, not just the average speed of a chase" {
     assert pressure > seek_required(b, [])
     b.batch_ns = 0
     assert seek_required(b, rise) == pressure
-    b.ratio = 0.6; b.replay = RATE; b.intro = b.buffered
+    b.ratio = 0.6; b.latency = RATE; b.intro = b.buffered
     let restart = seek_required(b, [])
     b.batch_ns = batch_peak(steady)
     assert restart > cold && seek_required(b, []) == restart

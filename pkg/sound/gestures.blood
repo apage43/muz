@@ -25,7 +25,7 @@ priv fn lift(mut h: Hosted, key: u64, note: i64, offset: u64) {
     h.events.push(host.Event { kind: 2, offset, key, note })
 }
 
-priv fn switch_key(mut h: Hosted, key: u64, frame: u64, offset: u64, latched: bool) {
+priv fn switch_key(mut h: Hosted, key: u64, event: Event, offset: u64, latched: bool) {
     for i in 0..h.switches.len() {
         let old = h.switches[i]
         if latched && old.key == key { return }
@@ -37,7 +37,8 @@ priv fn switch_key(mut h: Hosted, key: u64, frame: u64, offset: u64, latched: bo
         }
     }
     let note = press(mut h, key, 100.0 / 127.0, offset)
-    h.switches.push(Switch { key, note, release: if latched { std.u64.MAX } else { frame + 64 } })
+    let frames = if event.duration == 0 { SWITCH_FRAMES } else { event.duration }
+    h.switches.push(Switch { key, note, release: if latched { std.u64.MAX } else { event.frame + frames } })
 }
 
 priv fn wheel_value(value: f64, up: f64, down: f64) -> f64 {
@@ -92,7 +93,7 @@ priv fn hosted_attack(mut h: Hosted, d: Device, plan: perform.Plan, event: Event
     let slot = event.slot
     let prior = h.notes[slot]
     let linked = prior.note >= 0 && t.legato && t.tie_from == prior.tone
-    let pitch = if !linked && !d.legato_notes && t.legato && event.chased {
+    let pitch = if !linked && !d.legato_notes && t.legato && (event.chased || event.resume) {
         attack_pitch(plan, event.index, event.frame, rate)
     } else { Glide { value: t.pitch } }
     let v = NoteState { tone: t.id, key: pitch.value.round().clamp(0.0, 127.0).to_u64(), pitch }
@@ -133,15 +134,18 @@ priv fn hosted_attack(mut h: Hosted, d: Device, plan: perform.Plan, event: Event
     }
 }
 
+priv fn midi_cc(value: f64) -> f64 {
+    let data = value.to_f32()
+    (if data <= 1.0 { 127.0f32 * data } else { data }).round().clamp(0.0, 127.0).to_f64()
+}
+
 priv fn hosted_control(mut h: Hosted, d: Device, c: perform.Control, event: Event, offset: u64) {
     if c.kind == "ks" {
-        switch_key(mut h, c.number.to_u64(), event.frame, offset, d.plugin.keyswitch_mode == "latched")
+        switch_key(mut h, c.number.to_u64(), event, offset, d.plugin.keyswitch_mode == "latched")
         return
     }
     if c.kind == "cc" {
-        let data = c.value.to_f32()
-        let value = (if data <= 1.0 { 127.0f32 * data } else { data }).round().clamp(0.0, 127.0).to_f64()
-        h.events.push(host.Event { kind: 4, offset, id: c.number.to_u64(), value })
+        h.events.push(host.Event { kind: 4, offset, id: c.number.to_u64(), value: midi_cc(c.value) })
         return
     }
     // @bend and performed vibrato are channel gestures even when their

@@ -127,13 +127,13 @@ priv struct MixRow {
     index: u64
     group: u64 = 0
     cost: MixCost = MixCost {}
-    replay: bool = false
+    unavailable: bool = false
 }
 
 priv fn mix_order(a: MixRow, b: MixRow) -> Ordering {
     if a.group != b.group { return if a.group < b.group { .Less } else { .Greater } }
     if a.cost.ns != b.cost.ns { return if a.cost.ns > b.cost.ns { .Less } else { .Greater } }
-    if a.replay != b.replay { return if a.replay { .Less } else { .Greater } }
+    if a.unavailable != b.unavailable { return if a.unavailable { .Less } else { .Greater } }
     if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
 }
 
@@ -167,7 +167,7 @@ priv fn mix_devices(strips: [session.StripView], devices: [session.DeviceView], 
         let d = devices[i]
         if d.definition || d.strip >= strips.len() { continue }
         let live = mix_measuring(strips[d.strip], history)
-        rows.push(MixRow { index: i, cost: mix_cost(d, live), replay: !d.replay.is_empty() })
+        rows.push(MixRow { index: i, cost: mix_cost(d, live), unavailable: !d.unavailable.is_empty() })
     }
     rows.sort_by(mix_order)
     rows

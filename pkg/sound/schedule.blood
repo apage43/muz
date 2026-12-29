@@ -9,6 +9,7 @@ priv struct Event {
     index: u64
     slot: u64 = 0
     chased: bool = false
+    resume: bool = false
     lane: u64 = 0
     value: f64 = 0.0
     duration: u64 = 0
@@ -16,6 +17,9 @@ priv struct Event {
 }
 
 priv fn priority(e: Event, plan: perform.Plan) -> u64 {
+    // A key already lifted into the pedal must first be reconstructed
+    // with its expression. This off is not a new gesture at the cursor.
+    if e.chased && e.order == 0 { return 7 }
     if e.order == 1 { return if plan.controls[e.index].kind == "ks" { 0 } else { 1 } }
     if e.order == 4 { return if plan.controls[e.index].kind == "bend" { 1 } else { 6 } }
     if e.order == 0 { 3 } else { 5 }
@@ -97,22 +101,34 @@ priv fn voice_policy(mut out: Player, routing: wire.Routing, r: Route) {
     }
 }
 
-priv fn schedule(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
-    schedule_edges(mut out, plan, routing, r, start)
-    order_events(mut out.events, plan, false)
+priv fn schedule(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64,
+                 live: Option<view Device> = .None) {
+    schedule_edges(mut out, plan, routing, r, start, live)
+    order_events(mut out.events, plan, false, live.is_some())
 }
 
-priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
+priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64,
+                       live: Option<view Device> = .None) {
     voice_policy(mut out, routing, r)
+    let cue = if live is .Some(d) { instant_state(plan, start, out.rate, out.kind, d, r) } else { Cue {} }
     let owners = [std.u64.MAX; 16]
     let held = Map.new<u64, u64>()
-    if start > 0 {
+    if start > 0 && !cue.drums {
         for i in 0..plan.tones.len() {
             let t = plan.tones[i]
             let at = sample_at(t.onset, out.rate)
             if at > start { break }
+            if at < cue.cut { continue }
             if at < start { owners[t.voice] = i }
-            else if !t.legato { owners[t.voice] = std.u64.MAX }
+            else if cue.instant || !t.legato { owners[t.voice] = std.u64.MAX }
+        }
+        if live is .Some(d) && d.bank is .Some(bank) {
+            for slot in 0..16u64 {
+                let i = owners[slot]
+                if i == std.u64.MAX { continue }
+                let t = plan.tones[i]
+                if sampling.one_shot(bank, t.pitch, t.velocity) { owners[slot] = std.u64.MAX }
+            }
         }
     }
     let slots = 0u64
@@ -128,27 +144,38 @@ priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routin
             if pitch != r.note { continue }
         }
         let off = !note.sustained && release >= start
-        let on = attack >= start || (owners[note.voice] == i && (note.sustained || release > start))
+        let on = attack >= start || (owners[note.voice] == i && (note.sustained || release > start || release >= cue.pedal))
         if !off && !on { continue }
         let slot = if out.mono { 0u64 } else { note.voice }
         slots = std.num.max(slots, slot + 1)
         if on {
             if attack < start { held.insert(note.id, i) }
-            out.events.push(Event { frame: std.num.max(start, attack), order: 3, index: i, slot, chased: attack < start })
+            out.events.push(Event { frame: std.num.max(start, attack), order: 3, index: i, slot,
+                chased: attack < start, resume: cue.instant && attack <= start })
+            if !note.sustained && release < start {
+                out.events.push(Event { frame: start, order: 0, index: i, slot, chased: true })
+            }
         }
         if off { out.events.push(Event { frame: release, order: 0, index: i, slot }) }
     }
     // Hosted notes have their own note IDs and expression state. The
     // sampler also owns its physical voices, independently of score slots.
     if !(out.kind is .Hosted | .Sample) { out.voices = Vec.filled<Voice>(slots, Voice {}) }
-    schedule_controls(mut out, plan, start, held)
+    schedule_controls(mut out, plan, start, held, cue)
     if !plan.strings.is_empty() { schedule_strings(mut out.events, plan, start, out.rate, held) }
 }
 
-priv fn order_events(mut events: Vec<Event>, plan: perform.Plan, projected: bool) {
+// At an Instant cue the actual switch, pedal and wheel changes at that
+// sample also precede reconstructed attacks. Exported traces and previews
+// keep the original ordering of the historical and written event groups.
+priv fn initial_group(e: Event, instant: bool) -> bool {
+    e.chased || (instant && (e.order == 1 || (e.order == 4 && e.lane == 8)))
+}
+
+priv fn order_events(mut events: Vec<Event>, plan: perform.Plan, projected: bool, instant: bool = false) {
     events.sort_by { a, b =>
         if a.frame != b.frame { a.frame.cmp(b.frame) }
-        else if a.chased != b.chased { if a.chased { .Less } else { .Greater } }
+        else if initial_group(a, instant) != initial_group(b, instant) { if initial_group(a, instant) { .Less } else { .Greater } }
         else {
             let x = if projected || a.order >= 7 { event_rank(a, plan) } else { priority(a, plan) }
             let y = if projected || b.order >= 7 { event_rank(b, plan) } else { priority(b, plan) }

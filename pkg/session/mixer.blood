@@ -19,8 +19,7 @@ priv fn project_console(mut s: Desk, p: Project) {
         }
         let device = DeviceView { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
             graph: move graph, definition: d.definition, instrument: d.instrument, opaque: d.graph.is_none() }
-        if d.unavailable is .Some(e) { device.replay = "${e.code} · ${e.message}" }
-        else if d.hosted { device.replay = "Opaque processor · exact seek replays from the start" }
+        if d.unavailable is .Some(e) { device.unavailable = "${e.code} · ${e.message}" }
         for i in 0..d.knobs.len() {
             let k = d.knobs[i]
             device.controls.push(KnobView { id: k.id.clone(), unit: k.unit.clone(), value: d.values[i], saved: d.values[i],
@@ -84,7 +83,7 @@ priv fn project_switches(mut s: Desk) fails { Error } {
 priv fn listen_options(s: Desk) -> sound.Options {
     let opts = live_options(s)
     opts.live = true
-    opts.live_seek = s.fast_seek
+    opts.live_seek = true
     plugin_options(s, mut opts)
     opts.profile = true
     opts.first = s.loop_start
@@ -102,18 +101,10 @@ priv fn adjusted(s: Desk) -> bool {
     !s.moves.is_empty() || !s.plugin_preview.paths.is_empty() || s.strips.any({ t => t.mute || t.solo })
 }
 
-priv fn install_mix(mut s: Desk, move a: Audio, keep: bool, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
-    let preview = adjusted(s)
-    submit(mut s, a, if preview { .Preview } else { .Live }, keep, glide)?
+priv fn install_mix(mut s: Desk, move a: Audio, keep: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    submit(mut s, a, if adjusted(s) { .Preview } else { .Live }, keep)?
     for i in 0..s.devices.len() { s.devices[i].live_ns = a.profiles[i].ns }
     s.meters = std.mem.take(mut a.meters)
-    // Retain one already materialized, exact loop; no copying renderer state
-    // or taking snapshots of hosted, frozen or performed-through instruments.
-    if !s.fast_seek && !s.touched && !preview && s.cuts.is_empty() && !s.devices.any({ d => !d.replay.is_empty() }) {
-        if a.pcm.len() > 16 * 1024 * 1024 || s.telemetry.stale || s.telemetry.cpu_ns >= 8000000 {
-            s.skipped_checkpoints += 1
-        } else { s.cached_loop = .Some(move a) }
-    }
 }
 
 // A fresh mix has no transport owner until submit succeeds. A replacement,
@@ -141,14 +132,12 @@ priv fn play_saved(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error }
         close_seek(mut q)
     }
     s.remix = .Some(Remix { glide: false, ready: 0 })
-    s.status = if s.fast_seek { "Preparing playback · Space to cancel" }
-        else { "Exact seek · replay from the start · Space to cancel" }
+    s.status = "Preparing playback · Space to cancel"
 }
 
 priv struct Remix {
     glide: bool
     ready: u64
-    pass: Option<Collection> = .None
     seek: Option<SeekPass> = .None
     gate: u64 = 0
     started: u64 = std.perf.now_ns()
@@ -164,7 +153,6 @@ priv struct Remix {
 priv fn cancel_remix(mut s: Desk) needs { patch.Jit, host.Worker } {
     if s.replay.take() is .Some(q) { close_seek(mut q) }
     if s.remix.take() is .Some(job) {
-        if job.pass.take() is .Some(work) { sound.close(mut work.engine) }
         if job.seek.take() is .Some(q) { close_seek(mut q) }
     }
 }
@@ -175,12 +163,9 @@ pub fn mix_percent(s: Desk) -> u64 {
     if s.remix is .Some(job) && job.seek is .Some(q) {
         return std.num.min(99u64, q.work * 100 / q.planned)
     }
-    if s.remix is .Some(job) && job.pass is .Some(work) {
-        let e: view sound.Engine = work.engine
-        return std.num.min(99u64, e.at * 100 / (e.end + e.latency))
-    }
-    if s.remix is .Some(job) && job.render_end != 0 {
-        return std.num.min(99u64, job.render_at * 100 / job.render_end)
+    if s.remix is .Some(job) && job.render_end > job.render_first {
+        let frames = job.render_at.saturating_sub(job.render_first)
+        return std.num.min(99u64, frames * 100 / (job.render_end - job.render_first))
     }
     0
 }
@@ -189,21 +174,13 @@ pub fn mix_ready(s: Desk) -> bool {
     let .Some(job) = s.remix else { return false }
     if job.wiring || std.perf.now_ns() < job.ready { return false }
     if job.seek is .Some(q) && !q.inflight && q.sent != 0 && !queued_audio(q) {
-        // Once we enter the second chase it is time due, not spare lead.
-        // No new samples can appear until the entire history is replayed.
+        // A new loop graph still owes its output latency before emitting PCM.
         if q.engine is .Some(e) && e.at < e.first + e.latency { return true }
         return q.frames < render_limit(q, s.telemetry)
     }
     true
 }
 
-priv fn reuse_exact(s: Desk, audio: Audio) -> bool {
-    let covers = if s.playback == .Once { audio.end >= s.loop_end } else { audio.end == s.loop_end }
-    audio.start == s.loop_start && covers && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty()
-}
-
-// Only exact mode waits for the entire render. Chased replacements send
-// pages from the current score position, just like an ordinary audition.
 pub fn mix_pump(mut s: Desk) needs { Rendering, output.Linux } fails { Error } {
     let probe = SeekProbe {}
     drive_mix(mut s, mut probe)?
@@ -214,48 +191,16 @@ pub fn mix_pump(mut s: Desk) needs { Rendering, output.Linux } fails { Error } {
 priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.Linux } fails { Error } {
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
     let .Some(job) = s.remix.take() else { return }
-    if s.fast_seek {
-        let q = match job.seek.take() {
-            .Some(pass) => move pass
-            .None => begin_seek(mut s)?
-        }
-        let done = try { pump_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
-            close_seek(mut q)
-            if s.requested { stop(mut s) }
-            fail move e
-        } }
-        finish_seek(mut s, move job, move q, done)
-        return
+    let q = match job.seek.take() {
+        .Some(pass) => move pass
+        .None => begin_seek(mut s)?
     }
-    let .Some(p) = s.saved else { fail conflict("No score loaded") }
-    if job.pass.is_none() && s.cached_loop.take() is .Some(loop_audio) {
-        if reuse_exact(s, loop_audio) {
-            loop_audio.meters = std.mem.take(mut s.meters)
-            install_mix(mut s, move loop_audio, false, false)?
-            s.status = "Exact seek · reused verified audio"
-            return
-        }
-    }
-    let work = match job.pass.take() {
-        .Some(w) => move w
-        .None => collect_begin(p, listen_options(s), s.cuts)?
-    }
-    let start = std.perf.now_ns()
-    for _ in 0..128 {
-        if work.engine.done { break }
-        try { collect_block(mut work, p, s.cuts)? } catch { e => { sound.close(mut work.engine); fail move e } }
-        if std.perf.now_ns() - start >= 4000000 { break }
-    }
-    if !work.engine.done {
-        job.pass = .Some(move work)
-        s.remix = .Some(move job)
-        return
-    }
-    defer sound.close(mut work.engine)
-    let a = collect_finish(mut work)?
-    let keep = s.requested
-    install_mix(mut s, move a, keep, job.glide)?
-    if !keep { s.status = "Playback ready · ${s.sections[s.section].name}" }
+    let done = try { pump_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
+        close_seek(mut q)
+        if s.requested { stop(mut s) }
+        fail move e
+    } }
+    finish_seek(mut s, move job, move q, done)
 }
 
 priv fn finish_seek(mut s: Desk, move job: Remix, move q: SeekPass, done: bool) {
@@ -270,14 +215,12 @@ priv fn finish_seek(mut s: Desk, move job: Remix, move q: SeekPass, done: bool) 
 @derive(Copy, Eq)
 priv enum MixChange { Switch, Dial, Glide, Rebuild }
 
-// A cold pass must both chase the cue and catch the moving cursor. Keep
-// a costly graph warm when its next quantum will be heard sooner. Bound
-// that choice by one startup buffer plus the partially rendered page.
-priv fn switch_in_place(lead: u64, cue: u64, setup_ns: u64, work: u64, elapsed_ns: u64) -> bool {
+// A new graph owes its own latency and the distance to the moving cursor,
+// not the time from the beginning of the score to the cue.
+priv fn switch_in_place(lead: u64, latency: u64, setup_ns: u64, work: u64, elapsed_ns: u64) -> bool {
     if lead <= RATE / 10 { return true }
     if lead > MAX_LEAD + RATE / 2 { return false }
-    let chase = std.num.min(cue, 4 * RATE) + lead
-    let cold_ns = setup_ns.to_f64() + chase.to_f64() * elapsed_ns.to_f64() / work.to_f64()
+    let cold_ns = setup_ns.to_f64() + (latency + lead).to_f64() * elapsed_ns.to_f64() / work.to_f64()
     cold_ns >= lead.to_f64() * 1_000_000_000.0 / RATE.to_f64()
 }
 
@@ -287,7 +230,7 @@ priv fn retarget_live(q: SeekPass, at: u64) -> bool {
     // A device queue and a previous dry hold are not reasons to throw
     // away healthy DSP. Only weigh a restart against a distant backlog.
     if !q.reusing && (lead <= RATE / 4 || lead <= q.guard + RATE / 10) { return true }
-    switch_in_place(lead, at, q.setup_ns, q.work, if q.reusing { 0u64 } else { q.run_ns })
+    switch_in_place(lead, q.work.saturating_sub(q.frames), q.setup_ns, q.work, if q.reusing { 0u64 } else { q.run_ns })
 }
 
 priv fn restart_mix(mut s: Desk, change: MixChange) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
@@ -308,14 +251,12 @@ priv fn restart_mix(mut s: Desk, change: MixChange) needs { patch.Jit, host.Work
         let glide = change == .Glide || change == .Dial
         // Coalesce opaque editor captures. A fader needs no quiet period:
         // subsequent positions can reach the new graph while it is wiring.
-        let delay = change == .Glide || (change == .Dial && !s.fast_seek)
-        s.remix = .Some(Remix { glide, ready: if delay { std.perf.now_ns() + 25_000_000 } else { 0u64 } })
+        let ready = if change == .Glide { std.perf.now_ns() + 25_000_000 } else { 0u64 }
+        s.remix = .Some(Remix { glide, ready })
     }
 }
 
 priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
-    s.cached_loop = .None
-    s.touched = true
     forget_comparison(mut s)
     record_changed(mut s)
     if !s.history_playing.is_empty() && s.recorder.mode == .Auto {
@@ -335,7 +276,7 @@ priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Work
     }
     // Only a loop's intro can change in place. Once the repeating traversal
     // has started, a fresh pass is needed or the old mix would return on wrap.
-    if (change == .Switch || change == .Dial) && s.fast_seek && s.remix.take() is .Some(job) {
+    if (change == .Switch || change == .Dial) && s.remix.take() is .Some(job) {
         let at = s.frame + s.post_roll
         if job.wiring || (job.seek is .Some(q) && retarget_live(q, at)) {
             job.gate = std.sync.next_unique_id()

@@ -73,15 +73,22 @@ priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, seed
         }
     }
     let pitch = if s.kind == .Program { t.pitch.to_f32().to_f64() } else { t.pitch }
-    let v = Voice { id: t.id, at: e.frame, gate: true, active: true,
+    let at = if e.resume { sample_at(t.onset, s.rate) } else { e.frame }
+    let v = Voice { id: t.id, at, gate: true, active: true,
         velocity: t.velocity.to_f32().to_f64(), pitch: Glide { value: pitch, to: pitch } }
     if linked {
         if s.kind == .Program {
             v.pitch.value = s.voices[i].pitch.value
-            glide(mut v.pitch, pitch, a.frames)
+            // Rebuilding the mono stack is not a new overlap at the cue.
+            let elapsed = e.frame - at
+            if elapsed > 0 && elapsed < a.frames {
+                v.pitch.value = ramp_position(v.pitch.value.to_f32(), pitch.to_f32(), elapsed, a.frames).to_f64()
+            }
+            glide(mut v.pitch, pitch, a.frames.saturating_sub(elapsed))
         }
         if previous == t.id { v.expr = s.voices[i].expr; v.tuning = s.voices[i].tuning }
     }
+    if e.resume && t.legato { v.pitch = attack_pitch(plan, a.index, e.frame, s.rate) }
     if s.mono {
         let held = s.held.len() - 1
         v.expr = s.held[held].expr
@@ -90,6 +97,24 @@ priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, seed
     v.gains = voice_gains(v.expr)
     activate(mut s, i)
     s.voices[i] = v
+    // These instruments own their pitch glide. Seed its current position
+    // without ticking any historical audio, then continue to the real key.
+    if e.resume && v.pitch.left > 0 && (s.kind is .Basic | .Wind) {
+        let start = t.clone()
+        start.pitch = v.pitch.value
+        start.legato = false
+        if s.kind == .Basic {
+            voices.basic_trigger(mut s.basic, i, start, seed_frame, values, 0)
+            voices.basic_trigger(mut s.basic, i, t, seed_frame, values, v.pitch.left)
+        } else {
+            voices.wind_on(mut s.wind[i], start, plan, values, e.frame)
+            start.pitch = t.pitch
+            start.legato = true
+            start.glide_s = v.pitch.left.to_f64() / s.rate.to_f64()
+            voices.wind_on(mut s.wind[i], start, plan, values, e.frame)
+        }
+        return
+    }
     match s.kind {
         .Wind => voices.wind_on(mut s.wind[i], t, plan, values, e.frame),
         .String => voices.string_on(mut s.strings[0], t, plan, values, e.frame, e.value),

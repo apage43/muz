@@ -173,11 +173,11 @@ priv fn mix_note(s: Studio) -> str {
     let t = s.live.strips[s.strip]
     if !t.captured.is_empty() { return "Captured by ${t.captured} · unfreeze that bus to edit" }
     if t.frozen { return "Frozen chain · gain, pan, mute and solo remain adjustable" }
-    if s.console.tab == .Devices || s.console.tab == .Chain {
+    if !s.console.details && (s.console.tab is .Devices | .Chain) {
         let d = mix_device(s)
         if d < s.live.devices.len() {
             let dev = s.live.devices[d]
-            if !dev.replay.is_empty() { return "Needs replay · ${dev.replay}" }
+            if !dev.unavailable.is_empty() { return dev.unavailable.clone() }
             return "${dev.path}   /   ${dev.id}"
         }
     }
@@ -251,9 +251,7 @@ priv fn mix_details(mut v: ui.View<Msg>, s: Studio) {
                 let k = dev.controls[mix_knob_index(s, d)]
                 text_block(mut v, "control", "${k.id}   ·   ${mix_control_value(k, k.value)}   /   Saved ${mix_control_value(k, k.saved)}", 13.0, INK, ui.FACE_MEDIUM)
             }
-            if !dev.replay.is_empty() {
-                text_block(mut v, "replay", "Needs replay: ${dev.replay}. Starting partway through may require the recording or a pass from the beginning.", 13.0, AMBER, ui.FACE_MEDIUM)
-            }
+            if !dev.unavailable.is_empty() { text_block(mut v, "unavailable", dev.unavailable, 13.0, AMBER, ui.FACE_MEDIUM) }
         }
         text_block(mut v, "keys1", "Tab cycles X Strips, I Flow list, G Graph, D Devices and K Chain. Arrows navigate. Enter opens a chain, follows a graph connection or inspects a device. Backspace returns.", 12.5, DIM, ui.FACE_MEDIUM)
         text_block(mut v, "trace", "Click a meter or press N to trace a strip at the playhead. Bus meters open their declaration.", 12.5, DIM, ui.FACE_MEDIUM)

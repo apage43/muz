@@ -99,7 +99,6 @@ priv fn take_playback(mut s: Desk, i: u64, samples: [f32], resume: bool) needs {
     s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
     s.preview = false; s.trial = false; s.comparing = false
     s.history_playing = move id
-    s.cached_loop = .None
     submitted(mut s, "Take ${s.history_playing[0..12]}")
     s.meters.clear()
     for t in mut s.tracks { t.peak = 0.0 }

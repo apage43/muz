@@ -64,7 +64,7 @@ pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: boo
     }
 }
 
-// A cold Fast graph can open several devices on one strip concurrently.
+// A cold live graph can open several devices on one strip concurrently.
 // Keep failures with the individual sessions until the strip binds them
 // in score order; a partial start is still owned and must be closed.
 priv struct Opening { session: host.Session = host.session(), problem: Option<roll.Error> = .None }

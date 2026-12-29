@@ -154,6 +154,7 @@ priv fn engine_along(mut s: Desk, frozen: output.Status, pitch: u64, mut r: Engi
     if master.project == 0 { return }
     let e = seek_engine(p, move opts, [])?
     defer sound.close(mut e)
+    if e.at != s.frame { fail engine_problem("accompaniment did not start at the selected frame") }
     sound.pair_master(p.rig, mut e)
     let pcm = Vec.with_capacity<f32>(4 * output.PAGE_FRAMES)
     while !e.done {

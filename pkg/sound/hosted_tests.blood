@@ -40,7 +40,7 @@ track lead = line -> plugin("test", legato_notes = true) -> master
     }
 }
 
-test "fast seek chases the last controller and the middle of a note ramp; preview and exact retain separate origins" {
+test "Instant chases the last controller and mid-ramp value; preview and exact retain separate origins" {
     provide { std.sys.Host, host.Worker, patch.Jit, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece seek
 tempo 120bpm
@@ -49,10 +49,10 @@ part line in a : Poly { score { | c4:w | d4:w | e4:w | f4:w | } }
 track lead = line -> synth.studio() -> master
 "#)?
         let p = prepare(mut m, "test")?
-        let opts = Options { first: 48000, end: 48008, rate: 8000, live_seek: true }
+        let opts = Options { first: 48003, end: 48008, rate: 8000, live_seek: true }
         load(mut m, mut p, ".", "test", opts)?
         let e = begin(m, p, opts.clone(), [])?
-        assert e.at == 16000
+        assert e.at == 48003 && step(m, p, mut e, [])? == 5 && e.done
         close(mut e)
         opts.live_seek = false
         opts.preview = true
@@ -71,7 +71,7 @@ track lead = line -> synth.studio() -> master
                 endpoint: 1.0, previous: -1.0, target: 1.0, sequence: 3, site: roll.Site {} },
             perform.Control { kind: "cc", at: 0.1, number: 1, value: 1.0, site: roll.Site {} }]
         let s = Player { rate: 8000, kind: .Hosted }
-        schedule(mut s, plan, m.routing, p.routes[0], 4000)
+        schedule(mut s, plan, m.routing, p.routes[0], 4000, .Some(p.devices[0]))
         let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), expression: true }
         play_events(mut h, mut s, p.devices[0], plan, Time { frame: 4000 }, 0)
         assert h.events.len() == 3 && h.events[0].kind == 4 && h.events[0].value == 127.0 && h.events[1].kind == 1
@@ -104,5 +104,71 @@ track lead = line -> vocal.synth() -> master @ 0dB
         p.devices[0].sung[3] = 0.5
         revalidate(mut m, mut p, ".", "test", opts)?
         assert before != p.digest
+    }
+}
+
+test "an Instant cue at a handoff does not replay the tied key or superseded channel gestures" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+part line in a : Poly { score { | c4:h d4:h | } }
+track lead = line -> plugin("test") -> master
+"#)?
+        let p = prepare(mut m, "boundary")?
+        let d = p.devices[0]
+        d.legato_notes = true
+        let plan = m.tracks[0]
+        plan.tones[0].sustained = true
+        plan.tones[1].voice = plan.tones[0].voice
+        plan.tones[1].legato = true
+        plan.tones[1].tie_from = plan.tones[0].id
+        plan.tones[1].onset = 99.0 / 8000.0
+        plan.tones[1].release = 102.0 / 8000.0
+        plan.controls = [
+            perform.Control { kind: "ks", at: 35.0 / 8000.0, number: 28, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "ks", at: 80.0 / 8000.0, number: 29, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 81.0 / 8000.0, number: 11, value: 0.25, site: roll.Site {} },
+            perform.Control { kind: "bend", at: 82.0 / 8000.0, value: 0.25, site: roll.Site {} },
+            perform.Control { kind: "ks", at: 99.0 / 8000.0, number: 29, value: 1.0, site: roll.Site {} },
+            perform.Control { kind: "cc", at: 99.0 / 8000.0, number: 11, value: 0.5, site: roll.Site {} },
+            perform.Control { kind: "bend", at: 99.0 / 8000.0, value: -1.0, site: roll.Site {} }]
+        let s = Player { rate: 8000, kind: .Hosted }
+        schedule(mut s, plan, m.routing, p.routes[0], 99, .Some(d))
+        let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), wheel: true }
+        assert instrument_events(mut h, mut s, d, plan, 99, 65) == 65
+        let ev = h.events
+        assert ev.len() == 6 && ev[0].kind == 1 && ev[0].key == 29
+        assert ev[1].kind == 4 && ev[1].value == 64.0 && ev[2].kind == 5 && ev[2].value == 4096.0
+        assert ev[3].kind == 1 && ev[3].key == 62 && ev[3].offset == 0
+        assert ev[4].kind == 2 && ev[4].note == ev[3].note && ev[4].offset == 3
+        assert ev[5].kind == 2 && ev[5].note == ev[0].note && ev[5].offset == 64
+    }
+}
+
+test "two vibrating voices chase a single wheel and keep both releases and following bends" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+part line : Poly { score { | [c4 e4]:w | } with vibrato(5Hz, 25c, 70ms) }
+track lead = line -> plugin("test") -> master
+"#)?
+        let p = prepare(mut m, "vibrato")?
+        let d = p.devices[0]
+        let plan = m.tracks[0]
+        let s = Player { rate: 8000, kind: .Hosted }
+        schedule(mut s, plan, m.routing, p.routes[0], 1001, .Some(d))
+        let h = Hosted { notes: Vec.filled<NoteState>(16, NoteState {}), wheel: true }
+        assert instrument_events(mut h, mut s, d, plan, 1001, 1) == 1
+        assert h.events.len() == 3 && h.events[0].kind == 5 && h.events[0].value > 8192.0
+        assert h.events[1].kind == 1 && h.events[2].kind == 1 && h.events[1].key != h.events[2].key
+        let first = h.events[1].note
+        let second = h.events[2].note
+        h.events.clear()
+        let count = sample_at(plan.tones[0].release, s.rate) + 1 - 1002
+        assert instrument_events(mut h, mut s, d, plan, 1002, count) == count
+        assert h.events[0].kind == 5 && h.events[0].offset == 158 && h.bend == 0.0
+        let a = h.events[h.events.len() - 2]
+        let b = h.events[h.events.len() - 1]
+        assert a.kind == 2 && b.kind == 2 && a.note == first && b.note == second
+        assert a.offset == count - 1 && b.offset == a.offset
     }
 }

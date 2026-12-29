@@ -103,8 +103,6 @@ priv fn plugin_listen(mut s: Desk, path: str, use_capture: bool) -> bool needs {
     s.plugin_preview.editing_path = ""
     s.plugin_preview.was_active = false
     plugin_activate(mut s.plugin_preview, path, use_capture)
-    s.cached_loop = .None
-    s.touched = true
     s.recorder.mode = .Live
     record_unpin(mut s.recorder)
     s.preview = adjusted(s)

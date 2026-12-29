@@ -12,7 +12,7 @@ priv fn mix_control_value(k: session.KnobView, value: f64) -> str {
 
 priv fn mix_device_row(mut v: ui.View<Msg>, s: Studio, j: u64, index: u64, width: f32, h: f32, focus: bool) {
     let dev = s.live.devices[index]
-    let replay = !dev.replay.is_empty()
+    let unavailable = !dev.unavailable.is_empty()
     let roomy = h >= 44.0
     let bg = if focus { ACTIVE } else if j % 2 == 0 { PLANE } else { PANEL }
     v.row_ix(index, ui.Box { h: .Fixed(h), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0),
@@ -21,15 +21,15 @@ priv fn mix_device_row(mut v: ui.View<Msg>, s: Studio, j: u64, index: u64, width
         v.rect("signal", ui.Box { w: .Fixed(3.0), h: .Fixed(h - 15.0), style: surface(mut v, if focus { ACCENT } else { EDGE }) })
         label(mut v, "index", two(j + 1), 12.0, DIM, ui.FACE_MEDIUM)
         v.col("device", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-            let room = width - (if replay && !roomy { 172.0f32 } else { 150.0f32 })
+            let room = width - (if unavailable && !roomy { 172.0f32 } else { 150.0f32 })
             tl_field(mut v, "name", dev.id, room, 13.0, if focus { ACCENT } else { INK }, ui.FACE_SEMIBOLD)
             if roomy {
                 let cost = mix_cost(dev, mix_measuring(s.live.strips[s.strip], mix_history(s.live)))
-                let tag = if replay { "Needs replay   ·   ${flow_cost(cost)}" } else { flow_cost(cost) }
-                tl_field(mut v, "stats", tag, room, 12.0, if replay { AMBER } else if cost.live { MINT } else { DIM }, ui.FACE_MEDIUM)
+                let tag = if unavailable { "Unavailable   ·   ${flow_cost(cost)}" } else { flow_cost(cost) }
+                tl_field(mut v, "stats", tag, room, 12.0, if unavailable { AMBER } else if cost.live { MINT } else { DIM }, ui.FACE_MEDIUM)
             }
         }
-        if replay && !roomy { label(mut v, "replay", "Needs replay", 12.0, AMBER, ui.FACE_MEDIUM) }
+        if unavailable && !roomy { label(mut v, "unavailable", "Unavailable", 12.0, AMBER, ui.FACE_MEDIUM) }
         else { label(mut v, "count", mix_params(dev.controls.len()), 12.0, DIM, ui.FACE_MEDIUM) }
     }
     v.describe(if focus { ui.SELECTED } else { ui.SELECTABLE }, "${dev.path} · ${dev.id}")

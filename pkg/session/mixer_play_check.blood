@@ -81,7 +81,7 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     // playback or keep pumping the rest of a long piece just to test its head.
     let lead = PLAY_WINDOW + output.PAGE_FRAMES
     let probe = SeekProbe { active: true, cue: q.cue, samples: Vec.with_capacity<f32>(2 * lead),
-        times: Vec.with_capacity<EngineBlock>((lead + std.num.min(q.cue, 4 * RATE)) / ENGINE_BLOCK + 2) }
+        times: Vec.with_capacity<EngineBlock>(lead / ENGINE_BLOCK + 2) }
     probe.began = std.perf.now_ns()
     decide(mut s, .Play)?
     let until = 0u64
@@ -154,6 +154,6 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     if !q.stopped { fail engine_problem("playback worker remained active after stop") }
     q.pages = (probe.samples.len() / 2 + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
     seek_profile(mut probe, mut q, mut r)?
-    play_reference(s, q, probe.samples, mut r)?
+    playback_reference(s, q, probe.samples, mut r)?
     r.seek = .Some(move q)
 }

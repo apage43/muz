@@ -58,7 +58,7 @@ pub fn refill_progress(s: Desk) -> str {
     if now.pending && now.starved == 0 { return "" }
     let .Some(job) = s.remix else { return "" }
     let .Some(q) = job.seek else {
-        let (stage, detail) = preparation(s, job)
+        let (stage, detail) = preparation(job)
         return if detail.is_empty() { stage } else { "$stage · $detail" }
     }
     if q.inflight && job.render_end == 0 { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
@@ -89,46 +89,34 @@ pub fn startup_progress(s: Desk) -> (str, str) {
         if s.recorder.work is .Some(w) { return take_progress(w, s.recorder) }
         return ("Preparing playback", "")
     }
-    preparation(s, job)
+    preparation(job)
 }
 
-priv fn preparation(s: Desk, job: Remix) -> (str, str) {
-    let mode = if s.fast_seek { "Chase" } else { "Exact" }
+priv fn preparation(job: Remix) -> (str, str) {
     if job.wiring && job.render_end != 0 {
-        if s.fast_seek {
-            if job.render_at < job.render_first { return ("Chase · Pre-roll", "${startup_ms(job.render_first - job.render_at)} left") }
-            return ("Chase · Buffering", "${startup_ms(job.render_at - job.render_first)} ready")
-        }
-        let what = if job.render_at < job.render_first { "Replaying prefix" } else { "Rendering" }
-        return ("$mode · $what", "${startup_ms(job.render_at)} / ${startup_ms(job.render_end)}")
+        if job.render_at < job.render_first { return ("Aligning audio", "${startup_ms(job.render_first - job.render_at)} left") }
+        return ("Buffering", "${startup_ms(job.render_at - job.render_first)} ready")
     }
     if job.wiring || (job.seek is .Some(q) && q.inflight && job.render_end == 0) {
-        let prefix = if job.seek.is_some() { "Loop" } else { mode }
         let action = match job.activity {
             .Plugins => "Loading plug-ins"
             .Patches => "Preparing patches"
             .Both => "Plug-ins and patches"
             .Routing | .Retiring => "Loading graph"
         }
-        let stage = "$prefix · $action"
+        let stage = if job.seek.is_some() { "Loop · $action" } else { action }
         let detail = if job.routes == 0 { "" } else { "${job.wired} / ${job.routes} routes" }
         return (stage, detail)
     }
     if job.seek is .Some(q) {
         if q.reusing { return ("Resuming audio", "${startup_ms(q.frames.saturating_sub(q.skip))} ready") }
         if q.engine is .Some(e) && e.at < e.first + e.latency {
-            return ("Chase · Pre-roll", "${startup_ms(e.first + e.latency - e.at)} left")
+            return ("Aligning audio", "${startup_ms(e.first + e.latency - e.at)} left")
         }
         let lead = startup_ms(q.frames)
         let target = startup_ms(std.num.min(q.total, q.required))
-        return ("Chase · Buffering", "$lead / ~$target")
+        return ("Buffering", "$lead / ~$target")
     }
-    if job.pass is .Some(work) {
-        // Exact processing includes the prefix, even for a muted region.
-        let e = work.engine
-        let what = if e.at < e.first + e.latency { "Replaying prefix" } else { "Rendering" }
-        return ("$mode · $what", "${startup_ms(e.at)} / ${startup_ms(e.end + e.latency)}")
-    }
-    if job.activity is .Retiring { return ("$mode · Waiting for previous graph", "") }
-    ("$mode · Preparing playback", "")
+    if job.activity is .Retiring { return ("Waiting for previous graph", "") }
+    ("Preparing playback", "")
 }

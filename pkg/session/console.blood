@@ -35,7 +35,7 @@ pub struct DeviceView {
     graph: patch.Graph
     live_ns: u64 = 0
     offline_ns: u64 = 0
-    replay: str = ""
+    unavailable: str = ""
     opaque: bool = false
     definition: bool = false
     instrument: bool = false

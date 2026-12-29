@@ -15,7 +15,6 @@ priv fn health_keys(mut v: ui.View<Msg>, s: Studio) {
         v.key(.Char('a'), m, .Health(.Auto))
         if s.library.pending.is_empty() { v.key(.Char('o'), m, .Reopen) }
     }
-    if s.live.playable { v.key(.Char('e'), m, .SeekMode) }
     let shift = ui.Mods { shift: true }
     if s.disconnected { v.key(.Char('R'), shift, .Reconnect) }
     if s.client.edit != 0 { v.key(.Char('E'), shift, .Release(false)) }
@@ -36,11 +35,10 @@ priv fn health_button(mut v: ui.View<Msg>, id: str, name: str, active: bool, act
     v.on_key(.Enter, ui.Mods {}, .Health(action))
 }
 
-priv fn health_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
-    let wide = width >= 1000.0
+priv fn health_bar(mut v: ui.View<Msg>, s: Studio) {
     v.row("tools", ui.Box { h: .Fixed(48.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, PANEL) }) { mut v =>
         health_button(mut v, "output", "T  Output", s.health.tab == .Output, .Tab(.Output))
-        health_button(mut v, "jobs", if wide { "J  Jobs & diagnostics" } else { "J  Jobs" }, s.health.tab == .Jobs, .Tab(.Jobs))
+        health_button(mut v, "jobs", "J  Jobs & diagnostics", s.health.tab == .Jobs, .Tab(.Jobs))
         health_button(mut v, "nodes", "N  Nodes", s.health.tab == .Nodes, .Tab(.Nodes))
         v.space()
         if checking(s.health.job) { health_button(mut v, "cancel", "C  Cancel check", true, .Cancel) }
@@ -49,10 +47,6 @@ priv fn health_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
             health_button(mut v, "exact", "G  Exact gates", false, .Run(true))
         }
         if !s.live.unsaved && !s.live.project.is_empty() { health_button(mut v, "scan", "W  Rescan", false, .Rescan) }
-        if s.live.playable {
-            button(mut v, "seek", if s.live.fast_seek { "E  Fast seek" } else { "E  Exact seek" }, !s.live.fast_seek, .SeekMode)
-            v.on_key(.Enter, ui.Mods {}, .SeekMode)
-        }
     }
 }
 
@@ -232,7 +226,6 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let midi = if t.midi_lost { "Lost · reconnect input" } else if t.midi_connected { "Connected" } else { "Off" }
         health_fact(mut v, "midi", "MIDI", "$midi · ${t.unsupported} unsupported", if t.midi_lost { ROSE } else if t.midi_connected { MINT } else { DIM })
         v.rect("scoreRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
-        health_fact(mut v, "seek", "SEEK", if live.fast_seek { "Live · 4 s pre-roll" } else { "Exact · ${live.skipped_checkpoints} skipped saves" }, MINT)
         let installed = if live.revision.is_empty() { "No graph" } else { short_id(live.revision) }
         health_fact(mut v, "installed", "INSTALLED", installed, INK)
         if live.playable {
@@ -258,7 +251,7 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
 }
 
 priv fn health_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
-    health_bar(mut v, s, width)
+    health_bar(mut v, s)
     let side = (width * 0.32).clamp(254.0, 365.0)
     let main = width - side - 32.0
     v.row("monitor", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>

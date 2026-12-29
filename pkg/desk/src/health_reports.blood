@@ -57,7 +57,7 @@ priv fn health_costs(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
         let mode = if rows[at].cost.ns == 0 { "Play or bounce the unfrozen route to measure it." }
             else if rows[at].cost.live { "Last live mix preparation · not the device callback" } else { "Last offline pass · not a live reading" }
         text_block(mut v, "mode", "${flow_state(strip)} · $mode", 12.5, DIM, ui.FACE_MEDIUM)
-        if !device.replay.is_empty() { text_block(mut v, "replay", device.replay, 12.5, AMBER, ui.FACE_MEDIUM) }
+        if !device.unavailable.is_empty() { text_block(mut v, "unavailable", device.unavailable, 12.5, AMBER, ui.FACE_MEDIUM) }
         if read_valid(s.live.files, device.site) { button(mut v, "site", "Source", false, .Expression(device.site)) }
     }
 }
