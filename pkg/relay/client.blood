@@ -4,6 +4,7 @@ pub struct Client {
     id: u64 = 0, online: bool = false, edit: u64 = 0, transport: u64 = 0
     root: str = "", priv key: str = "", priv fd: i32 = -1
     priv editor: i32 = -1, priv player: i32 = -1
+    priv stale_pid: i32 = 0, priv stale_build: str = ""
 }
 
 pub fn client() -> Client { Client {} }
@@ -40,23 +41,87 @@ pub fn connect(mut c: Client, path: str, mode: str, label: str) -> str needs { O
     ""
 }
 
-priv fn wait_socket(key: str, online: bool) -> bool needs { Os } {
+priv fn wait_socket(key: str, online: bool, previous: i32) -> bool needs { Os } {
     let until = Os.now() + 3000
     loop {
         let fd = Os.socket(key, 0)
+        let changed = previous > 0 && fd >= 0 && Os.pid(fd) != previous
         Os.close(fd)
-        if (online && fd >= 0) || (!online && fd == ABSENT) { return true }
+        if changed || (online && fd >= 0) || (!online && fd == ABSENT) { return true }
         if Os.now() >= until { return false }
         let _ = ready(-1, 20)
     }
 }
 
+// A pending legacy confirmation owns no socket or lease. It identifies the
+// exact supervisor shown in the prompt, not whoever happens to serve later.
+pub fn legacy_restart(c: Client) -> bool { c.id == 0 && c.stale_pid > 0 }
+
+priv fn upgrade(mut c: Client, path: str, confirmed: bool) -> str needs { Os } {
+    let addr = address(path)
+    if addr.root.is_empty() || (confirmed && c.key != addr.key) { return MISMATCH }
+    let fd = Os.socket(addr.key, 0)
+    if fd < 0 { return DISCONNECTED }
+    defer Os.close(fd)
+    let pid = Os.pid(fd)
+    if (confirmed && c.stale_pid != pid) || Os.successor(fd, 1) == 0 { return MISMATCH }
+
+    // Start the pinned sibling privately. Never stop a usable service merely
+    // because the other half of an installation hasn't finished upgrading.
+    let channel = Os.detach(addr.root, 2)
+    if channel < 0 { return MISMATCH }
+    defer Os.close(channel)
+    let offer = response(channel, 1500)
+    if offer.kind != "offer" || offer.protocol != VERSION || offer.build != BUILD || offer.label != addr.key {
+        return "error[E0545] daemon.incompatible: install matching bmz and bmz-desk executables together"
+    }
+
+    // Open both admin connections to the same peer before taking the last
+    // snapshot. A legacy status request consumes its connection.
+    let admin = Os.socket(addr.key, 0)
+    if admin < 0 { return DISCONNECTED }
+    defer Os.close(admin)
+    if Os.pid(admin) != pid || Os.successor(admin, 1) == 0 { return MISMATCH }
+    let reply = request(fd, Packet { kind: "status" })
+    let .Some(report) = move reply.status else { return MISMATCH }
+    if reply.kind != "status" || !reply.error.is_empty() || reply.protocol != VERSION || report.protocol != VERSION ||
+            report.pid != pid || report.root != addr.root || report.socket != "@${addr.key}" ||
+            !report.running || !report.responding || !report.program_replaced || !report.other_build ||
+            report.build == BUILD || report.build.len() != 64 || report.build != reply.build { return MISMATCH }
+    if !report.clients.is_empty() || !report.activity.is_empty() || report.jobs != 0 { return UPGRADE_BUSY }
+
+    let op = RETIRE
+    if reply.label.is_empty() {
+        // Pre-handoff builds ignore unleased clients on ordinary stop. They
+        // may only be restarted by a human after an explicit warning.
+        if !confirmed {
+            c = Client { key: move addr.key, root: move addr.root, stale_pid: pid, stale_build: move report.build }
+            return "error[E0545] daemon.incompatible: older supervisor needs a one-time restart; close other sessions and use bmz daemon restart"
+        }
+        if report.build != c.stale_build { return MISMATCH }
+        op = "stop"
+    } else if confirmed || reply.label != RETIRE { return MISMATCH }
+    let ack = request(admin, Packet { kind: op.clone(), label: report.build.clone(), worker: pid })
+    if !ack.error.is_empty() { return move ack.error }
+    if ack.kind != op || ack.protocol != VERSION || ack.build != report.build { return MISMATCH }
+    if !wait_socket(addr.key, false, pid) { return "daemon did not stop" }
+    let start = Packet { kind: "serve", label: addr.key.clone() }
+    if Os.send(channel, std.json.encode(start)) != 0 || !wait_socket(addr.key, true, 0) { return DISCONNECTED }
+    connect(mut c, path, "required", "desk")
+}
+
+pub fn restart_legacy(mut c: Client, path: str) -> str needs { Os } {
+    if !legacy_restart(c) { return MISMATCH }
+    upgrade(mut c, path, true)
+}
+
 pub fn desk(mut c: Client, path: str, mode: str) -> str needs { Os } {
     if mode != "auto" { return connect(mut c, path, mode, "desk") }
     let first = connect(mut c, path, "required", "desk")
+    if first == MISMATCH { return upgrade(mut c, path, false) }
     if first != NO_SERVER { return move first }
     let addr = address(path)
-    if Os.detach(addr.root, 1) != 0 || !wait_socket(addr.key, true) {
+    if Os.detach(addr.root, 1) != 0 || !wait_socket(addr.key, true, 0) {
         return "cannot start sibling bmz daemon; check installation or choose standalone"
     }
     connect(mut c, path, "required", "desk")
@@ -139,10 +204,10 @@ pub fn control(path: str, action: str, force: bool, id: u64, from_desk: bool, mu
             status.other_build = status.other_build || status.protocol != VERSION || status.build != BUILD
             return ""
         }
-        if op == "stop" && !wait_socket(addr.key, false) { return "daemon did not stop" }
+        if op == "stop" && !wait_socket(addr.key, false, 0) { return "daemon did not stop" }
     } else if action == "cancel" { return NO_SERVER }
     if action == "restart" {
-        if Os.detach(addr.root, sibling) != 0 || !wait_socket(addr.key, true) { return "cannot restart project supervisor" }
+        if Os.detach(addr.root, sibling) != 0 || !wait_socket(addr.key, true, 0) { return "cannot restart project supervisor" }
         let error = control(path, "status", false, 0, from_desk, mut status)
         if !error.is_empty() { return move error }
         if !status.running || !status.responding { return DISCONNECTED }

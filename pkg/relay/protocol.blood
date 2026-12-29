@@ -18,6 +18,8 @@ pub shareable extern service Os {
     fn watch(fd: i32, pid: i32) -> i32 = "bmz_relay_watch"
     fn kill(handle: i32) = "bmz_relay_kill"
     fn recover(fd: i32, desk: i32) -> i32 = "bmz_relay_recover"
+    fn successor(fd: i32, desk: i32) -> i32 = "bmz_relay_successor"
+    fn handoff() -> i32 = "bmz_relay_handoff"
     fn detach(root: [u8], desk: i32) -> i32 = "bmz_relay_detach"
     fn worker(admission: [u8]) -> i32 = "bmz_relay_worker"
     fn spawn(args: [u8], payload: [u8], mut out: [i32]) -> i32 = "bmz_relay_spawn"
@@ -36,6 +38,8 @@ priv const VERSION: u64 = 1
 priv const ABSENT: i32 = -111
 priv const DISCONNECTED: str = "error[E0545] daemon.disconnected: project supervisor is not responding"
 priv const MISMATCH: str = "error[E0545] daemon.incompatible: protocol or build mismatch; use bmz daemon restart"
+priv const RETIRE: str = "retire-idle"
+priv const UPGRADE_BUSY: str = "error[E0545] daemon.busy: close other project sessions and wait for active jobs before retrying"
 priv const NO_SERVER: str = "error[E0540] daemon.absent: no supervisor is serving this project"
 priv const STALE: str = "fence.stale_lease_epoch: lease expired or belongs to another connection"
 
@@ -86,12 +90,17 @@ priv fn ready(fd: i32, ms: i32) -> bool needs { Os } {
     Os.poll([fd], mut flags, ms) != 0
 }
 
-priv fn request(fd: i32, move msg: Packet) -> Packet needs { Os } {
-    if Os.send(fd, std.json.encode(msg)) == 0 && ready(fd, 1500) {
+priv fn response(fd: i32, ms: i32) -> Packet needs { Os } {
+    if ready(fd, ms) {
         let data = [0u8; 65536]
         if receive(fd, mut data) is .Some(reply) { return reply }
     }
     Packet { kind: "error", error: DISCONNECTED }
+}
+
+priv fn request(fd: i32, move msg: Packet) -> Packet needs { Os } {
+    if Os.send(fd, std.json.encode(msg)) != 0 { return Packet { kind: "error", error: DISCONNECTED } }
+    response(fd, 1500)
 }
 
 priv fn limit(label: str) -> u64 {

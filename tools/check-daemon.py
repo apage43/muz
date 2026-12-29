@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Qualify project supervision against real CLI clients and disposable workers."""
+"""Qualify CLI supervision and, with --desk, real upgrade handoffs on private X."""
 
 import contextlib
 import fcntl
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shutil
 import signal
@@ -56,13 +57,44 @@ def packet(sock, server, kind, **fields):
     return json.loads(sock.recv(65536))
 
 
-def actor(server, name):
+def connection(server):
     channel = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     channel.settimeout(2)
     channel.connect('\0' + server['socket'][1:])
+    return channel
+
+
+def actor(server, name):
+    channel = connection(server)
     welcome = packet(channel, server, 'hello', label=name)
     assert welcome['kind'] == 'hello' and welcome['client']
     return channel, welcome['client']
+
+
+def retire(server, **overrides):
+    old = server['build']
+    fields = dict(worker=server['pid'], label=old, build=('1' if old[0] == '0' else '0') + old[1:])
+    fields.update(overrides)
+    with connection(server) as channel:
+        return packet(channel, server, 'retire-idle', **fields)
+
+
+def admission_race(root, server):
+    # A snapshot may be stale even when it showed no leases, jobs or clients.
+    # Check both an arrival still waiting to say hello and an enrolled reader.
+    assert not status(root)['clients']
+    with connection(server) as arrival:
+        assert 'daemon.busy' in retire(server)['error']
+        welcome = packet(arrival, server, 'hello', label='reader')
+        assert welcome['kind'] == 'hello'
+        assert 'daemon.busy' in retire(server)['error']
+        edit = packet(arrival, server, 'acquire', client=welcome['client'], label='edit')
+        assert edit['epoch']
+        assert 'daemon.busy' in retire(server)['error']
+    until(lambda: not status(root)['clients'])
+    assert 'daemon.incompatible' in retire(server, force=True)['error']
+    assert 'daemon.incompatible' in retire(server, worker=0)['error']
+    assert status(root)['pid'] == server['pid']
 
 
 def leases(root, server):
@@ -129,7 +161,9 @@ def jobs(root):
             handle = os.pidfd_open(job['worker_pid'])
             signal.pidfd_send_signal(handle, signal.SIGSTOP)
             assert job['job'] == 'render' and job['deadline_ms'] > 0
-            assert status(root)['jobs'] == 1
+            active = status(root)
+            assert active['jobs'] == 1
+            assert 'daemon.busy' in retire(active)['error']
             invoke(root, 'daemon', 'stop', error='daemon.busy')
             if action == 'disconnect':
                 proc.kill()
@@ -167,6 +201,114 @@ def incompatible(root, initial):
     p = subprocess.run([alternate, 'render', '.', '--section', 'refrain#2', '-o', 'local.wav', '--json'],
                        cwd=root, capture_output=True, timeout=15, text=True)
     assert p.returncode == 0 and 'incompatible' in p.stderr and (root / 'local.wav').is_file(), p
+
+
+def build_supervisor(tmp, build):
+    # Compile the real listener with another identity. Replacing the CLI's
+    # outgoing string alone would leave optimized hello comparisons unchanged.
+    repo = EXAMPLE.parents[1]
+    work = tmp / 'previous'
+    src = work / 'pkg' / 'relay'
+    shutil.copytree(repo / 'pkg/relay', src)
+    shutil.copy2(repo / 'workspace.blood', work)
+    alternate = ('0' if build[0] != '0' else '1') + build[1:]
+    (src / 'build.blood').write_text(f'namespace relay\npub const BUILD: str = "{alternate}"\n')
+    (src / 'main.blood').write_text('''namespace relay
+pub fn main() -> u8 {
+    provide { Os } { if serve(".").is_empty() { 0u8 } else { 1u8 } }
+}
+''')
+    cli = work / 'bmz'
+    blood = [repo / '.tools/blood/blood', '--db', work / 'db']
+    subprocess.run([*blood, 'load', '.'], cwd=work, check=True, timeout=30)
+    subprocess.run([*blood, '--frozen', 'build', 'relay.main', '-o', cli], cwd=work, check=True, timeout=30)
+    return cli
+
+
+def desk_upgrade(tmp, build):
+    old = build_supervisor(tmp, build)
+    windows = runpy.run_path(str(Path(__file__).with_name('check-windows.py')))
+    install = tmp / 'installed'
+    install.mkdir()
+    cli, desk = install / 'bmz', install / 'bmz-desk'
+    shutil.copy2(BMZ.with_name('bmz-desk'), desk)
+    (install / 'lib').symlink_to(BMZ.parent / 'lib', target_is_directory=True)
+    (install / 'bmz-output').symlink_to(BMZ.with_name('bmz-output'))
+    root = tmp / 'upgrade'
+    root.mkdir()
+    for src in EXAMPLE.glob('*.mz'):
+        shutil.copyfile(src, root / src.name)
+    before = {src.name: src.read_bytes() for src in root.glob('*.mz')}
+
+    def replace(binary):
+        candidate = install / 'bmz.new'
+        shutil.copy2(binary, candidate)
+        candidate.replace(cli)
+
+    def refuse(*args, reason='daemon.incompatible', **variables):
+        result = subprocess.run([desk, '.', '--silent', *args], cwd=root, env=dict(env, **variables),
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1 and reason in result.stderr, result
+        assert status(root)['pid'] == server.pid
+
+    def opened(*args):
+        with subprocess.Popen([desk, '.', '--silent', *args], cwd=root, env=env) as proc:
+            try:
+                # Do not poll the listener during the atomic retirement: even
+                # a pre-hello admin connection is protected from eviction.
+                window = until(lambda: subprocess.run(
+                    ['xdotool', 'search', '--onlyvisible', '--name', '^BMZ Desk$'],
+                    env=env, capture_output=True, text=True, timeout=3).stdout.strip())
+                windows['wait_painted'](env, window)
+                report = status(root)
+                clients = [a for a in report['activity'] if a['pid'] == proc.pid]
+                if '--no-daemon' in args:
+                    assert not clients
+                else:
+                    client, = clients
+                    assert client['label'] == 'desk' and not client['edit_epoch'] and not client['transport_epoch']
+                return report
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=5)
+
+    with windows['display'](tmp) as env:
+        replace(old)
+        server = subprocess.Popen([cli, 'daemon', 'serve', '.'], cwd=root, env=env)
+        try:
+            previous = until(lambda: (s if (s := status(root))['running'] else None))
+            assert previous['other_build'] and not previous['program_replaced']
+            refuse()  # an intentionally different, still-installed build
+            replace(old)
+            assert status(root)['program_replaced']
+            refuse()  # Desk's pinned sibling is not its own build yet
+            replace(BMZ)
+            refuse('--daemon')
+            refuse(BMZ_DAEMON=str(cli))
+            assert opened('--no-daemon')['pid'] == server.pid
+            reader, client = actor(previous, 'reader')
+            with reader:
+                refuse(reason='daemon.busy')
+                lease = packet(reader, previous, 'acquire', client=client, label='transport')
+                assert lease['epoch']
+                refuse(reason='daemon.busy')
+                assert status(root)['activity'][0]['transport_epoch'] == lease['epoch']
+            until(lambda: not status(root)['clients'])
+            current = opened()
+            assert server.wait(timeout=3) == 0
+            assert current['pid'] != server.pid and current['build'] == build and not current['other_build']
+            assert Path(f"/proc/{current['pid']}/exe").samefile(cli)
+            replace(BMZ)
+            assert status(root)['program_replaced']
+            assert opened()['pid'] == current['pid'], 'replaced but compatible supervisor was evicted'
+            assert {src.name: src.read_bytes() for src in root.glob('*.mz')} == before
+        finally:
+            subprocess.run([BMZ, 'daemon', 'stop', '--force'], cwd=root, env=env,
+                           stdout=subprocess.DEVNULL, timeout=8)
+            if server.poll() is None:
+                server.kill()
+            server.wait(timeout=3)
 
 
 def qualification(tmp):
@@ -217,6 +359,7 @@ def qualification(tmp):
                                text=True, timeout=4, env=dict(os.environ, **{var: 'offline'}))
             assert p.returncode == 2 and 'E0543' in json.loads(p.stdout)['error']['message'], p
         leases(root, initial)
+        admission_race(root, initial)
         incompatible(root, initial)
         restarted = invoke(root, 'daemon', 'restart', root)
         assert restarted['running'] and restarted['pid'] != server.pid
@@ -245,6 +388,8 @@ def qualification(tmp):
         if server.poll() is None:
             server.kill()
         server.wait(timeout=3)
+    if '--desk' in sys.argv[2:]:
+        desk_upgrade(tmp, initial['build'])
 
 
 with tempfile.TemporaryDirectory(prefix='bmz-relay-') as directory:

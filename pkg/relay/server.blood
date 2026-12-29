@@ -74,13 +74,27 @@ priv fn job(mut p: Peer, msg: Packet) -> Packet needs { Os } {
     Packet { kind: "begin", client: p.id, epoch: p.edit }
 }
 
-priv fn handle(mut server: Server, i: u64, msg: Packet) -> Packet needs { Os } {
+priv fn handle(mut server: Server, listener: i32, i: u64, msg: Packet) -> Packet needs { Os } {
     let compatible = msg.protocol == VERSION && msg.build == BUILD
     if server.peers[i].id == 0 {
         if msg.kind == "status" {
             let status = activity(server)
             status.other_build = !compatible
-            return Packet { kind: "status", status: .Some(move status) }
+            return Packet { kind: "status", label: RETIRE, status: .Some(move status) }
+        }
+        if msg.kind == RETIRE {
+            if compatible || msg.protocol != VERSION || msg.label != BUILD || msg.worker != Os.pid(-1) ||
+                    msg.force || msg.client != 0 { return refusal(MISMATCH) }
+            // Status is advisory. Only the listener can atomically decide to
+            // retire before admitting another hello. Include peers that have
+            // connected but not enrolled, and requests still in the backlog.
+            for p in server.peers {
+                if p.fd >= 0 && p.fd != server.peers[i].fd { return refusal(UPGRADE_BUSY) }
+            }
+            if Os.successor(server.peers[i].fd, 0) == 0 { return refusal(MISMATCH) }
+            if ready(listener, 0) { return refusal(UPGRADE_BUSY) }
+            server.stopping = true
+            return Packet { kind: RETIRE }
         }
         if msg.kind == "stop" {
             if !msg.force {
@@ -143,7 +157,7 @@ priv fn run(mut server: Server, listener: i32) -> str needs { Os } {
             }
             if flags[i+1] != 0 {
                 if receive(fd, mut data) is .Some(msg) {
-                    let reply = handle(mut server, i, msg)
+                    let reply = handle(mut server, listener, i, msg)
                     let sent = Os.send(fd, std.json.encode(reply))
                     if server.stopping { break }
                     // Until the acknowledgement is delivered, disconnect is
@@ -175,6 +189,20 @@ priv fn run(mut server: Server, listener: i32) -> str needs { Os } {
 pub fn serve(path: str) -> str needs { Os } {
     let addr = address(path)
     if addr.root.is_empty() { return "cannot resolve project root: $path" }
+    let channel = Os.handoff()
+    if channel >= 0 {
+        // Desk checks this exact process, not a pathname it must reopen
+        // after retiring the old build. Closing the channel aborts the offer.
+        let offer = Packet { kind: "offer", label: addr.key.clone() }
+        if Os.replaced() != 0 || Os.send(channel, std.json.encode(offer)) != 0 {
+            Os.close(channel)
+            return MISMATCH
+        }
+        let reply = response(channel, 8000)
+        Os.close(channel)
+        if reply.kind != "serve" || reply.label != addr.key ||
+                reply.protocol != VERSION || reply.build != BUILD || Os.replaced() != 0 { return MISMATCH }
+    }
     let fd = Os.socket(addr.key, 1)
     if fd < 0 { return "cannot serve ${addr.root}: daemon already running or socket unavailable (errno ${-fd})" }
     let server = Server { addr: move addr, started: Os.now() }

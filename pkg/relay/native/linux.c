@@ -145,6 +145,7 @@ void bmz_relay_kill(int handle) {
 
 #define CONTROL 3
 #define WORKER_IMAGE 4
+#define HANDOFF_NAME "bmz:handoff"
 
 // Pin the sibling before opening the library. An atomic rebuild can unlink
 // either executable while this window is still using its original protocol.
@@ -192,9 +193,8 @@ static int supervisor(char path[PATH_MAX], int desk) {
     return 0;
 }
 
-// Only recover a listener served by this installation's CLI. Compare the
-// peer with the same verified sibling Desk uses to start the supervisor.
-// socket name, process name, or a different binary for a forced OS signal.
+// Only recover a listener served by this installation's CLI.
+// A socket name or process name alone is not authority for a forced signal.
 int bmz_relay_recover(int socket, int desk) {
     char exe[PATH_MAX];
     if (supervisor(exe, desk)) return -1;
@@ -212,13 +212,23 @@ int bmz_relay_recover(int socket, int desk) {
     return rc;
 }
 
+// A staged sibling offers its build on a private socket before touching the
+// project listener. An ordinary serve (including an explicit restart) never
+// waits for, or inherits, such an authorization.
+int bmz_relay_handoff(void) {
+    return !strcmp(program_invocation_name, HANDOFF_NAME) ? CONTROL : -1;
+}
+
 int bmz_relay_detach(const char *path, size_t n, int desk) {
     char root[PATH_MAX], exe[PATH_MAX];
-    if (!n || n >= sizeof root || memchr(path, 0, n) || supervisor(exe, desk)) return -1;
+    if (!n || n >= sizeof root || memchr(path, 0, n)) return -1;
     memcpy(root, path, n); root[n] = 0;
-    char *argv[] = {"bmz", "daemon", "serve", "--root", root, NULL};
+    int staged = desk == 2;
+    if (staged ? executable(exe, 1, 0) : supervisor(exe, desk)) return -1;
+    int pair[2] = {-1, -1};
+    if (staged && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
+    char *argv[] = {staged ? HANDOFF_NAME : "bmz", "daemon", "serve", "--root", root, NULL};
     pid_t pid = fork();
-    if (pid < 0) return -1;
     if (!pid) {
         if (setsid() < 0) _exit(1);
         pid_t server = fork();
@@ -228,13 +238,19 @@ int bmz_relay_detach(const char *path, size_t n, int desk) {
         if (fd < 0 || dup2(fd, 0) < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(1);
         // The pinned CLI must remain available through execve, not after it.
         if (close_range(3, UINT_MAX, CLOSE_RANGE_CLOEXEC)) _exit(1);
+        if (staged && (dup2(pair[1], CONTROL) < 0 || fcntl(CONTROL, F_SETFD, 0))) _exit(1);
         execve(exe, argv, environ);
         _exit(1);
     }
-    int status;
-    pid_t child;
-    do child = waitpid(pid, &status, 0); while (child < 0 && errno == EINTR);
-    return child == pid && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -1;
+    bmz_relay_close(pair[1]);
+    if (pid > 0) {
+        int status;
+        pid_t child;
+        do child = waitpid(pid, &status, 0); while (child < 0 && errno == EINTR);
+        if (child == pid && WIFEXITED(status) && !WEXITSTATUS(status)) return staged ? pair[0] : 0;
+    }
+    bmz_relay_close(pair[0]);
+    return -1;
 }
 
 // Exec, rather than running Blood after fork. The only admission capability is
@@ -272,8 +288,7 @@ static int immutable(int fd) {
     return seals >= 0 && (seals & SEALED) == SEALED;
 }
 
-// Linux decorates the procfs name of an unlinked executable. Normalize only
-// for the sibling comparison below, never to reopen a replacement by path.
+// Strip the procfs suffix only for comparisons, never to reopen a deleted image.
 static ssize_t image_name(const char *path, char name[PATH_MAX], const struct stat *file) {
     ssize_t n = readlink(path, name, PATH_MAX);
     if (n <= 0 || n >= PATH_MAX) return -1;
@@ -281,6 +296,32 @@ static ssize_t image_name(const char *path, char name[PATH_MAX], const struct st
     const ssize_t len = sizeof deleted - 1;
     if (!file->st_nlink && n > len && !memcmp(name + n - len, deleted, len)) n -= len;
     return n;
+}
+
+// A build mismatch alone is not an upgrade. Require a deleted CLI from the
+// same installation as the *current* Desk and its pinned, still-installed CLI.
+// An intentionally redirected supervisor is never an automatic upgrade target.
+int bmz_relay_successor(int socket, int desk) {
+    const char *configured = getenv("BMZ_DAEMON");
+    int pid = peer(socket);
+    if ((configured && *configured) || pid <= 0) return 0;
+    char other[80], cli[PATH_MAX], gui[PATH_MAX];
+    snprintf(other, sizeof other, "/proc/%d/exe", pid);
+    const char *old = desk ? other : "/proc/self/exe";
+    const char *current = desk ? "/proc/self/exe" : other;
+    struct stat a, b, installed, pinned;
+    if (stat(old, &a) || a.st_nlink || stat(current, &b) || !b.st_nlink) return 0;
+    ssize_t n = image_name(old, cli, &a), k = image_name(current, gui, &b);
+    if (n < 4 || k != n + 5 || memcmp(cli + n - 4, "/bmz", 4) ||
+        memcmp(gui, cli, n) || memcmp(gui + n, "-desk", 5)) return 0;
+    gui[k] = 0;
+    if (stat(gui, &installed) || b.st_dev != installed.st_dev || b.st_ino != installed.st_ino) return 0;
+    gui[n] = 0;
+    int fd = open(gui, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int ok = usable(fd) && (!desk || (!fstat(fd, &installed) && !fstat(sibling, &pinned) &&
+             installed.st_dev == pinned.st_dev && installed.st_ino == pinned.st_ino));
+    bmz_relay_close(fd);
+    return ok;
 }
 
 int bmz_relay_worker(const char *admission, size_t len) {

@@ -25,7 +25,7 @@ Moving a piece doesn’t change its source revision just because the path to a s
 
 A project supervisor arbitrates transport and editing independently. Read-only work does not grant either lease. Reuse the same operation ID only to retry the identical mutation. Standalone mode does not bypass a running owner's fence. After a crash, check status and reopen before submitting another change.
 
-Desk keeps the `bmz` executable it opened with for Bounce, comparisons and other background jobs. Rebuilding the pair in place won’t switch a running window to a new renderer. To use the new build, close the old windows and restart the project supervisor before reopening. If Desk reports a missing or incompatible worker, restore `bmz` and `bmz-desk` from the same installation, then restart Desk.
+Desk keeps the `bmz` executable it opened with for Bounce, comparisons and other background jobs. Rebuilding the pair in place won’t switch a running window to a new renderer. Close the old windows and open the new Desk. In automatic mode it can replace an idle supervisor from the same installation. For older versions that require confirmation, close all project clients before choosing **Restart this project** and don’t reconnect during the restart. For a different installation, protocol or `BMZ_DAEMON` override, check `bmz daemon status` and restart the intended supervisor explicitly. If Desk reports a missing or incompatible worker, restore `bmz` and `bmz-desk` from the same installation, then restart Desk.
 
 ## Trust and delivery
 

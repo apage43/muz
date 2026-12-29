@@ -107,6 +107,7 @@ test-studio: studio
 
 test-windows: studio
 	$(MAKE) -C pkg/host fixtures
+	python3 tools/check-daemon.py "$(BUILD)/bmz" --desk
 	python3 tools/check-windows.py "$(BUILD)/bmz"
 	python3 tools/check-devices.py "$(BUILD)/bmz" --desk
 
