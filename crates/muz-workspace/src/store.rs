@@ -45,27 +45,20 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 fn random_80() -> u128 {
     let mut buf = [0u8; 10];
-    let mut filled = 0;
-    while filled < buf.len() {
-        // SAFETY: the pointer and length describe the unfilled tail of `buf`.
-        let n =
-            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
-        if n > 0 {
-            filled += n as usize;
-        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            // No kernel randomness: fall back to the hasher's per-process random keys.
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos(),
-            );
-            let a = h.finish() as u128;
-            h.write_u64(a as u64);
-            return ((a << 64) | h.finish() as u128) & ((1 << 80) - 1);
-        }
+    // SAFETY: the pointer and length describe `buf`, which is within `getentropy`'s 256-byte limit.
+    if unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        // No kernel randomness: fall back to the hasher's per-process random keys.
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        let a = h.finish() as u128;
+        h.write_u64(a as u64);
+        return ((a << 64) | h.finish() as u128) & ((1 << 80) - 1);
     }
     buf.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128)
 }

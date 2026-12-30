@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 alsa = { workspace = true, optional = true }
 muz-types = { workspace = true }
-rune = { workspace = true, default-features = false, features = ["embedded-fonts"] }
+rune = { workspace = true, features = ["embedded-fonts"] }
 serde = { workspace = true, features = ["std"] }
 
 [features]

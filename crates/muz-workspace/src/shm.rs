@@ -62,10 +62,11 @@ pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn flock_record(kind: libc::c_int) -> libc::flock {
+// The `F_*LCK` constants are `c_int` on Linux and `c_short` on macOS.
+fn flock_record(kind: impl Into<libc::c_int>) -> libc::flock {
     // SAFETY: `flock` is a plain C struct for which all-zero is a valid value.
     let mut record: libc::flock = unsafe { std::mem::zeroed() };
-    record.l_type = kind as _;
+    record.l_type = kind.into() as _;
     record.l_whence = libc::SEEK_SET as _;
     record
 }
