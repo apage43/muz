@@ -20,6 +20,7 @@ priv struct Cache {
     files: Vec<Summary> = []
     ids: Map<str, u64> = Map.new()
     budget: u64 = 134217728
+    watch: Watch = Watch {}
 }
 
 priv fn summarize(mut summary: Summary, text: str) fails { roll.Error } {
@@ -37,17 +38,21 @@ priv fn summarize(mut summary: Summary, text: str) fails { roll.Error } {
     }
 }
 
-priv fn inspect(mut result: Summary, mut budget: u64) needs { std.sys.Fs } fails { roll.Error } {
+priv fn inspect(mut result: Summary, mut cache: Cache) needs { std.sys.Fs } fails { roll.Error } {
     if !result.path.starts_with("embedded:") {
         let info = try { std.sys.Fs.stat(result.path)? } catch {
-            _ => fail roll.problem(0, 0, "E0001", "Cannot inspect source file")
+            _ => {
+                observe(mut cache.watch, result.path, .None)
+                fail roll.problem(0, 0, "E0001", "Cannot inspect source file")
+            }
         }
+        if cache.watch.enabled { observe(mut cache.watch, result.path, .Some(stamp(info))) }
         if info.kind != .File { fail roll.problem(0, 0, "E0001", "Not a regular source file") }
         result.modified = info.modified.ns
-        if info.len > 8388608 || info.len > budget {
+        if info.len > 8388608 || info.len > cache.budget {
             fail roll.problem(0, 0, "E0357", "Source exceeds the Library scan budget; open it directly")
         }
-        budget -= info.len
+        cache.budget -= info.len
     }
     let text = book.read_module(result.path)?
     summarize(mut result, text)?
@@ -56,7 +61,7 @@ priv fn inspect(mut result: Summary, mut budget: u64) needs { std.sys.Fs } fails
 priv fn load(mut cache: Cache, path: str) -> u64 needs { std.sys.Fs } {
     if cache.ids.lookup(path) is .Some(i) { return i }
     let result = Summary { path: path.clone() }
-    try { inspect(mut result, mut cache.budget)? } catch {
+    try { inspect(mut result, mut cache)? } catch {
         e => { result.reason = "$path: ${e.code} ${e.message}" }
     }
     let i = cache.files.len()

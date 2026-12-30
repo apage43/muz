@@ -124,6 +124,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if app.client.id != 0 && !relay.alive(app.client) { disconnect(mut app); scene.invalidate() }
             if discussion_tick(mut app) { scene.invalidate() }
             if health_tick(mut app, now) { scene.invalidate() }
+            library_tick(mut app, now)
             if choir_tick(mut app, now) { scene.invalidate() }
             if plugin_tick(mut app, now, editor_in, editor_out) { scene.invalidate() }
         }

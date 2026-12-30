@@ -43,7 +43,17 @@ priv fn browse_toolbar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         chrome_rule(mut v, "divider")
         browse_tab(mut v, "folders", "Folders", mode == .Tree, .Folders)
         browse_tab(mut v, "switch", if wide { "Quick switch   Ctrl+K" } else { "Quick switch" }, mode == .Picker, .Quick)
-        if wide && browse_scanning(s) { label(mut v, "busy", "Scanning…", 13.0, ACCENT, ui.FACE_MEDIUM) }
+        if mode is .Tree | .Picker {
+            let busy = browse_scanning(s)
+            let style = v.style(ui.Style { bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)), radius: 4.0 })
+            let w = if wide { 117.0f32 } else { 100.0f32 }
+            v.row("refresh", ui.Box { w: .Fixed(w), h: .Fixed(29.0), gap: 5.0, align: .Center, justify: .Center, style }) { mut v =>
+                chrome_action(mut v, .Browse(.Refresh), 0, "Refresh Library folders · F5 · Checks automatically while browsing")
+                desk_icon(mut v, "icon", .Refresh, if busy { ACCENT } else { INK })
+                label(mut v, "label", if busy { "Scanning…" } else { "Refresh" }, 13.0, if busy { ACCENT } else { INK }, ui.FACE_MEDIUM)
+                if wide && !busy { label(mut v, "shortcut", "F5", 12.0, DIM, ui.FACE_MEDIUM) }
+            }
+        }
         v.space()
         if wide && !s.library.previous.is_empty() { browse_button(mut v, "previous", "Previous", false, .Previous) }
         browse_button(mut v, "root", "Add root", mode == .Root, .Root)
@@ -361,6 +371,7 @@ priv fn browse_list(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, fir
             }
             // Resolve these shortcuts on the field without blurring the query.
             let viewport = v.width()
+            v.on_key(.F(5), ui.Mods {}, .Browse(.Refresh))
             v.on_key(.F(6), ui.Mods {}, .Dock(.Toggle(viewport)))
             if !dock_hidden(s.docks, .Library, viewport) {
                 v.on_key(.Char('['), ui.Mods { cmd: true }, .Dock(.Nudge { viewport, delta: -32.0 }))

@@ -16,6 +16,8 @@ priv struct Shelf {
     wheel: f32 = 0.0
     preparing: u64 = 0
     scanning: u64 = 0
+    checking: bool = false
+    next_check: u64 = 0
     indexed: u64 = 0
     folders: Vec<u64> = []
     recent: Vec<str> = []
@@ -44,9 +46,25 @@ priv fn browse_index(mut shelf: Shelf, lib: catalog.Library) {
     shelf.indexed = lib.scan_generation
 }
 
-priv fn browse_refreshed(mut s: Studio) {
+priv fn browse_refresh(mut s: Studio, ticket: u64, move index: catalog.Index) -> bool {
+    let picker = s.shelf.mode == .Picker
+    let p = s.shelf.picker
+    let wanted = if picker && !p.hits.is_empty() { s.library.index.nodes[p.hits[p.cursor]].path.clone() } else { "" }
+    let offset = s.library.cursor.saturating_sub(s.library.first)
+    if !catalog.finish_refresh(mut s.library, ticket, move index) { return false }
+    if s.library.moved {
+        s.library.first = std.num.min(s.library.cursor.saturating_sub(offset), s.library.visible.len().saturating_sub(s.library.rows))
+    }
     browse_index(mut s.shelf, s.library)
-    if s.shelf.mode == .Picker { s.shelf.picker = browse_find(s.library.index, s.shelf.picker.query.clone()) }
+    if picker {
+        let hits = catalog.pick(s.library.index, p.query)
+        let cursor = hits.find_index({ i => s.library.index.nodes[i].path == wanted }) ?? std.num.min(p.cursor, hits.len().saturating_sub(1))
+        let first = cursor.saturating_sub(p.cursor.saturating_sub(p.first))
+        s.shelf.picker.first = std.num.min(first, hits.len().saturating_sub(p.rows))
+        s.shelf.picker.cursor = cursor
+        s.shelf.picker.hits = move hits
+    }
+    true
 }
 
 priv fn browse_shortcuts(mut v: ui.View<Msg>) {
@@ -62,6 +80,7 @@ priv fn browse_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Escape, m, .Browse(.Cancel))
     v.key(.Char('o'), ui.Mods { cmd: true }, .Browse(.Open))
     if !(s.shelf.mode is .Tree | .Picker) { return }
+    v.key(.F(5), m, .Browse(.Refresh))
     if s.live.unsaved { v.key(.Char('s'), ui.Mods { cmd: true }, .Browse(.Save)) }
     let rows = browse_rows(desk_body(s, v.height()))
     for key in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Enter] {
@@ -100,7 +119,7 @@ priv fn browse_enter(mut s: Studio, mode: BrowseMode) {
     if s.shelf.indexed != s.library.scan_generation && !browse_scanning(s) { browse_index(mut s.shelf, s.library) }
     s.shelf.cancel_to_stage = s.page != .Library && mode != .Tree
     if s.shelf.filter.trim() != s.library.query { s.shelf.filter = s.library.query.clone() }
-    if s.page != .Library { s.shelf.back = s.page }
+    if s.page != .Library { s.shelf.back = s.page; s.shelf.next_check = 0 }
     s.page = .Library
     s.library.focused = true
     s.library.moved = true
@@ -266,6 +285,7 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
         .StepRoot { next, rows } => browse_step_root(mut s, next, rows)
         .Recent(index) => path = s.shelf.recent[index].clone()
         .Reload => path = s.live.project.clone()
+        .Refresh => if !browse_scanning(s) { scan_library(mut s) }
         .Quick => if s.page == .Library && s.shelf.mode == .Picker {
             s.shelf.focus = .Some(browse_input_id(.Picker))
         } else { browse_enter(mut s, .Picker) }

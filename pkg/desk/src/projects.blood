@@ -13,19 +13,20 @@ priv enum Load {
     Piece { ticket: u64, path: str }
     Render { replacement: Preparing }
     Cancel
-    Roots { ticket: u64, primary: str, roots: Vec<str> }
+    Roots { ticket: u64, primary: str, roots: Vec<str>, force: bool }
     Watch { ticket: u64, path: str, previous: session.SourceWatch, force: bool }
 }
 priv enum Loaded {
     Piece { ticket: u64, live: session.Desk }
     Prepared { replacement: Preparing }
-    Roots { ticket: u64, index: catalog.Index }
+    Roots { ticket: u64, index: Option<catalog.Index> }
     Watch { ticket: u64, result: session.SourceWatch }
 }
 
 priv fn loader(inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>, move env: std.sys.EnvMap)
         needs { std.sys.Fs, std.sys.Process, journal.Os, waves.Codec, session.Rendering } {
     provide { std.sys.Env.Fixed(move env) } {
+        let library = catalog.empty_watch()
         let rendering: Option<Preparing> = .None
         defer { if rendering.take() is .Some(old) { session.cancel_install(mut old.plan) } }
         loop {
@@ -55,7 +56,7 @@ priv fn loader(inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>, 
                 .Piece { ticket, path } => Loaded.Piece { ticket, live: session.open(path) }
                 .Render(replacement) => { rendering = .Some(move replacement); continue }
                 .Cancel => continue
-                .Roots { ticket, primary, roots } => Loaded.Roots { ticket, index: catalog.scan(primary, roots) }
+                .Roots { ticket, primary, roots, force } => Loaded.Roots { ticket, index: catalog.scan_changes(mut library, primary, roots, force) }
                 .Watch { ticket, path, previous, force } => Loaded.Watch { ticket, result: session.rescan(path, move previous, force) }
             }
             if outbox.send(move result) is .Err(_) { break }
@@ -414,7 +415,18 @@ priv fn request_root(mut s: Studio, path: str) needs { std.sys.Env } {
 priv fn scan_library(mut s: Studio) {
     let ticket = catalog.begin_refresh(mut s.library)
     s.shelf.scanning = ticket
-    s.scan = .Some(.Roots { ticket, primary: s.primary.clone(), roots: s.roots.clone() })
+    s.shelf.checking = false
+    s.scan = .Some(.Roots { ticket, primary: s.primary.clone(), roots: s.roots.clone(), force: true })
+}
+
+// Poll only while browsing. A quiet check uses the installed generation:
+// no loading flash or scroll reset, and an explicit request supersedes it.
+priv fn library_tick(mut s: Studio, now: u64) {
+    if s.page != .Library || !(s.shelf.mode is .Tree | .Picker) || now < s.shelf.next_check ||
+            s.shelf.checking || browse_scanning(s) || !s.library.pending.is_empty() ||
+            (s.roots.is_empty() && s.primary.is_empty()) { return }
+    s.shelf.checking = true
+    s.scan = .Some(.Roots { ticket: s.library.scan_generation, primary: s.primary.clone(), roots: s.roots.clone(), force: false })
 }
 
 priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, bpm: u64, part: str)
@@ -525,7 +537,7 @@ priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.
         match move result {
             .Err(_) => break
             .Ok(item) => {
-                if !(item is .Watch { .. }) { changed = true }
+                if item is .Piece { .. } | .Prepared(_) { changed = true }
                 match move item {
                     .Piece { ticket, live } => adopt(mut s, ticket, move live)
                     .Prepared(open) => prepared(mut s, move open)
@@ -533,10 +545,13 @@ priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.
                         if health_scanned(mut s, ticket, move result) { changed = true }
                     }
                     .Roots { ticket, index } => {
-                        if catalog.finish_refresh(mut s.library, ticket, move index) {
+                        if ticket != s.library.scan_generation { continue }
+                        s.shelf.checking = false
+                        s.shelf.next_check = std.perf.now_ns() + 2_000_000_000
+                        let .Some(fresh) = move index else { continue }
+                        if browse_refresh(mut s, ticket, move fresh) {
+                            changed = true
                             s.shelf.scanning = 0
-                            browse_refreshed(mut s)
-                            if !s.library.index.warnings.is_empty() { s.shelf.error = s.library.index.warnings[0].clone() }
                             if s.live.status.starts_with("Scanning ") {
                                 s.live.status = if s.live.project.is_empty() && !s.library.index.launch.is_empty() {
                                     "Choose a score · Enter to open · Ctrl+K to search all folders"

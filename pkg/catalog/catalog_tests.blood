@@ -8,6 +8,40 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
     std.sys.write_text(path, text)?
 }
 
+test "watch discovers a missing root, pruned folders, edited helpers, moves and removals without re-reading idle scores" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-library-watch")?
+        defer dir.close_quiet()
+        let root = dir.join("collection")?
+        let folder = "$root/empty"
+        let path = "$folder/test.mz"
+        let watch = empty_watch()
+        let .Some(missing) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert !missing.warnings.is_empty()
+        std.sys.Fs.make_dir_all(folder)?
+        let .Some(empty) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert empty.nodes.is_empty() && empty.warnings.is_empty()
+        assert scan_changes(mut watch, root, [], false).is_none()
+        put(path, "let n = 1\n")?
+        std.sys.Fs.set_times(folder, .Omit, .At { value: std.time.Timestamp { ns: 10 } })?
+        let .Some(helper) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert position(helper, path).is_none()
+        std.sys.write_text(path, "$CLOCK$MUSIC")?
+        let .Some(added) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert position(added, path).is_some()
+        assert scan_changes(mut watch, root, [], false).is_none()
+        let .Some(forced) = scan_changes(mut watch, root, [], true) else { assert false; return }
+        assert position(forced, path).is_some()
+        let moved = "$root/other.mz"
+        std.sys.Fs.rename(path, moved)?
+        let .Some(renamed) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert position(renamed, path).is_none() && position(renamed, moved).is_some()
+        std.sys.Fs.remove(moved)?
+        let .Some(removed) = scan_changes(mut watch, root, [], false) else { assert false; return }
+        assert removed.nodes.is_empty()
+    }
+}
+
 test "Discovery isolates broken siblings, recognizes a container, and opens an explicit broken target" {
     provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         put("/library/spine.mz", CLOCK)?

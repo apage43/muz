@@ -1,0 +1,46 @@
+namespace catalog
+
+// Keep the watch on the loader, not in the index sent to the UI. Record
+// metadata before reading so an edit during discovery is seen next time.
+@derive(Copy, Eq)
+priv struct Stamp { changed: i64, modified: i64, size: u64, inode: u64 }
+priv struct Observed { path: str, stamp: Option<Stamp> }
+
+pub struct Watch {
+    priv entries: Vec<Observed> = []
+    priv enabled: bool = false
+}
+
+pub fn empty_watch() -> Watch { Watch {} }
+
+priv fn stamp(info: std.sys.Stat) -> Stamp {
+    Stamp { changed: info.changed.ns, modified: info.modified.ns, size: info.len, inode: info.inode }
+}
+
+priv fn watch_stat(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return .None }
+    .Some(stamp(info))
+}
+
+priv fn observe(mut watch: Watch, path: str, value: Option<Stamp>) {
+    if watch.enabled { watch.entries.push(Observed { path: path.clone(), stamp: value }) }
+}
+
+priv fn changed(watch: Watch) -> bool needs { std.sys.Fs } {
+    for entry in watch.entries {
+        if watch_stat(entry.path) != entry.stamp { return true }
+    }
+    false
+}
+
+/// A missing root and a directory with no scores are both worth watching.
+/// Unchanged checks never open a source file or rebuild the browser.
+pub fn scan_changes(mut watch: Watch, primary: str, roots: [str], force: bool) -> Option<Index>
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !force && watch.enabled && !changed(watch) { return .None }
+    let walker = Walker {}
+    walker.cache.watch.enabled = true
+    walk(mut walker, primary, roots)
+    watch = move walker.cache.watch
+    .Some(move walker.index)
+}

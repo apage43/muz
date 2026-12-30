@@ -62,6 +62,7 @@ priv fn node(path: str, depth: u64, parent: u64, archived: bool, folder: bool, p
 
 priv fn inspect_folder(mut w: Walker, dir: str, parent: u64, depth: u64, revision: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !w.visited.insert(dir.clone()) { return }
+    if w.cache.watch.enabled { observe(mut w.cache.watch, dir, watch_stat(dir)) }
     let children = try { std.sys.Fs.list(dir)? } catch {
         _ => { w.index.warnings.push("Cannot list $dir"); return }
     }
@@ -87,6 +88,7 @@ priv fn inspect_folder(mut w: Walker, dir: str, parent: u64, depth: u64, revisio
         // Follow only file links, never descend into linked directories. Keep the
         // displayed link path so an isolated file inherits *this* folder's spine.
         let path = std.path.join(dir, child.name)
+        if child.kind == .Symlink && w.cache.watch.enabled { observe(mut w.cache.watch, path, watch_stat(path)) }
         let id = if child.kind == .Symlink {
             let real = std.sys.Fs.resolve(path) ?? ""
             if real == "" { w.index.warnings.push("Unresolvable source link: $path"); continue }
@@ -172,8 +174,13 @@ priv fn recent(nodes: [Node]) -> str {
 
 priv fn visit_root(mut w: Walker, path: str, primary: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let meta = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
-        _ => { w.index.warnings.push("Cannot inspect Library path: $path"); return }
+        _ => {
+            observe(mut w.cache.watch, path, .None)
+            w.index.warnings.push("Cannot inspect Library path: $path")
+            return
+        }
     }
+    if w.cache.watch.enabled { observe(mut w.cache.watch, path, .Some(stamp(meta))) }
     let file = meta.kind == .File && path.ends_with(".mz")
     if !file && meta.kind != .Dir { w.index.warnings.push("Not a .mz file or directory: $path"); return }
     let base = if file { std.path.parent(path) ?? "" } else { path.clone() }
@@ -196,11 +203,7 @@ priv fn visit_root(mut w: Walker, path: str, primary: bool) needs { std.sys.Fs, 
     }
 }
 
-/// Read-only worker entry point. The explicit file or directory wins. Extra
-/// roots enrich the picker without changing that choice. Missing/broken roots
-/// and bounded traversal are visible to the caller, not silently successful.
-pub fn scan(path: str, extras: [str]) -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let w = Walker {}
+priv fn walk(mut w: Walker, path: str, extras: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if path != "" { visit_root(mut w, path, true) }
     for root in extras {
         if root != "" { visit_root(mut w, root, false) }
@@ -209,5 +212,13 @@ pub fn scan(path: str, extras: [str]) -> Index needs { std.sys.Fs, std.sys.Env, 
         w.index.library = true
         w.index.launch = recent(w.index.nodes)
     }
+}
+
+/// Read-only worker entry point. The explicit file or directory wins. Extra
+/// roots enrich the picker without changing that choice. Missing/broken roots
+/// and bounded traversal are visible to the caller, not silently successful.
+pub fn scan(path: str, extras: [str]) -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let w = Walker {}
+    walk(mut w, path, extras)
     w.index
 }

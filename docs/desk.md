@@ -4,6 +4,8 @@ Use the full installation for live work. Launch `bmz desk PATH` for an existing 
 
 Library opens without loading a score. **Enter** opens the highlighted item, **Ctrl+K** searches all folders, and **Ctrl+backtick** returns to the previous piece.
 
+**Folders** and **Quick switch** check for changes every two seconds while you browse. Click **Refresh** or press **F5** to rescan immediately, including while typing a search. Refresh updates the list without opening a score or interrupting playback.
+
 Choose **Go to** (**Ctrl+P**) to find a destination or command in the current view. Type a bar or section to seek, or search for a track, bus, device or view without moving the playhead. Try **Fit whole piece** in Arrange. **Up/Down** moves through results, **Enter** chooses one and **Esc** cancels. Hover over a toolbar icon for its action and shortcut.
 
 In **Library** and **Mix → Strips**, drag the divider to resize the preview or device panel, or use **Ctrl+[** and **Ctrl+]**. Click the arrow or press **F6** to hide or restore it. The device panel starts hidden in a narrow window to leave more room for meters. Desk remembers each panel’s width and visibility separately across launches.

@@ -34,6 +34,43 @@ priv fn library_folders() -> catalog.Index {
     index
 }
 
+test "Library refresh keeps the ranked target and folded tree independent and never replaces a pending open" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = studio(session.open(""), false)
+        s.library = catalog.browse(library_folders())
+        s.roots.push("/set-0")
+        browse_enter(mut s, .Tree)
+        catalog.toggle(mut s.library, 0)
+        browse_enter(mut s, .Picker)
+        browse_text(mut s, .Find, "piece-")
+        let _ = browse_nav(mut s, .PageDown, 5)
+        let _ = browse_nav(mut s, .PageDown, 5)
+        let target = browse_nav(mut s, .Enter, 5)
+        library_tick(mut s, 1)
+        let .Some(.Roots { ticket, force, .. }) = s.scan.take() else { assert false; return }
+        assert !force
+        library_tick(mut s, 5_000_000_000)
+        assert s.scan.is_none()
+        let next = library_folders()
+        next.nodes[1].kind = "container"
+        let _ = catalog.begin(mut s.library, "/set-1/piece-7.mz")
+        assert browse_refresh(mut s, ticket, move next)
+        assert browse_nav(mut s, .Enter, 5) == target && s.shelf.picker.first == 5
+        assert !s.library.index.nodes[0].expanded && s.library.pending == "/set-1/piece-7.mz"
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let id = browse_input_id(.Picker)
+        let _ = browse_focus(mut s)
+        scene.input_with(mut s, .Focus { id }, studio_draw, enqueue)
+        key_in(mut scene, mut s, .F(5))
+        let .Some(.Roots { ticket: manual, force: full, .. }) = s.scan.take() else { assert false; return }
+        assert full && scene.focused() == id && s.shelf.picker.query == "piece-"
+        assert !browse_refresh(mut s, ticket, catalog.Index {})
+        assert browse_refresh(mut s, manual, library_folders())
+        assert browse_nav(mut s, .Enter, 5) == target && s.library.pending == "/set-1/piece-7.mz"
+    }
+}
+
 test "Library paging and wheel activation use the rows actually visible below a loaded transport" {
     provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-library-page")?
